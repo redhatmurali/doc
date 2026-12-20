@@ -12,7 +12,7 @@ function HomepageHeader() {
 
           <div className={styles.profileImage}>
             <img
-              src="/img/murali-profile.jpg"
+              src={useBaseUrl('/img/murali-profile.jpg')}
               alt="Murali Krishna K"
             />
           </div>
