@@ -14,12 +14,13 @@ const config = {
   },
 
   // Website URL
-  url: 'https://your-docusaurus-site.example.com',
-  baseUrl: '/',
+  url: 'https://redhatmurali.github.io',
+  baseUrl: '/doc/',
 
   // GitHub Pages configuration
-  organizationName: 'facebook',
-  projectName: 'docusaurus',
+  organizationName: 'redhatmurali',
+  projectName: 'doc',
+  deploymentBranch: 'gh-pages',
 
   onBrokenLinks: 'throw',
 
