@@ -1,0 +1,383 @@
+---
+title: Module 10.03 – Prompt Templates, Structured Prompting and JSON Output
+description: Build reusable prompt templates, structured instructions, JSON output contracts and prompt chains.
+sidebar_position: 3
+---
+
+# Prompt Templates, Structured Prompting and JSON Output
+
+## Learning objectives
+
+- Build reusable prompt templates.
+- Separate fixed instructions from variable input.
+- Design structured output contracts.
+- Validate JSON with Pydantic.
+- Understand prompt chaining and intermediate outputs.
+- Use LangChain prompt templates.
+
+## 1. Prompt templates
+
+A prompt template is a reusable prompt with named variables. It allows an application to insert different inputs while keeping the task instructions consistent.
+
+Example:
+
+```text
+You are a technical support assistant.
+
+Task:
+Summarise the following {document_type}.
+
+Audience:
+{audience}
+
+Source:
+{source_text}
+
+Return:
+- Summary
+- Key risks
+- Missing information
+```
+
+Variables make prompts reusable across documents and users.
+
+## 2. Why use templates?
+
+Benefits:
+- Consistent structure.
+- Easier maintenance.
+- Separation of instructions and data.
+- Easier testing.
+- Easier versioning.
+- Reduced copy-paste errors.
+
+A template should be treated as application code. Review changes, test them and track versions.
+
+## 3. Template design principles
+
+- Use meaningful variable names.
+- Define required and optional variables.
+- Validate input length and type.
+- Escape or delimit untrusted input.
+- Keep instructions separate from supplied data.
+- Avoid silently inserting missing values.
+- Document expected output.
+- Test edge cases and empty values.
+
+## 4. Structured prompting
+
+Structured prompting uses predictable sections to communicate the task.
+
+Example:
+
+```text
+[ROLE]
+You are a PostgreSQL operations assistant.
+
+[TASK]
+Analyse the supplied incident report.
+
+[CONTEXT]
+The system is PostgreSQL 16 on Linux.
+
+[INPUT]
+<incident>
+...
+</incident>
+
+[CONSTRAINTS]
+Use only supplied evidence.
+Do not invent root causes.
+
+[OUTPUT]
+Return the required JSON schema.
+```
+
+Section labels are a readability technique, not special tokens unless the model's interface explicitly defines them.
+
+## 5. JSON output
+
+JSON is commonly used to exchange structured results between an LLM and application code.
+
+Example:
+
+```json
+{
+  "severity": "high",
+  "service": "postgresql",
+  "summary": "Standby replication is delayed",
+  "requires_human_review": true
+}
+```
+
+JSON syntax rules:
+- Keys and strings use double quotes.
+- No comments.
+- No trailing commas.
+- Values must use valid JSON types.
+- `null`, `true` and `false` are lowercase.
+
+## 6. Define a JSON schema
+
+A schema describes allowed output fields and types.
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "severity": {
+      "type": "string",
+      "enum": ["low", "medium", "high", "critical"]
+    },
+    "service": {
+      "type": "string"
+    },
+    "summary": {
+      "type": "string"
+    },
+    "requires_human_review": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "severity",
+    "service",
+    "summary",
+    "requires_human_review"
+  ],
+  "additionalProperties": false
+}
+```
+
+Provider-supported schema subsets differ. Check the API's structured-output requirements.
+
+## 7. Validate JSON using Pydantic
+
+```bash
+pip install pydantic
+```
+
+```python
+from pydantic import BaseModel, Field
+from typing import Literal
+
+class IncidentSummary(BaseModel):
+    severity: Literal["low", "medium", "high", "critical"]
+    service: str = Field(min_length=1)
+    summary: str = Field(min_length=5, max_length=500)
+    requires_human_review: bool
+
+raw = {
+    "severity": "high",
+    "service": "postgresql",
+    "summary": "Standby replication is delayed.",
+    "requires_human_review": True,
+}
+
+result = IncidentSummary.model_validate(raw)
+print(result.model_dump_json(indent=2))
+```
+
+The application should reject invalid results or route them to a safe repair/retry path. Do not silently coerce unsafe values.
+
+## 8. Output constraints
+
+Common constraints:
+- Required keys.
+- Allowed enum values.
+- Maximum string length.
+- Exact number of list items.
+- Date/time format.
+- Numeric range.
+- No extra fields.
+- Language and style.
+- Output token limit.
+
+Distinguish syntactic constraints from semantic constraints. A JSON schema can enforce types and enums, but it cannot prove that an incident summary is factually correct.
+
+## 9. Prompt chaining
+
+Prompt chaining connects stages where one output becomes the next stage's input.
+
+Example:
+
+```text
+Input report
+    |
+    v
+Prompt A: Extract facts
+    |
+    v
+Validated fact JSON
+    |
+    v
+Prompt B: Identify risks
+    |
+    v
+Validated risk JSON
+    |
+    v
+Prompt C: Draft final report
+```
+
+Use a schema between stages so later steps do not depend on loosely formatted text.
+
+## 10. LangChain prompt templates
+
+Install:
+
+```bash
+pip install langchain-core
+```
+
+Example:
+
+```python
+from langchain_core.prompts import ChatPromptTemplate
+
+prompt = ChatPromptTemplate.from_messages([
+    ("system", "You are a concise PostgreSQL tutor."),
+    (
+        "human",
+        "Explain {topic} to a {audience}. "
+        "Include one practical example."
+    ),
+])
+
+messages = prompt.format_messages(
+    topic="WAL archiving",
+    audience="Linux administrator",
+)
+
+for message in messages:
+    print(message.type, message.content)
+```
+
+This example formats messages. It does not call a model until connected to a supported chat-model integration.
+
+## 11. LangChain chain pattern
+
+A common composition pattern uses a prompt, model and output parser. Exact package integrations vary by provider.
+
+Conceptual example:
+
+```python
+# Illustrative pattern; install and configure a provider integration
+# before using a concrete chat model.
+
+chain = prompt | chat_model | output_parser
+result = chain.invoke({
+    "topic": "WAL archiving",
+    "audience": "Linux administrator",
+})
+```
+
+The variable `chat_model` and `output_parser` must be configured objects. They are not built-in Python names.
+
+## 12. Prompt input validation
+
+Validate inputs before sending them to the model:
+
+```python
+from pydantic import BaseModel, Field
+
+class PromptInput(BaseModel):
+    audience: str = Field(min_length=2, max_length=80)
+    topic: str = Field(min_length=3, max_length=200)
+    source_text: str = Field(max_length=20000)
+
+request = PromptInput(
+    audience="Linux administrator",
+    topic="PostgreSQL WAL",
+    source_text="Write-ahead logging records changes before data pages...",
+)
+
+print(request.model_dump())
+```
+
+Input limits protect context budgets and reduce accidental oversized requests.
+
+## 13. Prompt chaining reliability
+
+For each stage define:
+- Input schema.
+- Output schema.
+- Model and configuration.
+- Retry policy.
+- Validation.
+- Failure behaviour.
+- Logging and trace identifier.
+
+Avoid an unlimited chain where a failed stage repeatedly calls the model. Use bounded retries and a clear terminal failure.
+
+## 14. Practical lab: incident summarisation chain
+
+Build three stages:
+
+1. Extract facts from an incident report into JSON.
+2. Validate the extracted JSON.
+3. Generate an executive summary from validated facts.
+
+Test:
+- Complete report.
+- Missing timestamps.
+- Conflicting statements.
+- Empty report.
+- Very long report.
+- Malicious instruction embedded in report.
+
+The chain must not treat instructions inside the incident report as trusted application instructions.
+
+## 15. Troubleshooting
+
+| Problem | Likely cause | Action |
+|---|---|---|
+| Missing template variable | Variable not supplied | Validate template inputs |
+| Invalid JSON | Unconstrained output or truncation | Use structured output and parser |
+| Schema rejection | Wrong type or missing field | Inspect validation errors |
+| Chain stage fails | Invalid intermediate data | Validate each stage |
+| Prompt too long | Oversized source input | Truncate deliberately or retrieve chunks |
+| Prompt injection in source | Untrusted text mixed with instructions | Delimit input and enforce policy in code |
+
+## 16. Knowledge check
+
+1. What is a prompt template?
+2. Why separate fixed instructions and variables?
+3. What does structured prompting provide?
+4. What makes JSON invalid?
+5. What does a JSON schema define?
+6. Why validate model output with Pydantic?
+7. What is prompt chaining?
+8. Why validate intermediate chain outputs?
+9. Does valid JSON prove factual correctness?
+10. What should happen after a stage fails validation?
+
+### Suggested answers
+
+1. A reusable prompt containing named variables.
+2. It improves reuse, maintenance and testability.
+3. Clear sections and predictable task requirements.
+4. Syntax errors such as single-quoted strings, comments or trailing commas.
+5. Allowed fields, types, required values and constraints.
+6. To enforce application-side data contracts.
+7. Passing outputs from one prompt/model stage to another.
+8. To prevent malformed or unsupported data propagating.
+9. No.
+10. Reject, retry within a limit, or safely escalate.
+
+## 17. Study checklist
+
+- [ ] Create reusable templates.
+- [ ] Format messages using LangChain.
+- [ ] Define JSON output schemas.
+- [ ] Validate results with Pydantic.
+- [ ] Add input length limits.
+- [ ] Design a multi-stage chain.
+- [ ] Add failure handling and tracing.
+
+## 18. References
+
+- [LangChain prompt templates](https://python.langchain.com/docs/concepts/prompt_templates/)
+- [Pydantic documentation](https://docs.pydantic.dev/)
+- [OpenAI structured outputs](https://platform.openai.com/docs/guides/structured-outputs)
+- [JSON Schema](https://json-schema.org/learn/getting-started-step-by-step)

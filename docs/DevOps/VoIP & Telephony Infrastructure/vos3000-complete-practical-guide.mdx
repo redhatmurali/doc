@@ -1,0 +1,1251 @@
+---
+title: VOS3000 – Complete Practical Guide
+description: Practical reference for VOS3000 VoIP softswitch administration, SIP trunking, routing, billing, reseller management, security, monitoring, troubleshooting and operations.
+sidebar_position: 1
+---
+
+# VOS3000 – Complete Practical Guide
+
+## 1. Introduction
+
+**VOS3000** is a commercial VoIP softswitch and billing platform used in carrier, wholesale VoIP and service-provider environments. It is commonly associated with SIP-based voice routing, account management, call detail records (CDRs), billing and traffic operations.
+
+VOS3000 deployments are often used to manage:
+
+- SIP endpoints and trunks.
+- Wholesale VoIP routes.
+- Inbound and outbound call traffic.
+- Customer and reseller accounts.
+- Rate plans and call billing.
+- Call detail records.
+- Concurrent call and traffic limits.
+- Operational monitoring and reporting.
+
+VOS3000 is a commercial product. Exact features, menus, commands, database structure, supported operating systems and installation steps depend on the vendor's product release and licensed modules. Use the documentation supplied for your exact version. This guide explains the operational concepts and provides safe lab and production practices without inventing undocumented VOS3000 commands.
+
+## 2. VoIP and softswitch fundamentals
+
+A softswitch controls call signaling and routing between VoIP endpoints and networks. A VOS3000 deployment must be understood in the context of SIP, RTP, codecs, numbering, routing and billing.
+
+### Main VoIP components
+
+| Component | Purpose |
+| --- | --- |
+| SIP endpoint | IP phone, PBX, softphone or application |
+| SIP trunk | Logical service connecting two voice networks |
+| Softswitch | Call control, routing and service logic |
+| SIP proxy | Routes SIP signaling |
+| Registrar | Maintains endpoint registration bindings |
+| Media relay | Relays RTP when required |
+| PSTN gateway | Connects VoIP to traditional telephone networks |
+| SBC | Protects and controls signaling/media at network borders |
+| CDR system | Records call events and billing details |
+
+The exact internal VOS3000 architecture and module boundaries should be confirmed from the vendor documentation for the deployed version.
+
+## 3. SIP fundamentals
+
+SIP (Session Initiation Protocol) establishes, modifies and terminates communication sessions.
+
+### Common SIP methods
+
+| Method | Purpose |
+| --- | --- |
+| INVITE | Initiates a session |
+| ACK | Confirms final response to INVITE |
+| BYE | Terminates a session |
+| CANCEL | Cancels a pending request |
+| REGISTER | Registers an endpoint |
+| OPTIONS | Checks capabilities or reachability |
+| UPDATE | Updates session parameters |
+| REFER | Requests call transfer |
+| INFO | Carries application-specific information |
+
+### Common SIP response codes
+
+| Code | Meaning |
+| --- | --- |
+| 100 | Trying |
+| 180 | Ringing |
+| 183 | Session Progress |
+| 200 | OK |
+| 401 | Unauthorized challenge |
+| 403 | Forbidden |
+| 404 | Not Found |
+| 407 | Proxy Authentication Required |
+| 408 | Request Timeout |
+| 480 | Temporarily Unavailable |
+| 486 | Busy Here |
+| 488 | Not Acceptable Here |
+| 500 | Server Internal Error |
+| 503 | Service Unavailable |
+| 504 | Server Time-out |
+
+A SIP response code alone does not identify the root cause. Correlate the response with the SIP dialog, route, peer, timestamps and relevant system logs.
+
+## 4. SIP call flow
+
+A simplified successful call:
+
+```text
+Caller             Softswitch              Callee
+  |                    |                     |
+  |------ INVITE ----->|                     |
+  |<----- 100 Trying --|                     |
+  |                    |------ INVITE ------>|
+  |                    |<----- 180 Ringing --|
+  |<----- 180 Ringing -|                     |
+  |                    |<----- 200 OK -------|
+  |<----- 200 OK ------|                     |
+  |------ ACK -------->|------ ACK --------->|
+  |                    |                     |
+  |<========== RTP media path ==============>|
+  |                    |                     |
+  |------ BYE -------->|------ BYE ---------->|
+  |<----- 200 OK ------|<----- 200 OK --------|
+```
+
+Real call flows can include authentication challenges, provisional media, redirects, session timers, re-INVITEs, media anchoring and gateway-specific behavior.
+
+## 5. RTP and media fundamentals
+
+RTP usually carries real-time audio, while RTCP provides media quality and control information.
+
+### Media concepts
+
+- RTP port ranges.
+- Codec negotiation.
+- Packetization interval.
+- Jitter.
+- Packet loss.
+- Latency.
+- DTMF transport.
+- Early media.
+- NAT traversal.
+- Media anchoring and relay.
+
+SIP signaling can succeed while audio fails. Always test the media path separately.
+
+### Typical media troubleshooting
+
+- Check SDP addresses and ports.
+- Confirm firewall rules for the configured RTP range.
+- Check NAT mappings.
+- Verify both directions of RTP.
+- Confirm codec compatibility.
+- Inspect packet loss, jitter and one-way delay.
+- Determine whether a media relay is required.
+
+## 6. Codec fundamentals
+
+Common voice codecs include:
+
+| Codec | Characteristics |
+| --- | --- |
+| G.711 A-law | Common in many international and carrier networks |
+| G.711 μ-law | Common in North American deployments |
+| G.729 | Low-bitrate codec; licensing and implementation depend on environment |
+| Opus | Flexible codec often used in modern applications |
+| G.722 | Wideband voice codec |
+
+Codec support and transcoding capabilities depend on the VOS3000 version, licensed features and connected media components.
+
+### Codec planning
+
+- Confirm codec support at both ends.
+- Avoid unnecessary transcoding.
+- Check bandwidth per concurrent call.
+- Account for RTP, IP, UDP and Ethernet overhead.
+- Verify DTMF compatibility.
+- Test voice quality under load.
+
+## 7. VOS3000 architecture and deployment planning
+
+Before installing or changing a VOS3000 platform, identify the vendor-supported architecture.
+
+### Areas to document
+
+- VOS3000 release and build.
+- Licensed modules and capacity.
+- Operating system and kernel.
+- Management and signaling components.
+- Database and data retention.
+- SIP listening interfaces and ports.
+- RTP/media architecture and port ranges.
+- Customer and carrier connectivity.
+- High-availability design.
+- Backup and restore method.
+- Monitoring and alerting.
+- Vendor support and escalation route.
+
+### Logical architecture example
+
+```text
+                     Operations Team
+                           |
+                    VOS3000 Management
+                           |
+                 Call Control / Routing
+                    /             \
+             Customer SIP       Carrier SIP
+                Trunks             Trunks
+                   \               /
+                    \             /
+                    Media / RTP Path
+                           |
+                     Voice Network
+```
+
+This is a conceptual view, not a statement of the product's internal process topology.
+
+## 8. Hardware and capacity planning
+
+Capacity depends on licensed limits, signaling rate, concurrent calls, media handling, CDR volume, database design and network quality.
+
+### Sizing inputs
+
+- Busy-hour call attempts.
+- Busy-hour concurrent calls.
+- Average call duration.
+- Calls per second.
+- Peak SIP messages per second.
+- Number of registered endpoints.
+- Number of trunks and routes.
+- CDR retention and query volume.
+- Codec and transcoding requirements.
+- Media relay placement.
+- Geographic distribution and latency.
+
+### Capacity terms
+
+- **CPS:** call attempts per second.
+- **CC:** concurrent calls.
+- **ASR:** answered calls divided by attempted calls, according to the reporting definition.
+- **ACD:** average call duration among answered calls, according to the reporting definition.
+- **PDD:** post-dial delay, the time between dialing and call progress/answer milestones as defined by the measurement system.
+
+Do not size a platform from a single advertised concurrent-call number. Benchmark the full call path and verify the licensed product limits.
+
+## 9. Network design
+
+A carrier-grade VoIP deployment should separate management and voice traffic where practical.
+
+### Network segments
+
+| Network | Typical purpose |
+| --- | --- |
+| Management | Administrator access and monitoring |
+| SIP signaling | SIP trunks and endpoint signaling |
+| RTP media | Voice media traffic |
+| Database | Internal application/database traffic |
+| Backup | Backup and recovery traffic |
+
+### Design considerations
+
+- Public and private interface mapping.
+- Static addressing.
+- DNS and reverse DNS where required.
+- NTP.
+- Routing and asymmetric paths.
+- Firewall policy.
+- NAT behavior.
+- MTU.
+- Redundant links and switches.
+- DDoS protection.
+- Monitoring access.
+
+Do not expose administrative interfaces or database ports directly to the public Internet.
+
+## 10. Installation and initial setup
+
+VOS3000 installation is release- and vendor-specific. Use the official package, installation instructions, license procedure and support channel for the exact release.
+
+### Pre-installation checklist
+
+- [ ] Confirm product version and license.
+- [ ] Confirm supported operating system and kernel.
+- [ ] Confirm hardware and capacity requirements.
+- [ ] Prepare static IP addresses and DNS.
+- [ ] Configure NTP.
+- [ ] Prepare firewall rules.
+- [ ] Confirm database requirements.
+- [ ] Confirm signaling and media port ranges.
+- [ ] Prepare backup storage.
+- [ ] Record vendor support details.
+
+### Installation workflow
+
+1. Prepare the supported server OS.
+2. Apply the vendor's documented prerequisites.
+3. Install the supplied VOS3000 package.
+4. Apply the licensed configuration.
+5. Configure management access.
+6. Configure signaling and media interfaces.
+7. Configure database and storage according to vendor instructions.
+8. Start services using the documented procedure.
+9. Verify service health.
+10. Complete a controlled test call.
+11. Configure monitoring and backups.
+
+Do not use installation commands copied from an unrelated VOS3000 release or an unofficial package.
+
+## 11. Management interface and administration
+
+Use the vendor-provided management interface and role model for the installed release.
+
+Typical administrative work includes:
+
+- System configuration.
+- Customer and reseller management.
+- Carrier and trunk configuration.
+- Routing policy.
+- Rate management.
+- Call limits.
+- CDR search and export.
+- Usage and billing reports.
+- User permissions.
+- Operational status.
+
+Menu names and available functions can vary. Maintain a version-specific internal operating manual with screenshots and approved procedures.
+
+## 12. Customer and reseller management
+
+Wholesale and service-provider deployments commonly use a hierarchy of customers, resellers and upstream carriers.
+
+### Account design
+
+For each account, define:
+
+- Unique account identifier.
+- Business owner.
+- Authentication method.
+- Allowed source IPs.
+- Allowed destinations.
+- Rate plan.
+- Credit or balance policy.
+- Concurrent call limit.
+- CPS limit.
+- Calling number policy.
+- Allowed codecs.
+- Time zone and reporting rules.
+- Support contact.
+
+### Separation of duties
+
+- Platform administrator.
+- Billing administrator.
+- Customer/reseller administrator.
+- Operations engineer.
+- Read-only reporting user.
+
+Do not share a single superuser account across the operations team.
+
+## 13. SIP trunk configuration
+
+A SIP trunk connects VOS3000 to a customer PBX, endpoint platform or upstream carrier.
+
+### Information required from a peer
+
+- SIP server address or FQDN.
+- SIP transport: UDP, TCP or TLS.
+- SIP port.
+- Authentication credentials, if used.
+- Source IP authentication rules.
+- Allowed codecs.
+- DTMF method.
+- Caller ID requirements.
+- Number format.
+- RTP/media requirements.
+- Concurrent call and CPS limits.
+- Failover endpoints.
+- Test numbers and escalation contact.
+
+### Trunk validation
+
+- Confirm IP reachability.
+- Confirm signaling port access.
+- Confirm authentication.
+- Confirm INVITE routing.
+- Confirm response handling.
+- Confirm two-way audio.
+- Confirm DTMF.
+- Confirm caller ID presentation.
+- Confirm CDR generation.
+
+Never enable unrestricted unauthenticated inbound or outbound calling.
+
+## 14. Inbound call routing
+
+Inbound routing determines how calls arriving from a carrier or peer reach a customer or destination.
+
+### Typical flow
+
+```text
+Upstream Carrier
+       |
+   SIP Trunk
+       |
+  Inbound Policy
+       |
+ Number / DID Match
+       |
+ Customer Destination
+       |
+ PBX / SIP Endpoint
+```
+
+### Routing checks
+
+- Called number format.
+- DID normalization.
+- Trunk identity.
+- Customer mapping.
+- Time-of-day policy.
+- Destination availability.
+- Failover behavior.
+- Billing treatment.
+- CDR result.
+
+Use a documented numbering plan. Avoid ambiguous overlapping number patterns.
+
+## 15. Outbound call routing
+
+Outbound routing selects the next hop for calls originated by a customer or endpoint.
+
+### Routing inputs
+
+- Calling account.
+- Dialed number.
+- Destination prefix.
+- Country or carrier rules.
+- Rate and margin.
+- Route priority.
+- Carrier health.
+- Capacity and limits.
+- Time-based policy.
+
+### Example logical routing
+
+```text
+Customer Call
+     |
+Normalize Number
+     |
+Validate Account
+     |
+Check Destination Permission
+     |
+Select Eligible Route
+     |
+Apply Carrier Prefix / Format
+     |
+Send SIP INVITE
+     |
+Record Result and CDR
+```
+
+### Route design
+
+- Use explicit destination permissions.
+- Define route priorities.
+- Maintain alternate carriers.
+- Monitor carrier response codes.
+- Avoid routing loops.
+- Keep number normalization consistent.
+- Test emergency and restricted destinations according to local regulations.
+
+Do not use route manipulation to bypass carrier restrictions or legal controls.
+
+## 16. Number normalization and caller ID
+
+Number formatting must be consistent across customer and carrier interfaces.
+
+### Common formats
+
+- National format.
+- International E.164 format.
+- Carrier-specific prefix format.
+- PBX extension format.
+
+### Caller ID controls
+
+- Validate authorized presentation numbers.
+- Prevent unauthorized CLI spoofing.
+- Preserve required identity information.
+- Follow applicable local regulations and carrier agreements.
+- Keep audit records for changes.
+
+Example E.164-style number:
+
+```text
++14155550123
+```
+
+This is an illustrative format only.
+
+## 17. Routing failover and carrier selection
+
+A reliable design should not depend on one upstream carrier.
+
+### Failover strategy
+
+- Primary carrier.
+- Secondary carrier.
+- Alternate route based on destination.
+- Health and response monitoring.
+- Capacity-aware route selection where supported.
+- Controlled failback.
+
+### Avoid
+
+- Unbounded retry loops.
+- Routing to a carrier that has rejected the destination.
+- Duplicate call attempts without idempotent handling.
+- Route loops between softswitches.
+- Failover that violates rate or customer policy.
+
+Test failure scenarios with approved test destinations and carrier coordination.
+
+## 18. Rate management and billing
+
+Billing accuracy is central to wholesale VoIP operations.
+
+### Rate plan elements
+
+- Destination prefix.
+- Effective date.
+- Billing rate.
+- Billing increment.
+- Minimum duration.
+- Connection fee, if applicable.
+- Currency.
+- Rounding policy.
+- Customer/reseller price.
+- Supplier/carrier cost.
+- Time zone and time-of-day rules.
+
+Exact supported fields and billing behavior depend on the VOS3000 release and licensed modules.
+
+### Example rate table
+
+| Prefix | Destination | Customer rate | Supplier cost |
+| --- | --- | ---: | ---: |
+| +1 | Example destination A | 0.020 | 0.015 |
+| +44 | Example destination B | 0.035 | 0.028 |
+| +91 | Example destination C | 0.018 | 0.014 |
+
+Values are fictional examples, not market rates.
+
+### Billing validation
+
+- Confirm prefix matching.
+- Confirm rate effective date.
+- Confirm billing increment.
+- Confirm rounding.
+- Confirm currency.
+- Confirm timezone.
+- Confirm customer and supplier rating.
+- Reconcile rated CDRs with carrier records.
+
+Do not change live rates without approval, test cases and a rollback plan.
+
+## 19. CDRs and call accounting
+
+Call Detail Records capture call-related information for billing and operations.
+
+### Useful CDR fields
+
+Depending on product configuration, CDRs may contain:
+
+- Start and answer time.
+- End time.
+- Calling number.
+- Called number.
+- Source account or trunk.
+- Destination carrier or route.
+- Duration and billable duration.
+- SIP result or release cause.
+- Rate and charge.
+- Currency.
+- Call identifier.
+- Inbound/outbound classification.
+
+### CDR workflows
+
+1. Search by date/time.
+2. Filter by account or trunk.
+3. Search by calling/called number.
+4. Inspect unsuccessful calls.
+5. Compare call duration and rating.
+6. Export approved records.
+7. Reconcile with carrier billing.
+8. Retain records according to policy.
+
+Protect CDRs because they may contain personal data and sensitive communication metadata.
+
+## 20. Billing reconciliation
+
+A carrier operation should reconcile at least:
+
+- VOS3000 CDRs.
+- Customer invoices.
+- Supplier invoices.
+- Route-level costs.
+- Disputed calls.
+- Unrated or zero-rated records.
+- Duplicate records.
+- Time-zone differences.
+- Currency conversion.
+- Rounding differences.
+
+### Reconciliation controls
+
+- Use a defined reporting timezone.
+- Agree on duration and rounding rules.
+- Preserve original CDR exports.
+- Record adjustment reasons.
+- Use unique call identifiers where available.
+- Investigate material variances.
+- Keep an auditable approval trail.
+
+## 21. Traffic and call limits
+
+Use controls to reduce fraud and protect service quality.
+
+### Common limits
+
+- Concurrent calls per account.
+- Calls per second.
+- Maximum call duration.
+- Destination restrictions.
+- Daily or monthly spend.
+- Credit/balance limits.
+- Calls by source IP.
+- International destination permissions.
+
+Set limits based on contractual service profiles and observed traffic. Test enforcement before applying limits to active customers.
+
+## 22. SIP security
+
+VoIP platforms are frequent targets for scanning, credential attacks and toll fraud.
+
+### SIP security controls
+
+- Strong unique credentials.
+- Source IP allowlisting where appropriate.
+- TLS for signaling where supported.
+- Restrict SIP access to known peers.
+- Disable unused accounts.
+- Apply rate limits.
+- Monitor authentication failures.
+- Restrict high-risk destinations.
+- Review registration behavior.
+- Protect management access.
+- Maintain an incident response procedure.
+
+### Firewall policy
+
+Allow only required signaling and media traffic from trusted networks. Do not expose SIP and RTP ranges broadly without a documented need.
+
+## 23. RTP and media security
+
+### Controls
+
+- Restrict RTP ranges to expected peers.
+- Avoid unnecessarily broad UDP rules.
+- Use supported media encryption such as SRTP where available end-to-end.
+- Validate NAT and media relay behavior.
+- Monitor abnormal media volume.
+- Review one-way audio and unexpected destinations.
+
+Media encryption support depends on the complete endpoint, softswitch and media path.
+
+## 24. Fraud prevention and toll-fraud controls
+
+Toll fraud can cause substantial financial loss.
+
+### Warning indicators
+
+- Sudden international traffic increase.
+- Unusual destination concentration.
+- Calls outside normal business hours.
+- High CPS from one source.
+- Repeated failed authentication.
+- Unusual call duration patterns.
+- Unexpected concurrent call spikes.
+- Large traffic changes on a dormant account.
+
+### Prevention
+
+- Default-deny destinations.
+- Per-account and per-trunk limits.
+- Strong credentials.
+- IP restrictions.
+- Spend thresholds.
+- Real-time traffic alerts where supported.
+- Fast account suspension procedure.
+- Carrier-side controls.
+- Daily reconciliation.
+
+### Incident response
+
+1. Confirm the suspicious source and affected accounts.
+2. Apply approved temporary restrictions.
+3. Preserve logs and CDR evidence.
+4. Notify the responsible customer/carrier contacts.
+5. Rotate compromised credentials.
+6. Review routing and access changes.
+7. Reconcile financial impact.
+8. Document root cause and corrective actions.
+
+## 25. NAT and firewall troubleshooting
+
+Common symptoms include:
+
+- SIP registration fails.
+- INVITE reaches the server but no reply returns.
+- Call establishes with no audio.
+- One-way audio.
+- DTMF fails.
+- Calls drop after a short interval.
+
+### Diagnostic approach
+
+- Compare signaling source and destination addresses.
+- Inspect SDP connection addresses.
+- Verify NAT mapping and timeout.
+- Confirm RTP port range.
+- Check firewall state and return path.
+- Test from both network directions.
+- Check whether SIP ALG is rewriting messages.
+- Confirm keepalive and session timer behavior.
+
+SIP ALG can alter signaling unexpectedly. Test with the network vendor's guidance rather than disabling or enabling it blindly.
+
+## 26. Monitoring and observability
+
+Monitor both platform health and call quality.
+
+### Platform health
+
+- Service availability.
+- CPU, memory and disk.
+- Database availability and latency.
+- Network interface errors.
+- Process and service restarts.
+- License and capacity status.
+- Backup completion.
+
+### SIP and traffic metrics
+
+- Registration success/failure.
+- INVITE rate.
+- CPS.
+- Concurrent calls.
+- ASR.
+- ACD.
+- PDD.
+- SIP response distribution.
+- Route success by carrier.
+- Failed calls by destination.
+- Account traffic anomalies.
+
+Metric definitions must be consistent across VOS3000, carriers and reporting systems.
+
+### Voice quality
+
+Where telemetry is available, monitor:
+
+- Packet loss.
+- Jitter.
+- Round-trip delay.
+- MOS or equivalent quality estimates.
+- RTP packet flow.
+- Codec distribution.
+
+### Monitoring tools
+
+A surrounding infrastructure stack may include:
+
+- Prometheus.
+- Grafana.
+- Node Exporter.
+- SNMP.
+- Syslog.
+- Centralized log search.
+- Network flow monitoring.
+- Synthetic SIP test calls.
+
+Do not assume VOS3000 exposes a particular Prometheus exporter or metric endpoint. Confirm supported integration methods with the vendor.
+
+## 27. Logs and diagnostics
+
+Use the vendor-documented log locations and support procedures for the exact release.
+
+Collect:
+
+- Application logs.
+- SIP signaling traces.
+- CDR records.
+- Database logs.
+- OS service logs.
+- Firewall and network logs.
+- Packet captures.
+- Relevant configuration exports.
+
+### Linux diagnostic commands
+
+These commands inspect the operating system and do not imply a VOS3000-specific service name.
+
+```bash
+hostnamectl
+uptime
+free -h
+df -h
+ip address
+ip route
+ss -lntup
+```
+
+Service discovery:
+
+```bash
+systemctl --type=service --state=running
+```
+
+Recent system messages:
+
+```bash
+journalctl -p warning -n 200
+```
+
+Network packet capture example:
+
+```bash
+sudo tcpdump -ni any -s 0 -w sip-test.pcap \
+  'udp port 5060 or tcp port 5060'
+```
+
+Adjust the filter to the actual signaling transport and port. Protect packet captures because they can contain sensitive signaling information.
+
+## 28. SIP testing tools
+
+### sngrep
+
+`sngrep` provides a SIP message flow view when supported by the host distribution.
+
+### tcpdump
+
+Captures packets for deeper protocol analysis.
+
+### Wireshark
+
+Analyzes SIP, SDP and RTP packet captures.
+
+### SIPp
+
+Generates SIP traffic for controlled testing and load testing.
+
+### Basic network checks
+
+```bash
+nc -vz sip-peer.example.net 5060
+```
+
+This tests TCP connectivity only. It does not prove SIP application behavior and is not suitable for testing UDP SIP.
+
+### Test discipline
+
+- Use a lab or approved test window.
+- Obtain peer permission for load tests.
+- Use test numbers and controlled destinations.
+- Set conservative call rates.
+- Avoid generating traffic to emergency services.
+- Stop tests when platform or carrier health degrades.
+
+## 29. High availability and disaster recovery
+
+HA depends on the exact VOS3000 architecture and vendor-supported deployment model.
+
+### Design areas
+
+- Management/application redundancy.
+- Database replication and failover.
+- Signaling endpoint redundancy.
+- Media path resilience.
+- Carrier route redundancy.
+- Network and firewall redundancy.
+- Power and rack diversity.
+- Backup and restore.
+- License continuity.
+
+Do not assume active-active behavior or automatic state replication without vendor confirmation.
+
+### Recovery objectives
+
+Define:
+
+- RPO: acceptable data loss.
+- RTO: acceptable recovery time.
+- Maximum tolerable call interruption.
+- CDR recovery requirements.
+- Billing reconciliation requirements.
+- Customer communication procedure.
+
+Test recovery using the vendor's supported procedure.
+
+## 30. Backup and restore
+
+### Protect
+
+- Vendor-supported application configuration.
+- Database.
+- Rate tables.
+- Customer and carrier configuration.
+- Routing policies.
+- CDR data.
+- License information and recovery instructions.
+- Relevant certificates and keys.
+- Operational scripts and documentation.
+
+### Backup controls
+
+- Encrypt backup data.
+- Restrict access.
+- Keep off-host copies.
+- Monitor completion.
+- Maintain retention.
+- Test restoration.
+- Document the product version and dependencies.
+
+### Restore test
+
+1. Prepare an isolated recovery environment.
+2. Install the matching supported VOS3000 release.
+3. Restore data using the vendor procedure.
+4. Apply required license and configuration steps.
+5. Verify customer, trunk, route and rate data.
+6. Validate CDR access.
+7. Place controlled test calls.
+8. Record RPO and RTO.
+
+Never experiment with production database schema changes or unsupported restore methods.
+
+## 31. Database and data retention
+
+The exact database engine and schema should be confirmed from the product release and vendor documentation.
+
+### Operational concerns
+
+- Database backup consistency.
+- CDR growth.
+- Index and query performance.
+- Disk capacity.
+- Retention and archival.
+- Access control.
+- Replication health where used.
+- Restore testing.
+
+Do not modify vendor-managed tables or indexes without vendor approval. A schema change can break application behavior or supportability.
+
+## 32. Performance troubleshooting
+
+### CPU
+
+- Check call-processing load.
+- Inspect host CPU saturation.
+- Identify expensive transcoding or media functions.
+- Review process-level utilization.
+- Check for unexpected traffic spikes.
+
+### Memory
+
+- Monitor available memory.
+- Check swap activity.
+- Inspect process memory growth.
+- Review database memory use.
+
+### Disk
+
+- Monitor latency and utilization.
+- Check CDR and database growth.
+- Verify filesystem capacity.
+- Review backup jobs and log rotation.
+
+### Network
+
+- Check packet loss and errors.
+- Review interface drops.
+- Measure latency to carriers.
+- Validate routing symmetry.
+- Inspect firewall state-table capacity.
+- Check RTP packet flow.
+
+Do not increase concurrency limits to solve a performance problem without testing actual resource capacity.
+
+## 33. Common operational incidents
+
+| Incident | Initial checks |
+| --- | --- |
+| SIP registration failure | Peer IP, credentials, transport, authentication policy, firewall |
+| 403 response | Account permissions, source restrictions, destination policy |
+| 404 response | Number normalization, inbound route, DID mapping |
+| 488 response | SDP, codec compatibility, media negotiation |
+| No audio | RTP path, SDP, NAT, firewall, media relay |
+| One-way audio | Return route, NAT mapping, asymmetric firewall |
+| DTMF failure | RFC 2833/4733, SIP INFO or in-band compatibility |
+| High call failure rate | Carrier health, routing, account limits, network |
+| Incorrect billing | Rate match, increment, timezone, CDR reconciliation |
+| Unexpected traffic | Account compromise, credential abuse, routing policy |
+| CDR missing | Application processing, database, retention/export workflow |
+| Management unavailable | Host health, service status, database and network |
+
+Use exact SIP traces and timestamps to avoid making changes based on symptoms alone.
+
+## 34. Operational change management
+
+Every production change should have:
+
+- Change owner.
+- Business reason.
+- Affected customers and routes.
+- Before-state export or backup.
+- Risk assessment.
+- Maintenance window.
+- Validation plan.
+- Rollback procedure.
+- Post-change monitoring.
+- Approval and audit record.
+
+High-risk changes include:
+
+- Rate updates.
+- Route priority changes.
+- Public SIP access changes.
+- Customer credit changes.
+- Concurrent-call limit changes.
+- Database maintenance.
+- Signaling/media port changes.
+- Platform upgrades.
+
+## 35. Practical lab environment
+
+A safe training lab can use:
+
+```text
+              Admin Workstation
+                      |
+                Lab Network
+                      |
+             +--------+--------+
+             |                 |
+        SIP Test Client    Test PBX
+             |                 |
+             +--------+--------+
+                      |
+             VOS3000 Lab System
+                      |
+               Test SIP Peer
+```
+
+Use a licensed test instance and vendor-supported installation procedure. Do not expose a lab softswitch to public calling networks.
+
+## 36. Practical labs
+
+### Lab 1 – Learn SIP signaling
+
+- Capture a controlled SIP call.
+- Identify INVITE, provisional responses, 200 OK, ACK and BYE.
+- Identify Call-ID and dialog tags.
+- Match the SIP messages to the call result.
+
+**Success criteria:** explain the signaling sequence.
+
+### Lab 2 – Verify network readiness
+
+- Check management and signaling interfaces.
+- Confirm DNS and NTP.
+- Review firewall policy.
+- Test reachability to an approved SIP peer.
+
+**Success criteria:** network prerequisites are documented and verified.
+
+### Lab 3 – Configure a test SIP peer
+
+- Use a vendor-supported test configuration.
+- Configure peer address and authentication.
+- Apply source restrictions.
+- Validate registration or peer reachability as appropriate.
+
+**Success criteria:** authorized signaling succeeds.
+
+### Lab 4 – Test inbound routing
+
+- Use an approved test DID.
+- Verify number normalization.
+- Map the DID to a test destination.
+- Place a controlled inbound call.
+- Inspect the CDR.
+
+**Success criteria:** call reaches the intended test endpoint.
+
+### Lab 5 – Test outbound routing
+
+- Configure a permitted test destination.
+- Select an approved carrier route.
+- Place a controlled call.
+- Verify caller ID and CDR.
+
+**Success criteria:** outbound call uses the expected route.
+
+### Lab 6 – Validate two-way audio
+
+- Place a test call.
+- Inspect SDP.
+- Confirm RTP in both directions.
+- Test hold/resume if supported.
+- Measure packet loss and jitter.
+
+**Success criteria:** two-way audio is stable.
+
+### Lab 7 – Test DTMF
+
+- Place a call to a test IVR.
+- Send DTMF digits.
+- Verify the selected DTMF method.
+- Confirm digits are received correctly.
+
+**Success criteria:** DTMF works end to end.
+
+### Lab 8 – Test carrier failover
+
+- Use two approved test peers.
+- Make the primary route unavailable in a controlled test.
+- Place test calls.
+- Verify alternate routing and CDR result.
+
+**Success criteria:** failover follows the documented policy.
+
+### Lab 9 – Validate rate and billing
+
+- Create or select a test rate plan.
+- Place calls of known duration.
+- Inspect rated CDRs.
+- Check billing increments and rounding.
+- Compare with expected calculations.
+
+**Success criteria:** rating matches the approved test cases.
+
+### Lab 10 – Investigate a failed call
+
+- Capture a failed test call.
+- Identify SIP response and direction.
+- Correlate with route and account configuration.
+- Document the root cause.
+
+**Success criteria:** diagnosis is evidence-based.
+
+### Lab 11 – Test fraud controls
+
+- Use a test account and permitted destinations.
+- Apply conservative limits.
+- Verify that the limit is enforced.
+- Confirm alerts and audit records.
+
+**Success criteria:** configured protections work without affecting unrelated customers.
+
+### Lab 12 – Test backup recovery
+
+- Back up using vendor-supported procedures.
+- Restore to an isolated system.
+- Verify configuration, rate data and CDR access.
+- Place a controlled test call.
+
+**Success criteria:** restore is demonstrated.
+
+## 37. Production readiness checklist
+
+### Platform
+- [ ] Exact release and license documented.
+- [ ] Vendor-supported OS and dependencies used.
+- [ ] Management access restricted.
+- [ ] NTP and DNS verified.
+- [ ] Service health monitored.
+
+### SIP and routing
+- [ ] Trunks use approved authentication or source restrictions.
+- [ ] Inbound and outbound routes tested.
+- [ ] Number normalization documented.
+- [ ] Caller ID policy enforced.
+- [ ] Carrier failover tested.
+- [ ] SIP and RTP firewall rules reviewed.
+
+### Billing
+- [ ] Rate plans approved.
+- [ ] Billing increments tested.
+- [ ] CDR generation validated.
+- [ ] Supplier/customer reconciliation defined.
+- [ ] Rate change audit trail maintained.
+
+### Security
+- [ ] Strong credentials and least privilege.
+- [ ] Toll-fraud limits enabled.
+- [ ] High-risk destinations controlled.
+- [ ] Administrative interfaces not public.
+- [ ] Logs and CDRs protected.
+- [ ] Incident response documented.
+
+### Resilience
+- [ ] Database and configuration backups.
+- [ ] Independent workload/data protection.
+- [ ] Restore test completed.
+- [ ] Carrier redundancy tested.
+- [ ] RPO/RTO documented.
+- [ ] Vendor escalation path known.
+
+## 38. Recommended learning sequence
+
+1. TCP/IP and Linux networking.
+2. SIP signaling and response codes.
+3. SDP, RTP, RTCP and codecs.
+4. NAT, firewall and media traversal.
+5. Softswitch and SBC architecture.
+6. VOS3000 product architecture and release documentation.
+7. Customer, reseller and trunk management.
+8. Inbound and outbound routing.
+9. Number normalization and caller ID.
+10. Rate plans, CDRs and billing reconciliation.
+11. Call limits and fraud prevention.
+12. SIP trace and RTP troubleshooting.
+13. Monitoring and operational reporting.
+14. Backup, recovery and HA.
+15. Change management and production operations.
+
+## 39. Official product and protocol references
+
+- [VOS3000 product website](https://www.vos3000.com/)
+- [SIP – RFC 3261](https://www.rfc-editor.org/rfc/rfc3261)
+- [SDP – RFC 8866](https://www.rfc-editor.org/rfc/rfc8866)
+- [RTP – RFC 3550](https://www.rfc-editor.org/rfc/rfc3550)
+- [DTMF telephone events – RFC 4733](https://www.rfc-editor.org/rfc/rfc4733)
+- [SRTP – RFC 3711](https://www.rfc-editor.org/rfc/rfc3711)
+- [Wireshark documentation](https://www.wireshark.org/docs/)
+- [SIPp documentation](https://sipp.readthedocs.io/)
+- [Prometheus documentation](https://prometheus.io/docs/)
+- [Grafana documentation](https://grafana.com/docs/)
+
+## 40. Version and vendor-specific cautions
+
+- VOS3000 is commercial software; obtain installers, licenses and release documentation from authorized vendor channels.
+- Do not assume menu names, service names, command syntax or database schema from another version.
+- Confirm supported operating systems, kernels, databases and virtualization platforms.
+- Confirm licensed call capacity and feature modules.
+- Confirm supported HA and replication architecture with the vendor.
+- Do not modify vendor-managed database tables without approval.
+- Validate SIP and RTP behavior with packet captures and controlled calls.
+- Protect CDRs, credentials, call metadata and packet captures.
+- Follow local telecom, privacy, caller identity and lawful interception requirements applicable to the deployment.
+
+---
+
+**Practical objective:** Be able to understand the VOS3000 operating environment, manage authorized SIP peers and trunks, design inbound/outbound routing, validate media, maintain accurate billing and CDRs, protect against toll fraud, monitor service quality and execute documented recovery procedures.

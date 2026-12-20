@@ -1,0 +1,1143 @@
+---
+title: Rivendell Radio Automation - Installation, Configuration and Administration
+description: Practical Linux guide to installing, configuring, operating, and maintaining the Rivendell radio automation system for broadcast stations.
+sidebar_position: 1
+---
+
+# Rivendell Radio Automation - Installation, Configuration and Administration
+
+## 1. Introduction
+
+[Rivendell](https://www.rivendellaudio.org/) is an open-source radio broadcast automation system designed for professional radio stations. It manages audio assets, playlists, logs, carts, scheduling, playout, recording, and broadcast workflows.
+
+Rivendell is not simply a media player. It is a station automation environment in which audio assets are catalogued, scheduled into logs, and played through configured audio outputs.
+
+### Common use cases
+
+- FM and AM radio station automation.
+- Community and campus radio.
+- Internet radio playout.
+- Scheduled music and programme playback.
+- Commercial and announcement scheduling.
+- Live-assist and automated playout.
+- Voice tracking and programme preparation.
+- Audio recording and ingest.
+- Multi-studio and multi-user station operations.
+
+### Main capabilities
+
+- Audio library management.
+- Cart-based audio asset organisation.
+- Playlists and broadcast logs.
+- Music and traffic scheduling workflows.
+- Automated and live-assist playout.
+- Audio recording and import.
+- User and group permissions.
+- GPIO and broadcast hardware integration.
+- Reports and station logs.
+- Networked multi-workstation operation.
+
+Official project: [Rivendell Audio](https://www.rivendellaudio.org/)  
+Documentation and downloads: [Rivendell website](https://www.rivendellaudio.org/)
+
+## 2. Understand the Rivendell Architecture
+
+Rivendell normally uses a Linux server with a database and shared audio storage, plus one or more operator workstations.
+
+```text
+                  RADIO STATION USERS
+             Producer / DJ / Traffic / Admin
+                          |
+                          v
+                RIVENDELL WORKSTATIONS
+             +---------------------------+
+             | RDLibrary                 |
+             | RDLogManager              |
+             | RDLogEdit                 |
+             | RDAirPlay                 |
+             | RDAdmin                   |
+             +---------------------------+
+                          |
+                          | LAN
+                          v
+                 RIVENDELL SERVER
+             +---------------------------+
+             | MySQL / MariaDB database  |
+             | Audio storage             |
+             | Rivendell services        |
+             | Scheduler / services      |
+             +---------------------------+
+                          |
+                          v
+                 AUDIO PLAYOUT HOST
+             +---------------------------+
+             | Audio interface           |
+             | ALSA / JACK / supported   |
+             | audio drivers             |
+             +---------------------------+
+                          |
+                          v
+                 STUDIO / TRANSMITTER
+                          |
+                          v
+                    BROADCAST OUTPUT
+```
+
+The actual deployment can be a single machine or a server plus several workstations. Audio-device configuration is important: the playout workstation must have a supported audio path and correct routing.
+
+### 2.1 Main Rivendell applications
+
+| Application | Purpose |
+| --- | --- |
+| `RDAdmin` | Station, service, host, user, group, and system configuration. |
+| `RDLibrary` | Import, edit, and manage audio carts and cuts. |
+| `RDLogManager` | Create and manage daily broadcast logs. |
+| `RDLogEdit` | Edit the contents of a log. |
+| `RDAirPlay` | Live-assist and automated on-air playout. |
+| `RDCatch` | Scheduled recording and ingest workflows. |
+| `RDAirPlay` tools | Control and monitor playout, depending on version and configuration. |
+| `Rivendell services` | Background processes supporting station operation. |
+
+Application names and packaging can vary slightly by Rivendell release.
+
+### 2.2 Important terminology
+
+- **Cart:** A logical audio item in Rivendell. A cart can contain one or more cuts.
+- **Cut:** An individual audio recording stored within a cart.
+- **Log:** A sequence of events prepared for a broadcast period.
+- **Event:** A scheduled item in a log, such as a cart, macro, or other supported action.
+- **Clock:** A template describing the structure of a programme hour.
+- **Music schedule:** The planned selection of music, often produced by a music scheduler and imported into Rivendell.
+- **Traffic schedule:** Commercial and announcement requirements that can be incorporated into logs.
+- **Service:** A Rivendell configuration grouping used for station operation and log management.
+- **Host:** A configured workstation or server in the Rivendell system.
+
+## 3. Plan the Deployment
+
+Before installation, decide whether Rivendell will run on one machine or across a LAN.
+
+### 3.1 Single-machine deployment
+
+A single-machine deployment can be useful for:
+
+- Learning and evaluation.
+- Small community radio.
+- A test station.
+- A basic automation environment.
+
+The machine hosts the database, audio storage, Rivendell applications, and playout audio interface.
+
+### 3.2 Server and workstation deployment
+
+A larger station can separate responsibilities:
+
+| System | Responsibility |
+| --- | --- |
+| Rivendell server | Database, shared audio storage, and background services |
+| Studio A workstation | On-air playout |
+| Studio B workstation | Production and editing |
+| Scheduling workstation | Log and music preparation |
+| Admin workstation | User, group, and system administration |
+| Backup system | Database and audio asset backups |
+
+Use a reliable wired LAN. Audio assets and database operations should not depend on an unstable wireless connection.
+
+### 3.3 Hardware planning
+
+Actual hardware depends on audio format, number of workstations, storage volume, recording workload, and broadcast requirements.
+
+Recommended considerations:
+
+- Modern multi-core CPU.
+- Adequate RAM for the OS, database, and concurrent applications.
+- SSD for operating system and database.
+- Separate high-capacity storage for audio assets where appropriate.
+- Reliable audio interface supported by the target Linux release.
+- Wired Ethernet.
+- UPS for server, network, and studio equipment.
+- Separate backup storage.
+
+For a production studio, verify the audio interface, driver, channel count, latency, and GPIO requirements before selecting the workstation.
+
+## 4. Operating System and Compatibility
+
+Rivendell is closely integrated with Linux audio, database, and system components. Do not choose an operating-system release based only on general Linux popularity.
+
+**Important:** Rivendell packages and supported distributions are release-specific. Use the operating-system and package instructions published for the exact Rivendell version you intend to deploy. Do not assume that instructions for an older Rivendell release work unchanged on a newer Ubuntu, Debian, or other Linux release.
+
+Before installation, confirm:
+
+- Supported distribution and version.
+- Supported CPU architecture.
+- Required audio subsystem and drivers.
+- Database version and configuration.
+- Required desktop environment or display stack for workstations.
+- Package repositories and signing keys.
+- Network and firewall requirements.
+
+Official project documentation and release information should be treated as authoritative for compatibility.
+
+## 5. Install Rivendell
+
+### 5.1 Prepare the Linux host
+
+Update the host using the package manager for your chosen distribution.
+
+Example for Ubuntu/Debian-based systems:
+
+```bash
+sudo apt update
+sudo apt upgrade -y
+```
+
+Install basic administration tools:
+
+```bash
+sudo apt install -y \
+  curl \
+  wget \
+  ca-certificates \
+  vim \
+  htop \
+  rsync \
+  chrony
+```
+
+The packages required by Rivendell itself should be installed using the official release-specific package instructions.
+
+### 5.2 Install from official packages
+
+Use the Rivendell installation instructions for the supported distribution and release. Follow the documented repository setup and package installation steps.
+
+Do not copy repository URLs or package names from an unrelated release. Verify package signatures and use the official project distribution channel.
+
+After installation, inspect installed packages:
+
+```bash
+dpkg -l | grep -i rivendell
+```
+
+On RPM-based systems, use:
+
+```bash
+rpm -qa | grep -i rivendell
+```
+
+### 5.3 Database setup
+
+Rivendell uses a relational database for station configuration and operational data. The exact database server and setup steps depend on the Rivendell version and its distribution packaging.
+
+Follow the official database setup procedure. Configure:
+
+- Database service.
+- Rivendell database and required schema.
+- Dedicated database account.
+- Database credentials in the Rivendell configuration.
+- Appropriate permissions.
+- Local or network access as required.
+- Backup and recovery.
+
+Do not expose the database port to the public internet. Restrict database access to the Rivendell hosts that need it.
+
+### 5.4 Configure Rivendell
+
+Use the installed configuration tools and the release documentation to set:
+
+- Database connection.
+- Station identity and system settings.
+- Host definitions.
+- Audio storage paths.
+- Services.
+- Audio outputs and inputs.
+- User accounts and groups.
+- Workstation settings.
+
+The exact file locations and service names vary by release and distribution. Inspect the installed package documentation rather than assuming paths from another version.
+
+### 5.5 Verify services
+
+List services related to Rivendell:
+
+```bash
+systemctl list-units --type=service | grep -i rivendell
+```
+
+Inspect the database service:
+
+```bash
+systemctl status mariadb
+```
+
+The database unit name may be `mysql` on some systems. Use the service name installed by your distribution.
+
+Review system logs:
+
+```bash
+journalctl -b --no-pager | grep -i rivendell
+```
+
+## 6. Configure the Station in RDAdmin
+
+`RDAdmin` is the main administrative application for configuring the Rivendell environment.
+
+The exact tabs and screens vary by version, but the configuration normally includes the following areas.
+
+### 6.1 Station configuration
+
+Set the station's identity and operational parameters. Confirm the station name, service definitions, and other values required by the release.
+
+### 6.2 Host configuration
+
+Register each workstation or server that participates in the Rivendell environment.
+
+For each host, verify:
+
+- Hostname.
+- Network reachability.
+- Audio resources.
+- Audio ports and channel assignments.
+- Local paths and storage access.
+- Required services and workstation roles.
+
+Hostnames should resolve consistently across the station LAN.
+
+### 6.3 Service configuration
+
+A service is used to organise station operations and logs. Create or configure services for the station's broadcast output or programme structure.
+
+Examples:
+
+- Main FM service.
+- Online radio service.
+- Backup service.
+- Test service.
+
+Do not create unnecessary services until the station's log and playout design is clear.
+
+### 6.4 User and group configuration
+
+Create named accounts for each operator.
+
+Example role design:
+
+| Role | Typical access |
+| --- | --- |
+| System administrator | Full system and configuration administration |
+| Programme manager | Logs, scheduling, and programme operation |
+| Music librarian | Audio carts, cuts, and library metadata |
+| Presenter / DJ | On-air playout and permitted log controls |
+| Producer | Production and audio preparation |
+| Traffic operator | Commercial and traffic scheduling |
+
+Apply the least privilege principle. Avoid shared operator accounts because individual activity becomes difficult to audit.
+
+## 7. Configure Audio Hardware
+
+Audio configuration is one of the most important parts of a reliable Rivendell installation.
+
+### 7.1 Identify audio devices
+
+On Linux, inspect available audio devices:
+
+```bash
+aplay -l
+arecord -l
+```
+
+Inspect ALSA cards:
+
+```bash
+cat /proc/asound/cards
+```
+
+Check kernel messages:
+
+```bash
+dmesg | grep -iE 'audio|alsa|snd'
+```
+
+The available commands and audio stack depend on the distribution and workstation configuration.
+
+### 7.2 Configure inputs and outputs
+
+Identify the physical and logical channels required by the studio:
+
+- Main programme output.
+- Preview or cue output.
+- Microphone input.
+- Recording input.
+- Telephone or remote contribution input.
+- Auxiliary playback channels.
+
+Configure the audio routing in the manner supported by your Rivendell version and audio driver.
+
+### 7.3 Test audio before going on air
+
+Perform these tests:
+
+1. Confirm the operating system detects the audio interface.
+2. Confirm the expected playback and capture devices exist.
+3. Test each output channel.
+4. Test each required input channel.
+5. Verify left/right channel mapping.
+6. Verify sample rate and channel configuration.
+7. Check latency and stability.
+8. Confirm cue audio is separate from programme audio where required.
+9. Confirm the on-air output reaches the correct studio or transmitter path.
+
+Do not test a new audio configuration on a live transmitter. Use a controlled test output.
+
+## 8. Manage the Audio Library with RDLibrary
+
+`RDLibrary` is used to manage audio assets as carts and cuts.
+
+### 8.1 Cart structure
+
+A cart is the logical library item. A cart can contain one or more cuts, such as alternate versions or recordings.
+
+Typical cart categories:
+
+- Music.
+- Commercials.
+- Station IDs.
+- Jingles.
+- Promos.
+- Programme segments.
+- News clips.
+- Public service announcements.
+
+### 8.2 Import audio
+
+A typical library workflow is:
+
+1. Open RDLibrary.
+2. Select the appropriate cart range or category.
+3. Create or select a cart.
+4. Import an audio file as a cut.
+5. Enter title and other metadata.
+6. Set the appropriate cart type.
+7. Review the audio.
+8. Save the cart.
+
+The import controls and supported audio formats depend on the installed release.
+
+### 8.3 Audio metadata
+
+Maintain consistent metadata:
+
+- Cart number.
+- Cut number.
+- Title.
+- Artist.
+- Album.
+- Label or source.
+- Year.
+- Genre.
+- Duration.
+- Notes.
+- Category or type.
+
+Good metadata improves library searches, scheduling, reporting, and operational consistency.
+
+### 8.4 Cart number planning
+
+Plan cart ranges before importing large libraries.
+
+Example only:
+
+| Cart range | Purpose |
+| --- | --- |
+| 1000–1999 | Station IDs and jingles |
+| 2000–2999 | Promos and announcements |
+| 3000–3999 | Commercials |
+| 4000–8999 | Music |
+| 9000–9999 | Special programmes and emergency material |
+
+Choose ranges that fit your station's requirements and Rivendell configuration. Avoid assuming these example ranges are reserved by the software.
+
+### 8.5 Audio quality control
+
+Before making an asset available for on-air use:
+
+- Listen to the beginning and end.
+- Confirm the correct version.
+- Check for silence, clipping, and distortion.
+- Confirm duration.
+- Confirm the file is not truncated.
+- Check metadata.
+- Confirm the correct cart and cut.
+- Verify that the audio plays through the intended output.
+
+## 9. Create and Manage Logs
+
+A log is the sequence of items intended for a broadcast period.
+
+### 9.1 Log workflow
+
+```text
+Music / Traffic / Programme Requirements
+                    |
+                    v
+             Log Preparation
+                    |
+                    v
+             Log Generation
+                    |
+                    v
+              Log Review
+                    |
+                    v
+             Log Availability
+                    |
+                    v
+              RDAirPlay
+                    |
+                    v
+              On-Air Output
+```
+
+### 9.2 Create a log
+
+Use `RDLogManager` to create and manage logs for the relevant service and broadcast date.
+
+A typical process:
+
+1. Select the service.
+2. Select the broadcast date.
+3. Create or generate the log.
+4. Add required events.
+5. Review event order and timing.
+6. Save the log.
+7. Make it available to the playout workstation.
+
+### 9.3 Edit a log
+
+Use `RDLogEdit` to review and modify the event sequence.
+
+Check:
+
+- Correct carts and cuts.
+- Event order.
+- Start and stop behaviour.
+- Required announcements.
+- Commercial breaks.
+- Programme boundaries.
+- Missing or unavailable audio.
+- Timing and transitions.
+
+### 9.4 Log readiness checklist
+
+Before a log is used on air:
+
+- [ ] Correct service and date.
+- [ ] Required music is present.
+- [ ] Commercials and announcements are present.
+- [ ] All referenced carts exist.
+- [ ] Audio files are accessible.
+- [ ] No unintended duplicate events.
+- [ ] Correct event order.
+- [ ] Required transitions and segue settings reviewed.
+- [ ] Backup or fallback material available.
+
+## 10. Music Scheduling and Traffic
+
+Rivendell can participate in a larger scheduling workflow. Music and traffic schedules may be prepared by external scheduling systems and imported into station logs.
+
+### 10.1 Music scheduling
+
+A music scheduler generally applies rules such as:
+
+- Category rotation.
+- Artist separation.
+- Title separation.
+- Genre balance.
+- Daypart rules.
+- Recurrent and current music categories.
+- Song history and repeat protection.
+
+The scheduler and Rivendell should use consistent identifiers and metadata.
+
+### 10.2 Traffic scheduling
+
+Traffic scheduling handles commercial and announcement requirements.
+
+Common requirements:
+
+- Advertiser campaigns.
+- Spot duration.
+- Start and end dates.
+- Time windows.
+- Separation rules.
+- Break placement.
+- Make-good and reconciliation reports.
+
+The exact workflow depends on the scheduling system connected to Rivendell.
+
+### 10.3 Clock structure
+
+A clock is a template for an hour or programme period.
+
+Example:
+
+| Position | Event |
+| --- | --- |
+| 00:00 | Station ID |
+| 00:01 | Music |
+| 00:05 | Music |
+| 00:09 | Presenter link |
+| 00:10 | Music |
+| 00:15 | Commercial break |
+| 00:18 | Station promo |
+| 00:19 | Music |
+
+This is an illustrative clock, not a default Rivendell clock.
+
+## 11. Operate RDAirPlay
+
+`RDAirPlay` is the main on-air playout application.
+
+It can be used for automated operation and live-assist workflows, depending on the station configuration.
+
+### 11.1 Before starting playout
+
+Check:
+
+- Correct service selected.
+- Correct log loaded.
+- Correct broadcast date.
+- Audio devices available.
+- Programme output routing correct.
+- Required carts available.
+- No unresolved audio or database errors.
+- Backup playback path available if required.
+
+### 11.2 Automated operation
+
+In an automated workflow, RDAirPlay follows the prepared log and configured event behaviour.
+
+The operator should monitor:
+
+- Current event.
+- Next event.
+- Log progression.
+- Audio output.
+- Event failures.
+- Unexpected silence.
+- Correct commercial and station ID playback.
+
+### 11.3 Live-assist operation
+
+In live-assist mode, the presenter or operator controls when events are played and how the log progresses.
+
+Before using live-assist on air:
+
+- Understand the controls.
+- Confirm the current and next event.
+- Verify the correct output.
+- Know how to recover from an unexpected stop.
+- Keep a manual fallback source available.
+
+### 11.4 Emergency procedures
+
+Create a station-specific emergency procedure for:
+
+- Playout workstation failure.
+- Audio interface failure.
+- Network failure.
+- Database outage.
+- Missing log.
+- Missing audio file.
+- Unexpected silence.
+- Transmitter or streaming encoder failure.
+
+The emergency path should be tested periodically and should not depend on the same single point of failure as the primary system.
+
+## 12. Recording and Ingest with RDCatch
+
+`RDCatch` supports scheduled recording and ingest workflows.
+
+Potential uses include:
+
+- Recording external programme feeds.
+- Capturing network or studio inputs.
+- Scheduled programme recording.
+- Recording material for later editing.
+- Ingesting recorded content into the station library.
+
+Before using RDCatch, confirm that the input device, channel mapping, storage path, and recording schedule are correct.
+
+Test a short recording and play it back before relying on an unattended recording job.
+
+## 13. Multi-Studio and Network Configuration
+
+A multi-workstation Rivendell deployment requires reliable network and shared storage configuration.
+
+### 13.1 Network requirements
+
+- Stable wired Ethernet.
+- Consistent hostname resolution.
+- Correct time synchronisation.
+- Database connectivity between authorised hosts.
+- Shared audio storage access.
+- Firewall rules for required Rivendell services.
+- Reliable switch and cabling.
+- UPS protection for core infrastructure.
+
+### 13.2 Time synchronisation
+
+Broadcast logs, recording schedules, and reports depend on correct time.
+
+Check:
+
+```bash
+timedatectl
+chronyc tracking
+chronyc sources -v
+```
+
+Configure a reliable time source and a consistent station timezone. Document daylight-saving-time behaviour if the station operates in a region that observes it.
+
+### 13.3 Storage planning
+
+Keep the database and audio storage monitored.
+
+Check capacity:
+
+```bash
+df -h
+du -sh /path/to/audio
+```
+
+Check disk I/O:
+
+```bash
+iostat -xz 1
+```
+
+Use the actual configured audio storage path. Do not assume it is the same on every installation.
+
+## 14. Backup and Disaster Recovery
+
+A radio station should back up both its database and audio assets.
+
+### 14.1 What to back up
+
+- Rivendell database.
+- Audio cart and cut files.
+- Rivendell configuration.
+- Station logs and scheduling data.
+- Custom scripts and integrations.
+- Relevant user and group configuration.
+- Host and audio-device configuration documentation.
+
+### 14.2 Database backup
+
+Use the database backup method recommended for the installed Rivendell and database versions.
+
+For a MariaDB/MySQL installation, a logical backup may use:
+
+```bash
+mysqldump --single-transaction \
+  --routines --triggers \
+  -u BACKUP_USER -p \
+  RIVENDELL_DATABASE \
+  > rivendell-database.sql
+```
+
+Replace the placeholders with the actual database account and database name. Confirm the database engine and schema name from the installed system before running this command.
+
+For production, use a protected credential file or secure backup mechanism rather than putting passwords in scripts or command-line arguments.
+
+### 14.3 Audio backup
+
+Use a backup tool such as `rsync` for audio storage, ensuring that the source path is correct.
+
+Example:
+
+```bash
+rsync -aH --numeric-ids --delete \
+  /path/to/rivendell-audio/ \
+  /backup/rivendell-audio/
+```
+
+The `--delete` option removes destination files that are absent from the source. Test without `--delete` first and use it only when mirror behaviour is intended.
+
+### 14.4 Restore test
+
+A backup is not proven until it has been restored.
+
+Test:
+
+1. Restore database to a test environment.
+2. Restore audio assets.
+3. Restore configuration.
+4. Start Rivendell services.
+5. Open RDLibrary and verify carts.
+6. Open a log and verify referenced events.
+7. Test audio playback through a non-broadcast output.
+8. Document restore duration and any missing dependencies.
+
+## 15. Monitoring and Maintenance
+
+### 15.1 Linux host monitoring
+
+Useful commands:
+
+```bash
+uptime
+free -h
+df -h
+top
+iostat -xz 1
+systemctl --failed
+```
+
+### 15.2 Database monitoring
+
+Monitor:
+
+- Database service availability.
+- Connection errors.
+- Query latency.
+- Disk space.
+- Database backup success.
+- Database growth.
+- Logs and service restarts.
+
+### 15.3 Audio and playout monitoring
+
+Monitor:
+
+- Audio interface availability.
+- Playback process status.
+- Audio output levels.
+- Unexpected silence.
+- Missing or failed events.
+- Recording failures.
+- Network and storage latency.
+
+Where possible, use an independent off-air confidence monitor. A running application does not prove that valid audio is reaching the transmitter or streaming encoder.
+
+### 15.4 Maintenance schedule
+
+| Frequency | Task |
+| --- | --- |
+| Daily | Check playout, logs, audio output, and storage alerts |
+| Weekly | Review failed events, library issues, and backups |
+| Monthly | Test restore, review user access, and inspect hardware |
+| Quarterly | Test disaster recovery and emergency playout |
+| Before upgrades | Back up database, audio, and configuration |
+
+## 16. Security Best Practices
+
+- Use named user accounts.
+- Apply least privilege through Rivendell groups.
+- Restrict database access to trusted hosts.
+- Do not expose the database publicly.
+- Restrict SSH access to administrators.
+- Keep the supported OS and Rivendell release patched.
+- Use a firewall between studio, server, and external networks.
+- Protect audio storage from unauthorised modification.
+- Back up configuration and database credentials securely.
+- Monitor failed logins and service errors.
+- Use a separate test environment for upgrades.
+- Keep the on-air workstation free of unnecessary applications.
+- Document emergency access and recovery procedures.
+
+## 17. Troubleshooting
+
+### 17.1 Rivendell application cannot connect to the database
+
+Check:
+
+```bash
+systemctl status mariadb
+```
+
+Then verify:
+
+- Database is running.
+- Hostname and IP are correct.
+- Rivendell database credentials are correct.
+- Database permissions are correct.
+- Firewall allows the required internal connection.
+- Database logs show no authentication or schema errors.
+
+### 17.2 Audio device is missing
+
+Check:
+
+```bash
+aplay -l
+arecord -l
+cat /proc/asound/cards
+```
+
+Review kernel logs and the audio interface driver. Confirm that the device is not being exclusively used by another process.
+
+### 17.3 No audio from RDAirPlay
+
+Check:
+
+1. Correct service and log.
+2. Correct audio port mapping.
+3. Audio interface detected.
+4. Correct output device.
+5. Audio mixer levels.
+6. Audio file accessible.
+7. No mute or routing issue.
+8. Audio path to studio or transmitter.
+
+### 17.4 Audio files missing
+
+Check:
+
+- Audio storage mount.
+- File permissions.
+- Network share availability.
+- Cart/cut references.
+- Storage path configuration.
+- Database and audio backup consistency.
+
+### 17.5 Workstation cannot reach server
+
+Check:
+
+```bash
+ping SERVER_HOSTNAME
+getent hosts SERVER_HOSTNAME
+ip route
+```
+
+Then check firewall, switch, VLAN, DNS, and database connectivity.
+
+### 17.6 Logs do not appear
+
+Check:
+
+- Correct service.
+- Correct date.
+- Log generation process.
+- Log status.
+- Database connectivity.
+- User permissions.
+- Scheduling/import workflow.
+
+### 17.7 Scheduled recording failed
+
+Check:
+
+- RDCatch configuration.
+- Input device.
+- Capture channel.
+- Recording path permissions.
+- Free disk space.
+- Schedule time and timezone.
+- Relevant application and system logs.
+
+## 18. Integrating Rivendell with FFmpeg and Internet Streaming
+
+Rivendell is primarily a broadcast automation and playout system. FFmpeg can be used as a separate media-processing or streaming component where appropriate.
+
+### 18.1 Example integration architecture
+
+```text
+                  RIVENDELL
+             Automated Radio Playout
+                       |
+                       v
+                 Audio Output
+                       |
+                       v
+              Audio Capture / Input
+                       |
+                       v
+                    FFmpeg
+             Encode / Transcode Audio
+                       |
+                       v
+               Streaming Server
+              Icecast / Other Server
+                       |
+                       v
+                    Listeners
+```
+
+This is a conceptual integration. The exact connection can use a supported sound-card output, virtual audio device, or a station-approved audio routing system.
+
+### 18.2 FFmpeg audio encoding example
+
+If the programme audio is available as an ALSA capture device, a basic MP3 stream can be encoded with FFmpeg:
+
+```bash
+ffmpeg -f alsa -i hw:DEVICE,CARD \
+  -c:a libmp3lame -b:a 128k \
+  -f mp3 \
+  OUTPUT_DESTINATION
+```
+
+Replace the device and destination with the actual configured values. This is an encoding example, not a complete Icecast source configuration. Configure the Icecast source client and authentication separately.
+
+### 18.3 Important operational separation
+
+- Rivendell manages the station's audio assets and playout.
+- FFmpeg can encode or transform the programme audio.
+- Icecast or another streaming server distributes the encoded stream.
+- A transmitter chain may use separate broadcast processing and transmission equipment.
+
+Do not connect a test stream to a live transmitter without an approved engineering procedure.
+
+## 19. Practical Labs
+
+### Lab 1 - Understand the architecture
+
+- Identify the Rivendell server and workstations.
+- List the installed Rivendell applications.
+- Identify the database and audio storage.
+- Draw the audio signal path.
+
+### Lab 2 - Installation verification
+
+- Install on a supported Linux release.
+- Verify packages and services.
+- Confirm database connectivity.
+- Record the installed Rivendell version.
+
+### Lab 3 - Host and station configuration
+
+- Configure the station.
+- Add a workstation host.
+- Verify hostname resolution.
+- Confirm required services.
+
+### Lab 4 - Audio device configuration
+
+- Detect playback and capture devices.
+- Map the required channels.
+- Test cue and programme outputs.
+- Document the audio routing.
+
+### Lab 5 - Audio library
+
+- Create carts.
+- Import audio cuts.
+- Add metadata.
+- Test playback.
+- Check cart and cut organisation.
+
+### Lab 6 - Log management
+
+- Create a service log.
+- Add music, IDs, and announcements.
+- Review event order.
+- Load the log in RDAirPlay.
+
+### Lab 7 - Automated playout
+
+- Prepare a test log.
+- Run it on a non-broadcast output.
+- Monitor event progression.
+- Test recovery from a missing audio item.
+
+### Lab 8 - Recording and ingest
+
+- Configure a test input.
+- Schedule a short recording.
+- Verify the recording.
+- Import it into the library.
+
+### Lab 9 - Multi-workstation operation
+
+- Connect a second workstation.
+- Verify network and database access.
+- Confirm shared audio access.
+- Test role-based access.
+
+### Lab 10 - Backup and restore
+
+- Back up the database.
+- Back up audio assets.
+- Restore to a test system.
+- Verify carts and logs.
+
+### Lab 11 - Internet radio integration
+
+- Route a test programme output to an encoder.
+- Encode using FFmpeg.
+- Send to a test Icecast server.
+- Listen using VLC.
+- Verify stream stability.
+
+### Lab 12 - Operations and monitoring
+
+- Monitor database, disk, and host resources.
+- Review application logs.
+- Test the emergency playout path.
+- Document the station recovery procedure.
+
+## 20. Recommended Learning Sequence
+
+1. Learn radio automation concepts: carts, cuts, logs, clocks, services, and playout.
+2. Understand the supported Linux and database requirements.
+3. Install Rivendell on a test system.
+4. Configure station, host, service, users, and groups.
+5. Configure audio hardware and routing.
+6. Build and organise the audio library.
+7. Create and review logs.
+8. Operate RDAirPlay in a test environment.
+9. Learn recording and ingest with RDCatch.
+10. Configure multi-workstation access.
+11. Build backup and disaster-recovery procedures.
+12. Integrate FFmpeg and Icecast for internet radio where required.
+
+## 21. Official References
+
+- [Rivendell official website](https://www.rivendellaudio.org/)
+- [Rivendell project source and releases](https://github.com/ElvishArtisan/rivendell)
+- [Rivendell documentation](https://www.rivendellaudio.org/)
+- [Rivendell community and project information](https://www.rivendellaudio.org/)
+- [FFmpeg documentation](https://ffmpeg.org/documentation.html)
+- [Icecast documentation](https://icecast.org/docs/)
+
+Check the official release documentation for supported operating systems, installation commands, database requirements, configuration paths, and application behaviour. Rivendell deployment details are version-dependent.
+
+---
+
+## Final Administration Checklist
+
+### Installation and platform
+
+- [ ] Supported Linux release selected.
+- [ ] Rivendell release compatibility verified.
+- [ ] Database installed and configured.
+- [ ] Rivendell packages installed from trusted sources.
+- [ ] Required services running.
+- [ ] Station and hosts configured.
+
+### Audio and library
+
+- [ ] Audio interface detected.
+- [ ] Input and output channels tested.
+- [ ] Programme and cue routing verified.
+- [ ] Carts and cuts organised.
+- [ ] Metadata checked.
+- [ ] Audio files backed up.
+
+### Playout and scheduling
+
+- [ ] Service configured.
+- [ ] Logs created and reviewed.
+- [ ] RDAirPlay tested.
+- [ ] Automated and live-assist procedures documented.
+- [ ] RDCatch tested if used.
+- [ ] Emergency playout path tested.
+
+### Operations and recovery
+
+- [ ] Named user accounts configured.
+- [ ] Database access restricted.
+- [ ] Monitoring in place.
+- [ ] Database and audio backups scheduled.
+- [ ] Restore tested.
+- [ ] Upgrade procedure documented.
+- [ ] Internet streaming tested separately if used.

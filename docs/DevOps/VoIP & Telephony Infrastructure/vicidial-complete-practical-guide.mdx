@@ -1,0 +1,1502 @@
+---
+title: VICIdial Complete Practical Guide
+description: Practical reference for VICIdial contact-centre deployment, inbound and outbound campaigns, agents, leads, dialers, trunks, reporting, security, monitoring and operations.
+sidebar_position: 1
+---
+
+# VICIdial Complete Practical Guide
+
+## 1. Introduction to VICIdial
+
+**VICIdial** is an open-source contact-centre and call-centre suite used to manage inbound and outbound calling operations. It commonly combines a web-based agent and administrator interface with Asterisk-based telephony.
+
+VICIdial is designed for structured contact-centre workflows such as:
+
+- Outbound sales and service campaigns.
+- Inbound customer support.
+- Blended inbound and outbound operations.
+- Predictive, progressive and manual dialing modes.
+- Agent login and call handling.
+- Lead and list management.
+- Call disposition and follow-up.
+- Call recording and reporting.
+- Supervisor monitoring and campaign administration.
+
+VICIdial is not simply a graphical PBX. It includes campaign, lead, agent, dialing and reporting workflows that sit above the telephony layer.
+
+### VICIdial and related components
+
+| Component | Role |
+|---|---|
+| VICIdial | Contact-centre application and campaign management |
+| Asterisk | Telephony and call processing |
+| MariaDB/MySQL | Application and call-centre data storage, according to release |
+| Web server and PHP | Browser interface and application services |
+| Agent interface | Agent login, call controls and disposition |
+| Admin interface | Campaign, user, list, trunk and system administration |
+| Dialer processes | Schedule and initiate calls according to campaign settings |
+| Recording storage | Stores call audio where recording is enabled |
+
+Exact supported versions and deployment combinations depend on the VICIdial release and installation method.
+
+## 2. VICIdial Architecture
+
+A typical installation includes:
+
+1. Web application and administration interface.
+2. Agent interface.
+3. Database server.
+4. Asterisk telephony server or servers.
+5. Dialer and background processes.
+6. SIP trunks and carriers.
+7. Agent phones or browser-based/softphone options supported by the deployment.
+8. Recording and reporting storage.
+
+### Simplified architecture
+
+```text
+                 Administrator
+                      |
+                 Web Interface
+                      |
+               VICIdial Server
+                /      |      \
+          Database   Dialer   Web/PHP
+                      |
+                   Asterisk
+                      |
+                 SIP Trunks
+                      |
+              PSTN / Mobile Network
+
+ Agents / Phones
+       |
+   Asterisk
+       |
+  Agent Interface
+```
+
+A multi-server installation may separate web, database, telephony and recording workloads. Follow the architecture supported by the selected VICIdial release.
+
+## 3. Contact-Centre Concepts
+
+Understand these terms before configuring campaigns.
+
+| Term | Meaning |
+|---|---|
+| Campaign | Defines a set of calling rules and operational settings |
+| List | Collection of leads assigned to a campaign |
+| Lead | A contact record to be called or handled |
+| Agent | User who handles customer calls |
+| Inbound group | Configuration for incoming call distribution |
+| DID | Telephone number used for inbound routing |
+| Closer | Agent or group receiving transferred/connected inbound calls |
+| Disposition | Result code assigned after a call |
+| Hopper | Queue of leads prepared for dialing |
+| Dial method | Strategy used to initiate outbound calls |
+| Script | Information or prompts shown to agents |
+| Filter | Rules that select or exclude leads |
+| Callback | A scheduled follow-up call |
+| Recording | Stored audio for a call |
+| Carrier | SIP or telephony provider |
+
+### Typical outbound workflow
+
+```text
+Import Leads
+    |
+Assign Leads to List
+    |
+Assign List to Campaign
+    |
+Configure Dialing Rules
+    |
+Populate Hopper
+    |
+Dialer Places Calls
+    |
+Customer Answers
+    |
+Agent Receives Call
+    |
+Agent Handles Conversation
+    |
+Disposition and Notes
+    |
+Reporting / Callback / Follow-up
+```
+
+## 4. Deployment Planning
+
+Plan the contact-centre environment before installation.
+
+### Business requirements
+
+- Number of agents.
+- Maximum concurrent calls.
+- Inbound versus outbound call ratio.
+- Dialing modes required.
+- Campaign count.
+- Lead volume and import frequency.
+- Expected calls per agent per hour.
+- Average handling time.
+- Recording requirements.
+- Reporting and retention requirements.
+- Supervisor and administrator roles.
+- CRM integration requirements.
+- Business hours and time zones.
+- Carrier capacity and permitted call destinations.
+- Disaster recovery objectives.
+
+### Technical requirements
+
+- Supported OS and release.
+- Supported VICIdial and Asterisk versions.
+- Database capacity and I/O.
+- CPU and memory.
+- Network bandwidth and latency.
+- SIP trunk capacity.
+- RTP port range and firewall.
+- Recording storage.
+- Backup capacity.
+- Monitoring and alerting.
+- DNS and TLS.
+- Time synchronization.
+
+### Capacity planning
+
+Do not size the platform only by agent count. Concurrent calls, dialing mode, audio recording, codec conversion, database activity, call duration and reporting load all matter.
+
+Measure:
+
+- Active agents.
+- Concurrent outbound attempts.
+- Connected calls.
+- Ringing channels.
+- RTP streams.
+- Calls per second.
+- Recording write throughput.
+- Database query and write load.
+- Network packet loss and jitter.
+
+Predictive dialing can create more call attempts than active agents. Set limits based on carrier capacity, legal requirements, answer rates and operational policy.
+
+## 5. Supported Installation and Version Planning
+
+VICIdial installation is tightly coupled to the supported operating system, Asterisk, database, PHP and application components.
+
+Before installation, confirm:
+
+- Current VICIdial release and installation instructions.
+- Supported Linux distribution and version.
+- Supported Asterisk release.
+- Required PHP version and extensions.
+- Supported database engine and version.
+- Required web server configuration.
+- Kernel and network requirements, if specified.
+- Single-server versus multi-server design.
+- Upgrade and backup path.
+
+Use the official VICIdial installation documentation and release-specific instructions. Do not mix commands from unrelated tutorials or older distributions.
+
+## 6. Server and Network Preparation
+
+### Inspect the server
+
+```bash
+hostnamectl
+uname -a
+free -h
+df -h
+lsblk
+ip address
+ip route
+```
+
+### Time synchronization
+
+All components should use reliable time synchronization. Incorrect time can affect campaign schedules, callbacks, CDRs, recording timestamps and audit logs.
+
+### Network design
+
+Document:
+
+- Public and private IP addresses.
+- Web and administration access networks.
+- Agent network locations.
+- SIP signaling interfaces.
+- RTP media ranges.
+- Carrier signaling and media addresses.
+- Database communication paths.
+- Inter-server communication.
+- VPN access for remote administrators and agents.
+
+### Firewall principles
+
+- Restrict web administration to trusted networks.
+- Restrict database access to application and approved service hosts.
+- Restrict SIP to trusted endpoints and provider ranges where possible.
+- Permit RTP only for the required media paths.
+- Protect SSH.
+- Do not expose management interfaces unnecessarily.
+
+## 7. Installation Overview
+
+Use the installation process documented for the selected VICIdial release and platform. A typical deployment involves:
+
+1. Prepare supported operating system.
+2. Configure hostname, IP, DNS and time.
+3. Install required system dependencies.
+4. Install and configure the database.
+5. Install Asterisk and required modules.
+6. Install the VICIdial application and supporting components.
+7. Configure web server and PHP.
+8. Configure database schema and application access.
+9. Configure Asterisk and dialplan integration.
+10. Configure background and dialer services.
+11. Configure recording paths and permissions.
+12. Complete web administration setup.
+13. Verify agent login and test calls.
+14. Configure backups and monitoring.
+
+Do not treat this sequence as a universal shell installation script. Exact commands, package names, service names and order are release-specific.
+
+### Verify services
+
+Service names vary by distribution and deployment. Discover them before assuming names:
+
+```bash
+systemctl --type=service
+systemctl --failed
+```
+
+Check Asterisk where installed:
+
+```bash
+sudo asterisk -rvvv
+```
+
+Check web and database services using the actual service names on the host.
+
+## 8. Initial Administration
+
+After installation:
+
+1. Access the administration interface through the approved HTTPS endpoint.
+2. Change initial credentials.
+3. Create named administrator accounts.
+4. Review system settings.
+5. Confirm database connectivity.
+6. Confirm telephony servers are registered in the application.
+7. Check dialer and background services.
+8. Review recording storage and permissions.
+9. Configure time zones and campaign schedules.
+10. Test with a small internal test campaign.
+
+Do not expose default credentials or first-run setup to the public internet.
+
+## 9. Users, Agents and Permissions
+
+VICIdial uses user records and permission settings to control administration and agent functions.
+
+### Common user categories
+
+- System administrator.
+- Campaign administrator.
+- Supervisor.
+- Agent.
+- Reporting user.
+- Integration/service account.
+
+Exact permission levels depend on the installed version and configuration.
+
+### User creation checklist
+
+- Assign a unique user ID.
+- Set a strong password.
+- Choose the appropriate user level.
+- Assign allowed campaigns.
+- Configure agent-specific settings.
+- Apply only required permissions.
+- Document ownership and team.
+- Test login and permitted actions.
+
+### Security practices
+
+- Do not share agent logins.
+- Disable inactive accounts.
+- Review supervisor and administrator permissions.
+- Protect service accounts.
+- Rotate credentials after staff changes.
+- Restrict access to sensitive reports and recordings.
+- Audit changes to campaigns and user permissions.
+
+## 10. Agent Configuration and Login
+
+Agents use the agent interface to log in, receive or place calls, update lead information and set dispositions.
+
+### Typical agent workflow
+
+1. Open the agent interface.
+2. Enter agent credentials.
+3. Select the permitted campaign.
+4. Select or confirm the phone/login method.
+5. Log in.
+6. Set the appropriate status.
+7. Receive or place calls.
+8. Enter notes and disposition.
+9. Schedule callbacks where needed.
+10. Log out at the end of the shift.
+
+### Agent training topics
+
+- Login and logout.
+- Pause and ready states.
+- Call answer and hangup.
+- Hold and transfer.
+- DTMF and keypad usage.
+- Lead information and notes.
+- Disposition selection.
+- Callback scheduling.
+- Recording notice and customer consent process.
+- Escalation and supervisor assistance.
+
+## 11. Phones and Agent Connection
+
+Agents may connect through supported SIP phones, softphones or other connection methods provided by the deployment.
+
+### Endpoint information
+
+- SIP username.
+- Authentication username.
+- SIP secret.
+- PBX address.
+- SIP transport and port.
+- Codec preferences.
+- DTMF method.
+- NAT or VPN settings.
+
+### Verify endpoint state
+
+From Asterisk CLI, where PJSIP is used:
+
+```text
+pjsip show endpoints
+pjsip show contacts
+pjsip show registrations
+```
+
+For older or different channel-driver configurations, use the commands appropriate to the installed Asterisk release.
+
+### Common endpoint problems
+
+- Incorrect password.
+- Wrong SIP server or port.
+- Firewall restrictions.
+- NAT issues.
+- Unsupported codec.
+- Duplicate registration.
+- Incorrect transport.
+- Phone firmware or DNS issue.
+
+## 12. Campaign Design
+
+A campaign defines the operational behavior for a group of calls.
+
+### Campaign planning
+
+Define:
+
+- Campaign ID and name.
+- Inbound, outbound or blended purpose.
+- Permitted lists.
+- Dialing method.
+- Dial level or pacing settings.
+- Agent assignment.
+- Call time rules.
+- Local time handling.
+- Caller ID.
+- Disposition rules.
+- Recording settings.
+- Callback behavior.
+- Script and form.
+- Transfer destinations.
+- Reporting requirements.
+
+### Campaign separation
+
+Create separate campaigns when call purposes or rules differ materially, such as:
+
+- Customer support.
+- Appointment reminders.
+- Existing customer follow-up.
+- Consent-based sales outreach.
+- Service notifications.
+
+Do not mix contacts with different consent, legal or retention rules in one loosely controlled campaign.
+
+## 13. Lead and List Management
+
+A lead is a contact record. Lists group leads for campaign processing.
+
+### Lead fields
+
+Depending on configuration, lead records may contain:
+
+- Lead ID.
+- First and last name.
+- Phone number.
+- Address.
+- Email.
+- Company.
+- Custom fields.
+- Source.
+- Status.
+- Comments and notes.
+- Callback details.
+
+Collect only the personal information required for the approved business purpose.
+
+### List design
+
+Use lists to organize leads by:
+
+- Source.
+- Campaign.
+- Region.
+- Product or service.
+- Consent status.
+- Import batch.
+- Follow-up period.
+
+### Import preparation
+
+Before importing:
+
+1. Obtain the approved source file.
+2. Confirm lawful basis and consent requirements.
+3. Remove invalid and duplicate records.
+4. Normalize phone numbers.
+5. Validate country and time zone.
+6. Apply suppression and do-not-call checks.
+7. Map columns to the intended lead fields.
+8. Test with a small sample.
+9. Record the import batch and source.
+10. Verify imported counts and sample records.
+
+Do not import scraped, purchased or otherwise unverified lists for unsolicited calling.
+
+## 14. Lead Data Quality
+
+Poor lead data increases failed calls, complaints and wasted agent time.
+
+### Validation checks
+
+- Valid phone number format.
+- Correct country code.
+- Duplicate number handling.
+- Missing required fields.
+- Invalid characters.
+- Suppression-list matches.
+- Consent and permitted purpose.
+- Local calling-time restrictions.
+- Data freshness.
+- Import source traceability.
+
+### Data governance
+
+- Define access to lead records.
+- Restrict exports.
+- Record data source and date.
+- Apply retention and deletion rules.
+- Process correction and deletion requests.
+- Keep suppression lists updated.
+- Protect backups and exported files.
+
+## 15. Dialing Methods
+
+VICIdial supports multiple outbound dialing modes, with exact behavior depending on release and campaign configuration.
+
+### Manual dialing
+
+An agent initiates each call. This provides direct control and is useful for sensitive or low-volume workflows.
+
+### Preview dialing
+
+The agent is shown lead information before the call is placed. The agent can review the record and decide how to proceed according to campaign policy.
+
+### Progressive dialing
+
+The system places calls in coordination with agent availability. It generally aims to reduce idle time while limiting the number of calls placed ahead of available agents.
+
+### Predictive dialing
+
+The system estimates agent availability and call outcomes to place calls ahead of agents. This mode requires careful pacing and compliance controls.
+
+### Dialing mode selection
+
+| Mode | Typical use | Operational concern |
+|---|---|---|
+| Manual | High-touch calls | More agent time per call |
+| Preview | Research and personalized outreach | Lead review workflow |
+| Progressive | Controlled outbound operations | Agent availability and pacing |
+| Predictive | High-volume contact operations | Abandoned-call and compliance risk |
+
+Predictive dialing must not be configured solely to maximize call volume. Follow applicable abandoned-call limits, consent rules, permitted calling hours and carrier requirements.
+
+## 16. Hopper and Dialer Operations
+
+The hopper is a pool of leads prepared for dialing. Dialer processes select leads according to campaign rules.
+
+### Important concepts
+
+- Hopper level.
+- Lead selection.
+- Campaign pacing.
+- Agent availability.
+- Call attempt limits.
+- Retry intervals.
+- Local time restrictions.
+- List order.
+- Lead status and priority.
+
+### Operational checks
+
+- Is the campaign active?
+- Are agents logged in and ready?
+- Are eligible leads available?
+- Are leads blocked by time rules?
+- Are leads suppressed or exhausted?
+- Is the dialer service healthy?
+- Are trunks available?
+- Is carrier capacity sufficient?
+- Are calls being answered and connected correctly?
+
+Do not increase dialing intensity without observing agent capacity and abandoned-call behavior.
+
+## 17. Inbound Groups and Routing
+
+Inbound groups define how incoming calls are distributed to agents or destinations.
+
+### Inbound routing workflow
+
+1. Obtain the DID from the carrier.
+2. Configure the inbound number and destination.
+3. Create or select an inbound group.
+4. Assign eligible agents.
+5. Configure ring and timeout behavior.
+6. Configure overflow or after-hours destinations.
+7. Test the call from an external number.
+8. Verify call reporting and recording behavior.
+
+### Common inbound destinations
+
+- Agent group.
+- IVR.
+- Queue.
+- Voicemail.
+- Announcement.
+- External destination, if authorized.
+- Custom call flow.
+
+## 18. DID Management
+
+A DID is an inbound telephone number assigned by a provider.
+
+### DID planning
+
+- Number.
+- Carrier.
+- Inbound route.
+- Campaign or group.
+- Business hours.
+- Overflow destination.
+- Caller ID behavior.
+- Emergency and compliance considerations.
+- Failover behavior.
+
+Keep DID assignments documented and review unused numbers.
+
+## 19. Inbound and Blended Campaigns
+
+An inbound campaign receives customer calls. A blended environment may allow agents to handle inbound calls and outbound activity under defined rules.
+
+### Blended operation planning
+
+- Prioritize inbound service levels.
+- Define when agents can receive outbound calls.
+- Set campaign eligibility.
+- Configure agent states.
+- Define overflow behavior.
+- Monitor queue wait and abandonment.
+- Train agents on different call types.
+- Keep reporting definitions clear.
+
+Do not allow outbound activity to starve critical inbound support.
+
+## 20. Dispositions and Call Outcomes
+
+A disposition records the result of a call.
+
+### Example disposition categories
+
+- Sale completed.
+- Interested.
+- Not interested.
+- Callback requested.
+- No answer.
+- Busy.
+- Wrong number.
+- Disconnected number.
+- Do not call.
+- Appointment scheduled.
+- Escalated.
+- Information sent.
+
+Disposition codes should be meaningful, mutually understandable and aligned with reporting requirements.
+
+### Disposition design principles
+
+- Keep the list concise.
+- Define each code for agents.
+- Separate contact outcome from sales outcome where needed.
+- Use a distinct do-not-call outcome.
+- Avoid ambiguous values such as “Other” without notes.
+- Review disposition usage periodically.
+
+## 21. Callback Management
+
+Callbacks allow an agent or campaign to schedule another contact attempt.
+
+### Callback fields
+
+- Lead.
+- Callback date and time.
+- Time zone.
+- Agent assignment.
+- Callback status.
+- Notes.
+- Reason for callback.
+
+### Callback safeguards
+
+- Respect customer-requested time.
+- Use the correct local time zone.
+- Do not override suppression or do-not-call status.
+- Prevent duplicate callbacks.
+- Review overdue callbacks.
+- Preserve the customer's request and context.
+
+## 22. Agent Scripts and Forms
+
+Scripts guide agents through approved call flows. Forms capture structured information.
+
+### Script design
+
+- Opening and identity verification.
+- Purpose of the call.
+- Required disclosures.
+- Qualification questions.
+- Product or service information.
+- Objection handling.
+- Escalation.
+- Closing statement.
+
+### Form design
+
+- Collect only necessary fields.
+- Use clear labels.
+- Validate required inputs.
+- Avoid free-text storage of sensitive information.
+- Define access and retention.
+- Test the agent workflow before release.
+
+Use version control or a documented approval process for important scripts.
+
+## 23. Call Transfers and Closer Groups
+
+VICIdial can route calls to other agents or destinations according to configured transfer and closer workflows.
+
+### Common transfer scenarios
+
+- Sales to support.
+- Frontline support to specialist.
+- Agent to supervisor.
+- Inbound group transfer.
+- External destination transfer where authorized.
+
+### Operational controls
+
+- Define permitted transfer destinations.
+- Train agents on blind and attended transfer behavior where available.
+- Confirm caller ID and call context.
+- Monitor failed transfers.
+- Avoid unrestricted external forwarding.
+
+## 24. Call Recording
+
+Call recording supports quality review, training and dispute handling, but it introduces privacy, security and storage responsibilities.
+
+### Recording policy
+
+Define:
+
+- Which campaigns are recorded.
+- Whether recording is continuous or conditional.
+- Required notice and consent.
+- Access roles.
+- Storage location.
+- Retention period.
+- Export approval.
+- Deletion process.
+- Backup encryption.
+
+### Recording operations
+
+- Verify that recording starts and stops correctly.
+- Test transfers and conference scenarios.
+- Monitor storage growth.
+- Protect recording directories.
+- Restrict playback and download access.
+- Audit access to recordings.
+- Avoid recording payment or authentication secrets unless a compliant process is implemented.
+
+## 25. SIP Trunks and Carrier Configuration
+
+The telephony layer relies on one or more providers to connect calls to the public telephone network.
+
+### Provider information
+
+- SIP server address.
+- Authentication method.
+- Source IP addresses.
+- SIP port and transport.
+- RTP media ranges.
+- Codec support.
+- DTMF method.
+- Concurrent call limit.
+- Caller ID rules.
+- Inbound DID mapping.
+- Destination restrictions.
+- Failover details.
+
+### Trunk monitoring
+
+Track:
+
+- Registration state where applicable.
+- SIP reachability.
+- Call setup failures.
+- Provider response codes.
+- Concurrent call utilization.
+- RTP quality.
+- Carrier maintenance notices.
+
+Registration success does not prove that calls or audio work. Test inbound and outbound calls.
+
+## 26. Asterisk and Dialplan Integration
+
+VICIdial relies on Asterisk for call processing. The application generates or manages call-control configuration and uses its own call-routing logic.
+
+### Useful Asterisk CLI commands
+
+```text
+core show version
+core show uptime
+core show channels
+core show channels verbose
+pjsip show endpoints
+pjsip show contacts
+pjsip show registrations
+dialplan show
+```
+
+Some installations use different channel drivers or versions. Use commands appropriate to the installed Asterisk release.
+
+### Configuration caution
+
+Do not edit generated VICIdial/Asterisk configuration files without understanding how the application rebuilds them. Direct edits can be overwritten or can break application call flows.
+
+Use documented custom configuration locations and supported methods.
+
+## 27. Reporting and Analytics
+
+VICIdial provides operational reporting for agents, campaigns, leads and calls. Report names and details vary by release and configuration.
+
+### Common KPIs
+
+- Calls attempted.
+- Calls connected.
+- Contact rate.
+- Answer rate.
+- Abandoned calls.
+- Average talk time.
+- Average handling time.
+- After-call work.
+- Calls per agent.
+- Conversion rate.
+- Callback completion.
+- Inbound service level.
+- Queue wait time.
+- Agent occupancy.
+- Recording availability.
+
+### KPI definitions
+
+Define the numerator, denominator, time window and exclusions for every KPI. For example, a contact rate can mean connected calls divided by attempts, or meaningful contacts divided by attempts. Do not compare reports with different definitions.
+
+### Reporting practices
+
+- Use role-based access.
+- Protect personal data.
+- Retain reports only as required.
+- Reconcile call records with carrier billing where needed.
+- Review anomalies.
+- Avoid using raw personal identifiers as broad dashboard dimensions.
+
+## 28. Database Administration
+
+VICIdial uses a relational database for application and call-centre information. The exact engine and schema depend on the supported release.
+
+### Database operations
+
+- Monitor service availability.
+- Monitor storage and growth.
+- Monitor connections.
+- Review slow queries.
+- Monitor replication if deployed.
+- Back up regularly.
+- Test restore.
+- Restrict database network access.
+- Protect credentials.
+
+### Data lifecycle
+
+Lead, user, call and reporting data may have different retention requirements. Define retention and deletion rules before launch.
+
+### Database security
+
+- Use application-specific accounts.
+- Restrict privileges.
+- Avoid public database exposure.
+- Use secure transport where supported.
+- Protect backup files.
+- Audit administrative access.
+
+Do not run destructive cleanup queries against production tables without a tested, release-aware procedure.
+
+## 29. Multi-Server Deployment
+
+Larger environments may separate roles across multiple servers.
+
+### Possible roles
+
+- Web/application server.
+- Database server.
+- Asterisk telephony server.
+- Recording server or storage.
+- Reporting or integration server.
+
+The exact VICIdial multi-server architecture and supported configurations must follow the official documentation.
+
+### Design considerations
+
+- Database latency.
+- Inter-server connectivity.
+- Time synchronization.
+- Recording transfer and storage.
+- Dialer process placement.
+- Asterisk configuration consistency.
+- Firewall rules.
+- Capacity distribution.
+- Failover and recovery.
+
+Do not assume that adding servers automatically distributes all workloads or provides transparent failover.
+
+## 30. Monitoring and Observability
+
+Monitor the application, telephony, database, storage and network as one service.
+
+### Host metrics
+
+- CPU.
+- Memory and swap.
+- Disk capacity.
+- Disk I/O.
+- Network throughput and errors.
+- System load.
+- Time synchronization.
+- Service availability.
+
+### Contact-centre metrics
+
+- Logged-in agents.
+- Ready and paused agents.
+- Active calls.
+- Calls waiting.
+- Dialer activity.
+- Hopper availability.
+- Trunk capacity.
+- Call failures.
+- Abandoned calls.
+- Recording write failures.
+- CDR/reporting delays.
+
+### Asterisk checks
+
+```bash
+sudo asterisk -rx "core show uptime"
+sudo asterisk -rx "core show channels count"
+sudo asterisk -rx "pjsip show endpoints"
+sudo asterisk -rx "pjsip show registrations"
+```
+
+### Prometheus and Grafana
+
+Use maintained exporters or supported integration methods for the exact deployment. Verify metric definitions and avoid exposing sensitive lead or caller details.
+
+A practical monitoring stack can include:
+
+- Node Exporter for Linux.
+- Database exporter for the database engine.
+- Blackbox checks for web and service endpoints.
+- A compatible Asterisk exporter or controlled AMI collector.
+- Application-level checks for dialer and agent status.
+- Log collection for web, database and Asterisk services.
+
+Build dashboards for platform health, campaign activity, agent availability, carrier status and storage.
+
+## 31. Logging and Troubleshooting
+
+### Logs to inspect
+
+Depending on the deployment:
+
+- Asterisk logs.
+- Web server logs.
+- PHP/application logs.
+- Database logs.
+- System journal.
+- Dialer and background process logs.
+- Application-specific logs.
+
+Discover actual log paths from the deployed configuration.
+
+### Asterisk CLI
+
+```bash
+sudo asterisk -rvvv
+```
+
+PJSIP signaling debug can be enabled from the CLI when supported:
+
+```text
+pjsip set logger on
+```
+
+Disable it after troubleshooting:
+
+```text
+pjsip set logger off
+```
+
+SIP traces can contain phone numbers, addresses and authentication details. Restrict access and redact before sharing.
+
+### Packet capture
+
+```bash
+sudo tcpdump -ni any port 5060
+sudo tcpdump -ni any portrange 10000-20000
+```
+
+Use the actual configured signaling and RTP ports. Protect packet captures because they may contain sensitive signaling and media.
+
+## 32. Common Problems
+
+### Agents cannot log in
+
+Check:
+
+- User and agent credentials.
+- Campaign permissions.
+- Agent interface availability.
+- Browser and network connectivity.
+- Phone/login method.
+- Asterisk endpoint state.
+- Application and database logs.
+
+### Agent logs in but receives no calls
+
+Check:
+
+- Campaign is active.
+- Agent is in the correct state.
+- Agent is assigned to the campaign.
+- Eligible leads exist.
+- Hopper is populated.
+- Dialer process is healthy.
+- Time restrictions allow dialing.
+- Trunks are available.
+- Campaign dialing settings are appropriate.
+
+### No leads are being dialed
+
+Check:
+
+- List status and campaign assignment.
+- Lead status and eligibility.
+- Local calling-time restrictions.
+- Suppression rules.
+- Hopper configuration.
+- Dialer service state.
+- Campaign activity and pacing.
+- Carrier connectivity.
+
+### Calls connect but have no audio
+
+Check:
+
+- RTP firewall rules.
+- NAT settings.
+- SDP addresses.
+- Codec negotiation.
+- Provider media IP ranges.
+- Direct media behavior.
+- Packet loss and routing.
+
+### Calls are not routed to agents
+
+Check:
+
+- Inbound DID mapping.
+- Inbound group assignment.
+- Agent availability.
+- Campaign and group configuration.
+- Ring strategy.
+- Overflow destination.
+- Asterisk dialplan and logs.
+
+### Recording files are missing
+
+Check:
+
+- Recording configuration.
+- Recording process status.
+- Storage path and permissions.
+- Disk capacity.
+- File transfer or remote storage.
+- Retention jobs.
+- Database references and file naming.
+
+### Web interface is slow
+
+Check:
+
+- Database load and slow queries.
+- CPU and memory.
+- Disk I/O.
+- PHP/web server health.
+- Browser/network latency.
+- Large report queries.
+- Background jobs.
+- Storage saturation.
+
+## 33. Security Hardening
+
+A contact-centre platform contains customer data and can originate large volumes of calls. Secure both the application and the telephony system.
+
+### Application security
+
+- Use HTTPS.
+- Change initial credentials.
+- Create individual user accounts.
+- Apply least privilege.
+- Restrict administrator access by network.
+- Protect exports and reports.
+- Patch supported components.
+- Review third-party modules.
+- Audit configuration changes.
+
+### Telephony security
+
+- Use unique SIP secrets.
+- Restrict SIP sources.
+- Protect RTP paths.
+- Restrict outbound destinations.
+- Set carrier-side limits.
+- Monitor unusual call patterns.
+- Protect AMI and other management interfaces.
+- Avoid public exposure of internal services.
+
+### Database and server security
+
+- Restrict database access.
+- Protect application credentials.
+- Use host firewall rules.
+- Secure SSH.
+- Apply OS updates.
+- Encrypt backups.
+- Restrict recording directories.
+- Monitor authentication failures.
+
+## 34. Privacy, Consent and Calling Compliance
+
+Outbound calling must follow the laws and regulations that apply to the caller, recipient, business purpose and destination.
+
+Before importing or dialing a list, establish:
+
+- Lawful basis and consent where required.
+- Permitted calling hours.
+- National and internal do-not-call suppression.
+- Caller identification requirements.
+- Required disclosures.
+- Abandoned-call restrictions.
+- Recording notice and consent.
+- Data retention and deletion.
+- Cross-border data transfer controls.
+- Complaint and opt-out handling.
+
+### Operational safeguards
+
+- Screen lists against current suppression data.
+- Preserve the source and consent evidence.
+- Enforce local time zones.
+- Stop calling immediately when a valid opt-out is received.
+- Prevent suppressed leads from being re-imported without review.
+- Monitor abandoned-call rates.
+- Keep audit records.
+- Train agents and supervisors.
+
+Do not use predictive dialing to bypass consent, opt-out, carrier or regulatory restrictions. Obtain jurisdiction-specific compliance advice before operating campaigns.
+
+## 35. Backup and Recovery
+
+A recovery plan must include the application, database, telephony configuration and required media files.
+
+### Backup scope
+
+Depending on the deployment:
+
+- VICIdial application configuration.
+- Database.
+- Asterisk configuration.
+- Voicemail and audio prompts.
+- Call recordings.
+- Custom scripts and integrations.
+- Web server and PHP configuration.
+- Certificates and keys.
+- Deployment and firewall configuration.
+
+### Backup practices
+
+- Use documented backup methods.
+- Encrypt backup data.
+- Store copies off-host.
+- Restrict access.
+- Set retention periods.
+- Monitor backup completion.
+- Test restore on an isolated system.
+- Record application and database versions.
+
+### Recovery sequence
+
+1. Provision compatible servers.
+2. Install supported platform components.
+3. Restore the database using the documented method.
+4. Restore application and Asterisk configuration.
+5. Restore required media and recordings.
+6. Restore certificates and secrets securely.
+7. Verify services and inter-server communication.
+8. Verify agent and administrator login.
+9. Verify campaigns, lists and lead counts.
+10. Test inbound and outbound calls.
+11. Test recording and reporting.
+12. Confirm monitoring and backups.
+
+A database restore alone may not restore recordings, custom files or external dependencies.
+
+## 36. Upgrades and Maintenance
+
+Before upgrading:
+
+1. Identify VICIdial, Asterisk, OS, PHP and database versions.
+2. Review official upgrade instructions.
+3. Check compatibility of customizations and integrations.
+4. Back up database, application files and media.
+5. Test on a restored staging system.
+6. Plan a maintenance window.
+7. Notify supervisors and agents.
+8. Apply the documented upgrade.
+9. Test agent login and campaigns.
+10. Test inbound and outbound calls.
+11. Verify recordings and reporting.
+12. Monitor errors after the upgrade.
+
+Avoid applying generic Linux updates that change core runtime versions outside the supported VICIdial compatibility matrix.
+
+## 37. High Availability and Disaster Recovery
+
+High availability requires more than multiple Asterisk servers. The design must consider application state, database consistency, dialer processes, agent sessions, SIP registrations, recordings and reporting.
+
+### Design considerations
+
+- Database replication and recovery.
+- Application server availability.
+- Telephony server routing.
+- SIP trunk failover.
+- Agent reconnection.
+- Recording storage.
+- Configuration consistency.
+- DNS and network failover.
+- Monitoring and alerting.
+- Recovery time and recovery point objectives.
+
+### Important limitations
+
+- Active calls may be lost during a server failure.
+- Agent sessions may need to reconnect.
+- Dialer state may need reconciliation.
+- Provider failover can take time.
+- Shared storage can be a bottleneck.
+- Application components may have release-specific clustering limitations.
+
+Test failure scenarios and document what service is and is not preserved.
+
+## 38. CRM and External Integrations
+
+VICIdial deployments may integrate with CRM, ticketing, analytics and business systems.
+
+### Common integration use cases
+
+- Screen-pop customer record.
+- Customer lookup by phone number.
+- Create or update CRM activity.
+- Send call disposition.
+- Attach recording reference.
+- Schedule callback.
+- Update lead status.
+- Send campaign statistics.
+
+### Integration design principles
+
+- Use documented APIs or supported integration hooks.
+- Authenticate service accounts.
+- Restrict API permissions.
+- Validate incoming and outgoing data.
+- Handle retries and duplicate events.
+- Log correlation IDs.
+- Protect personal information.
+- Avoid exposing database credentials to browsers or agents.
+
+Test integrations against the exact application version.
+
+## 39. Operational Runbooks
+
+### Daily checks
+
+- Confirm web interface availability.
+- Confirm database and Asterisk health.
+- Check dialer/background process status.
+- Check trunks and carrier capacity.
+- Check agent login and campaign status.
+- Review abandoned calls and failed calls.
+- Check recording storage.
+- Review backup completion.
+- Review security alerts.
+
+### Weekly checks
+
+- Review user and permission changes.
+- Review campaign performance.
+- Review lead data quality.
+- Review suppression processing.
+- Review database and disk growth.
+- Review call recording retention.
+- Review failed jobs and application logs.
+- Test a sample of inbound and outbound routes.
+
+### Monthly checks
+
+- Review patch and upgrade status.
+- Review backup restore test.
+- Review SIP credentials and access.
+- Review carrier billing and unusual destinations.
+- Review capacity and concurrent call trends.
+- Review privacy and retention controls.
+- Review disaster recovery documentation.
+
+## 40. Practical Labs
+
+Use a private test environment, test telephone numbers and approved carrier accounts. Never use unapproved lists or unrestricted outbound routes.
+
+### Lab 1 — Deploy a test VICIdial system
+
+- Install a supported release using its official instructions.
+- Verify application, database and Asterisk services.
+- Record version information.
+- Change initial credentials.
+
+**Expected result:** The administration and agent interfaces are accessible in a private lab.
+
+### Lab 2 — Create users and agents
+
+- Create an administrator with limited test permissions.
+- Create two agent users.
+- Configure agent phone/login settings.
+- Test login and logout.
+
+**Expected result:** Agents can log in with the intended permissions.
+
+### Lab 3 — Configure SIP endpoints
+
+- Create test extensions or supported phone accounts.
+- Register two softphones.
+- Verify Asterisk endpoint state.
+- Test internal audio.
+
+**Expected result:** Test phones register and communicate.
+
+### Lab 4 — Create a small campaign
+
+- Create a test campaign.
+- Configure basic calling rules.
+- Assign a test list.
+- Assign two agents.
+- Verify campaign visibility.
+
+**Expected result:** Agents can access the campaign.
+
+### Lab 5 — Import a controlled lead file
+
+- Prepare a small synthetic dataset.
+- Map the fields.
+- Import the list.
+- Check duplicates and invalid records.
+- Verify lead counts.
+
+**Expected result:** Test leads are imported correctly without real personal data.
+
+### Lab 6 — Run a manual or preview workflow
+
+- Use only test numbers controlled by the lab.
+- Configure manual or preview dialing.
+- Place test calls.
+- Record notes and dispositions.
+
+**Expected result:** The agent workflow completes and results are recorded.
+
+### Lab 7 — Configure inbound routing
+
+- Use a test DID or internal test route.
+- Configure an inbound group.
+- Assign agents.
+- Test ring and overflow behavior.
+
+**Expected result:** Test inbound calls reach the correct agents.
+
+### Lab 8 — Configure recording and reporting
+
+- Enable recording for the lab campaign.
+- Make a test call with appropriate notice.
+- Verify recording storage.
+- Review the corresponding report.
+
+**Expected result:** Call data and audio are available to authorized users.
+
+### Lab 9 — Monitoring and troubleshooting
+
+- Monitor host and database health.
+- Check Asterisk channels and registrations.
+- Inspect a controlled SIP trace.
+- Diagnose a test registration or RTP issue.
+
+**Expected result:** You can identify common application and telephony failures.
+
+### Lab 10 — Backup and restore
+
+- Back up database, configuration and required media.
+- Restore to a separate lab system.
+- Verify users, campaigns and test data.
+- Test a call and report.
+
+**Expected result:** A documented restore procedure is validated.
+
+## 41. Recommended Learning Sequence
+
+1. Linux administration, networking and database fundamentals.
+2. Asterisk architecture and SIP/PJSIP.
+3. VICIdial architecture and installation.
+4. User, agent and phone configuration.
+5. Campaign and list management.
+6. Lead import and data quality.
+7. Manual, preview and progressive dialing.
+8. Inbound groups and DID routing.
+9. Dispositions, callbacks and agent scripts.
+10. Call recording and reporting.
+11. Predictive dialing controls and compliance.
+12. Monitoring, security, backup and recovery.
+13. Multi-server design and CRM integration.
+
+## 42. Quick Reference
+
+| Area | What to verify |
+|---|---|
+| Application | Web and agent interface availability |
+| Database | Service, connections, storage and backups |
+| Asterisk | Version, channels, endpoints and registrations |
+| Dialer | Process health, campaign activity and hopper |
+| Agents | Login, campaign assignment and status |
+| Leads | List status, eligibility and suppression |
+| Trunks | Registration, reachability and call capacity |
+| Inbound | DID and group routing |
+| Outbound | Dial patterns, carrier and destination permissions |
+| Recordings | File creation, permissions and storage |
+| Reporting | CDR availability and report consistency |
+| Security | Access, credentials, fraud alerts and updates |
+
+Useful Asterisk commands:
+
+```bash
+sudo asterisk -rx "core show uptime"
+sudo asterisk -rx "core show channels count"
+sudo asterisk -rx "pjsip show endpoints"
+sudo asterisk -rx "pjsip show registrations"
+```
+
+Use the actual service names, CLI commands and paths for the installed version.
+
+## 43. Official Documentation and Resources
+
+- [VICIdial official website](https://www.vicidial.com/)
+- [VICIdial project and downloads](https://www.vicidial.org/)
+- [VICIdial community forums](https://www.vicidial.org/VICIDIALforum/)
+- [Asterisk documentation](https://docs.asterisk.org/)
+- [Asterisk PJSIP configuration](https://docs.asterisk.org/Configuration/Channel-Drivers/SIP/Configuring-res_pjsip/)
+
+Use the official release-specific installation and upgrade instructions as the authority for supported combinations and commands.
+
+---
+
+## Production Readiness Checklist
+
+- [ ] Verified supported VICIdial, Asterisk, OS, PHP and database versions.
+- [ ] Documented architecture and server roles.
+- [ ] Secured the administration interface with HTTPS.
+- [ ] Restricted management, database, SIP and RTP network access.
+- [ ] Created individual users with least privilege.
+- [ ] Configured agent phones and tested two-way audio.
+- [ ] Configured campaigns and lists with clear ownership.
+- [ ] Validated lead sources, consent and suppression.
+- [ ] Configured local calling-time restrictions.
+- [ ] Set safe dialing and abandoned-call controls.
+- [ ] Configured inbound groups and DID routes.
+- [ ] Configured dispositions and callbacks.
+- [ ] Reviewed recording notice, access and retention.
+- [ ] Configured carrier limits and toll-fraud alerts.
+- [ ] Monitored application, dialer, Asterisk and database health.
+- [ ] Created encrypted off-host backups.
+- [ ] Tested restoration.
+- [ ] Documented upgrade and rollback procedures.
+- [ ] Tested disaster recovery and agent reconnection.
+
+**Important:** VICIdial installation commands, supported component versions, service names, menus, dialer behavior and database schemas vary by release and deployment. Verify every operational step against the exact supported version. Predictive dialing and contact-list use must comply with applicable consent, privacy, calling-time and abandoned-call requirements.

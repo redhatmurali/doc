@@ -1,0 +1,2141 @@
+---
+title: Module 12 – Monitoring and Troubleshooting
+description: Practical MySQL and MariaDB DBA reference for status variables, process lists, InnoDB diagnostics, Performance Schema, logs, replication, resource monitoring and production incident response.
+sidebar_position: 12
+---
+
+# Module 12 – Monitoring and Troubleshooting
+
+## Module objectives
+
+This module explains how to monitor MySQL and MariaDB health, identify abnormal behavior and investigate production incidents systematically.
+
+After completing this module, you should be able to:
+
+- Build a practical database monitoring baseline.
+- Read and interpret MySQL and MariaDB status variables.
+- Investigate active and blocked sessions.
+- Use InnoDB status output to diagnose transaction and storage-engine issues.
+- Query Performance Schema, Information Schema and sys schema.
+- Configure and analyze database logs.
+- Monitor binary logs and replication health.
+- Monitor connections, locks, deadlocks and buffer-pool activity.
+- Correlate database symptoms with Linux CPU, memory and disk metrics.
+- Perform database health checks and structured incident analysis.
+
+> **Version note:** MySQL and MariaDB differ in status-variable names, Performance Schema coverage, replication metadata, system views and defaults. Confirm all queries against the exact server release.
+
+> **Operational safety:** Some diagnostic queries expose SQL text, usernames, hostnames or other sensitive operational data. Restrict access to monitoring outputs and log files. Avoid enabling high-volume logs for long periods on busy production servers.
+
+# 1. Database Monitoring Fundamentals
+
+## 1.1 Why database monitoring is important
+
+Monitoring helps a DBA understand database health, detect abnormal workload behavior and identify capacity or availability risks before they become outages.
+
+Important monitoring goals:
+- Availability.
+- Query latency.
+- Transaction throughput.
+- Connection capacity.
+- CPU and memory utilization.
+- Storage latency and capacity.
+- Lock waits and deadlocks.
+- Replication health.
+- Backup and recovery readiness.
+- Error rates and operational changes.
+
+## 1.2 Four monitoring layers
+
+| Layer | What to monitor | Examples |
+|---|---|---|
+| Application | User-visible behavior | API latency, errors, timeouts |
+| Database | SQL and engine health | Queries, transactions, locks |
+| Operating system | Host resources | CPU, RAM, disk, network |
+| Infrastructure | Service dependencies | Storage, network, VM, cloud platform |
+
+Database metrics should be correlated with application and operating-system evidence.
+
+## 1.3 Monitoring versus alerting
+
+Monitoring collects and presents information. Alerting evaluates conditions and notifies operators.
+
+A useful alert should include:
+- A clear symptom.
+- A threshold or condition.
+- Duration or evaluation window.
+- Affected server or cluster.
+- Severity.
+- A runbook or investigation link.
+
+Avoid alerts based on one noisy metric without context.
+
+## 1.4 Baseline first
+
+Capture normal values during:
+- Quiet periods.
+- Normal business load.
+- Peak traffic.
+- Batch processing.
+- Backup windows.
+- Maintenance windows.
+
+Use the baseline to distinguish normal workload variation from abnormal behavior.
+
+## 1.5 Core database metrics
+
+| Area | Metrics |
+|---|---|
+| Availability | Uptime, service state, connection success |
+| Workload | Queries/sec, transactions/sec |
+| Latency | Average and percentile query latency |
+| Connections | Connected, running, maximum used |
+| InnoDB | Buffer-pool reads, dirty pages, row operations |
+| Locks | Waits, deadlocks, blocked sessions |
+| Logs | Error rate, slow-query volume |
+| Replication | Receiver/applier state, lag, errors |
+| Storage | Data size, free space, I/O latency |
+| Host | CPU, memory, swap, disk utilization |
+
+## 1.6 Monitoring interval
+
+Choose intervals based on operational needs:
+- 5–15 seconds for selected high-resolution incident metrics.
+- 30–60 seconds for common server health metrics.
+- 1–5 minutes for capacity and trend metrics.
+
+Do not poll expensive or large system tables excessively. Test monitoring overhead.
+
+## 1.7 Monitoring architecture
+
+```text
+MySQL / MariaDB Servers
+          |
+          +---- SQL Metrics
+          |
+          +---- Status Variables
+          |
+          +---- Performance Schema
+          |
+          +---- Logs
+          |
+          v
+     Exporter / Agent
+          |
+          v
+   Prometheus / Collector
+          |
+          v
+       Grafana
+          |
+          v
+ Alertmanager / Notifications
+```
+
+A monitoring agent should use a dedicated least-privilege account and a secure connection.
+
+# 2. MySQL Status Variables
+
+## 2.1 What are status variables?
+
+Status variables expose runtime counters and gauges describing server activity.
+
+Inspect all global status:
+
+```sql
+SHOW GLOBAL STATUS;
+```
+
+Inspect one variable:
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Threads_connected';
+```
+
+Inspect session status:
+
+```sql
+SHOW SESSION STATUS;
+```
+
+Global and session scopes are not interchangeable.
+
+## 2.2 Important MySQL status variables
+
+| Variable | Meaning |
+|---|---|
+| `Uptime` | Seconds since server start |
+| `Questions` | Client statements counted by this status metric |
+| `Queries` | Statements executed by the server, with product-specific counting semantics |
+| `Threads_connected` | Currently open connections |
+| `Threads_running` | Threads not sleeping |
+| `Threads_created` | Threads created |
+| `Max_used_connections` | Maximum simultaneous connections since startup |
+| `Connections` | Connection attempts |
+| `Aborted_connects` | Failed connection attempts |
+| `Slow_queries` | Statements counted as slow |
+| `Com_select` | SELECT command count |
+| `Com_insert` | INSERT command count |
+| `Com_update` | UPDATE command count |
+| `Com_delete` | DELETE command count |
+
+Some counters differ by version and may have different definitions. Read the server manual.
+
+## 2.3 Capture a baseline
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Uptime';
+SHOW GLOBAL STATUS LIKE 'Questions';
+SHOW GLOBAL STATUS LIKE 'Threads_connected';
+SHOW GLOBAL STATUS LIKE 'Threads_running';
+SHOW GLOBAL STATUS LIKE 'Max_used_connections';
+SHOW GLOBAL STATUS LIKE 'Slow_queries';
+```
+
+## 2.4 Counters versus gauges
+
+- **Gauge:** A value that can increase or decrease, such as current connected threads.
+- **Counter:** A cumulative value that normally increases until reset or server restart.
+
+For counters, calculate the change over a known interval.
+
+## 2.5 Calculate rates
+
+For a cumulative counter:
+
+```text
+Rate per second = (Current value - Previous value) / Elapsed seconds
+```
+
+Example:
+
+```text
+Questions at 10:00 = 1,000,000
+Questions at 10:01 = 1,006,000
+Elapsed time       = 60 seconds
+
+Rate = 6,000 / 60 = 100 per second
+```
+
+Use monitoring-system rate functions where available, and account for counter resets.
+
+## 2.6 MySQL command counters
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Com_%';
+```
+
+This can help understand statement mix, but it is not a substitute for query-digest analysis.
+
+# 3. MariaDB Status Variables
+
+## 3.1 Inspect status
+
+```sql
+SHOW GLOBAL STATUS;
+SHOW SESSION STATUS;
+```
+
+MariaDB shares many familiar status names with MySQL, but counters, availability and semantics can differ by release.
+
+## 3.2 Common MariaDB status variables
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Uptime';
+SHOW GLOBAL STATUS LIKE 'Threads_connected';
+SHOW GLOBAL STATUS LIKE 'Threads_running';
+SHOW GLOBAL STATUS LIKE 'Max_used_connections';
+SHOW GLOBAL STATUS LIKE 'Questions';
+SHOW GLOBAL STATUS LIKE 'Slow_queries';
+SHOW GLOBAL STATUS LIKE 'Aborted_connects';
+```
+
+## 3.3 InnoDB counters
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Innodb_rows%';
+SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool%';
+SHOW GLOBAL STATUS LIKE 'Innodb_data%';
+SHOW GLOBAL STATUS LIKE 'Innodb_log%';
+```
+
+Names and exposed counters depend on version.
+
+## 3.4 MariaDB-specific monitoring considerations
+
+- Galera status variables may be relevant in clustered environments.
+- Replication status and metadata differ from MySQL.
+- MariaDB's Performance Schema support and table coverage differ by release.
+- Some InnoDB/XtraDB legacy metrics may appear in older releases.
+- Query-cache-related counters may exist in older MariaDB versions but are not a general tuning target for current deployments.
+
+## 3.5 Compare before and after
+
+Capture status at two times and calculate deltas. Do not compare raw cumulative totals from servers with different uptime or workload history.
+
+# 4. SHOW PROCESSLIST
+
+## 4.1 Purpose
+
+`SHOW PROCESSLIST` displays current server threads and sessions.
+
+```sql
+SHOW PROCESSLIST;
+```
+
+For full SQL text:
+
+```sql
+SHOW FULL PROCESSLIST;
+```
+
+## 4.2 Important columns
+
+| Column | Meaning |
+|---|---|
+| `Id` | Connection/thread identifier |
+| `User` | Connected database account |
+| `Host` | Client host and port |
+| `db` | Default database |
+| `Command` | Thread command/state category |
+| `Time` | Time in current state |
+| `State` | Current activity state |
+| `Info` | Current SQL statement, if available |
+
+## 4.3 Find long-running statements
+
+```sql
+SHOW FULL PROCESSLIST;
+```
+
+Review high `Time` values, but remember that the value is time in the current state, not always total query execution time.
+
+## 4.4 Find sleeping sessions
+
+Look for rows where `Command` is `Sleep`.
+
+A large number of sleeping sessions may be normal with connection pooling. Investigate only when connection capacity or application behavior indicates a problem.
+
+## 4.5 Find active queries
+
+Where supported:
+
+```sql
+SELECT
+    ID,
+    USER,
+    HOST,
+    DB,
+    COMMAND,
+    TIME,
+    STATE,
+    INFO
+FROM information_schema.PROCESSLIST
+WHERE COMMAND <> 'Sleep'
+ORDER BY TIME DESC;
+```
+
+Column naming and privileges can vary.
+
+## 4.6 Process-list access and overhead
+
+The process list may be truncated or filtered based on privileges. On busy systems, prefer appropriate Performance Schema views for targeted analysis.
+
+## 4.7 KILL commands
+
+```sql
+KILL QUERY 12345;
+```
+
+This requests termination of the current statement.
+
+```sql
+KILL CONNECTION 12345;
+```
+
+This terminates the connection and its active transaction, which may trigger rollback.
+
+Use only after identifying the session and assessing application and transaction impact.
+
+# 5. SHOW ENGINE INNODB STATUS
+
+## 5.1 Purpose
+
+This command returns a detailed InnoDB diagnostic snapshot.
+
+```sql
+SHOW ENGINE INNODB STATUS\G
+```
+
+It is useful for:
+- Transactions.
+- Deadlocks.
+- Lock waits.
+- Semaphore contention.
+- Buffer-pool activity.
+- I/O.
+- Redo and log activity.
+- Row operations.
+
+## 5.2 Important sections
+
+Common sections include:
+- `TRANSACTIONS`
+- `LATEST DETECTED DEADLOCK`
+- `SEMAPHORES`
+- `FILE I/O`
+- `INSERT BUFFER AND ADAPTIVE HASH INDEX` in applicable versions
+- `LOG`
+- `BUFFER POOL AND MEMORY`
+- `ROW OPERATIONS`
+
+The exact sections vary.
+
+## 5.3 Transaction section
+
+Review:
+- Active transaction IDs.
+- Transaction age.
+- Lock wait state.
+- Number of locked structures and rows.
+- Current SQL text, where available.
+
+An old transaction is not automatically a problem, but it should be understood.
+
+## 5.4 Deadlock section
+
+The latest detected deadlock can show:
+- Involved transactions.
+- SQL statements.
+- Locks held.
+- Locks requested.
+- Victim transaction.
+
+The latest report may replace an earlier one. Capture it promptly during an incident.
+
+## 5.5 Buffer-pool section
+
+Review:
+- Total pages.
+- Free pages.
+- Database pages.
+- Modified pages.
+- Reads and read requests.
+- Pending reads and writes.
+
+Use interval metrics for rates and trends.
+
+## 5.6 Limitations
+
+InnoDB status is a snapshot, not a complete historical monitoring system. Collect it during an incident and use persistent metrics for trends.
+
+# 6. Performance Schema
+
+## 6.1 What is Performance Schema?
+
+Performance Schema provides instrumentation for server execution and resource activity.
+
+It can expose:
+- Statement summaries.
+- Wait events.
+- Stages.
+- Sessions and threads.
+- Table I/O.
+- File I/O.
+- Locks.
+- Memory instruments where supported.
+
+## 6.2 Check whether enabled
+
+```sql
+SHOW VARIABLES LIKE 'performance_schema';
+```
+
+Enabling or changing instrumentation may require startup configuration for some components.
+
+## 6.3 Statement digest summary
+
+MySQL example:
+
+```sql
+SELECT
+    DIGEST_TEXT,
+    COUNT_STAR,
+    ROUND(SUM_TIMER_WAIT / 1000000000000, 3) AS total_seconds,
+    ROUND(AVG_TIMER_WAIT / 1000000000000, 6) AS avg_seconds,
+    SUM_ROWS_EXAMINED,
+    SUM_ROWS_SENT
+FROM performance_schema.events_statements_summary_by_digest
+ORDER BY SUM_TIMER_WAIT DESC
+LIMIT 20;
+```
+
+The timer conversion and available columns should be checked for the version.
+
+## 6.4 Current statements
+
+```sql
+SELECT
+    THREAD_ID,
+    EVENT_ID,
+    SQL_TEXT,
+    TIMER_WAIT,
+    LOCK_TIME,
+    ROWS_EXAMINED,
+    ROWS_SENT
+FROM performance_schema.events_statements_current;
+```
+
+Use filters and limits in production.
+
+## 6.5 Table I/O summary
+
+```sql
+SELECT *
+FROM performance_schema.table_io_waits_summary_by_table
+ORDER BY SUM_TIMER_WAIT DESC
+LIMIT 20;
+```
+
+## 6.6 File I/O summary
+
+```sql
+SELECT *
+FROM performance_schema.file_summary_by_instance
+ORDER BY SUM_TIMER_WAIT DESC
+LIMIT 20;
+```
+
+## 6.7 Wait-event summary
+
+```sql
+SELECT *
+FROM performance_schema.events_waits_summary_global_by_event_name
+ORDER BY SUM_TIMER_WAIT DESC
+LIMIT 20;
+```
+
+Available event tables and instrumentation differ by version.
+
+## 6.8 Lock monitoring
+
+MySQL versions that provide these tables:
+
+```sql
+SELECT * FROM performance_schema.data_locks;
+SELECT * FROM performance_schema.data_lock_waits;
+```
+
+For older MySQL and MariaDB versions, use the supported InnoDB lock-wait views and status output.
+
+## 6.9 Instrumentation configuration
+
+Review instruments and consumers:
+
+```sql
+SELECT NAME, ENABLED, TIMED
+FROM performance_schema.setup_instruments
+WHERE NAME LIKE 'statement/%'
+LIMIT 50;
+```
+
+```sql
+SELECT NAME, ENABLED
+FROM performance_schema.setup_consumers;
+```
+
+Enable only what is required and assess overhead.
+
+# 7. Information Schema
+
+## 7.1 What is Information Schema?
+
+Information Schema provides metadata about databases, tables, columns, indexes, privileges and other server objects.
+
+## 7.2 List databases
+
+```sql
+SELECT SCHEMA_NAME
+FROM information_schema.SCHEMATA
+ORDER BY SCHEMA_NAME;
+```
+
+## 7.3 List table sizes
+
+```sql
+SELECT
+    TABLE_SCHEMA,
+    TABLE_NAME,
+    ENGINE,
+    TABLE_ROWS,
+    ROUND(DATA_LENGTH / 1024 / 1024, 2) AS data_mb,
+    ROUND(INDEX_LENGTH / 1024 / 1024, 2) AS index_mb
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA NOT IN
+      ('mysql', 'information_schema', 'performance_schema', 'sys')
+ORDER BY DATA_LENGTH + INDEX_LENGTH DESC;
+```
+
+`TABLE_ROWS` can be an estimate for InnoDB. Size values may not equal actual reclaimable filesystem space.
+
+## 7.4 Inspect columns
+
+```sql
+SELECT
+    TABLE_SCHEMA,
+    TABLE_NAME,
+    COLUMN_NAME,
+    COLUMN_TYPE,
+    IS_NULLABLE,
+    COLUMN_KEY
+FROM information_schema.COLUMNS
+WHERE TABLE_SCHEMA = 'appdb'
+ORDER BY TABLE_NAME, ORDINAL_POSITION;
+```
+
+## 7.5 Inspect indexes
+
+```sql
+SELECT
+    TABLE_SCHEMA,
+    TABLE_NAME,
+    INDEX_NAME,
+    SEQ_IN_INDEX,
+    COLUMN_NAME,
+    NON_UNIQUE
+FROM information_schema.STATISTICS
+WHERE TABLE_SCHEMA = 'appdb'
+ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX;
+```
+
+## 7.6 Inspect active transactions
+
+```sql
+SELECT *
+FROM information_schema.innodb_trx;
+```
+
+Table and column availability vary by product and release.
+
+## 7.7 Information Schema cautions
+
+Metadata values may be estimated, cached or permission-filtered. Do not treat all size or row-count values as exact.
+
+# 8. sys Schema
+
+## 8.1 What is sys schema?
+
+The sys schema provides human-readable views and helper routines over Performance Schema and Information Schema data in supported MySQL installations.
+
+MariaDB's sys schema availability and content vary by version and packaging.
+
+## 8.2 Check sys schema
+
+```sql
+SHOW DATABASES LIKE 'sys';
+```
+
+## 8.3 Statement analysis
+
+On supported MySQL versions:
+
+```sql
+SELECT *
+FROM sys.statement_analysis
+ORDER BY total_latency DESC
+LIMIT 10;
+```
+
+This helps identify query patterns with high cumulative latency.
+
+## 8.4 Table statistics
+
+```sql
+SELECT *
+FROM sys.schema_table_statistics
+ORDER BY total_latency DESC
+LIMIT 20;
+```
+
+## 8.5 Index statistics
+
+```sql
+SELECT *
+FROM sys.schema_index_statistics
+ORDER BY rows_selected DESC
+LIMIT 20;
+```
+
+Interpret these views as workload evidence, not an automatic instruction to drop indexes.
+
+## 8.6 InnoDB lock waits
+
+Where available:
+
+```sql
+SELECT *
+FROM sys.innodb_lock_waits;
+```
+
+The view may expose waiting and blocking sessions and statements.
+
+## 8.7 Use views selectively
+
+Start with a small number of relevant views. Review their definitions if you need to understand the underlying joins or metrics.
+
+# 9. Slow Query Log
+
+## 9.1 Purpose
+
+The slow query log records statements that meet configured slow-query conditions.
+
+## 9.2 Inspect settings
+
+```sql
+SHOW VARIABLES LIKE 'slow_query_log';
+SHOW VARIABLES LIKE 'slow_query_log_file';
+SHOW VARIABLES LIKE 'long_query_time';
+SHOW VARIABLES LIKE 'min_examined_row_limit';
+```
+
+Not all variables are available in every release.
+
+## 9.3 Enable at runtime
+
+Where supported:
+
+```sql
+SET GLOBAL slow_query_log = ON;
+```
+
+The global setting may reset on restart unless persisted through supported configuration.
+
+## 9.4 Configuration example
+
+```ini
+[mysqld]
+slow_query_log = ON
+long_query_time = 1
+```
+
+Choose the threshold based on application objectives and normal workload latency.
+
+## 9.5 Inspect the log
+
+```bash
+sudo tail -f /var/log/mysql/mysql-slow.log
+```
+
+Use the configured path; package defaults differ.
+
+## 9.6 Analyze with pt-query-digest
+
+```bash
+pt-query-digest /var/log/mysql/mysql-slow.log
+```
+
+Percona Toolkit is a common tool for aggregating query patterns, execution time and rows examined. Install it from a trusted source and verify compatibility.
+
+## 9.7 What to investigate
+
+- Total query time.
+- Query frequency.
+- Average and percentile latency.
+- Rows examined.
+- Rows sent.
+- Lock time.
+- Temporary-table activity.
+- Query pattern and parameter distribution.
+
+## 9.8 Logging considerations
+
+Slow logs can grow quickly. Configure rotation, retention, access permissions and storage monitoring.
+
+# 10. Error Log
+
+## 10.1 Purpose
+
+The error log records server startup, shutdown, errors, warnings and important operational messages.
+
+It may include:
+- Startup failures.
+- InnoDB recovery.
+- Corruption warnings.
+- Authentication or connection problems.
+- Replication errors.
+- Resource warnings.
+- Shutdown events.
+- Plugin and configuration issues.
+
+## 10.2 Find error-log settings
+
+```sql
+SHOW VARIABLES LIKE 'log_error';
+```
+
+Additional error-log configuration differs between MySQL and MariaDB releases.
+
+## 10.3 Inspect on Linux
+
+```bash
+sudo journalctl -u mysql --since "1 hour ago"
+sudo journalctl -u mariadb --since "1 hour ago"
+```
+
+Use the service name installed on the host.
+
+If file-based logging is configured:
+
+```bash
+sudo tail -n 200 /var/log/mysql/error.log
+```
+
+Use the actual configured path.
+
+## 10.4 Search for important events
+
+```bash
+sudo grep -Ei \
+'error|warning|crash|corrupt|deadlock|failed|out of memory' \
+/var/log/mysql/error.log
+```
+
+Avoid assuming every warning is a critical incident. Correlate messages with time and impact.
+
+## 10.5 Error-log retention
+
+Use log rotation and protect the files because they can contain SQL, account and host details.
+
+# 11. General Query Log
+
+## 11.1 Purpose
+
+The general query log records client connections and statements received by the server.
+
+It can help diagnose:
+- Unexpected application statements.
+- Connection activity.
+- SQL generated by an application.
+- Statement ordering.
+
+## 11.2 Inspect configuration
+
+```sql
+SHOW VARIABLES LIKE 'general_log';
+SHOW VARIABLES LIKE 'general_log_file';
+SHOW VARIABLES LIKE 'log_output';
+```
+
+## 11.3 Enable temporarily
+
+```sql
+SET GLOBAL general_log = ON;
+```
+
+Disable after the diagnostic task:
+
+```sql
+SET GLOBAL general_log = OFF;
+```
+
+## 11.4 Operational risks
+
+The general query log can:
+- Generate high I/O.
+- Consume substantial disk space.
+- Record sensitive SQL and values.
+- Add overhead to busy servers.
+
+Do not leave it enabled indefinitely on high-volume production systems.
+
+## 11.5 General log versus slow log
+
+| General query log | Slow query log |
+|---|---|
+| Records received statements and connection events | Records statements meeting slow-query conditions |
+| Useful for short diagnostic windows | Useful for workload analysis |
+| Can generate very high volume | Volume depends on threshold and workload |
+| Not a performance ranking tool | Supports performance investigation |
+
+# 12. Binary Log Monitoring
+
+## 12.1 Purpose
+
+Binary logs record changes and relevant statements for replication and point-in-time recovery.
+
+## 12.2 Inspect binary logging
+
+```sql
+SHOW VARIABLES LIKE 'log_bin';
+SHOW VARIABLES LIKE 'log_bin_basename';
+SHOW VARIABLES LIKE 'binlog_format';
+SHOW VARIABLES LIKE 'binlog_expire_logs_seconds';
+SHOW BINARY LOGS;
+```
+
+Some MariaDB releases use different retention variables, such as `expire_logs_days`. Verify the exact version.
+
+## 12.3 Inspect current binary log
+
+```sql
+SHOW MASTER STATUS;
+```
+
+Newer MySQL releases may use source terminology and expose different command names. MariaDB commonly retains `SHOW MASTER STATUS`.
+
+## 12.4 Monitor disk usage
+
+```bash
+du -sh /var/lib/mysql
+du -sh /var/lib/mysql/*bin*
+df -h
+```
+
+Use the actual data and log locations.
+
+## 12.5 Monitor binary log growth
+
+Track:
+- Number of binary-log files.
+- Total binary-log bytes.
+- Current file and position.
+- Rotation frequency.
+- Retention age.
+- Free disk space.
+- Replica consumption.
+
+## 12.6 Safe purging
+
+Use SQL commands supported by the version, for example:
+
+```sql
+PURGE BINARY LOGS BEFORE '2026-12-01 00:00:00';
+```
+
+Do not purge logs required by replicas or point-in-time recovery. Confirm replica positions and backup requirements first. Never delete active binary-log files manually.
+
+## 12.7 Binary log inspection
+
+```bash
+mysqlbinlog --base64-output=DECODE-ROWS -vv \
+  /var/lib/mysql/binlog.000123
+```
+
+Use the actual file and tool options appropriate to the release. Binary logs may contain sensitive row values.
+
+# 13. Replication Monitoring
+
+## 13.1 Why replication monitoring matters
+
+Replication monitoring detects:
+- Replica SQL or applier errors.
+- Receiver connection failures.
+- Replication lag.
+- Stopped replication threads.
+- Missing or purged logs.
+- Data consistency risks.
+- Storage or network bottlenecks.
+
+## 13.2 MySQL replication status
+
+Common command:
+
+```sql
+SHOW REPLICA STATUS\G
+```
+
+Older releases use:
+
+```sql
+SHOW SLAVE STATUS\G
+```
+
+The terminology and available fields depend on release.
+
+## 13.3 Important MySQL fields
+
+Common fields include:
+- `Replica_IO_Running` or `Slave_IO_Running`
+- `Replica_SQL_Running` or `Slave_SQL_Running`
+- `Seconds_Behind_Source` or `Seconds_Behind_Master`
+- `Last_IO_Error`
+- `Last_SQL_Error`
+- `Retrieved_Gtid_Set`
+- `Executed_Gtid_Set`
+- Relay-log position fields
+
+Exact names vary by version.
+
+## 13.4 MariaDB replication status
+
+```sql
+SHOW SLAVE STATUS\G
+```
+
+Review:
+- `Slave_IO_Running`
+- `Slave_SQL_Running`
+- `Seconds_Behind_Master`
+- `Last_IO_Error`
+- `Last_SQL_Error`
+- GTID and binlog position fields where applicable.
+
+MariaDB GTID and replication metadata differ from MySQL.
+
+## 13.5 Replication lag
+
+Lag can be affected by:
+- Large transactions.
+- Slow replica storage.
+- CPU saturation.
+- Single-threaded or constrained apply.
+- Network delay.
+- Long-running replica queries.
+- DDL or metadata locks.
+
+`Seconds_Behind_*` is not a complete measure of replication health and can be NULL or misleading in some states. Correlate with thread state, errors, GTID/position progress and workload.
+
+## 13.6 Monitor replication continuously
+
+Alert on:
+- Receiver/applier stopped.
+- Replication error.
+- Lag above an application-specific threshold for a sustained period.
+- No position progress.
+- Relay-log or disk growth.
+- Replica disk pressure.
+
+## 13.7 Group Replication and Galera
+
+Group Replication and Galera require their own health metrics. Do not apply ordinary asynchronous replication checks as the only cluster-health signal.
+
+# 14. Connection Monitoring
+
+## 14.1 Current connections
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Threads_connected';
+```
+
+## 14.2 Active threads
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Threads_running';
+```
+
+## 14.3 Maximum used connections
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Max_used_connections';
+```
+
+## 14.4 Connection failures
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Connections';
+SHOW GLOBAL STATUS LIKE 'Aborted_connects';
+SHOW GLOBAL STATUS LIKE 'Aborted_clients';
+```
+
+Check availability of each status variable.
+
+## 14.5 Connection capacity
+
+```sql
+SHOW VARIABLES LIKE 'max_connections';
+```
+
+Monitor both current usage and maximum observed usage. A high percentage of `max_connections` may indicate capacity pressure, but a high configured limit can itself create memory risk.
+
+## 14.6 Inspect sessions by user and host
+
+```sql
+SELECT
+    USER,
+    SUBSTRING_INDEX(HOST, ':', 1) AS client_host,
+    COMMAND,
+    COUNT(*) AS sessions
+FROM information_schema.PROCESSLIST
+GROUP BY USER, client_host, COMMAND
+ORDER BY sessions DESC;
+```
+
+Column names and visibility vary by release. Protect the output as operational information.
+
+## 14.7 Connection pooling
+
+Monitor pool metrics alongside database connections:
+- Active connections.
+- Idle connections.
+- Waiters.
+- Acquisition timeouts.
+- Connection creation rate.
+- Connection lifetime and churn.
+
+# 15. Lock Monitoring
+
+## 15.1 Why monitor locks?
+
+Lock monitoring helps identify blocked transactions, long lock waits and contention patterns.
+
+## 15.2 InnoDB transaction list
+
+```sql
+SELECT
+    trx_id,
+    trx_state,
+    trx_started,
+    trx_wait_started,
+    trx_mysql_thread_id,
+    trx_query
+FROM information_schema.innodb_trx
+ORDER BY trx_started;
+```
+
+## 15.3 MySQL lock tables
+
+Where supported:
+
+```sql
+SELECT *
+FROM performance_schema.data_locks;
+```
+
+```sql
+SELECT *
+FROM performance_schema.data_lock_waits;
+```
+
+## 15.4 MariaDB lock information
+
+MariaDB versions may expose InnoDB lock and wait information through Information Schema tables such as `INNODB_LOCKS` and `INNODB_LOCK_WAITS`, depending on version and instrumentation.
+
+Check availability:
+
+```sql
+SHOW TABLES FROM information_schema LIKE 'INNODB%LOCK%';
+```
+
+## 15.5 Identify lock-wait relationships
+
+Determine:
+- Waiting transaction.
+- Blocking transaction.
+- Locked table and index.
+- Lock mode.
+- Waiting SQL.
+- Blocking SQL.
+- Transaction age.
+
+## 15.6 Metadata locks
+
+Check metadata-lock instrumentation where available:
+
+```sql
+SELECT *
+FROM performance_schema.metadata_locks;
+```
+
+A blocked ALTER TABLE may be waiting on metadata locks rather than an InnoDB row lock.
+
+# 16. Deadlock Analysis
+
+## 16.1 What is a deadlock?
+
+A deadlock is a cycle of transactions waiting for locks held by one another.
+
+InnoDB detects deadlocks and rolls back a victim transaction in normal configurations.
+
+## 16.2 Inspect the latest deadlock
+
+```sql
+SHOW ENGINE INNODB STATUS\G
+```
+
+Find the `LATEST DETECTED DEADLOCK` section.
+
+## 16.3 Information to capture
+
+- Transaction identifiers.
+- SQL statements.
+- Locks held.
+- Locks requested.
+- Index and record details.
+- Victim transaction.
+- Application session identifiers.
+
+## 16.4 Log deadlock details
+
+MySQL and MariaDB support version-specific settings for writing deadlock details to the error log. Review the variable documentation for the installed server before changing it.
+
+## 16.5 Root-cause analysis
+
+Common causes:
+- Inconsistent row-access order.
+- Large transactions.
+- Missing indexes.
+- Broad range updates.
+- Concurrent batch jobs.
+- Foreign-key interactions.
+- Application paths that update the same objects in different sequences.
+
+## 16.6 Prevent recurrence
+
+- Use consistent update order.
+- Keep transactions short.
+- Add suitable indexes.
+- Reduce transaction scope.
+- Use bounded application retries.
+- Monitor deadlock rate over time.
+
+## 16.7 Distinguish deadlocks from timeouts
+
+A deadlock is a detected wait cycle. A lock-wait timeout is a wait that exceeds a configured duration. They need different diagnostic evidence.
+
+# 17. Buffer Pool Monitoring
+
+## 17.1 Purpose
+
+The InnoDB buffer pool caches data and index pages. Monitoring helps determine whether the cache is under pressure and whether physical reads or flushing are significant.
+
+## 17.2 Inspect configuration
+
+```sql
+SHOW VARIABLES LIKE 'innodb_buffer_pool_size';
+SHOW VARIABLES LIKE 'innodb_buffer_pool_instances';
+```
+
+Some settings are deprecated, changed or absent in newer versions.
+
+## 17.3 Inspect status counters
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool%';
+```
+
+## 17.4 Common metrics
+
+Depending on version:
+- Read requests.
+- Physical reads.
+- Pages free.
+- Pages dirty.
+- Pages flushed.
+- Wait-free events.
+- Read-ahead activity.
+
+## 17.5 Calculate a hit-ratio estimate
+
+A common estimate is:
+
+```text
+Hit ratio = 1 - (physical buffer-pool reads /
+                 logical buffer-pool read requests)
+```
+
+Use counter deltas over an interval. A high ratio alone does not prove that the database is well tuned.
+
+## 17.6 Dirty pages
+
+Dirty pages are modified buffer-pool pages that have not yet been flushed to their data files.
+
+Monitor dirty-page trends with write activity, checkpoint pressure and storage latency.
+
+## 17.7 Buffer-pool monitoring cautions
+
+- Do not increase the buffer pool based only on one hit-ratio value.
+- Monitor host memory and swap.
+- Consider working-set size.
+- Monitor storage latency.
+- Understand read-ahead and scan-heavy workload effects.
+
+# 18. Disk and Memory Monitoring
+
+## 18.1 Why operating-system monitoring matters
+
+Database symptoms often originate outside SQL execution, including storage latency, memory pressure, filesystem exhaustion and virtualization limits.
+
+## 18.2 Disk capacity
+
+```bash
+df -hT
+du -sh /var/lib/mysql
+du -sh /var/log/mysql
+```
+
+Check:
+- Data directory.
+- Binary logs.
+- Relay logs.
+- Temporary directory.
+- Error and slow logs.
+- Backup staging area.
+
+## 18.3 Disk I/O
+
+```bash
+iostat -xz 1 10
+```
+
+Review:
+- Read/write throughput.
+- IOPS.
+- Average request latency.
+- Queue depth.
+- Device utilization.
+
+A high utilization percentage is not by itself a complete latency diagnosis. Interpret the storage device and workload.
+
+## 18.4 Memory
+
+```bash
+free -h
+vmstat 1 10
+```
+
+Review:
+- Available memory.
+- Swap in/out.
+- Page cache.
+- Major faults.
+- Run queue.
+- Memory pressure.
+
+## 18.5 MySQL process memory
+
+```bash
+ps -o pid,rss,vsz,%mem,cmd -C mysqld
+```
+
+MariaDB may use `mariadbd` as the process name.
+
+## 18.6 Database memory components
+
+Consider:
+- InnoDB buffer pool.
+- Connection and per-session allocations.
+- Sort and join buffers.
+- Temporary-table memory.
+- Performance Schema.
+- Table and dictionary caches.
+- Server and plugin overhead.
+
+Do not calculate total memory as only buffer-pool size.
+
+## 18.7 Disk-full response
+
+If disk usage is critical:
+1. Identify which filesystem is full.
+2. Identify the growing file or directory.
+3. Check binary/relay logs, temporary files and logs.
+4. Confirm replication and backup dependencies.
+5. Follow supported purge and rotation procedures.
+6. Do not delete active database files manually.
+
+# 19. CPU Monitoring
+
+## 19.1 CPU symptoms
+
+CPU saturation can cause:
+- Increased query latency.
+- Reduced throughput.
+- Connection queueing.
+- Slow replication apply.
+- Longer lock hold times.
+
+## 19.2 Linux commands
+
+```bash
+uptime
+top
+mpstat -P ALL 1 10
+pidstat -p "$(pidof mysqld)" 1 10
+```
+
+Use `mariadbd` where applicable.
+
+## 19.3 CPU indicators
+
+Review:
+- User CPU.
+- System CPU.
+- I/O wait.
+- Run queue.
+- Context switching.
+- Per-core saturation.
+- Process-level CPU.
+
+## 19.4 Database correlation
+
+Compare CPU metrics with:
+- `Threads_running`.
+- Statement digest activity.
+- Query latency.
+- Rows examined.
+- Temporary-table and sort activity.
+- Replication workers.
+- Background database activity.
+
+## 19.5 Common causes
+
+- Expensive queries.
+- Missing or unsuitable indexes.
+- High concurrency.
+- Large sorts and joins.
+- Excessive parsing or connection churn.
+- Replication apply workload.
+- Background maintenance.
+- Contention and spin activity.
+
+## 19.6 CPU troubleshooting
+
+Find high-cost query patterns before increasing CPU resources. Confirm whether the workload is CPU-bound rather than I/O-bound or lock-bound.
+
+# 20. Database Health Checks
+
+## 20.1 Health-check objectives
+
+A health check should determine whether the database is:
+- Running.
+- Accepting connections.
+- Processing workload.
+- Free of critical errors.
+- Within resource limits.
+- Replicating as expected.
+- Maintaining adequate storage headroom.
+
+## 20.2 Basic SQL checks
+
+```sql
+SELECT NOW() AS checked_at;
+SELECT VERSION() AS database_version;
+SELECT @@hostname AS server_hostname;
+SELECT @@read_only AS read_only_mode;
+SHOW GLOBAL STATUS LIKE 'Uptime';
+SHOW GLOBAL STATUS LIKE 'Threads_connected';
+SHOW GLOBAL STATUS LIKE 'Threads_running';
+SHOW GLOBAL STATUS LIKE 'Max_used_connections';
+```
+
+`read_only` behavior and additional superuser privileges differ by version. On a replica, read-only status may be expected.
+
+## 20.3 Check database availability
+
+A successful authenticated SQL connection is a stronger health signal than a process check alone.
+
+Use a dedicated monitoring account with only the required privileges.
+
+## 20.4 Check replication
+
+For MySQL, use the supported `SHOW REPLICA STATUS` or legacy command for that release. For MariaDB, use its supported replication status command.
+
+Verify receiver and applier state, errors, and progress.
+
+## 20.5 Check disk capacity
+
+```bash
+df -hT
+```
+
+Alert on filesystem-specific thresholds and expected growth, not only one universal percentage.
+
+## 20.6 Check service status
+
+```bash
+systemctl status mysql
+systemctl status mariadb
+```
+
+Use the installed service unit name.
+
+## 20.7 Example lightweight shell health check
+
+The following is a starting point. Adapt credentials, socket, service name and status fields to your environment.
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+MYSQL=(mysql --defaults-extra-file=/etc/mysql/monitor.cnf --batch --skip-column-names)
+
+if ! "${MYSQL[@]}" -e "SELECT 1" >/dev/null 2>&1; then
+    echo "CRITICAL: database connection failed"
+    exit 2
+fi
+
+version=$("${MYSQL[@]}" -e "SELECT VERSION()")
+uptime=$("${MYSQL[@]}" -e "SHOW GLOBAL STATUS LIKE 'Uptime'" | awk '{print $2}')
+threads=$("${MYSQL[@]}" -e "SHOW GLOBAL STATUS LIKE 'Threads_connected'" | awk '{print $2}')
+running=$("${MYSQL[@]}" -e "SHOW GLOBAL STATUS LIKE 'Threads_running'" | awk '{print $2}')
+
+printf 'OK: database reachable\n'
+printf 'Version: %s\n' "$version"
+printf 'Uptime seconds: %s\n' "$uptime"
+printf 'Connected threads: %s\n' "$threads"
+printf 'Running threads: %s\n' "$running"
+```
+
+Protect `/etc/mysql/monitor.cnf` with restrictive ownership and permissions. Do not place passwords directly in scripts or command-line arguments.
+
+## 20.8 Health checks are not full monitoring
+
+A simple `SELECT 1` does not prove that:
+- All application queries are healthy.
+- Replication is current.
+- Backups are valid.
+- Disk capacity is sufficient.
+- Lock contention is absent.
+
+Use layered checks.
+
+# 21. Performance Incident Troubleshooting
+
+## 21.1 Incident workflow
+
+```text
+Alert / User Report
+        |
+        v
+Confirm Scope and Impact
+        |
+        v
+Check Availability and Host
+        |
+        v
+Inspect Sessions and Transactions
+        |
+        v
+Review Query / Lock / Replication Metrics
+        |
+        v
+Identify Primary Bottleneck
+        |
+        v
+Apply Controlled Mitigation
+        |
+        v
+Verify Recovery
+        |
+        v
+Record Root Cause and Prevention
+```
+
+## 21.2 Database is slow
+
+Check:
+1. Application latency and error rate.
+2. CPU, memory and storage latency.
+3. `Threads_running`.
+4. Long-running statements.
+5. Slow-query log and statement digests.
+6. Lock waits and deadlocks.
+7. Replication or batch workload.
+8. Recent deployments and configuration changes.
+
+## 21.3 Too many connections
+
+Check:
+- `Threads_connected`.
+- `Max_used_connections`.
+- `max_connections`.
+- Connection pool activity.
+- Sleeping sessions.
+- Application connection leaks.
+- Connection errors.
+
+Do not immediately raise `max_connections` without assessing memory and concurrency capacity.
+
+## 21.4 High CPU
+
+Check:
+- Top query digests.
+- Rows examined.
+- Join and sort workload.
+- Active thread count.
+- Replication workers.
+- Background tasks.
+- Per-core CPU.
+
+## 21.5 High disk I/O latency
+
+Check:
+- `iostat`.
+- Database data and log I/O.
+- Buffer-pool physical reads.
+- Dirty-page flushing.
+- Temporary-table spills.
+- Backup and batch jobs.
+- Storage platform health.
+
+## 21.6 Lock waits
+
+Check:
+- Process list.
+- Active InnoDB transactions.
+- Lock-wait tables.
+- Blocking SQL.
+- Transaction age.
+- Indexes and access path.
+
+## 21.7 Replication stopped
+
+Check:
+- Receiver and applier status.
+- Last I/O and SQL errors.
+- Network reachability.
+- Binary-log availability.
+- Disk space.
+- Replica SQL and DDL conflicts.
+- GTID or position state.
+
+Do not skip transactions or reset replication blindly. Confirm data-consistency implications first.
+
+## 21.8 Database service unavailable
+
+Check:
+```bash
+systemctl status mysql
+journalctl -u mysql -n 200 --no-pager
+df -hT
+free -h
+```
+
+Use the actual service name. Review the error log before restarting repeatedly.
+
+## 21.9 Incident priorities
+
+During an incident:
+1. Preserve evidence.
+2. Identify impact and scope.
+3. Avoid unrelated configuration changes.
+4. Apply the smallest safe mitigation.
+5. Verify application recovery.
+6. Record exact actions and timestamps.
+7. Complete root-cause analysis after service restoration.
+
+# 22. Production Incident Analysis
+
+## 22.1 What is root-cause analysis?
+
+Root-cause analysis identifies the underlying condition that caused an incident, rather than only describing the visible symptom.
+
+## 22.2 Incident record
+
+Capture:
+- Incident ID.
+- Start and end time.
+- Affected systems.
+- User impact.
+- Alerts and symptoms.
+- Database version.
+- Relevant configuration.
+- Query and transaction evidence.
+- Host metrics.
+- Changes made.
+- Recovery time.
+- Root cause.
+- Corrective and preventive actions.
+
+## 22.3 Timeline
+
+Build a time-aligned timeline from:
+- Application logs.
+- Database error and slow logs.
+- Monitoring metrics.
+- Deployment records.
+- Infrastructure events.
+- Operator actions.
+
+## 22.4 Example incident: connection saturation
+
+**Symptom:** Applications receive too-many-connections errors.
+
+**Evidence to collect:**
+- `Threads_connected`.
+- `Max_used_connections`.
+- `max_connections`.
+- Process list grouped by user and host.
+- Application pool active/idle/waiting metrics.
+- Connection creation rate.
+
+**Potential root causes:**
+- Connection leak.
+- Pool size multiplied across many application instances.
+- Database response slowdown causing sessions to remain occupied.
+- Unexpected traffic growth.
+
+**Mitigation:**
+- Reduce unnecessary application connection creation.
+- Correct pool configuration.
+- Resolve the underlying query or resource bottleneck.
+- Increase capacity only after memory and concurrency review.
+
+## 22.5 Example incident: replication lag
+
+**Symptom:** Replica falls behind source.
+
+**Evidence to collect:**
+- Receiver/applier state.
+- Replication errors.
+- Position or GTID progress.
+- CPU and disk latency.
+- Large transactions.
+- Long-running replica queries.
+
+**Potential root causes:**
+- Large write transaction.
+- Slow storage.
+- Replica CPU saturation.
+- DDL or lock contention.
+- Network interruption.
+
+**Mitigation:** Correct the identified bottleneck and confirm that replication resumes and catches up. Avoid skipping events without a consistency plan.
+
+## 22.6 Example incident: database disk full
+
+**Symptom:** Writes fail or database becomes unstable because the filesystem is full.
+
+**Evidence to collect:**
+- `df -hT`.
+- Directory-level disk usage.
+- Binary and relay log growth.
+- Temporary files.
+- Slow and general log growth.
+- Backup staging files.
+
+**Mitigation:** Use safe retention, rotation or supported purge procedures. Never manually delete active InnoDB, redo, undo, binary-log or relay-log files.
+
+## 22.7 Post-incident review
+
+A useful review asks:
+- Why did monitoring not detect the issue earlier?
+- Which signal was most useful?
+- Was the runbook accurate?
+- Did mitigation increase risk?
+- What automation or alert should be added?
+- What capacity or application change is required?
+
+---
+
+# Practical DBA Labs
+
+Use a non-production server or a disposable instance. Avoid enabling high-volume logging or creating load on production.
+
+## Lab 1 – Capture database baseline
+
+Collect version, uptime, connections, active threads and command counters.
+
+**Expected outcome:** A timestamped baseline report.
+
+## Lab 2 – Compare MySQL and MariaDB status
+
+Run the same basic status queries on each product and document differences.
+
+**Expected outcome:** A product/version-specific monitoring reference.
+
+## Lab 3 – Inspect process list
+
+Generate a controlled long-running query and inspect `SHOW FULL PROCESSLIST`.
+
+**Expected outcome:** Identify session ID, SQL and state.
+
+## Lab 4 – Read InnoDB status
+
+Create a test transaction and inspect `SHOW ENGINE INNODB STATUS`.
+
+**Expected outcome:** Identify transaction and buffer-pool sections.
+
+## Lab 5 – Query Performance Schema
+
+Inspect statement digest and current statement tables.
+
+**Expected outcome:** Find high-cost query patterns.
+
+## Lab 6 – Inspect Information Schema
+
+List schemas, table sizes, columns and indexes.
+
+**Expected outcome:** Create a metadata inventory.
+
+## Lab 7 – Explore sys schema
+
+Query statement analysis, table statistics and lock-wait views where available.
+
+**Expected outcome:** Use summary views for faster diagnosis.
+
+## Lab 8 – Enable slow-query logging
+
+Enable slow logging in a lab, generate a slow statement and inspect the log.
+
+**Expected outcome:** Identify slow-query evidence and log location.
+
+## Lab 9 – Analyze the error log
+
+Review startup and controlled warning/error events.
+
+**Expected outcome:** Identify timestamps and relevant diagnostic messages.
+
+## Lab 10 – Test general query logging
+
+Enable general logging briefly, run test SQL, then disable it.
+
+**Expected outcome:** Understand volume and sensitive-data exposure.
+
+## Lab 11 – Monitor binary logs
+
+Inspect binary-log settings, list files and measure disk usage.
+
+**Expected outcome:** Build a binary-log capacity check.
+
+## Lab 12 – Monitor replication
+
+Inspect replica status and create a controlled replication event.
+
+**Expected outcome:** Identify replication state and progress.
+
+## Lab 13 – Monitor connections
+
+Capture connection counters at intervals and compare with application pool metrics.
+
+**Expected outcome:** Identify connection growth and churn.
+
+## Lab 14 – Inspect lock waits
+
+Use two sessions to create a controlled lock wait and inspect supported lock views.
+
+**Expected outcome:** Identify waiting and blocking sessions.
+
+## Lab 15 – Analyze a deadlock
+
+Create a deadlock in test tables and capture the InnoDB deadlock report.
+
+**Expected outcome:** Identify the victim and wait cycle.
+
+## Lab 16 – Monitor buffer pool
+
+Capture buffer-pool counters twice and calculate interval deltas.
+
+**Expected outcome:** Understand reads, requests and dirty-page behavior.
+
+## Lab 17 – Monitor disk and memory
+
+Use `iostat`, `df`, `free` and `vmstat` during a controlled workload.
+
+**Expected outcome:** Correlate host resource behavior with SQL activity.
+
+## Lab 18 – Monitor CPU
+
+Use `mpstat` and `pidstat` during a controlled query workload.
+
+**Expected outcome:** Correlate CPU saturation with active database work.
+
+## Lab 19 – Build a health-check script
+
+Adapt the supplied shell example for your service name, credentials and thresholds.
+
+**Expected outcome:** A repeatable basic database health check.
+
+## Lab 20 – Simulate a performance incident
+
+Create a controlled high-concurrency or lock-wait scenario and follow the incident workflow.
+
+**Expected outcome:** A documented incident timeline and evidence set.
+
+## Lab 21 – Build a replication incident runbook
+
+Document the checks for stopped threads, lag, errors, disk pressure and missing logs.
+
+**Expected outcome:** A safe replication troubleshooting procedure.
+
+## Lab 22 – Write a production incident report
+
+Use a simulated incident to produce an impact statement, timeline, root cause and corrective actions.
+
+**Expected outcome:** A complete incident report.
+
+---
+
+# Production DBA Monitoring Checklist
+
+## Availability
+
+- [ ] Database service state monitored.
+- [ ] Authenticated connection check working.
+- [ ] Uptime and restart events recorded.
+- [ ] Error log monitored.
+- [ ] Application health correlated.
+
+## Workload and sessions
+
+- [ ] Queries/sec and transactions/sec tracked.
+- [ ] Latency percentiles tracked where available.
+- [ ] Connected and running threads tracked.
+- [ ] Maximum used connections tracked.
+- [ ] Slow-query volume monitored.
+- [ ] Long-running sessions reviewed.
+
+## InnoDB
+
+- [ ] InnoDB status available to DBAs.
+- [ ] Active transaction age monitored.
+- [ ] Lock waits and deadlocks tracked.
+- [ ] Buffer-pool counters tracked.
+- [ ] Dirty-page behavior reviewed.
+- [ ] Redo and storage activity monitored.
+
+## Logs
+
+- [ ] Slow-query logging configured appropriately.
+- [ ] Error log collected.
+- [ ] General log disabled unless needed.
+- [ ] Binary logs monitored.
+- [ ] Log rotation and retention configured.
+- [ ] Sensitive log access restricted.
+
+## Replication
+
+- [ ] Receiver and applier state monitored.
+- [ ] Replication errors alerted.
+- [ ] Lag and progress monitored.
+- [ ] Binary-log retention supports replicas and recovery.
+- [ ] Replica disk and resource headroom monitored.
+
+## Host resources
+
+- [ ] CPU monitored.
+- [ ] Memory and swap monitored.
+- [ ] Disk capacity monitored.
+- [ ] Disk latency and queueing monitored.
+- [ ] Network health monitored.
+- [ ] Data and log filesystem headroom maintained.
+
+## Incident readiness
+
+- [ ] Runbooks available.
+- [ ] Escalation contacts documented.
+- [ ] Evidence collection procedure documented.
+- [ ] Session termination process controlled.
+- [ ] Recovery and rollback procedures tested.
+- [ ] Post-incident review completed.
+
+---
+
+# Interview Questions and Answers
+
+## 1. Why is database monitoring important?
+
+It provides visibility into availability, workload, performance, resource consumption and operational risks so problems can be detected and investigated.
+
+## 2. What is the difference between monitoring and alerting?
+
+Monitoring collects and presents metrics. Alerting evaluates conditions and notifies operators when action may be required.
+
+## 3. What are status variables?
+
+Runtime counters and gauges that expose database activity and server state.
+
+## 4. What is the difference between global and session status?
+
+Global status represents server-wide activity, while session status relates to the current session.
+
+## 5. What is the difference between a counter and a gauge?
+
+A counter is cumulative; a gauge can increase or decrease to represent a current value.
+
+## 6. How do you calculate queries per second from a counter?
+
+Subtract the earlier counter value from the later value and divide by elapsed seconds, accounting for server restarts or counter resets.
+
+## 7. What does Threads_connected show?
+
+The number of currently connected server threads or sessions.
+
+## 8. What does Threads_running show?
+
+The number of threads that are not sleeping, subject to the server's status-variable semantics.
+
+## 9. What is SHOW PROCESSLIST used for?
+
+It shows current sessions, commands, states, execution time in the current state and available SQL text.
+
+## 10. What is the difference between SHOW PROCESSLIST and SHOW FULL PROCESSLIST?
+
+The FULL form returns the full available statement text rather than a truncated version.
+
+## 11. What is SHOW ENGINE INNODB STATUS used for?
+
+It provides a diagnostic snapshot of InnoDB transactions, locks, deadlocks, I/O, logs and buffer-pool activity.
+
+## 12. What is Performance Schema?
+
+A server instrumentation framework for runtime statements, waits, stages, sessions, I/O and other activities.
+
+## 13. What is Information Schema?
+
+A set of metadata views describing databases, tables, columns, indexes and other database objects.
+
+## 14. What is sys schema?
+
+A collection of human-readable views and helper objects built over Performance Schema and Information Schema data in supported MySQL versions.
+
+## 15. What is a query digest?
+
+A normalized representation used to group similar SQL statements for workload analysis.
+
+## 16. What is the slow query log?
+
+A log that records statements meeting configured slow-query conditions.
+
+## 17. What is the general query log?
+
+A log of client connections and statements received by the server.
+
+## 18. Why should general query logging be used carefully?
+
+It can create high I/O and disk volume and may record sensitive SQL and values.
+
+## 19. What is the database error log used for?
+
+It records startup, shutdown, warnings, errors, recovery and other operational messages.
+
+## 20. How do you monitor binary-log growth?
+
+Inspect binary-log settings and file lists, measure total bytes and age, and monitor filesystem headroom and replica/recovery dependencies.
+
+## 21. Why should binary logs not be deleted manually?
+
+Manual deletion can break server metadata, replication and point-in-time recovery. Use supported purge commands after checking dependencies.
+
+## 22. How do you check MySQL replication status?
+
+Use the supported `SHOW REPLICA STATUS` or legacy status command for the installed version.
+
+## 23. How do you check MariaDB replication status?
+
+Use `SHOW SLAVE STATUS` and inspect receiver/applier state, errors, lag and position information.
+
+## 24. Is Seconds_Behind_Master a complete lag measurement?
+
+No. It can be NULL or misleading in some conditions. Correlate it with thread state, errors and replication progress.
+
+## 25. How do you monitor connection pressure?
+
+Review Threads_connected, Threads_running, Max_used_connections, connection errors and application pool metrics.
+
+## 26. How do you identify a lock blocker?
+
+Correlate waiting transactions and lock-wait views with the blocking transaction, session ID and SQL statement.
+
+## 27. How do you investigate a deadlock?
+
+Capture `SHOW ENGINE INNODB STATUS`, review the latest deadlock, identify the involved SQL and locks, then correct the transaction pattern.
+
+## 28. What is the purpose of buffer-pool monitoring?
+
+It helps assess cache activity, physical reads, free and dirty pages, and potential memory or I/O pressure.
+
+## 29. Does a high buffer-pool hit ratio guarantee good performance?
+
+No. Query efficiency, scans, CPU, locks, storage latency and workload patterns also matter.
+
+## 30. Which Linux commands are useful for database monitoring?
+
+Common tools include `top`, `mpstat`, `pidstat`, `vmstat`, `free`, `iostat`, `df` and `journalctl`.
+
+## 31. How do you investigate high CPU?
+
+Correlate host CPU metrics with active threads, query digests, rows examined, sorts, joins and replication workload.
+
+## 32. How do you investigate high disk latency?
+
+Use `iostat`, correlate with database reads/writes, buffer-pool activity, flushing, temporary tables, backups and storage health.
+
+## 33. What should a database health check include?
+
+Availability, authenticated SQL access, service state, connections, resource headroom, logs and replication health where applicable.
+
+## 34. What is the first step during a database performance incident?
+
+Confirm impact and scope, preserve evidence, and check database and host health before making changes.
+
+## 35. Why should you avoid restarting a database immediately?
+
+A restart may remove useful evidence and may not fix the root cause. First inspect logs, resources, sessions and the failure condition unless immediate recovery requires it.
+
+## 36. What is root-cause analysis?
+
+A structured investigation that identifies the underlying cause and defines corrective and preventive actions.
+
+## 37. What should be included in an incident timeline?
+
+Application events, alerts, database logs, host metrics, deployments, operator actions and recovery timestamps.
+
+## 38. How do you investigate too many connections?
+
+Compare connection counters with the configured limit, inspect sessions by user and host, and review application pool behavior.
+
+## 39. How do you investigate replication lag?
+
+Check replication thread state, errors, position progress, transaction size, CPU, disk, network and replica-side locks.
+
+## 40. What makes a good production monitoring system?
+
+It has reliable collection, meaningful baselines, actionable alerts, manageable overhead, retention, access control and documented runbooks.
+
+---
+
+# Recommended Learning Sequence
+
+1. Understand monitoring layers and baseline metrics.
+2. Learn MySQL and MariaDB status variables.
+3. Practice process-list and InnoDB status analysis.
+4. Query Performance Schema.
+5. Explore Information Schema and sys schema.
+6. Configure and analyze slow and error logs.
+7. Understand general and binary log monitoring.
+8. Monitor replication and connection health.
+9. Diagnose locks and deadlocks.
+10. Monitor buffer pool, CPU, memory and disk.
+11. Build repeatable health checks.
+12. Practice performance incidents and root-cause analysis.
+
+# Official Documentation and References
+
+## MySQL
+
+- [MySQL Reference Manual](https://dev.mysql.com/doc/refman/en/)
+- [Server Status Variables](https://dev.mysql.com/doc/refman/en/server-status-variables.html)
+- [SHOW PROCESSLIST](https://dev.mysql.com/doc/refman/en/show-processlist.html)
+- [InnoDB Standard Monitor](https://dev.mysql.com/doc/refman/en/innodb-standard-monitor.html)
+- [Performance Schema](https://dev.mysql.com/doc/refman/en/performance-schema.html)
+- [Information Schema](https://dev.mysql.com/doc/refman/en/information-schema.html)
+- [sys Schema](https://dev.mysql.com/doc/refman/en/sys-schema.html)
+- [Slow Query Log](https://dev.mysql.com/doc/refman/en/slow-query-log.html)
+- [Error Log](https://dev.mysql.com/doc/refman/en/error-log.html)
+- [General Query Log](https://dev.mysql.com/doc/refman/en/query-log.html)
+- [Binary Log](https://dev.mysql.com/doc/refman/en/binary-log.html)
+- [Replication Monitoring](https://dev.mysql.com/doc/refman/en/replication-monitoring.html)
+
+## MariaDB
+
+- [MariaDB Server Documentation](https://mariadb.com/docs/server/)
+- [SHOW STATUS](https://mariadb.com/docs/server/reference/sql-statements/administrative-sql-statements/show/show-status/)
+- [SHOW PROCESSLIST](https://mariadb.com/docs/server/reference/sql-statements/administrative-sql-statements/show/show-processlist/)
+- [InnoDB Status](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-monitors/)
+- [Performance Schema](https://mariadb.com/docs/server/reference/system-tables/performance-schema/)
+- [Information Schema](https://mariadb.com/docs/server/reference/system-tables/information-schema/)
+- [Slow Query Log](https://mariadb.com/docs/server/server-management/server-monitoring-logs/slow-query-log/)
+- [Error Log](https://mariadb.com/docs/server/server-management/server-monitoring-logs/error-log/)
+- [Replication](https://mariadb.com/docs/server/ha-and-performance/standard-replication/)
+
+## Linux monitoring tools
+
+- [sysstat](https://github.com/sysstat/sysstat)
+- [Prometheus](https://prometheus.io/docs/introduction/overview/)
+- [Grafana](https://grafana.com/docs/)
+
+---
+
+**Module 12 complete – Monitoring and Troubleshooting.**
+
+Next recommended module: **Module 13 – Security Administration**, covering authentication, authorization, roles, TLS, encryption, auditing, hardening and security monitoring.

@@ -1,0 +1,309 @@
+---
+title: Module 13.5 – Model Evaluation, RLHF and DPO
+description: Evaluate fine-tuned models and understand reward models, reinforcement learning from human feedback and direct preference optimisation.
+sidebar_position: 5
+---
+
+# Model Evaluation, RLHF and DPO
+
+## 1. Learning objectives
+
+- Evaluate fine-tuned models using held-out data.
+- Understand training and validation loss.
+- Measure task quality and regression.
+- Explain human preference data.
+- Understand reward models and RLHF.
+- Explain Direct Preference Optimization (DPO).
+
+## 2. Why evaluate?
+
+Training loss indicates how well the model fits training examples under the training objective. It does not prove that the model performs well on real tasks.
+
+Evaluation should answer:
+
+- Does the model perform the intended task?
+- Does it generalise to unseen examples?
+- Does it follow instructions?
+- Does it preserve useful base-model capabilities?
+- Does it produce valid formats?
+- Does it avoid unsafe or unsupported outputs?
+- Is latency and memory acceptable?
+
+## 3. Training and validation loss
+
+Training loss is measured on training data. Validation loss is measured on held-out validation data.
+
+Common patterns:
+
+| Pattern | Possible interpretation |
+|---|---|
+| Both decrease | Learning may be progressing |
+| Training decreases, validation increases | Possible overfitting |
+| Both remain high | Model, data or optimisation may be unsuitable |
+| Loss becomes unstable | Learning rate, data or numerical issue |
+
+Loss trends are diagnostic signals, not a complete quality evaluation.
+
+## 4. Task-specific evaluation
+
+Use metrics that match the task.
+
+Examples:
+
+- Classification: accuracy, precision, recall and F1.
+- Extraction: exact match or field-level accuracy.
+- Structured JSON: schema validity and field correctness.
+- Summarisation: human review and suitable automated metrics.
+- Code generation: tests, compilation and static checks.
+- Question answering: correctness, groundedness and citation quality.
+
+Do not rely on one metric for every model task.
+
+## 5. Human evaluation
+
+Human reviewers can assess:
+
+- Correctness.
+- Relevance.
+- Completeness.
+- Clarity.
+- Safety.
+- Instruction following.
+- Citation quality.
+
+Use a written rubric and consistent examples. Where possible, blind reviewers to model identity to reduce bias.
+
+## 6. Compare base and fine-tuned models
+
+Run both models against the same held-out evaluation set.
+
+Record:
+
+- Task metric.
+- General capability checks.
+- Format compliance.
+- Hallucination or unsupported answer rate.
+- Latency.
+- Memory.
+- Cost.
+- Safety results.
+
+A fine-tuned model may improve the target task while degrading other capabilities. Test for regressions.
+
+## 7. Preference data
+
+Preference training uses comparisons between outputs.
+
+Example:
+
+```json
+{
+  "prompt": "Explain PostgreSQL WAL.",
+  "chosen": "WAL records support crash recovery by recording changes before data pages are written.",
+  "rejected": "WAL is a Linux service that stores database passwords."
+}
+```
+
+Preference labels should reflect a clear rubric. Noisy or inconsistent preferences can train undesirable behaviour.
+
+## 8. Reward models
+
+A reward model learns to score responses according to preference data.
+
+A simplified workflow:
+
+1. Provide a prompt to a policy model.
+2. Generate multiple candidate responses.
+3. Collect human preferences.
+4. Train a reward model to score preferred responses higher.
+5. Optimise the policy model using a reinforcement learning method.
+
+A reward model is an approximation of preference, not an objective guarantee of quality.
+
+## 9. Reinforcement Learning from Human Feedback (RLHF)
+
+RLHF is a family of methods that uses human feedback to guide model behaviour.
+
+A commonly described pipeline:
+
+```text
+Pretrained model
+      |
+      v
+Supervised fine-tuning
+      |
+      v
+Generate candidate responses
+      |
+      v
+Human preference comparisons
+      |
+      v
+Train reward model
+      |
+      v
+Optimise policy using RL
+      |
+      v
+Evaluate aligned model
+```
+
+The exact algorithms and stages differ between systems.
+
+## 10. Proximal Policy Optimisation
+
+PPO is a policy optimisation algorithm used in some RLHF pipelines.
+
+At a high level, it updates a policy while constraining how much the new policy changes relative to the previous policy.
+
+Important concepts include:
+
+- Policy.
+- Reward.
+- Value function.
+- Advantage.
+- Clipping objective.
+- KL penalty or reference-policy constraint in common language-model setups.
+
+PPO-based language model training can be complex and resource intensive. Learn the concepts before attempting a full training run.
+
+## 11. Direct Preference Optimization (DPO)
+
+DPO trains a model directly from preference pairs without requiring a separately trained reward model and online RL loop in the same way as classic RLHF pipelines.
+
+Training data commonly contains:
+
+- Prompt.
+- Chosen response.
+- Rejected response.
+
+DPO optimises the model to prefer chosen responses relative to rejected responses, using a reference policy in its formulation.
+
+DPO is not free of data requirements or hyperparameter sensitivity. Preference quality and evaluation remain essential.
+
+## 12. RLHF versus DPO
+
+| RLHF with reward model | DPO |
+|---|---|
+| Trains a reward model from preferences | Uses preference pairs directly |
+| Often includes an RL policy optimisation stage | Uses a preference optimisation objective |
+| More components and operational complexity | Often simpler training workflow |
+| Reward model can be analysed separately | No separate reward model required in the standard DPO workflow |
+| Sensitive to reward and policy optimisation design | Sensitive to preference data and beta/configuration |
+
+The appropriate method depends on the task, data and available infrastructure.
+
+## 13. TRL preference training concepts
+
+Hugging Face TRL includes tools for preference and alignment training. APIs and configuration fields vary by release.
+
+Study:
+
+- Preference dataset format.
+- Chosen and rejected responses.
+- Reference model.
+- DPO trainer.
+- Training configuration.
+- Evaluation and checkpointing.
+
+Example conceptual record:
+
+```json
+{
+  "prompt": "How should database credentials be stored?",
+  "chosen": "Use a secrets manager and restrict access.",
+  "rejected": "Put the password in a public source repository."
+}
+```
+
+The example is illustrative. Real preference data should include clear, reviewed criteria.
+
+## 14. Evaluation of aligned models
+
+Evaluate:
+
+- Preference win rate.
+- Instruction following.
+- Factual correctness.
+- Safety and refusal behaviour.
+- Over-refusal.
+- Helpfulness.
+- Style consistency.
+- General capability regression.
+- Robustness to adversarial prompts.
+
+Preference win rate alone is insufficient. A model can become more preferred while becoming less factually accurate.
+
+## 15. Checkpoint selection
+
+Choose checkpoints using validation and task-specific metrics, not simply the final training step.
+
+Maintain:
+
+- Base model identifier.
+- Training dataset version.
+- Preference dataset version.
+- Trainer configuration.
+- Checkpoint step.
+- Evaluation report.
+- Random seed.
+- Software versions.
+
+Keep the ability to roll back to the base model or a prior checkpoint.
+
+## 16. Practical lab
+
+Create 50 preference pairs for a narrow task, such as choosing a safe and accurate Linux troubleshooting response.
+
+1. Define a preference rubric.
+2. Write chosen and rejected answers.
+3. Review pairs for ambiguity.
+4. Split training and evaluation data.
+5. Run a small DPO experiment with a supported model.
+6. Compare the base and tuned models.
+7. Measure preference and task-specific metrics.
+8. Review failure cases manually.
+
+Do not use confidential or personal data without appropriate permission and safeguards.
+
+## 17. Troubleshooting
+
+| Problem | Possible cause | Action |
+|---|---|---|
+| Strong training, weak validation | Overfitting or noisy preferences | Review split and labels |
+| Model becomes overly cautious | Preference rubric rewards refusal too often | Balance safe and legitimate requests |
+| Outputs become repetitive | Narrow or repetitive training pairs | Improve diversity |
+| Preference scores improve, facts worsen | Reward/label mismatch | Add factual evaluation |
+| DPO unstable | Learning rate, beta or data issue | Review configuration and data |
+| Base capabilities regress | Training too narrow or aggressive | Add broader evaluation and adjust training |
+
+## 18. Knowledge check
+
+1. Why is training loss not enough?
+2. What is overfitting?
+3. Why compare base and fine-tuned models?
+4. What is a preference pair?
+5. What does a reward model learn?
+6. What is RLHF?
+7. What is PPO used for in common RLHF workflows?
+8. How does DPO differ from reward-model-based RLHF?
+9. Why is preference win rate insufficient?
+10. Why should checkpoints be evaluated before selection?
+
+## 19. Lesson checklist
+
+- [ ] Evaluate held-out task examples.
+- [ ] Compare base and fine-tuned models.
+- [ ] Create a human evaluation rubric.
+- [ ] Explain preference pairs.
+- [ ] Explain reward models.
+- [ ] Describe the RLHF pipeline.
+- [ ] Explain DPO.
+- [ ] Run or inspect a small preference-training experiment.
+
+## 20. References
+
+- [TRL documentation](https://huggingface.co/docs/trl/)
+- [Hugging Face alignment handbook](https://github.com/huggingface/alignment-handbook)
+- [Weights & Biases](https://docs.wandb.ai/)
+- [PyTorch documentation](https://pytorch.org/docs/stable/)

@@ -1,0 +1,1314 @@
+---
+title: Grafana Loki Log Monitoring
+description: Practical Loki guide for log collection, ingestion, LogQL, Grafana integration, alerting, security and production operations
+sidebar_position: 4
+---
+
+# Grafana Loki Log Monitoring
+
+Loki is a log aggregation system designed to store and query logs using labels. It is commonly used with Grafana for centralized log exploration, troubleshooting and alerting.
+
+Loki is often compared with Prometheus because both use labels and are designed around efficient indexing of metadata rather than indexing every word in the stored content. Loki stores log streams and their log entries, while Prometheus stores numeric time-series samples.
+
+This guide focuses on operating Loki for Linux servers, applications, containers and Kubernetes environments.
+
+## 1. What you must understand
+
+By the end of this guide, you should be able to:
+
+- Explain Loki architecture and its relationship with Grafana.
+- Understand log streams, labels, chunks and indexes.
+- Deploy Loki in a small environment.
+- Collect logs using Grafana Alloy and supported agents.
+- Configure Loki storage and retention.
+- Query logs using LogQL.
+- Explore logs and build dashboards in Grafana.
+- Create log-based alerting rules.
+- Secure ingestion and query endpoints.
+- Monitor, troubleshoot, back up and scale Loki.
+- Design a practical centralized logging platform.
+
+## 2. Loki architecture
+
+### Main components
+
+| Component | Responsibility |
+| --- | --- |
+| Loki | Receives, stores and queries log data |
+| Distributor | Validates incoming log streams and distributes writes |
+| Ingester | Builds and stores log chunks before flushing them |
+| Querier | Executes log queries |
+| Query frontend | Splits, queues and optimizes queries |
+| Query scheduler | Coordinates query execution in supported deployments |
+| Compactor | Performs index and retention-related maintenance |
+| Index gateway | Serves index requests in applicable deployment modes |
+| Object storage | Stores log chunks and index data |
+| Grafana | Provides log exploration, dashboards and visualization |
+| Grafana Alloy | Collects, processes and forwards logs and other telemetry |
+
+The exact component topology depends on the Loki deployment mode and release.
+
+### Typical log flow
+
+```text
+Linux / Applications / Containers / Kubernetes
+                    |
+             Grafana Alloy
+                    |
+              Loki Gateway
+                    |
+                Distributor
+                    |
+                 Ingester
+                    |
+              Object Storage
+                    |
+                 Querier
+                    |
+                  Grafana
+```
+
+A single-binary deployment combines several Loki components into one process. Distributed deployments separate components for larger scale and independent capacity management.
+
+### Loki and Prometheus
+
+| Prometheus | Loki |
+| --- | --- |
+| Stores numeric time-series samples | Stores log entries |
+| Uses PromQL | Uses LogQL |
+| Scrapes metrics endpoints | Receives pushed log streams |
+| Metrics have labels | Log streams have labels |
+| Supports recording and alerting rules | Supports log-derived metrics and alerting rules |
+| Commonly uses exporters | Commonly uses log collectors such as Alloy |
+
+Use metrics to identify that a problem exists and logs to investigate what happened.
+
+## 3. Core Loki concepts
+
+### Log stream
+
+A log stream is identified by a unique set of labels.
+
+Example:
+
+```text
+{job="nginx", host="web-01", environment="production"}
+```
+
+All log entries with the same label set belong to the same stream.
+
+### Labels
+
+Labels identify the source or stable characteristics of a log stream.
+
+Good examples:
+
+- `job`
+- `host`
+- `environment`
+- `cluster`
+- `namespace`
+- `service`
+- `container`
+
+Avoid high-cardinality or frequently changing labels such as:
+
+- User ID.
+- Email address.
+- Request ID.
+- Session ID.
+- Trace ID.
+- Full URL with arbitrary parameters.
+- Dynamic error message.
+
+High-cardinality labels can create excessive streams and increase memory, index and operational costs.
+
+### Log entries
+
+A log entry normally contains:
+
+- Timestamp.
+- Log line.
+- Optional structured metadata, depending on the ingestion path and version.
+
+Example:
+
+```text
+2026-12-19T10:30:00Z ERROR payment-service payment request failed
+```
+
+### Chunks and indexes
+
+Loki groups log entries into compressed chunks. Its index primarily tracks stream labels and references to stored chunks rather than indexing every word in every log line.
+
+This design can be cost-effective, but good label design and query practices are essential.
+
+## 4. Deployment modes
+
+Choose a deployment mode based on scale and operational requirements.
+
+| Mode | Typical use |
+| --- | --- |
+| Single binary | Local testing, development and small deployments |
+| Simple scalable | Separate read and write paths for moderate production deployments where supported |
+| Distributed | Larger environments requiring independently scaled components |
+
+Do not select a distributed deployment just because it appears more advanced. It introduces more components, configuration, networking and operational work.
+
+Before production deployment, check the current Loki release documentation for supported modes and migration guidance.
+
+## 5. Install Loki for a small Linux environment
+
+Use the official Grafana Loki release and documentation. Pin a tested version and verify downloaded artifacts.
+
+### Create a service account
+
+```bash
+sudo useradd --system --no-create-home \
+  --shell /usr/sbin/nologin loki
+
+sudo mkdir -p /etc/loki
+sudo mkdir -p /var/lib/loki
+
+sudo chown -R loki:loki /etc/loki
+sudo chown -R loki:loki /var/lib/loki
+```
+
+Download the Loki binary for your operating system and architecture from the official release source, verify it and install it:
+
+```bash
+sudo install -m 0755 loki-linux-amd64 /usr/local/bin/loki
+loki --version
+```
+
+The exact archive and binary names vary by release and architecture.
+
+### Basic configuration
+
+A minimal local filesystem example is shown below. Configuration schemas change across Loki releases, so validate this against the configuration reference for the version you install.
+
+Create `/etc/loki/config.yml`:
+
+```yaml
+auth_enabled: false
+
+server:
+  http_listen_address: 127.0.0.1
+  http_listen_port: 3100
+
+common:
+  path_prefix: /var/lib/loki
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+  storage:
+    filesystem:
+      chunks_directory: /var/lib/loki/chunks
+      rules_directory: /var/lib/loki/rules
+
+schema_config:
+  configs:
+    - from: 2024-04-01
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+storage_config:
+  filesystem:
+    directory: /var/lib/loki/chunks
+
+limits_config:
+  allow_structured_metadata: true
+  volume_enabled: true
+
+compactor:
+  working_directory: /var/lib/loki/compactor
+  retention_enabled: false
+```
+
+The schema start date must be selected correctly for a new deployment and must not conflict with existing stored data. Do not copy this schema block blindly into an existing Loki installation.
+
+### Validate configuration
+
+Use the validation or configuration-check command supported by the installed release. A common approach is to start Loki in a test environment and inspect startup logs:
+
+```bash
+sudo -u loki /usr/local/bin/loki \
+  -config.file=/etc/loki/config.yml \
+  -verify-config=true
+```
+
+If the installed release does not support this flag, consult its command-line help and documentation.
+
+### systemd service
+
+Create `/etc/systemd/system/loki.service`:
+
+```ini
+[Unit]
+Description=Grafana Loki
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=loki
+Group=loki
+Type=simple
+ExecStart=/usr/local/bin/loki \
+  -config.file=/etc/loki/config.yml
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Start the service:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now loki
+sudo systemctl status loki
+sudo journalctl -u loki -f
+```
+
+Check readiness:
+
+```bash
+curl -fsS http://127.0.0.1:3100/ready
+```
+
+This local example is intended for a controlled lab. Do not expose an unauthenticated Loki endpoint publicly.
+
+## 6. Grafana Alloy for log collection
+
+Grafana Alloy is Grafana's supported telemetry collector and is commonly used to collect and forward logs to Loki.
+
+For new deployments, prefer Alloy over starting a new Promtail deployment. Promtail reached end of life in 2026; use the official migration documentation if you have an existing Promtail installation.
+
+### Alloy architecture
+
+```text
+Log Files / Journald / Containers
+              |
+         Alloy Sources
+              |
+       Processing Stages
+              |
+        Label / Parse
+              |
+        Loki Write
+              |
+             Loki
+```
+
+Alloy can collect logs and can also collect metrics, traces and profiles using its supported components.
+
+### Install Alloy
+
+Use the official Grafana Alloy installation instructions for your operating system. Follow the repository and package steps for your distribution and pin a tested release.
+
+After installation, check the service:
+
+```bash
+sudo systemctl status alloy
+sudo journalctl -u alloy -f
+```
+
+The configuration file location depends on the installation method. On many Linux package installations it is under `/etc/alloy/`.
+
+### Basic file collection example
+
+Example Alloy configuration:
+
+```river
+local.file_match "system_logs" {
+  path_targets = [
+    {
+      __path__ = "/var/log/syslog",
+      job      = "syslog",
+      host     = "web-01",
+    },
+    {
+      __path__ = "/var/log/auth.log",
+      job      = "auth",
+      host     = "web-01",
+    },
+  ]
+}
+
+loki.source.file "system_logs" {
+  targets    = local.file_match.system_logs.targets
+  forward_to = [loki.write.local.receiver]
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://127.0.0.1:3100/loki/api/v1/push"
+  }
+}
+```
+
+This is a basic illustration. Verify component syntax and file paths for the Alloy version and Linux distribution you use. The Alloy service account must have permission to read the selected files.
+
+### Collect application logs
+
+Add application log paths to file discovery:
+
+```river
+local.file_match "application_logs" {
+  path_targets = [
+    {
+      __path__    = "/var/log/myapp/*.log",
+      job         = "myapp",
+      service     = "myapp",
+      environment = "production",
+    },
+  ]
+}
+```
+
+Connect the targets to an appropriate `loki.source.file` component and forward them to a `loki.write` component.
+
+### Journald collection
+
+For systemd journal logs, use Alloy's supported journald source component. Configure:
+
+- Journal matches.
+- Labels such as host and job.
+- Position tracking.
+- Permissions to read the journal.
+- A suitable output to Loki.
+
+Do not grant broad root privileges to the collector when narrower journal access is sufficient.
+
+## 7. Log collection design
+
+### Linux logs
+
+Common log sources:
+
+| Log source | Typical content |
+| --- | --- |
+| `/var/log/syslog` | General system messages on Debian/Ubuntu |
+| `/var/log/messages` | General system messages on some distributions |
+| `/var/log/auth.log` | Authentication and authorization events on Debian/Ubuntu |
+| `/var/log/secure` | Authentication events on some distributions |
+| `/var/log/kern.log` | Kernel messages on systems that maintain this file |
+| systemd journal | Service and system logs |
+| Web server logs | Access and error logs |
+| Database logs | Database events and errors |
+
+Paths vary by distribution and logging configuration.
+
+### Application logs
+
+Prefer structured application logs, commonly JSON, with fields such as:
+
+```json
+{
+  "timestamp": "2026-12-19T10:30:00Z",
+  "level": "error",
+  "service": "payment-api",
+  "message": "Payment provider request failed",
+  "duration_ms": 1200
+}
+```
+
+Keep request IDs, trace IDs and user identifiers in log content or structured metadata when appropriate, not as stream labels.
+
+### Container logs
+
+For containerized applications, collect logs from the container runtime or Kubernetes environment using a supported Alloy source.
+
+Monitor:
+
+- Container stdout and stderr.
+- Container name and image.
+- Namespace and pod.
+- Node and cluster.
+- Application service.
+- Container restart and lifecycle events.
+
+Use stable labels. Avoid creating a separate stream for every short-lived container ID if a stable workload identity can be used instead.
+
+## 8. Log parsing and processing
+
+Processing stages transform or enrich log entries before they are sent to Loki.
+
+Common processing tasks include:
+
+- Parse JSON.
+- Parse regular expressions.
+- Extract timestamp.
+- Set severity.
+- Drop unwanted lines.
+- Redact sensitive fields.
+- Add static labels.
+- Normalize application fields.
+- Handle multiline stack traces where supported.
+
+### Example processing design
+
+```text
+Raw application log
+       |
+    Parse JSON
+       |
+ Extract level and message
+       |
+ Normalize timestamp
+       |
+ Redact sensitive values
+       |
+ Add stable service labels
+       |
+     Send to Loki
+```
+
+Use processing to make logs easier to query, but do not turn every extracted field into a label.
+
+### Sensitive data handling
+
+Do not ingest passwords, authentication tokens, private keys, payment-card data or unnecessary personal information. Redact sensitive fields before storage where possible, and restrict access to logs that contain sensitive operational information.
+
+## 9. LogQL fundamentals
+
+LogQL is Loki's query language. It supports log queries and metric queries derived from logs.
+
+### Select a log stream
+
+```logql
+{job="syslog"}
+```
+
+```logql
+{job="nginx", environment="production"}
+```
+
+A stream selector uses indexed labels to identify the log streams to query.
+
+### Filter log lines
+
+```logql
+{job="nginx"} |= "error"
+```
+
+```logql
+{job="nginx"} != "healthcheck"
+```
+
+```logql
+{job="application"} |~ "(?i)timeout|failed"
+```
+
+Common line filters:
+
+| Operator | Purpose |
+| --- | --- |
+| `|=` | Contains text |
+| `!=` | Does not contain text |
+| `|~` | Matches regular expression |
+| `!~` | Does not match regular expression |
+
+### Filter by labels
+
+```logql
+{environment="production", service="api"}
+```
+
+```logql
+{job=~"nginx|haproxy"}
+```
+
+Use indexed labels to narrow the stream selection before applying expensive line filters.
+
+### Parse JSON
+
+```logql
+{job="application"} | json
+```
+
+Filter a parsed field:
+
+```logql
+{job="application"} | json | level="error"
+```
+
+### Parse logfmt
+
+```logql
+{job="application"} | logfmt
+```
+
+### Regular-expression parser
+
+```logql
+{job="nginx"} | regexp `(?P<method>\w+) (?P<path>\S+)`
+```
+
+Parser syntax and extracted field behavior should be tested against actual log lines.
+
+### Line formatting
+
+```logql
+{job="application"} | json | line_format "{{.level}} {{.message}}"
+```
+
+### Drop parsed fields
+
+```logql
+{job="application"} | json | drop user_email, token
+```
+
+Dropping fields from query output is not a substitute for redacting sensitive data before ingestion.
+
+## 10. LogQL metric queries
+
+LogQL can turn logs into numeric time-series results.
+
+### Count matching log lines
+
+```logql
+sum(count_over_time({job="nginx"}[5m]))
+```
+
+### Count error logs
+
+```logql
+sum(
+  count_over_time({job="application"} |= "error" [5m])
+)
+```
+
+### Error rate by service
+
+```logql
+sum by (service) (
+  rate({job="application"} |= "error" [5m])
+)
+```
+
+### Count HTTP 5xx responses from structured logs
+
+If logs are JSON and include a `status` field:
+
+```logql
+sum(
+  count_over_time(
+    {job="nginx"} | json | status >= 500 [5m]
+  )
+)
+```
+
+The actual field type and parsing behavior must match the log format.
+
+### Average request duration from structured logs
+
+If a numeric `duration_seconds` field exists:
+
+```logql
+avg_over_time(
+  {job="application"}
+  | json
+  | unwrap duration_seconds
+  [5m]
+)
+```
+
+For aggregation across streams, use suitable range aggregation and grouping supported by your Loki version. Validate the query in Grafana Explore.
+
+### Quantiles from log-derived values
+
+```logql
+quantile_over_time(
+  0.95,
+  {job="application"}
+  | json
+  | unwrap duration_seconds
+  [5m]
+)
+```
+
+Log-derived metrics can be useful, but application instrumentation and Prometheus histograms are generally better for reliable service latency and SLO calculations.
+
+## 11. Grafana integration
+
+### Add Loki as a data source
+
+1. Sign in to Grafana.
+2. Open **Connections → Data sources**.
+3. Select **Add data source**.
+4. Choose **Loki**.
+5. Enter the Loki URL.
+6. Configure authentication and TLS as required.
+7. Select **Save & test**.
+
+For a local lab, the URL may be:
+
+```text
+http://127.0.0.1:3100
+```
+
+For remote deployments, use the private endpoint or gateway reachable from Grafana.
+
+### Explore logs
+
+1. Open **Explore**.
+2. Select the Loki data source.
+3. Choose a label selector.
+4. Set a time range.
+5. Add line filters and parsers.
+6. Inspect matching log entries.
+7. Expand structured fields where available.
+
+### Dashboard panels
+
+Useful log panels include:
+
+- Recent application errors.
+- Authentication failures.
+- HTTP 5xx log count.
+- Database error count.
+- Logs by service.
+- Logs by host.
+- Recent critical messages.
+- Log volume over time.
+
+### Correlate metrics and logs
+
+Use common service, environment, cluster and instance labels to move from a Prometheus metric panel to related Loki logs.
+
+For example:
+
+1. A Prometheus panel shows an increase in HTTP 5xx responses.
+2. Open related logs for the same service and time range.
+3. Filter for error entries.
+4. Inspect the message and structured fields.
+5. Follow a trace if tracing is configured.
+
+## 12. Log-based alerting
+
+Loki supports alerting based on LogQL metric queries through ruler functionality and compatible alerting integrations.
+
+A common architecture is:
+
+```text
+Loki
+  |
+  | LogQL metric query
+  |
+  v
+Loki Ruler
+  |
+  v
+Alertmanager
+  |
+  v
+Notification Receiver
+```
+
+The exact ruler deployment and configuration depend on the Loki deployment mode and release.
+
+### Example: error log alert
+
+A LogQL metric expression:
+
+```logql
+sum(
+  count_over_time(
+    {job="application"} |= "ERROR" [5m]
+  )
+)
+```
+
+An alert rule can use this expression with a threshold and pending duration.
+
+### Example rule concept
+
+```yaml
+groups:
+  - name: application-log-alerts
+    rules:
+      - alert: ApplicationErrorLogs
+        expr: |
+          sum(
+            count_over_time(
+              {job="application"} |= "ERROR" [5m]
+            )
+          ) > 20
+        for: 5m
+        labels:
+          severity: warning
+          team: application
+        annotations:
+          summary: "High application error log volume"
+          description: "More than 20 ERROR log entries were observed in the five-minute query window."
+```
+
+Rule file format, ruler configuration and delivery path must match the Loki version and deployment. Validate the rule before production use.
+
+### Alerting recommendations
+
+- Alert on sustained error patterns, not isolated harmless log lines.
+- Prefer structured severity fields over fragile text matching.
+- Use service and environment labels.
+- Avoid alerting on known repetitive health-check messages.
+- Include actionable annotations and runbooks.
+- Route notifications through a tested Alertmanager configuration.
+- Monitor ruler evaluation failures.
+
+## 13. Storage and retention
+
+Loki is designed to use object storage for scalable log retention. Supported backends and configuration details depend on the Loki release.
+
+Common storage options include:
+
+- Amazon S3.
+- Google Cloud Storage.
+- Azure Blob Storage.
+- S3-compatible object storage.
+- Filesystem storage for local development and limited use cases.
+
+### Storage considerations
+
+- Log ingestion rate.
+- Average log size.
+- Compression.
+- Retention duration.
+- Number of streams.
+- Label cardinality.
+- Query workload.
+- Object storage request cost.
+- Index and compactor requirements.
+
+### Retention
+
+Retention is generally managed through Loki's compactor and supported storage configuration in modern TSDB-based deployments.
+
+Important points:
+
+- Configure retention explicitly.
+- Ensure compactor settings match the selected storage and schema.
+- Understand how retention applies to tenants and streams.
+- Allow for asynchronous deletion behavior.
+- Test retention in a non-production environment.
+- Never manually delete active chunk or index files to force retention.
+
+### Capacity planning
+
+A rough uncompressed ingestion estimate:
+
+```text
+daily raw log volume = average log bytes per second × 86400
+```
+
+Actual storage depends on compression, index overhead, replication, retention and object storage behavior.
+
+Track:
+
+- Bytes ingested per second.
+- Lines ingested per second.
+- Active streams.
+- Rejected log entries.
+- Chunk and object storage growth.
+- Query volume and latency.
+
+## 14. Multi-tenancy
+
+Loki supports tenant-aware deployments when authentication and multi-tenancy are enabled.
+
+### Important concepts
+
+- A tenant is identified by a tenant ID.
+- Requests carry tenant context through the supported authentication or gateway path.
+- Tenant data is logically isolated by tenant identity.
+- Limits can be applied per tenant in supported configurations.
+
+In a multi-tenant deployment, `X-Scope-OrgID` is commonly used to identify the tenant. Do not allow untrusted clients to choose arbitrary tenant IDs without an authenticated gateway enforcing authorization.
+
+### Multi-tenancy checklist
+
+- Enable the appropriate multi-tenant configuration.
+- Put an authenticated gateway in front of Loki.
+- Derive tenant identity from trusted authentication.
+- Prevent clients from spoofing tenant headers.
+- Apply per-tenant ingestion and query limits.
+- Monitor tenant usage.
+- Test cross-tenant isolation.
+
+Do not treat the tenant header by itself as authentication.
+
+## 15. Security
+
+Logs can contain sensitive infrastructure and application information.
+
+### Minimum security requirements
+
+- Do not expose Loki's HTTP API publicly without authentication and access controls.
+- Use a reverse proxy or gateway for authentication and authorization where required.
+- Use TLS for remote ingestion and queries.
+- Restrict network access to approved collectors and Grafana instances.
+- Protect object storage credentials.
+- Use least-privilege storage permissions.
+- Redact secrets before ingestion.
+- Restrict Grafana data-source and dashboard permissions.
+- Separate tenants where required.
+- Keep Loki and Alloy patched.
+- Protect configuration and secret files.
+- Review log retention and privacy requirements.
+
+### Protect logs from accidental disclosure
+
+Do not log:
+
+- Passwords.
+- API tokens.
+- Private keys.
+- Session cookies.
+- Full payment-card details.
+- Unnecessary personal information.
+
+Apply redaction at the source or collection pipeline. Hiding a field in a Grafana panel does not remove it from stored logs.
+
+## 16. Performance and query optimization
+
+Poor label design and broad queries are common causes of Loki performance problems.
+
+### Query optimization
+
+- Start with selective stream labels.
+- Use a suitable time range.
+- Filter lines early.
+- Avoid broad regular expressions when simple text filters work.
+- Parse only the fields needed.
+- Avoid scanning all services for a single application's issue.
+- Limit result volume.
+- Use structured logs.
+- Monitor query latency and bytes processed.
+
+### Label design
+
+Good labels:
+
+```text
+job="nginx"
+service="web"
+environment="production"
+host="web-01"
+```
+
+Avoid labels such as:
+
+```text
+request_id="random-value"
+user_id="unique-user"
+url="/orders/123456?token=..."
+error_message="full dynamic error text"
+```
+
+Put high-cardinality details in log content or structured metadata where supported.
+
+### Stream cardinality
+
+Too many unique label combinations can create excessive streams. Monitor stream count and review label design when ingestion or query performance degrades.
+
+## 17. Monitor Loki itself
+
+Loki must be monitored with Prometheus or another suitable metrics system.
+
+Monitor:
+
+- Loki component availability.
+- Request rate and latency.
+- Ingestion bytes and lines.
+- Rejected samples and push errors.
+- Active streams.
+- Query duration and failures.
+- Ingester memory and flush activity.
+- Compactor health.
+- Object storage request failures.
+- Ruler evaluation failures.
+- Ring and memberlist health in distributed deployments.
+
+Useful metric families and names vary by release. Inspect the `/metrics` endpoint of each deployed component before creating dashboards or alerts.
+
+### Health checks
+
+```bash
+curl -fsS http://127.0.0.1:3100/ready
+curl -fsS http://127.0.0.1:3100/metrics | head
+sudo systemctl status loki
+sudo journalctl -u loki -n 100 --no-pager
+```
+
+### Loki dashboard panels
+
+- Loki availability.
+- Ingestion rate.
+- Rejected entries.
+- Active streams.
+- Query request rate.
+- Query latency.
+- Query failures.
+- Ingester memory.
+- Compactor status.
+- Object storage errors.
+
+## 18. Backup and recovery
+
+Loki data is often stored in object storage. Recovery planning must include the storage backend and Loki configuration.
+
+Back up:
+
+- Loki configuration.
+- Schema configuration.
+- Object storage configuration and access policies.
+- Alloy configurations.
+- Ruler rule files.
+- Gateway and authentication configuration.
+- Infrastructure-as-code and deployment manifests.
+- Relevant operational metadata and version information.
+
+### Recovery checklist
+
+1. Deploy a compatible Loki version.
+2. Restore the configuration and schema settings.
+3. Restore access to the object storage backend.
+4. Restore gateway and authentication configuration.
+5. Deploy Alloy collectors.
+6. Verify Loki readiness.
+7. Query known historical time ranges.
+8. Confirm ingestion from test sources.
+9. Verify retention and compactor behavior.
+10. Confirm dashboards and alerts.
+
+Do not assume that copying a local filesystem directory is a complete or consistent backup of a running Loki system.
+
+## 19. High availability and scaling
+
+A small single-binary Loki deployment is useful for learning. Production environments with significant ingestion may need a scalable architecture.
+
+### Scaling considerations
+
+- Separate read and write workloads where supported.
+- Scale distributors and ingesters according to ingestion.
+- Scale queriers according to query load.
+- Use an appropriate object storage backend.
+- Deploy and monitor the compactor.
+- Configure replication and ring membership.
+- Apply per-tenant limits.
+- Monitor network and storage performance.
+- Load-test before increasing ingestion.
+
+### High-availability design
+
+- Run multiple appropriate Loki components.
+- Use supported replication settings.
+- Ensure reliable peer communication.
+- Use highly available object storage.
+- Put gateways behind a suitable load balancer.
+- Deploy collectors with restart and buffering behavior understood.
+- Monitor component health and ring state.
+- Test node, network and storage failures.
+
+Use the official deployment documentation for the Loki version you operate. Component flags and topology can change between releases.
+
+## 20. Troubleshooting
+
+### Logs are not appearing in Loki
+
+Check:
+
+- Alloy service status.
+- Alloy configuration and component health.
+- File path and file permissions.
+- Journal access permissions.
+- Loki endpoint and network reachability.
+- Authentication and tenant headers.
+- Loki push errors.
+- Timestamp parsing and rejected-entry messages.
+
+Commands:
+
+```bash
+sudo systemctl status alloy
+sudo journalctl -u alloy -n 200 --no-pager
+curl -v http://LOKI_HOST:3100/ready
+```
+
+### Loki returns HTTP 401 or 403
+
+- Check whether multi-tenancy is enabled.
+- Verify the tenant header.
+- Check gateway authentication.
+- Confirm the user or service is authorized.
+- Do not disable authentication as a production workaround.
+
+### Loki returns HTTP 429
+
+This usually indicates a limit or rate-control condition.
+
+Check:
+
+- Per-tenant ingestion limits.
+- Ingestion rate and burst settings.
+- Number of active streams.
+- Label cardinality.
+- Collector retry behavior.
+- Whether a noisy source is sending excessive logs.
+
+Do not simply raise limits without understanding the ingestion source and capacity.
+
+### Logs are missing for a time range
+
+- Check the selected time range and timezone.
+- Confirm source timestamps.
+- Check whether entries were rejected as too old or too far in the future.
+- Inspect collector positions and restart behavior.
+- Check retention and compaction.
+- Verify the correct tenant and label selectors.
+
+### Queries are slow
+
+- Narrow the time range.
+- Add selective stream labels.
+- Avoid broad regular expressions.
+- Reduce parsing and transformation work.
+- Review stream cardinality.
+- Check query frontend and querier health.
+- Check object storage latency.
+- Inspect query statistics and limits.
+
+### Loki disk usage is growing
+
+- Review retention configuration.
+- Check compactor status.
+- Check whether data is stored locally or in object storage.
+- Review ingestion rate and replication.
+- Check filesystem capacity.
+- Do not manually delete active chunks or indexes.
+
+### Alloy cannot read log files
+
+```bash
+sudo -u alloy test -r /var/log/syslog && echo readable
+sudo journalctl -u alloy -n 100 --no-pager
+```
+
+Check group membership, ACLs, file rotation and service restart requirements. Do not solve access issues by granting unrestricted root permissions without assessing the security impact.
+
+## 21. Practical production logging architecture
+
+A useful infrastructure logging design:
+
+```text
+Linux Servers
+  ├── System Logs
+  ├── Authentication Logs
+  ├── Web Server Logs
+  └── Database Logs
+          |
+          v
+      Grafana Alloy
+          |
+          v
+      Loki Gateway
+          |
+          v
+         Loki
+          |
+          v
+       Grafana
+          |
+          +---- Log Exploration
+          +---- Dashboards
+          +---- Log-derived Alerts
+
+Prometheus
+   |
+   +---- Loki Metrics
+   +---- Alloy Metrics
+   +---- Infrastructure Metrics
+```
+
+### Suggested labels
+
+| Label | Example | Purpose |
+| --- | --- | --- |
+| `environment` | `production` | Environment filtering |
+| `cluster` | `prod-cluster-1` | Cluster identification |
+| `host` | `web-01` | Host filtering |
+| `job` | `nginx` | Log source |
+| `service` | `web` | Application or service |
+| `namespace` | `production` | Kubernetes namespace |
+
+Keep labels stable and bounded. Do not add every available field as a label.
+
+## 22. Hands-on labs
+
+Complete these labs in a test environment.
+
+### Lab 1 — Install Loki
+
+- Install Loki on Ubuntu.
+- Create a dedicated service account.
+- Configure local storage.
+- Start the systemd service.
+- Verify readiness and metrics endpoints.
+
+### Lab 2 — Install Grafana Alloy
+
+- Install Alloy.
+- Configure a file source.
+- Forward logs to Loki.
+- Verify Alloy service health.
+- Confirm logs are arriving.
+
+### Lab 3 — Collect Linux system logs
+
+- Collect syslog or journald.
+- Collect authentication logs.
+- Add host and job labels.
+- Query logs in Grafana Explore.
+- Verify that sensitive values are not being collected.
+
+### Lab 4 — Collect Nginx or HAProxy logs
+
+- Configure access and error log collection.
+- Add stable service labels.
+- Query 4xx and 5xx log entries.
+- Build an HTTP error dashboard.
+
+### Lab 5 — Learn LogQL
+
+- Use stream selectors.
+- Use line filters.
+- Parse JSON logs.
+- Extract fields.
+- Format output.
+- Compare broad and selective queries.
+
+### Lab 6 — Build application log dashboards
+
+- Collect structured JSON logs.
+- Build error count panels.
+- Create a log volume time series.
+- Filter by service and environment.
+- Add links between metrics and logs.
+
+### Lab 7 — Create log-based alerts
+
+- Create a LogQL error-count query.
+- Configure a supported ruler rule.
+- Route the alert to Alertmanager.
+- Trigger a controlled test alert.
+- Verify firing and resolved notifications.
+
+### Lab 8 — Configure object storage
+
+- Deploy a test object storage backend.
+- Configure Loki storage.
+- Verify ingestion and queries.
+- Test retention and compaction behavior.
+- Document storage permissions.
+
+### Lab 9 — Secure log ingestion
+
+- Place Loki behind an authenticated gateway.
+- Configure TLS.
+- Restrict collector access.
+- Test tenant handling where applicable.
+- Verify unauthorized requests are rejected.
+
+### Lab 10 — Monitor Loki with Prometheus
+
+- Scrape Loki metrics.
+- Build a Grafana Loki operations dashboard.
+- Monitor ingestion and query errors.
+- Create an alert for Loki unavailability.
+
+### Lab 11 — Kubernetes log collection
+
+- Deploy a test Kubernetes cluster.
+- Deploy Alloy using a supported Kubernetes configuration.
+- Collect pod logs.
+- Add cluster, namespace and workload labels.
+- Query logs for a selected namespace.
+
+### Lab 12 — Troubleshooting exercise
+
+- Stop a test collector.
+- Simulate a bad Loki endpoint.
+- Generate a high-volume log source.
+- Investigate rejected entries and limits.
+- Fix the issue and verify recovery.
+- Document the runbook.
+
+## 23. What to learn first
+
+Prioritize these topics:
+
+1. Loki architecture and log stream concepts.
+2. Labels and cardinality.
+3. Loki installation and configuration.
+4. Grafana Alloy installation and collection.
+5. Linux and application log collection.
+6. LogQL stream selectors and line filters.
+7. JSON parsing and structured logs.
+8. Grafana Explore and log dashboards.
+9. Log-derived metrics and alerting.
+10. Object storage and retention.
+11. Security and multi-tenancy.
+12. Monitoring, troubleshooting and scaling.
+
+Master log collection, label design and LogQL before moving to distributed Loki architecture.
+
+## 24. Production readiness checklist
+
+- [ ] Loki runs with a supported and tested configuration.
+- [ ] The deployment mode matches expected ingestion and query load.
+- [ ] Schema configuration is planned and documented.
+- [ ] Object storage or local storage is configured appropriately.
+- [ ] Retention and compactor behavior are tested.
+- [ ] Alloy collectors run with least privilege.
+- [ ] Log labels are stable and have controlled cardinality.
+- [ ] Sensitive data is redacted before ingestion.
+- [ ] Loki endpoints are protected by network and access controls.
+- [ ] TLS is used for remote traffic.
+- [ ] Tenant isolation is enforced if multi-tenancy is enabled.
+- [ ] Ingestion and query limits are configured.
+- [ ] Loki and Alloy are monitored.
+- [ ] Log-based alerts are tested.
+- [ ] Configuration and rule files are backed up.
+- [ ] Recovery procedures have been tested.
+- [ ] Query performance is reviewed.
+- [ ] Operational runbooks are documented.
+
+## 25. Official documentation
+
+- [Grafana Loki documentation](https://grafana.com/docs/loki/latest/)
+- [Loki installation](https://grafana.com/docs/loki/latest/setup/install/)
+- [Loki configuration](https://grafana.com/docs/loki/latest/configure/)
+- [Loki architecture](https://grafana.com/docs/loki/latest/get-started/architecture/)
+- [LogQL](https://grafana.com/docs/loki/latest/query/)
+- [Loki storage](https://grafana.com/docs/loki/latest/configure/storage/)
+- [Loki retention](https://grafana.com/docs/loki/latest/operations/storage/retention/)
+- [Loki alerting](https://grafana.com/docs/loki/latest/alert/)
+- [Grafana Alloy documentation](https://grafana.com/docs/alloy/latest/)
+- [Alloy Loki components](https://grafana.com/docs/alloy/latest/reference/components/loki/)
+- [Promtail to Alloy migration](https://grafana.com/docs/alloy/latest/set-up/migrate/from-promtail/)
+
+---
+
+## Final learning outcome
+
+You should be able to deploy Loki, collect Linux and application logs with Grafana Alloy, design low-cardinality labels, query logs with LogQL, build Grafana log dashboards, create log-based alerts, and operate a secure and maintainable centralized logging platform.

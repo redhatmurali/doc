@@ -1,0 +1,563 @@
+---
+title: "cPanel Hosting – Installation and Configuration Guide"
+description: "Practical guide to preparing, installing, securing and administering cPanel & WHM hosting."
+sidebar_position: 1
+---
+
+# cPanel Hosting – Installation and Configuration Guide
+
+This guide explains how to deploy and operate a cPanel & WHM hosting server, create customer accounts, configure web, database, DNS and email services, and maintain a secure production environment.
+
+> **Important:** Install cPanel on a fresh server running an operating system supported by your target cPanel release. Installation substantially changes the server. Do not install it over an existing production web, mail or database stack.
+
+## 1. cPanel architecture
+
+| Component | Responsibility |
+|---|---|
+| WHM | Server administration and hosting-account management |
+| cPanel | Customer control panel for domains, files, databases and email |
+| Apache / supported web stack | Website delivery |
+| PHP-FPM / PHP handlers | PHP application execution |
+| Exim | SMTP mail transfer |
+| Dovecot | IMAP and POP3 mailbox access |
+| DNS service | Authoritative DNS, when hosted locally |
+| MySQL / MariaDB | Relational database service |
+| AutoSSL | Certificate provisioning and renewal |
+| Backup system | Account and server recovery |
+
+Exact components depend on the operating system, cPanel version, licence and selected configuration.
+
+## 2. Server planning
+
+### 2.1 Capacity planning
+
+The following are starting planning examples, not official minimum requirements or guaranteed account capacities.
+
+| Workload | Example starting capacity |
+|---|---|
+| Lab / personal hosting | 2–4 CPU cores, 4–8 GB RAM |
+| Small shared hosting | 4–8 CPU cores, 8–16 GB RAM |
+| Busy shared hosting | 8–16 CPU cores, 16–32 GB RAM or more |
+| Database-heavy hosting | Additional RAM and fast NVMe storage |
+| Mail-heavy hosting | Plan for queue, disk I/O and reputation workloads |
+
+Benchmark actual applications and leave headroom for operating-system services, traffic spikes and backups.
+
+### 2.2 Storage
+
+- Prefer enterprise SSD or NVMe for active hosting workloads.
+- Monitor both disk capacity and inode usage.
+- Keep backup copies off the live server.
+- Plan space for logs, databases, mail, temporary files and updates.
+- Avoid running filesystems close to full capacity.
+
+### 2.3 Network and IP requirements
+
+Prepare:
+
+- Stable public IP address(es).
+- A dedicated server hostname, for example `server1.example.com`.
+- DNS A/AAAA records for the hostname.
+- Reverse DNS (PTR) control for mail-sending IPs.
+- Provider permission for required ports and outbound SMTP.
+- Console access for recovery if SSH or firewall access fails.
+
+Use a hostname dedicated to the server, not a customer's website domain.
+
+## 3. Operating-system preparation
+
+Check the official cPanel supported-operating-system matrix before selecting the OS. Do not assume that every RHEL-compatible distribution or minor release is supported.
+
+### 3.1 Prepare a clean system
+
+1. Provision a fresh minimal OS installation.
+2. Verify root or approved administrative SSH access.
+3. Set the server hostname.
+4. Confirm network routes and DNS resolution.
+5. Synchronise system time.
+6. Apply OS updates.
+7. Confirm there is no conflicting control panel or pre-existing hosting stack.
+8. Take a provider snapshot if available.
+
+### 3.2 Set hostname
+
+Replace the example hostname with your own FQDN:
+
+```bash
+hostnamectl set-hostname server1.example.com
+hostnamectl status
+hostname -f
+```
+
+Create matching DNS records and arrange reverse DNS with the IP provider.
+
+### 3.3 Update the operating system
+
+For an AlmaLinux/RHEL-family system, when that release is supported by the selected cPanel version:
+
+```bash
+dnf update -y
+reboot
+```
+
+After reboot, check:
+
+```bash
+uptime
+hostname -f
+ip address
+ip route
+df -h
+free -h
+timedatectl
+```
+
+Do not use package-management commands for a different distribution.
+
+## 4. Firewall and ports
+
+Open only ports required by the services you intend to provide. Follow the current cPanel firewall documentation and avoid running competing firewall managers.
+
+| Port | Protocol | Typical service |
+|---|---|---|
+| 22 | TCP | SSH |
+| 25 | TCP | SMTP server-to-server |
+| 53 | TCP/UDP | DNS |
+| 80 | TCP | HTTP |
+| 443 | TCP | HTTPS |
+| 110 / 995 | TCP | POP3 / POP3S, if enabled |
+| 143 / 993 | TCP | IMAP / IMAPS, if enabled |
+| 465 / 587 | TCP | Mail submission |
+| 21 | TCP | FTP control, if enabled |
+| 20 | TCP | FTP active-mode data, if required |
+| 2082 / 2083 | TCP | cPanel |
+| 2086 / 2087 | TCP | WHM |
+| 2095 / 2096 | TCP | Webmail |
+| 49152–65534 | TCP | Common passive FTP range; configure consistently if FTP is enabled |
+
+Restrict administrative access by source IP or VPN where practical. Test firewall changes from a second session and retain provider console access.
+
+## 5. Install cPanel & WHM
+
+### 5.1 Pre-installation checklist
+
+- Supported operating system and release.
+- Fresh server installation.
+- Valid FQDN hostname.
+- Working DNS and network connectivity.
+- Adequate disk, memory and CPU capacity.
+- Required ports permitted by the provider.
+- Valid cPanel licence or activation path.
+- Provider console access available.
+
+### 5.2 Installer
+
+Use the current official cPanel installation guide. The traditional installer command sequence is:
+
+```bash
+cd /home
+curl -o latest -L https://securedownloads.cpanel.net/latest
+sh latest
+```
+
+Run as root on the fresh server. Do not use unofficial mirrors or modified installer scripts. Keep the session stable and review installer output and logs if errors occur.
+
+### 5.3 Open WHM
+
+Open:
+
+```text
+https://server1.example.com:2087
+```
+
+Sign in using the approved administrative credentials and complete the initial setup wizard. Confirm licence status and configure the administrator contact email.
+
+Never put root credentials in scripts, screenshots or support tickets.
+
+## 6. Initial WHM configuration
+
+Review these areas after installation:
+
+1. Server hostname and contact email.
+2. Resolver configuration.
+3. Main shared IP and additional IP addresses.
+4. Nameserver configuration.
+5. Service SSL certificates.
+6. Update preferences.
+7. Backup configuration.
+8. Notifications and monitoring.
+9. Default account settings.
+10. Security settings.
+
+Menu names may vary by release.
+
+### 6.1 DNS design
+
+Choose one DNS design and document it.
+
+**Locally hosted DNS**
+
+- Configure the DNS service supported by the cPanel installation.
+- Create nameserver host records at the registrar.
+- Register glue records when required.
+- Publish matching A/AAAA records for the nameservers.
+- Delegate customer domains to those nameservers.
+
+**External authoritative DNS**
+
+- Host zones on a separate DNS provider or DNS infrastructure.
+- Maintain A/AAAA, MX, TXT and other required records externally.
+- Synchronise or document cPanel-generated DNS changes.
+- Verify that external zones contain all required mail and service records.
+
+Do not change registrar delegation until authoritative zones and glue records are ready.
+
+### 6.2 Hosting packages
+
+Create packages with explicit limits:
+
+- Disk quota and monthly bandwidth.
+- Maximum email accounts.
+- Maximum databases.
+- Maximum subdomains and addon domains.
+- FTP account limits.
+- Feature list.
+- Dedicated IP assignment, when justified.
+
+Avoid unlimited limits without a clear resource policy and monitoring.
+
+### 6.3 Create an account
+
+In WHM's account creation interface, specify:
+
+- Primary domain.
+- Account username.
+- Strong unique password.
+- Contact email.
+- Hosting package.
+- IP assignment.
+- DNS and mail options.
+
+Verify the account appears in WHM and that DNS resolves to the intended server.
+
+## 7. Web server and PHP
+
+### 7.1 Web server
+
+Use WHM's supported tools to configure Apache and any supported integration. Review:
+
+- HTTP and HTTPS virtual hosts.
+- KeepAlive and timeout settings.
+- Process and worker limits.
+- Request and upload-size limits.
+- Logging and log rotation.
+- Compression and caching policy.
+- TLS configuration.
+
+Avoid editing generated Apache configuration files directly. Use documented include files and supported customisation methods because generated configuration may be rebuilt.
+
+### 7.2 PHP versions and extensions
+
+Use WHM MultiPHP tools to select supported PHP versions and handlers.
+
+For each application:
+
+1. Select a PHP version supported by the application.
+2. Enable only required extensions.
+3. Configure PHP-FPM where appropriate.
+4. Set memory, execution-time and upload limits.
+5. Keep PHP versions patched.
+6. Remove obsolete versions when no accounts need them.
+
+Common extensions include `mysqli`, `pdo_mysql`, `curl`, `mbstring`, `xml`, `zip`, `gd`, `intl`, `opcache`, `fileinfo` and `openssl`. The exact set depends on the application.
+
+### 7.3 PHP-FPM
+
+Manage PHP-FPM through supported WHM interfaces. Tune pool limits using measured memory consumption and concurrency. Too many workers can exhaust RAM and cause swapping or service instability.
+
+## 8. Database configuration
+
+Configure the database engine and version supported by your cPanel release.
+
+Review:
+
+- Engine version and support lifecycle.
+- Bind address and network exposure.
+- Administrative and service account access.
+- Database user privileges.
+- Connection limits.
+- Memory and cache sizing.
+- Slow query logging.
+- Backup and restore.
+- Disk usage and table growth.
+
+Do not expose the database port publicly unless required and secured. Prefer local connections or restricted private network access.
+
+### 8.1 Create an application database
+
+In cPanel:
+
+1. Create a database.
+2. Create a dedicated database user.
+3. Assign only required privileges.
+4. Store credentials in the application's protected configuration.
+5. Test the connection.
+
+Do not reuse one database user across unrelated customer accounts.
+
+## 9. Email services
+
+A typical cPanel mail stack may use Exim for SMTP and Dovecot for IMAP/POP3. Configure services through supported WHM interfaces.
+
+### 9.1 Required DNS records
+
+| Record | Purpose |
+|---|---|
+| MX | Specifies the mail exchanger |
+| A / AAAA | Resolves the mail hostname |
+| PTR | Reverse DNS, controlled by the IP provider |
+| SPF | Defines authorised sending sources |
+| DKIM | Cryptographic domain signing |
+| DMARC | Policy and reporting for SPF/DKIM alignment |
+
+Publish one correctly constructed SPF record per domain. Multiple independent SPF records can cause a permanent error.
+
+Start DMARC in monitoring mode while identifying legitimate senders. Review reports before moving to stricter enforcement.
+
+### 9.2 Deliverability and abuse prevention
+
+- Configure PTR with the IP provider.
+- Enable DKIM signing.
+- Publish and validate SPF and DMARC.
+- Use TLS for submission and mailbox access.
+- Monitor outbound queues and deferrals.
+- Restrict compromised-account sending.
+- Apply rate limits and abuse controls.
+- Monitor IP reputation.
+- Do not send unsolicited bulk email.
+
+## 10. SSL and AutoSSL
+
+Enable AutoSSL using a supported provider and configuration.
+
+For each domain:
+
+1. Confirm DNS points to the intended server.
+2. Confirm the required validation path is reachable.
+3. Enable AutoSSL for the account.
+4. Check certificate status.
+5. Test hostname coverage and certificate chain.
+6. Verify renewal.
+
+Quick HTTPS check:
+
+```bash
+curl -I https://example.com
+```
+
+Also check certificate expiry and hostname coverage; a page loading over HTTPS alone does not prove the certificate is correct.
+
+## 11. Security hardening
+
+### 11.1 Administrative access
+
+- Use SSH keys where possible.
+- Disable password-based root SSH only after confirming an alternate administrative path.
+- Restrict SSH by source IP or VPN where practical.
+- Use unique administrator accounts and strong authentication.
+- Enable MFA where supported.
+- Protect WHM and cPanel with TLS.
+- Never share root credentials with hosting customers.
+
+### 11.2 Server and account security
+
+- Keep OS and cPanel patched.
+- Use cPanel-supported security tools.
+- Enable account isolation features supported by the server.
+- Apply least privilege to files and database users.
+- Monitor suspicious logins.
+- Use maintained malware-scanning tools.
+- Remove unused services.
+- Protect backups and credentials.
+- Review security advisories.
+
+### 11.3 Permissions
+
+Do not set website files to `777`. Follow the ownership and permissions model expected by cPanel and the selected PHP handler. Investigate permission problems rather than applying broad recursive permission changes.
+
+## 12. Backup and disaster recovery
+
+A backup is useful only if it can be restored.
+
+Configure:
+
+- Full account backups.
+- Database backups.
+- Website and mail data backups.
+- Configuration and metadata backups where appropriate.
+- Off-server or object-storage copies.
+- Retention policy.
+- Encryption and access controls.
+- Backup-failure notifications.
+
+Example retention policy:
+
+- Daily backups: 7 days.
+- Weekly backups: 4 weeks.
+- Monthly backups: 3–6 months.
+
+Adjust retention to storage, compliance and recovery objectives.
+
+### 12.1 Restore testing
+
+1. Select a representative account backup.
+2. Restore it to an isolated test environment.
+3. Verify files, database and mail data.
+4. Test application login and core workflows.
+5. Record recovery time and issues.
+6. Update the recovery procedure.
+
+Never test a restore by overwriting a live customer account.
+
+## 13. Monitoring and maintenance
+
+Monitor:
+
+- CPU load and saturation.
+- RAM and swap.
+- Disk space and inode usage.
+- Disk latency and I/O wait.
+- Network throughput and errors.
+- Apache and PHP-FPM health.
+- Database availability and slow queries.
+- Exim queue size and delivery failures.
+- DNS health.
+- SSL expiry.
+- Backup success.
+- Authentication failures.
+- Service restarts and update failures.
+
+Useful Linux commands:
+
+```bash
+uptime
+free -h
+df -h
+df -i
+top
+ps aux --sort=-%mem | head
+ss -tulpn
+systemctl --failed
+journalctl -p warning -b
+```
+
+Use WHM service status and notifications alongside operating-system monitoring. Larger environments can export metrics to central monitoring platforms.
+
+## 14. Useful cPanel administration commands
+
+Confirm command behaviour against documentation for the installed release before running maintenance operations.
+
+| Command | Purpose |
+|---|---|
+| `hostnamectl status` | Check system identity |
+| `df -h` | Filesystem capacity |
+| `df -i` | Inode usage |
+| `free -h` | Memory usage |
+| `uptime` | Load and uptime |
+| `systemctl --failed` | Failed systemd units |
+| `/usr/local/cpanel/cpanel -V` | cPanel version |
+| `/usr/local/cpanel/scripts/upcp` | cPanel update process |
+| `/usr/local/cpanel/scripts/restartsrv_httpd` | Restart Apache using cPanel script |
+| `/usr/local/cpanel/scripts/restartsrv_exim` | Restart Exim using cPanel script |
+| `/usr/local/cpanel/scripts/restartsrv_dovecot` | Restart Dovecot using cPanel script |
+| `/usr/local/cpanel/scripts/restartsrv_mysql` | Restart database service using cPanel script |
+
+Before restarting production services, check active workloads, logs and customer impact.
+
+## 15. Troubleshooting
+
+### WHM or cPanel is inaccessible
+
+- Confirm server reachability and DNS resolution.
+- Check the relevant port.
+- Check service status and resource exhaustion.
+- Review firewall and provider filtering.
+- Inspect service logs.
+- Use provider console access if network or SSH access is unavailable.
+
+### Website returns HTTP 500
+
+- Review the domain error log.
+- Check PHP-FPM and web server status.
+- Verify application dependencies and PHP extensions.
+- Check ownership and permissions.
+- Check memory and process limits.
+- Roll back the last change if it caused the issue.
+
+### Website shows the wrong page or IP
+
+- Verify authoritative DNS.
+- Check A and AAAA records.
+- Check account and virtual-host mapping.
+- Check for stale resolver caches.
+- Confirm the intended IP is assigned.
+
+### Email is not delivered
+
+- Check MX, SPF, DKIM, DMARC and PTR.
+- Inspect the Exim queue and delivery logs.
+- Check remote SMTP responses and rate limits.
+- Verify outbound port 25 availability.
+- Check sending reputation.
+- Investigate compromised accounts.
+
+### Disk usage is unexpectedly high
+
+- Check account quotas and inode usage.
+- Review mail queues, logs, temporary files and backups.
+- Identify large files before deleting anything.
+- Never remove active database or system files manually.
+
+## 16. Production readiness checklist
+
+- [ ] Supported operating system installed.
+- [ ] cPanel licence active.
+- [ ] Hostname and DNS verified.
+- [ ] Reverse DNS configured.
+- [ ] WHM administrator access secured.
+- [ ] Firewall rules reviewed.
+- [ ] Local or external DNS configured.
+- [ ] Hosting packages created.
+- [ ] PHP versions and handlers configured.
+- [ ] Database service secured.
+- [ ] Email authentication records configured.
+- [ ] AutoSSL working.
+- [ ] Off-server backups configured.
+- [ ] Restore test completed.
+- [ ] Monitoring and alerting enabled.
+- [ ] Update and maintenance process documented.
+- [ ] Account isolation reviewed.
+- [ ] Recovery procedure documented.
+
+## 17. Recommended operating practices
+
+1. Keep the server dedicated to its hosting role; avoid unrelated applications on the host.
+2. Prefer supported WHM interfaces and documented configuration hooks.
+3. Keep backups outside the server and test restores.
+4. Monitor resource use per account to identify noisy neighbours.
+5. Separate DNS, mail or database infrastructure when scale or availability requires it.
+6. Apply updates through a planned maintenance process.
+7. Document firewall, PHP, DNS and mail changes.
+8. Review account security and outbound mail behaviour regularly.
+
+## 18. Official documentation
+
+- [cPanel Documentation](https://docs.cpanel.net/)
+- [cPanel Installation Guide](https://docs.cpanel.net/installation-guide/)
+- [cPanel Release Notes](https://docs.cpanel.net/release-notes/)
+- [cPanel Security Advisor](https://docs.cpanel.net/whm/security-center/security-advisor/)
+- [Backup Configuration](https://docs.cpanel.net/whm/backup/backup-configuration/)
+- [MultiPHP Manager](https://docs.cpanel.net/whm/software/multiphp-manager/)
+- [cPanel Support](https://support.cpanel.net/)
+
+Always verify supported operating systems, installation prerequisites, ports and command behaviour against the documentation for the exact cPanel release before applying changes.

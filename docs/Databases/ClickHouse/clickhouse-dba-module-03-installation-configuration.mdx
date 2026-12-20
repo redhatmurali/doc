@@ -1,0 +1,2337 @@
+---
+title: Module 03 – ClickHouse Installation and Configuration
+description: Practical ClickHouse DBA guide covering deployment architecture, official Linux packages, server and client installation, ClickHouse Keeper, configuration files, users, profiles, network listeners, protocols, storage, logging, service operations and single-node deployment.
+sidebar_position: 3
+---
+
+# Module 03 – ClickHouse Installation and Configuration
+
+## Module objectives
+
+This module explains how to install ClickHouse on Linux, understand its deployment components, configure a server, manage users and profiles, expose network interfaces safely and operate a single-node deployment.
+
+After completing this module, you should be able to:
+
+- Select an appropriate ClickHouse deployment architecture.
+- Install ClickHouse from official packages on a supported Linux distribution.
+- Understand the roles of the server, client and ClickHouse Keeper.
+- Manage ClickHouse using systemd.
+- Identify configuration, data and log directories.
+- Understand `config.xml`, `users.xml` and configuration profiles.
+- Configure users, roles, settings and network listeners.
+- Understand the HTTP and native protocols.
+- Configure storage paths and logging.
+- Start, stop, restart and reload ClickHouse safely.
+- Build and validate a single-node ClickHouse environment.
+
+## 1. ClickHouse Deployment Architecture
+
+### 1.1 Deployment models
+
+ClickHouse can be deployed in several ways depending on workload, availability and operational requirements.
+
+| Deployment model | Description | Typical use |
+|---|---|---|
+| Single-node | One ClickHouse server | Learning, development, small workloads |
+| Multi-node cluster | Multiple servers working together | Production analytics and scale-out |
+| Sharded cluster | Data distributed across shards | Large data volumes and query parallelism |
+| Replicated cluster | Copies of shard data on multiple servers | Availability and resilience |
+| Managed service | Provider operates the database infrastructure | Reduced infrastructure administration |
+
+A single-node installation is the best starting point for learning configuration and DBA fundamentals. It is not automatically a production high-availability architecture.
+
+### 1.2 Main ClickHouse components
+
+A self-managed deployment may include:
+
+1. **ClickHouse Server** – stores data and executes queries.
+2. **ClickHouse Client** – command-line client for SQL and administration.
+3. **ClickHouse Keeper** – coordination service used by supported replicated and distributed configurations.
+4. **Applications and drivers** – connect to ClickHouse through supported protocols.
+5. **Monitoring systems** – collect host and database metrics.
+6. **Backup systems** – protect data and configuration.
+
+### 1.3 Basic single-node architecture
+
+```text
+                 DBA / Application
+                        |
+              +---------+---------+
+              |                   |
+              v                   v
+       clickhouse-client     HTTP Client
+              |                   |
+       Native TCP Port       HTTP Port
+              |                   |
+              +---------+---------+
+                        |
+                        v
+                ClickHouse Server
+                        |
+              +---------+---------+
+              |         |         |
+              v         v         v
+            Data      Logs    Configuration
+              |
+              v
+          Filesystem
+```
+
+In a single-node installation, ClickHouse Keeper is not normally required merely to run a basic local MergeTree table. Keeper becomes relevant for coordination features such as replicated table engines and related cluster operations.
+
+### 1.4 Distributed cluster architecture
+
+A distributed ClickHouse deployment may contain multiple shards, with replicas for each shard.
+
+```text
+                    Applications
+                         |
+                         v
+                Query / Application Layer
+                         |
+                         v
+                 Distributed Table
+                         |
+             +-----------+-----------+
+             |                       |
+          Shard 1                 Shard 2
+             |                       |
+        +----+----+             +----+----+
+        |         |             |         |
+      Node A    Node B        Node C    Node D
+      Replica   Replica       Replica   Replica
+        |         |             |         |
+        +----+----+             +----+----+
+             |                       |
+             +-----------+-----------+
+                         |
+                  Coordination
+                  ClickHouse Keeper
+```
+
+This is a conceptual architecture. The exact topology and Keeper configuration depend on the ClickHouse release and cluster design.
+
+### 1.5 Shard and replica
+
+- A **shard** is a unit of data distribution.
+- A **replica** is a copy of a shard's data.
+- A cluster may contain one or more shards.
+- Each shard may have one or more replicas.
+
+Sharding is primarily about distributing data and workload. Replication is primarily about maintaining copies and supporting availability. Replication does not replace backups.
+
+### 1.6 Deployment planning checklist
+
+Before installation, decide:
+
+- Operating system and supported release.
+- ClickHouse version and upgrade policy.
+- Single-node or cluster deployment.
+- Native and HTTP access requirements.
+- Whether Keeper is required.
+- Data filesystem and mount point.
+- Data retention policy.
+- Expected ingestion rate.
+- Query concurrency.
+- Backup and recovery requirements.
+- Authentication and network boundaries.
+- Monitoring and alerting.
+- Time synchronization and DNS.
+- Capacity and growth assumptions.
+
+### 1.7 DBA exercise
+
+Draw an architecture for a training environment with:
+
+- One Linux server.
+- One ClickHouse Server.
+- One command-line client.
+- A local data filesystem.
+- Local administrative access.
+- No replication.
+
+Then draw a second architecture for a replicated cluster and identify where Keeper is required.
+
+## 2. ClickHouse Installation on Linux
+
+### 2.1 Supported operating systems
+
+ClickHouse provides packages and installation guidance for common Linux distributions. Supported distribution versions and CPU architectures change over time.
+
+Common environments include:
+
+- Ubuntu Server.
+- Debian.
+- RHEL-family distributions.
+- Other supported Linux environments.
+
+Before installation, verify the current ClickHouse installation documentation for the target release and distribution.
+
+Official reference:
+
+- [ClickHouse installation documentation](https://clickhouse.com/docs/install)
+
+### 2.2 Pre-installation checks
+
+Check operating system:
+
+```bash
+cat /etc/os-release
+uname -a
+```
+
+Check architecture:
+
+```bash
+uname -m
+```
+
+Check CPU:
+
+```bash
+lscpu
+```
+
+Check memory:
+
+```bash
+free -h
+```
+
+Check storage:
+
+```bash
+lsblk -f
+df -hT
+```
+
+Check hostname and DNS:
+
+```bash
+hostnamectl
+getent hosts "$(hostname)"
+```
+
+Check time synchronization:
+
+```bash
+timedatectl
+```
+
+Check available ports:
+
+```bash
+sudo ss -lntup
+```
+
+### 2.3 Create a server inventory
+
+```bash
+{
+    echo "OS"
+    cat /etc/os-release
+    echo
+    echo "Kernel"
+    uname -r
+    echo
+    echo "CPU"
+    lscpu
+    echo
+    echo "Memory"
+    free -h
+    echo
+    echo "Storage"
+    lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS
+    echo
+    echo "Filesystems"
+    df -hT
+    echo
+    echo "Network"
+    ip -br address
+} | tee clickhouse-host-inventory.txt
+```
+
+### 2.4 Installation methods
+
+Common installation approaches include:
+
+1. Official APT packages.
+2. Official RPM packages.
+3. Official package repository.
+4. Official installation script, after reviewing it.
+5. Container-based deployment for suitable environments.
+6. Managed ClickHouse service.
+
+For a traditional Linux DBA environment, package-based installation is a useful approach because systemd integration and package lifecycle management are available.
+
+### 2.5 Installation safety
+
+- Use official repositories and packages.
+- Verify the operating system and CPU architecture.
+- Review repository and signing-key instructions.
+- Pin or control versions according to change policy.
+- Avoid mixing packages from unrelated repositories.
+- Do not run unknown installation scripts as root.
+- Plan storage before creating production data.
+- Restrict network listeners before exposing the server.
+- Keep an installation record.
+
+## 3. Installing ClickHouse from Official Packages
+
+Package repository setup differs between distributions and can change as signing-key and repository practices evolve. Use the official installation page as the authoritative source for the exact commands.
+
+### 3.1 Ubuntu and Debian
+
+Typical preparation:
+
+```bash
+sudo apt update
+sudo apt install -y ca-certificates curl gnupg
+```
+
+Follow the current official instructions to add the ClickHouse signing key and repository for the desired release channel.
+
+Then install the required packages using APT. The commonly used package names are:
+
+```bash
+sudo apt install clickhouse-server clickhouse-client
+```
+
+Some repository configurations provide additional package variants. Confirm the package names and version before installation.
+
+### 3.2 RHEL-family distributions
+
+Typical preparation:
+
+```bash
+sudo dnf install -y curl
+```
+
+Follow the official instructions to configure the appropriate RPM repository and signing-key verification.
+
+Install the required packages:
+
+```bash
+sudo dnf install clickhouse-server clickhouse-client
+```
+
+Package names and repository setup should be confirmed for the selected distribution and ClickHouse release.
+
+### 3.3 Review package metadata
+
+Ubuntu/Debian:
+
+```bash
+apt-cache policy clickhouse-server clickhouse-client
+```
+
+```bash
+dpkg -l | grep clickhouse
+```
+
+RHEL-family:
+
+```bash
+dnf info clickhouse-server clickhouse-client
+```
+
+```bash
+rpm -qa | grep clickhouse
+```
+
+### 3.4 Check installed binaries
+
+```bash
+command -v clickhouse
+command -v clickhouse-server
+command -v clickhouse-client
+```
+
+Depending on package layout, the server and client may be provided through the main `clickhouse` executable with subcommands or compatibility links.
+
+Check version:
+
+```bash
+clickhouse-client --version
+clickhouse-server --version
+```
+
+If a command is unavailable, inspect the installed package contents and current packaging documentation rather than assuming a particular file layout.
+
+### 3.5 Package installation records
+
+Record:
+
+- Package source.
+- Package version.
+- Repository channel.
+- Installation timestamp.
+- Hostname.
+- OS version.
+- Configuration path.
+- Data path.
+- Log path.
+- Service name.
+
+### 3.6 Practical exercise
+
+On a clean lab server:
+
+1. Add the official repository using current documentation.
+2. Verify package origin and version.
+3. Install server and client packages.
+4. Record installed versions.
+5. Verify that the expected service and configuration directories exist.
+
+## 4. ClickHouse Server Installation
+
+### 4.1 Server role
+
+ClickHouse Server is the main database process. It accepts connections, executes queries, manages tables and stores data.
+
+The server is normally managed as a systemd service on package-based Linux installations.
+
+### 4.2 Install the server package
+
+If not already installed:
+
+```bash
+# Ubuntu/Debian
+sudo apt install clickhouse-server
+
+# RHEL-family
+sudo dnf install clickhouse-server
+```
+
+The package may prompt for configuration or service actions depending on distribution and package release.
+
+### 4.3 Identify the service
+
+```bash
+systemctl list-unit-files | grep clickhouse
+```
+
+Common service name:
+
+```text
+clickhouse-server
+```
+
+Check status:
+
+```bash
+sudo systemctl status clickhouse-server
+```
+
+### 4.4 Verify server binary
+
+```bash
+clickhouse-server --version
+```
+
+Or:
+
+```bash
+clickhouse server --version
+```
+
+The exact command form depends on the package and release.
+
+### 4.5 Verify configuration
+
+Common main configuration file:
+
+```text
+/etc/clickhouse-server/config.xml
+```
+
+Common user configuration file:
+
+```text
+/etc/clickhouse-server/users.xml
+```
+
+Check files:
+
+```bash
+sudo ls -l /etc/clickhouse-server/
+```
+
+### 4.6 Server installation validation
+
+Verify:
+
+- Package installed successfully.
+- Service unit exists.
+- Configuration files exist.
+- Service account exists.
+- Data directory is present.
+- Log directory is present.
+- Service startup logs are clean.
+- Expected ports are listening.
+- Local client can connect.
+
+## 5. ClickHouse Client Installation
+
+### 5.1 What is clickhouse-client?
+
+`clickhouse-client` is a command-line client used to connect to ClickHouse Server through the native protocol.
+
+It is useful for:
+
+- Running SQL statements.
+- Inspecting databases and tables.
+- Testing connectivity.
+- Performing administration.
+- Executing scripts and queries.
+- Troubleshooting.
+
+### 5.2 Install the client
+
+Ubuntu/Debian:
+
+```bash
+sudo apt install clickhouse-client
+```
+
+RHEL-family:
+
+```bash
+sudo dnf install clickhouse-client
+```
+
+If the client is already included through a package dependency or unified binary, verify the available command.
+
+### 5.3 Local connection
+
+```bash
+clickhouse-client
+```
+
+Connect to a host:
+
+```bash
+clickhouse-client \
+  --host 127.0.0.1 \
+  --port 9000
+```
+
+Specify a user:
+
+```bash
+clickhouse-client \
+  --host 127.0.0.1 \
+  --user default
+```
+
+Avoid placing production passwords directly in shell command arguments because they may be exposed through process listings, shell history or diagnostic output.
+
+### 5.4 Execute a query
+
+```bash
+clickhouse-client --query "SELECT version()"
+```
+
+Show databases:
+
+```bash
+clickhouse-client --query "SHOW DATABASES"
+```
+
+### 5.5 Client configuration
+
+A client configuration can be used for connection defaults. Common locations include user-level ClickHouse client configuration paths, but exact search paths can differ by package and release.
+
+Inspect client help:
+
+```bash
+clickhouse-client --help
+```
+
+For secure environments, use supported credential configuration mechanisms and protect configuration files with restrictive permissions.
+
+### 5.6 Practical exercise
+
+1. Connect locally.
+2. Run `SELECT version()`.
+3. Run `SELECT now()`.
+4. Run `SHOW DATABASES`.
+5. Exit the client.
+6. Connect using an explicit host and port.
+
+## 6. ClickHouse Keeper Installation
+
+### 6.1 What is ClickHouse Keeper?
+
+ClickHouse Keeper is a coordination service designed to provide coordination functionality used by ClickHouse clusters, including replicated table engines.
+
+It provides coordination capabilities such as:
+
+- Maintaining coordination metadata.
+- Supporting distributed synchronization.
+- Managing replication-related coordination state.
+- Supporting cluster operations that depend on coordination.
+
+Keeper is based on a Raft consensus design.
+
+### 6.2 Is Keeper required for a single-node server?
+
+For a basic standalone ClickHouse server using a non-replicated MergeTree table, Keeper is not normally required.
+
+Keeper is relevant when the deployment uses features that require coordination, such as replicated table engines.
+
+Do not install and configure Keeper just because ClickHouse Server is installed. Decide based on the intended architecture.
+
+### 6.3 Keeper deployment considerations
+
+For a production Keeper ensemble:
+
+- Use an odd number of voting members where practical.
+- Three members are a common starting point for a small highly available ensemble.
+- Distribute members across appropriate failure domains.
+- Maintain reliable low-latency connectivity.
+- Synchronize system time.
+- Protect Keeper network access.
+- Persist Keeper state.
+- Monitor quorum and node health.
+- Back up coordination state according to documented procedures.
+- Follow supported version and upgrade guidance.
+
+A single Keeper node has no coordination-service high availability.
+
+### 6.4 Keeper package
+
+Depending on the official package and release, Keeper may be provided through a separate package or a ClickHouse server package with a dedicated executable/subcommand.
+
+Check package availability:
+
+```bash
+# Ubuntu/Debian
+apt-cache search clickhouse | grep -i keeper
+
+# RHEL-family
+dnf search clickhouse | grep -i keeper
+```
+
+Check available commands:
+
+```bash
+clickhouse keeper --help
+clickhouse-keeper --help
+```
+
+Use the official installation documentation to identify the correct package and executable for the selected release.
+
+### 6.5 Keeper configuration
+
+A Keeper configuration typically defines:
+
+- Server identity.
+- TCP listener.
+- Raft configuration.
+- Keeper data directory.
+- Snapshot and log settings.
+- Logging.
+- Cluster member endpoints.
+
+A simplified conceptual configuration is shown below. It is not a complete production configuration and must be adapted to the exact release and deployment topology.
+
+```xml
+<clickhouse>
+    <logger>
+        <level>information</level>
+        <log>/var/log/clickhouse-keeper/keeper.log</log>
+        <errorlog>/var/log/clickhouse-keeper/keeper.err.log</errorlog>
+    </logger>
+
+    <keeper_server>
+        <tcp_port>9181</tcp_port>
+        <server_id>1</server_id>
+
+        <log_storage_path>/var/lib/clickhouse/coordination/log</log_storage_path>
+        <snapshot_storage_path>/var/lib/clickhouse/coordination/snapshots</snapshot_storage_path>
+
+        <raft_configuration>
+            <server>
+                <id>1</id>
+                <hostname>127.0.0.1</hostname>
+                <port>9234</port>
+            </server>
+        </raft_configuration>
+    </keeper_server>
+</clickhouse>
+```
+
+This example illustrates configuration concepts only. A one-member ensemble is not highly available. Validate configuration structure and supported settings against the installed Keeper version.
+
+### 6.6 Keeper service
+
+Service names depend on packaging. Inspect:
+
+```bash
+systemctl list-unit-files | grep -i keeper
+```
+
+If a Keeper unit is installed, inspect it before operating:
+
+```bash
+systemctl cat clickhouse-keeper
+```
+
+Then use the actual service name:
+
+```bash
+sudo systemctl status clickhouse-keeper
+```
+
+### 6.7 Keeper port planning
+
+A common Keeper client port is `9181`. A common Raft communication port in examples is `9234`.
+
+Actual ports are configuration-dependent. Restrict them to the required ClickHouse and Keeper nodes.
+
+### 6.8 Keeper health
+
+Use the Keeper client interface or supported four-letter commands according to the installed version and security configuration. Do not expose administrative Keeper interfaces to untrusted networks.
+
+Useful checks include:
+
+- Is the process active?
+- Is the client port listening?
+- Is the node part of the expected ensemble?
+- Is quorum available?
+- Are coordination requests succeeding?
+- Are logs reporting session or Raft errors?
+
+### 6.9 Practical exercise
+
+In a lab:
+
+1. Identify whether Keeper is needed for the target design.
+2. Inspect the installed Keeper package or executable.
+3. Review a sample configuration.
+4. Identify client and Raft ports.
+5. Explain why a single Keeper node is not highly available.
+6. Do not connect an experimental Keeper node to a production ensemble.
+
+## 7. ClickHouse Service Management
+
+### 7.1 systemd service
+
+For package-based Linux installations, ClickHouse Server is commonly managed through systemd.
+
+Check:
+
+```bash
+sudo systemctl status clickhouse-server
+```
+
+Start:
+
+```bash
+sudo systemctl start clickhouse-server
+```
+
+Stop:
+
+```bash
+sudo systemctl stop clickhouse-server
+```
+
+Restart:
+
+```bash
+sudo systemctl restart clickhouse-server
+```
+
+Enable at boot:
+
+```bash
+sudo systemctl enable clickhouse-server
+```
+
+Enable and start:
+
+```bash
+sudo systemctl enable --now clickhouse-server
+```
+
+### 7.2 Service logs
+
+```bash
+sudo journalctl -u clickhouse-server -n 100 --no-pager
+```
+
+Follow:
+
+```bash
+sudo journalctl -u clickhouse-server -f
+```
+
+Check boot-specific logs:
+
+```bash
+sudo journalctl -u clickhouse-server -b
+```
+
+ClickHouse also writes application logs according to its logging configuration.
+
+### 7.3 Inspect service unit
+
+```bash
+systemctl cat clickhouse-server
+```
+
+```bash
+systemctl show clickhouse-server
+```
+
+### 7.4 Service failure checklist
+
+If the service does not start, check:
+
+1. Configuration syntax.
+2. Data directory ownership.
+3. Log directory ownership.
+4. Filesystem mount availability.
+5. Free disk space.
+6. Inode availability.
+7. Port conflicts.
+8. Memory and process limits.
+9. Recent package or configuration changes.
+10. Application logs and system journal.
+
+### 7.5 Practical exercise
+
+Inspect the ClickHouse service, identify its execution user, command, restart policy and configured environment. Record the results.
+
+## 8. ClickHouse Directory Structure
+
+### 8.1 Common directories
+
+Package-based Linux installations commonly use the following paths:
+
+| Path | Purpose |
+|---|---|
+| `/etc/clickhouse-server/` | Server configuration |
+| `/etc/clickhouse-server/config.xml` | Main server configuration |
+| `/etc/clickhouse-server/users.xml` | User and profile configuration |
+| `/etc/clickhouse-server/config.d/` | Configuration fragments |
+| `/etc/clickhouse-server/users.d/` | User configuration fragments |
+| `/var/lib/clickhouse/` | Database data and state |
+| `/var/log/clickhouse-server/` | Server logs |
+| `/var/run/clickhouse-server/` or runtime path | Runtime files, depending on packaging |
+
+Paths can be customized. Verify effective settings and service arguments.
+
+### 8.2 Inspect directories
+
+```bash
+sudo find /etc/clickhouse-server -maxdepth 2 -type f -print
+```
+
+```bash
+sudo ls -ld /var/lib/clickhouse
+sudo ls -ld /var/log/clickhouse-server
+```
+
+### 8.3 Data directory
+
+The data directory stores database data and associated server state. The internal layout depends on table engines and ClickHouse version.
+
+Do not manually modify, rename or delete files inside the data directory while the server is running.
+
+### 8.4 Configuration directory
+
+The main configuration file may include fragments from `config.d` and `users.d`.
+
+This allows administrators and packages to manage settings in separate files rather than repeatedly editing one large file.
+
+### 8.5 Logs directory
+
+Application logs are useful for:
+
+- Startup failures.
+- Configuration errors.
+- Query and background activity.
+- Storage errors.
+- Replication and coordination issues.
+- Warnings and exceptions.
+
+Protect logs because they may contain query text, metadata or sensitive information.
+
+### 8.6 Practical exercise
+
+Create a directory inventory:
+
+```bash
+sudo find /etc/clickhouse-server -maxdepth 2 -printf '%M %u:%g %p\n'
+sudo du -sh /var/lib/clickhouse /var/log/clickhouse-server 2>/dev/null
+```
+
+Record owner, group and size. Do not change permissions as part of this exercise.
+
+## 9. Main Configuration Files
+
+### 9.1 Configuration architecture
+
+ClickHouse server configuration is commonly split into:
+
+- Main server configuration.
+- User and profile configuration.
+- Optional configuration fragments.
+- Environment and service-manager settings.
+
+Common files:
+
+```text
+/etc/clickhouse-server/config.xml
+/etc/clickhouse-server/users.xml
+```
+
+Common fragment directories:
+
+```text
+/etc/clickhouse-server/config.d/
+/etc/clickhouse-server/users.d/
+```
+
+### 9.2 Why use configuration fragments?
+
+Fragments help separate concerns:
+
+- Network settings.
+- Logging settings.
+- Storage settings.
+- Cluster definitions.
+- User accounts.
+- Settings profiles.
+- Quotas.
+
+This can make configuration management and change review easier.
+
+### 9.3 Inspect included configuration
+
+Look for include directives and related configuration paths:
+
+```bash
+grep -nE 'include|include_from|listen_host|path|logger' \
+  /etc/clickhouse-server/config.xml
+```
+
+Inspect fragments:
+
+```bash
+sudo find /etc/clickhouse-server/config.d \
+  /etc/clickhouse-server/users.d \
+  -maxdepth 1 -type f -print 2>/dev/null
+```
+
+### 9.4 Configuration precedence
+
+Do not assume that all configuration files behave like a simple last-file-wins text merge. ClickHouse has its own configuration processing rules, substitutions, includes and merge behavior.
+
+When a setting does not behave as expected:
+
+1. Inspect the main configuration.
+2. Inspect included fragments.
+3. Inspect environment substitutions.
+4. Inspect the systemd unit and command-line arguments.
+5. Review server logs.
+6. Verify the effective setting through supported interfaces where available.
+
+### 9.5 Configuration change control
+
+For each change, record:
+
+- Setting name.
+- Previous value.
+- New value.
+- Reason.
+- Expected impact.
+- Whether reload or restart is required.
+- Validation query or command.
+- Rollback steps.
+- Change owner and timestamp.
+
+## 10. users.xml
+
+### 10.1 Purpose
+
+`users.xml` contains user-related configuration such as:
+
+- Users.
+- Authentication configuration.
+- Access restrictions.
+- Default databases.
+- Settings profiles.
+- Quotas.
+- User-specific settings.
+
+Many installations also use fragments under `users.d`.
+
+### 10.2 Example user configuration
+
+A simplified illustrative example:
+
+```xml
+<clickhouse>
+    <users>
+        <training_user>
+            <password_sha256_hex>REPLACE_WITH_SHA256_HEX</password_sha256_hex>
+
+            <networks>
+                <ip>127.0.0.1</ip>
+            </networks>
+
+            <profile>default</profile>
+            <quota>default</quota>
+        </training_user>
+    </users>
+</clickhouse>
+```
+
+This example demonstrates the structure only. Use the current official authentication guidance to generate and configure supported password formats. Never use the placeholder as a real credential.
+
+### 10.3 User network restrictions
+
+A user can be restricted by allowed network addresses.
+
+Examples of address types may include:
+
+- Loopback address.
+- Specific host address.
+- Approved subnet.
+- Local network, where appropriate.
+
+Do not grant broad access such as all IPv4 and IPv6 addresses unless there is an approved network security design.
+
+### 10.4 Authentication
+
+ClickHouse supports multiple authentication methods, depending on version and configuration.
+
+Common methods include:
+
+- Password-based authentication.
+- SHA-256 password configuration.
+- Double SHA-1 for compatibility in applicable contexts.
+- LDAP integration.
+- Kerberos or other supported external authentication integrations in applicable deployments.
+- No-password access only where explicitly safe and restricted.
+
+Check current documentation for supported methods and migration guidance.
+
+### 10.5 Password handling
+
+- Use unique credentials.
+- Prefer strong authentication.
+- Do not store plaintext passwords in world-readable files.
+- Restrict file ownership and permissions.
+- Protect configuration backups.
+- Rotate credentials under a controlled procedure.
+- Avoid credentials in shell history and command arguments.
+
+### 10.6 Users and access control SQL
+
+ClickHouse supports SQL-based access management when enabled and configured.
+
+Examples:
+
+```sql
+CREATE USER training_user
+IDENTIFIED WITH sha256_password BY 'REPLACE_WITH_A_STRONG_SECRET';
+```
+
+```sql
+GRANT SELECT ON analytics.* TO training_user;
+```
+
+The exact authentication plugin and access-management settings must be validated for the installed version and server configuration. Do not put a production secret directly into a terminal command or a recorded training script.
+
+### 10.7 Configuration-managed users vs SQL-managed users
+
+A DBA must understand whether users are managed through configuration files, SQL access-control storage or a combination.
+
+Avoid defining the same user inconsistently through multiple management paths. Establish one source of truth and document how changes are deployed.
+
+### 10.8 Practical exercise
+
+1. Inspect existing user configuration without revealing credentials.
+2. Identify network restrictions and profiles.
+3. Identify whether SQL access management is enabled.
+4. Document a least-privilege read-only user design.
+5. Do not change the default user's production access during the lab.
+
+## 11. config.xml
+
+### 11.1 Purpose
+
+`config.xml` is the main ClickHouse server configuration file.
+
+It may define:
+
+- Network listeners.
+- HTTP and native ports.
+- Data paths.
+- Temporary paths.
+- Logging.
+- Interserver communication.
+- Cluster definitions.
+- Resource and server behavior.
+- Includes and configuration substitutions.
+
+### 11.2 Simplified configuration example
+
+The following is an illustrative excerpt, not a complete production configuration:
+
+```xml
+<clickhouse>
+    <logger>
+        <level>information</level>
+        <log>/var/log/clickhouse-server/clickhouse-server.log</log>
+        <errorlog>/var/log/clickhouse-server/clickhouse-server.err.log</errorlog>
+        <size>1000M</size>
+        <count>10</count>
+    </logger>
+
+    <http_port>8123</http_port>
+    <tcp_port>9000</tcp_port>
+
+    <listen_host>127.0.0.1</listen_host>
+
+    <path>/var/lib/clickhouse/</path>
+    <tmp_path>/var/lib/clickhouse/tmp/</tmp_path>
+
+    <user_files_path>/var/lib/clickhouse/user_files/</user_files_path>
+    <format_schema_path>/var/lib/clickhouse/format_schemas/</format_schema_path>
+</clickhouse>
+```
+
+The values are examples. Do not replace a packaged configuration with this excerpt. Review the existing configuration and make targeted changes.
+
+### 11.3 Inspect selected settings
+
+```bash
+grep -nE '<(http_port|tcp_port|listen_host|path|tmp_path)' \
+  /etc/clickhouse-server/config.xml
+```
+
+### 11.4 Configuration validation
+
+ClickHouse configuration errors are often visible in server startup logs.
+
+Before applying changes:
+
+1. Back up the configuration file.
+2. Review XML syntax.
+3. Check the relevant setting documentation.
+4. Validate file ownership and permissions.
+5. Apply the change in a lab or controlled maintenance window.
+6. Inspect logs after reload or restart.
+7. Test client connectivity and database queries.
+
+A generic XML parser can check XML well-formedness, but it cannot verify that every ClickHouse setting is valid for the installed release.
+
+## 12. Configuration Profiles
+
+### 12.1 What is a settings profile?
+
+A settings profile defines a group of settings that can be assigned to users or roles.
+
+Profiles help administrators apply consistent query and resource policies.
+
+Examples of settings areas include:
+
+- Maximum memory for a query.
+- Maximum execution time.
+- Maximum concurrent queries.
+- Read limits.
+- Result limits.
+- Query behavior.
+- External data and resource restrictions.
+
+Exact settings and behavior depend on the ClickHouse version.
+
+### 12.2 Example profile
+
+Illustrative `users.xml` fragment:
+
+```xml
+<clickhouse>
+    <profiles>
+        <readonly_analytics>
+            <readonly>1</readonly>
+            <max_execution_time>60</max_execution_time>
+            <max_memory_usage>4000000000</max_memory_usage>
+        </readonly_analytics>
+    </profiles>
+</clickhouse>
+```
+
+The memory value is expressed in bytes in this example. Select limits based on server capacity and workload measurements, not by copying these values into production.
+
+### 12.3 Assign a profile to a user
+
+Configuration-managed example:
+
+```xml
+<clickhouse>
+    <users>
+        <reporting_user>
+            <password_sha256_hex>REPLACE_WITH_HASH</password_sha256_hex>
+            <networks>
+                <ip>10.10.10.0/24</ip>
+            </networks>
+            <profile>readonly_analytics</profile>
+            <quota>default</quota>
+        </reporting_user>
+    </users>
+</clickhouse>
+```
+
+SQL-managed access control can also associate users and roles with settings profiles where supported.
+
+### 12.4 Profile inheritance
+
+ClickHouse settings profiles can support inheritance and constraints. Review the exact profile merge and inheritance semantics for the release.
+
+Avoid creating long chains of profiles that make effective settings difficult to understand.
+
+### 12.5 Inspect settings
+
+```sql
+SELECT
+    name,
+    value,
+    changed
+FROM system.settings
+WHERE name IN (
+    'max_execution_time',
+    'max_memory_usage',
+    'max_threads'
+);
+```
+
+The `system.settings` view shows settings for the current session. It does not necessarily show every user or server profile policy.
+
+### 12.6 Practical exercise
+
+Design three profiles:
+
+1. Read-only reporting.
+2. Standard application queries.
+3. DBA administration.
+
+For each profile, define intended users, permitted operations and resource limits. Validate exact settings against the installed ClickHouse version before deployment.
+
+## 13. User and Profile Configuration
+
+### 13.1 User design
+
+A production access model should separate:
+
+- Administrative users.
+- Application writers.
+- Reporting users.
+- Monitoring users.
+- Backup operators.
+- Deployment automation.
+
+Each account should receive only the permissions required for its role.
+
+### 13.2 Example role design
+
+```sql
+CREATE ROLE reporting_role;
+GRANT SELECT ON analytics.* TO reporting_role;
+
+CREATE USER reporting_user
+IDENTIFIED WITH sha256_password BY 'REPLACE_WITH_A_STRONG_SECRET';
+
+GRANT reporting_role TO reporting_user;
+```
+
+This is an illustrative SQL workflow. Authentication settings and access-control storage must be configured for the target release.
+
+### 13.3 Read-only user design
+
+A reporting user should generally:
+
+- Read only approved databases and tables.
+- Be restricted to approved source networks.
+- Have query resource limits.
+- Use a dedicated profile.
+- Have a defined quota if appropriate.
+- Not have administrative or DDL privileges.
+
+### 13.4 Application writer design
+
+An application writer should receive only the required insert and query permissions. Do not grant broad administrative rights merely to make an application integration work.
+
+### 13.5 Monitoring user design
+
+A monitoring account should have the minimum permissions needed to read required system metrics and health information.
+
+Avoid giving monitoring agents unrestricted access to business data.
+
+### 13.6 Validate access
+
+Connect as the test user and verify permitted operations.
+
+Example:
+
+```sql
+SELECT currentUser();
+SHOW DATABASES;
+```
+
+Attempt an approved read query, then verify that prohibited operations are denied.
+
+Do not test destructive operations on production data.
+
+### 13.7 Practical exercise
+
+Create an access matrix:
+
+| User type | Required access | Must not have |
+|---|---|---|
+| Reporting | SELECT on approved analytics data | DDL and user administration |
+| Ingestion | Required INSERT access | Unrelated database access |
+| Monitoring | Required system metrics | Business-data access unless necessary |
+| DBA | Approved administration | Shared credentials or uncontrolled access |
+
+## 14. Listening Hosts and Ports
+
+### 14.1 What is a listening host?
+
+A listening host controls which network interfaces accept connections.
+
+A loopback-only listener is generally accessible only from the local machine.
+
+A listener bound to a server address or all interfaces may accept remote connections, subject to firewall and authentication rules.
+
+### 14.2 listen_host
+
+Common configuration concept:
+
+```xml
+<listen_host>127.0.0.1</listen_host>
+```
+
+This is appropriate for local-only access.
+
+To accept connections from a private network, configure the appropriate server interface address or a deliberately selected wildcard listener, and restrict access with firewall and user network rules.
+
+Do not expose the server broadly just to solve a client connectivity problem.
+
+### 14.3 Common ports
+
+| Port | Common purpose |
+|---:|---|
+| 9000 | Native TCP |
+| 8123 | HTTP |
+| 9440 | Native TCP over TLS in common configurations |
+| 8443 | HTTPS in common configurations |
+| 9009 | Interserver communication in common configurations |
+| 9181 | ClickHouse Keeper client port in common configurations |
+
+Port numbers can be changed. Verify the effective configuration.
+
+### 14.4 Inspect listeners
+
+```bash
+sudo ss -lntup
+```
+
+Filter likely ClickHouse ports:
+
+```bash
+sudo ss -lntup | grep -E ':(8123|9000|8443|9440|9009|9181)\b'
+```
+
+### 14.5 Test local connectivity
+
+```bash
+curl -sS http://127.0.0.1:8123/ping
+```
+
+Native client:
+
+```bash
+clickhouse-client --host 127.0.0.1 --port 9000
+```
+
+### 14.6 Test remote connectivity
+
+From an approved client:
+
+```bash
+nc -vz CLICKHOUSE_HOST 9000
+```
+
+```bash
+curl -v http://CLICKHOUSE_HOST:8123/ping
+```
+
+A successful TCP connection does not prove that authentication, SQL execution or authorization works.
+
+### 14.7 Network security checklist
+
+- Bind only required interfaces.
+- Restrict firewall source networks.
+- Enable TLS where required.
+- Configure user network restrictions.
+- Avoid exposing administrative endpoints publicly.
+- Monitor connection failures.
+- Document cluster-internal ports separately from client-facing ports.
+
+## 15. HTTP and Native Protocols
+
+### 15.1 Native protocol
+
+The native protocol is commonly used by `clickhouse-client` and native drivers.
+
+Common default port:
+
+```text
+9000
+```
+
+Advantages include:
+
+- Native ClickHouse client support.
+- Efficient database communication.
+- Support in many language drivers.
+
+The secure native protocol commonly uses port `9440` when configured.
+
+### 15.2 HTTP interface
+
+ClickHouse also supports an HTTP interface.
+
+Common default port:
+
+```text
+8123
+```
+
+Example:
+
+```bash
+curl 'http://127.0.0.1:8123/?query=SELECT%201'
+```
+
+A simple health endpoint:
+
+```bash
+curl -sS http://127.0.0.1:8123/ping
+```
+
+Expected response in a healthy basic configuration is commonly:
+
+```text
+Ok.
+```
+
+### 15.3 HTTP POST
+
+```bash
+curl -sS \
+  -X POST \
+  'http://127.0.0.1:8123/' \
+  --data-binary 'SELECT version()'
+```
+
+For secured installations, configure authenticated and TLS-protected requests. Do not include real passwords in shell history.
+
+### 15.4 Native vs HTTP comparison
+
+| Area | Native protocol | HTTP interface |
+|---|---|---|
+| Common default port | 9000 | 8123 |
+| Typical clients | clickhouse-client and native drivers | curl, HTTP clients and integrations |
+| Transport | Native TCP protocol | HTTP |
+| TLS | Commonly configured on 9440 | Commonly configured on 8443 |
+| Use cases | Database clients and applications | APIs, scripts and integrations |
+
+### 15.5 Verify protocol configuration
+
+Inspect listeners:
+
+```bash
+sudo ss -lntp
+```
+
+Inspect configured ports:
+
+```bash
+grep -nE '<(tcp_port|http_port|tcp_port_secure|https_port)' \
+  /etc/clickhouse-server/config.xml
+```
+
+### 15.6 Practical exercise
+
+1. Query ClickHouse through `clickhouse-client`.
+2. Query the same server through HTTP.
+3. Compare the connection methods.
+4. Test the `/ping` endpoint.
+5. Record which protocols are enabled and which networks can access them.
+
+## 16. Storage Configuration
+
+### 16.1 Default data path
+
+A common package installation uses:
+
+```text
+/var/lib/clickhouse/
+```
+
+The actual path is controlled by server configuration and can be changed.
+
+### 16.2 Inspect storage configuration
+
+```bash
+grep -nE '<(path|tmp_path|user_files_path|format_schema_path)' \
+  /etc/clickhouse-server/config.xml
+```
+
+### 16.3 Data and temporary paths
+
+Common settings include:
+
+- `path`: primary server data path.
+- `tmp_path`: temporary data path.
+- `user_files_path`: user file storage.
+- `format_schema_path`: format schema storage.
+
+Temporary query data can consume significant disk capacity. Monitor both the main data path and temporary storage.
+
+### 16.4 Dedicated data filesystem
+
+A dedicated filesystem can make capacity monitoring and operational management easier.
+
+Example intended layout:
+
+```text
+/data/clickhouse/
+    data/
+    tmp/
+    user_files/
+    format_schemas/
+```
+
+The exact layout should match the actual configuration and service ownership.
+
+### 16.5 Change storage path carefully
+
+Changing the configured data path is not a simple text edit. Existing database files must be migrated safely.
+
+A safe high-level procedure:
+
+1. Review the current configuration and data location.
+2. Confirm the destination filesystem is mounted.
+3. Confirm capacity and filesystem support.
+4. Plan a maintenance window.
+5. Stop ClickHouse cleanly.
+6. Copy or migrate data using a documented method that preserves ownership and metadata.
+7. Update configuration.
+8. Validate permissions and mount persistence.
+9. Start ClickHouse.
+10. Verify databases, tables, logs and queries.
+11. Retain a rollback plan until validation is complete.
+
+Do not use an unreviewed `mv` or recursive copy against a running database data directory.
+
+### 16.6 Multiple disks and storage policies
+
+ClickHouse supports storage configuration and storage policies for applicable table engines and deployments.
+
+Storage policies can be used to manage data placement across disks or volumes. The design must consider:
+
+- Disk definitions.
+- Volume definitions.
+- Policy names.
+- Table-engine support.
+- Data movement.
+- Capacity.
+- Failure domains.
+- Monitoring.
+
+Storage policy configuration is an advanced topic and should be introduced only after understanding the default storage path.
+
+### 16.7 Practical exercise
+
+1. Identify the current data and temporary paths.
+2. Identify the underlying filesystems.
+3. Check available capacity.
+4. Confirm service ownership.
+5. Design a separate data filesystem plan on paper.
+6. Do not migrate the live data directory as part of this exercise.
+
+## 17. Logging Configuration
+
+### 17.1 Why logging matters
+
+Logs help diagnose:
+
+- Startup and shutdown.
+- Configuration parsing.
+- Query failures.
+- Background operations.
+- Storage problems.
+- Authentication and access issues.
+- Replication and Keeper problems.
+- Resource constraints.
+
+### 17.2 Common logging settings
+
+The server configuration may include a logger section with:
+
+- Log level.
+- Main log file.
+- Error log file.
+- Rotation size.
+- Retention count.
+- Console logging options.
+
+Example:
+
+```xml
+<logger>
+    <level>information</level>
+    <log>/var/log/clickhouse-server/clickhouse-server.log</log>
+    <errorlog>/var/log/clickhouse-server/clickhouse-server.err.log</errorlog>
+    <size>1000M</size>
+    <count>10</count>
+</logger>
+```
+
+This is an illustrative excerpt. Verify accepted settings and rotation behavior against the installed release.
+
+### 17.3 Log levels
+
+Common severity levels include:
+
+- trace.
+- debug.
+- information.
+- warning.
+- error.
+- fatal.
+
+Use a suitable production level. Debug or trace logging can generate significant volume and may expose detailed query or operational information.
+
+### 17.4 Read logs
+
+```bash
+sudo tail -f /var/log/clickhouse-server/clickhouse-server.log
+```
+
+Error log:
+
+```bash
+sudo tail -f /var/log/clickhouse-server/clickhouse-server.err.log
+```
+
+Search for errors:
+
+```bash
+sudo grep -iE 'error|exception|fatal' \
+  /var/log/clickhouse-server/clickhouse-server.log | tail -100
+```
+
+### 17.5 Query logging
+
+ClickHouse exposes query-log system tables, subject to configuration and flush behavior.
+
+Example:
+
+```sql
+SELECT
+    event_time,
+    query_duration_ms,
+    read_rows,
+    read_bytes,
+    memory_usage,
+    query
+FROM system.query_log
+WHERE type = 'QueryFinish'
+ORDER BY event_time DESC
+LIMIT 20;
+```
+
+Protect query logs because query text and metadata may contain sensitive information.
+
+### 17.6 Log rotation
+
+Plan for:
+
+- Maximum log volume.
+- Rotation policy.
+- Retention.
+- Compression.
+- Disk capacity.
+- Central log forwarding.
+- Access controls.
+
+Do not configure multiple independent rotation mechanisms to manage the same file unless the interaction is understood.
+
+### 17.7 Practical exercise
+
+1. Identify configured log files.
+2. Inspect current log level.
+3. Read recent startup entries.
+4. Run a harmless SQL query.
+5. Find the related query information where available.
+6. Document log retention and disk monitoring requirements.
+
+## 18. Starting and Stopping ClickHouse
+
+### 18.1 Start
+
+```bash
+sudo systemctl start clickhouse-server
+```
+
+Verify:
+
+```bash
+sudo systemctl is-active clickhouse-server
+```
+
+### 18.2 Stop
+
+```bash
+sudo systemctl stop clickhouse-server
+```
+
+A graceful service stop should be preferred over forcibly killing the process.
+
+### 18.3 Restart
+
+```bash
+sudo systemctl restart clickhouse-server
+```
+
+A restart interrupts client connections and may affect active workloads. Plan production restarts.
+
+### 18.4 Enable at boot
+
+```bash
+sudo systemctl enable clickhouse-server
+```
+
+### 18.5 Verify after startup
+
+```bash
+sudo systemctl status clickhouse-server --no-pager
+sudo ss -lntp
+clickhouse-client --query "SELECT version()"
+```
+
+HTTP health check:
+
+```bash
+curl -sS http://127.0.0.1:8123/ping
+```
+
+### 18.6 Shutdown planning
+
+Before planned maintenance:
+
+- Notify application owners.
+- Check active queries.
+- Check ongoing merges and mutations.
+- Check replication health in clustered environments.
+- Stop or drain ingestion if required.
+- Confirm backup and recovery posture.
+- Use the documented service stop.
+- Verify clean shutdown logs.
+
+### 18.7 Practical exercise
+
+In a lab environment:
+
+1. Start ClickHouse.
+2. Check service status.
+3. Run a query.
+4. Stop ClickHouse.
+5. Verify that listeners are closed.
+6. Start ClickHouse again.
+7. Verify database access.
+
+## 19. Configuration Reloading
+
+### 19.1 Reload vs restart
+
+A configuration reload applies settings that ClickHouse supports reloading without a full server restart.
+
+A restart stops and starts the server process and is required for settings that cannot be changed through reload.
+
+Not every configuration setting is reloadable. The behavior depends on the setting and ClickHouse release.
+
+### 19.2 Identify reloadable settings
+
+Before changing a setting:
+
+1. Consult the documentation for the exact setting.
+2. Determine whether it is dynamically reloadable.
+3. Check whether it is controlled by `config.xml`, `users.xml` or another configuration mechanism.
+4. Identify whether a restart is required.
+5. Plan validation and rollback.
+
+### 19.3 Reload user configuration
+
+ClickHouse supports reloading user-related configuration through documented mechanisms. Depending on version and access-control mode, this may involve a system command or a service reload.
+
+Example command to investigate in the target release:
+
+```sql
+SYSTEM RELOAD CONFIG;
+```
+
+Use only after checking the current documentation and permissions. This command should not be assumed to make every configuration change effective.
+
+### 19.4 systemd reload
+
+```bash
+sudo systemctl reload clickhouse-server
+```
+
+This works only if the service unit supports a reload action and the ClickHouse version handles the relevant configuration as expected.
+
+Inspect:
+
+```bash
+systemctl show clickhouse-server -p CanReload
+systemctl cat clickhouse-server
+```
+
+### 19.5 Restart when required
+
+```bash
+sudo systemctl restart clickhouse-server
+```
+
+Do not use restart as a substitute for understanding configuration reload behavior. It can interrupt active workloads.
+
+### 19.6 Validate a change
+
+After reload or restart:
+
+```bash
+sudo systemctl status clickhouse-server --no-pager
+sudo journalctl -u clickhouse-server -n 100 --no-pager
+```
+
+Test:
+
+```bash
+clickhouse-client --query "SELECT version()"
+```
+
+Verify the specific changed setting through the relevant system table, server behavior or configuration inspection.
+
+### 19.7 Practical exercise
+
+In a lab, change a harmless user/profile setting using the documented configuration method. Reload using the supported mechanism, reconnect and verify the effective setting. Record whether a restart was required.
+
+## 20. Single-Node Deployment
+
+### 20.1 Purpose
+
+A single-node deployment is suitable for:
+
+- Learning.
+- Development.
+- Functional testing.
+- Small internal analytics.
+- Prototyping.
+- Workload evaluation.
+
+It is not highly available. A host, disk or operating-system failure can make the service unavailable.
+
+### 20.2 Deployment assumptions
+
+This lab assumes:
+
+- One supported Linux server.
+- Official ClickHouse packages.
+- One ClickHouse Server.
+- Local ClickHouse Client.
+- A dedicated data filesystem or suitable lab filesystem.
+- Local-only initial access.
+- No replicated table engine.
+- No Keeper requirement for the basic MergeTree lab.
+
+### 20.3 Step 1 – Verify Linux
+
+```bash
+cat /etc/os-release
+uname -r
+lscpu
+free -h
+lsblk -f
+df -hT
+```
+
+### 20.4 Step 2 – Install packages
+
+Follow the current official package repository instructions.
+
+Ubuntu/Debian package installation after repository setup:
+
+```bash
+sudo apt update
+sudo apt install clickhouse-server clickhouse-client
+```
+
+RHEL-family package installation after repository setup:
+
+```bash
+sudo dnf install clickhouse-server clickhouse-client
+```
+
+### 20.5 Step 3 – Inspect configuration
+
+```bash
+sudo ls -l /etc/clickhouse-server/
+sudo grep -nE '<(http_port|tcp_port|listen_host|path)' \
+  /etc/clickhouse-server/config.xml
+```
+
+Do not replace the package configuration with a short example file.
+
+### 20.6 Step 4 – Start the service
+
+```bash
+sudo systemctl enable --now clickhouse-server
+```
+
+Check:
+
+```bash
+sudo systemctl status clickhouse-server --no-pager
+```
+
+### 20.7 Step 5 – Verify listeners
+
+```bash
+sudo ss -lntp | grep -E ':(8123|9000)\b'
+```
+
+For the initial local lab, keep the server accessible only through approved local or private network paths.
+
+### 20.8 Step 6 – Test HTTP
+
+```bash
+curl -sS http://127.0.0.1:8123/ping
+```
+
+### 20.9 Step 7 – Test native client
+
+```bash
+clickhouse-client
+```
+
+Run:
+
+```sql
+SELECT version();
+SELECT now();
+SHOW DATABASES;
+```
+
+### 20.10 Step 8 – Create a training database
+
+```sql
+CREATE DATABASE training;
+```
+
+### 20.11 Step 9 – Create a table
+
+```sql
+CREATE TABLE training.events
+(
+    event_time DateTime,
+    user_id UInt64,
+    event_type LowCardinality(String),
+    country LowCardinality(String)
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (event_type, event_time, user_id);
+```
+
+### 20.12 Step 10 – Insert sample data
+
+```sql
+INSERT INTO training.events
+VALUES
+    ('2025-01-01 10:00:00', 1001, 'page_view', 'IN'),
+    ('2025-01-01 10:05:00', 1002, 'login', 'US'),
+    ('2025-01-01 10:10:00', 1001, 'purchase', 'IN'),
+    ('2025-01-02 11:00:00', 1003, 'page_view', 'GB');
+```
+
+### 20.13 Step 11 – Query data
+
+```sql
+SELECT
+    country,
+    event_type,
+    count() AS event_count
+FROM training.events
+GROUP BY
+    country,
+    event_type
+ORDER BY event_count DESC;
+```
+
+### 20.14 Step 12 – Inspect database metadata
+
+```sql
+SELECT
+    database,
+    name,
+    engine,
+    total_rows,
+    total_bytes
+FROM system.tables
+WHERE database = 'training';
+```
+
+Inspect parts:
+
+```sql
+SELECT
+    database,
+    table,
+    partition,
+    name,
+    rows,
+    bytes_on_disk,
+    active
+FROM system.parts
+WHERE database = 'training'
+  AND table = 'events';
+```
+
+### 20.15 Step 13 – Inspect logs
+
+```bash
+sudo journalctl -u clickhouse-server -n 100 --no-pager
+```
+
+```bash
+sudo tail -n 100 /var/log/clickhouse-server/clickhouse-server.log
+```
+
+### 20.16 Step 14 – Verify restart behavior
+
+In the lab:
+
+```bash
+sudo systemctl restart clickhouse-server
+```
+
+Reconnect and verify that the training database and table still exist.
+
+### 20.17 Step 15 – Document the deployment
+
+Record:
+
+```text
+Hostname:
+Operating system:
+Kernel:
+ClickHouse version:
+Package source:
+Service name:
+Configuration directory:
+Data directory:
+Log directory:
+Native listener:
+HTTP listener:
+Filesystem:
+Service account:
+Authentication method:
+Network access policy:
+Backup plan:
+Monitoring plan:
+```
+
+### 20.18 Single-node production considerations
+
+Before using a single-node server for production, assess:
+
+- Availability requirements.
+- Host and storage failure risk.
+- Backup and restore process.
+- Recovery time objective.
+- Data retention.
+- Capacity and growth.
+- Monitoring and alerting.
+- Security and network access.
+- Maintenance and upgrade windows.
+- Recovery testing.
+
+A single-node service can be reliable for its intended scope, but it does not provide server-level high availability.
+
+## 21. Installation Troubleshooting
+
+### 21.1 Package not found
+
+Possible causes:
+
+- Repository not configured.
+- Incorrect distribution release.
+- Wrong architecture.
+- Repository metadata not refreshed.
+- Repository URL or signing configuration issue.
+
+Commands:
+
+```bash
+apt-cache policy clickhouse-server
+```
+
+```bash
+dnf info clickhouse-server
+```
+
+Review the official installation page and repository configuration.
+
+### 21.2 Service fails to start
+
+```bash
+sudo systemctl status clickhouse-server --no-pager
+sudo journalctl -u clickhouse-server -b -n 200 --no-pager
+```
+
+Check:
+
+```bash
+df -hT
+df -i
+sudo ss -lntp
+```
+
+### 21.3 Permission denied
+
+Inspect service identity:
+
+```bash
+ps -o user,group,pid,cmd -C clickhouse-server
+```
+
+Inspect directory path permissions:
+
+```bash
+namei -l /var/lib/clickhouse
+```
+
+Do not recursively change ownership until you have confirmed the expected service account and path.
+
+### 21.4 Port already in use
+
+```bash
+sudo ss -lntp
+```
+
+Identify the process using the port. Resolve the conflict through a reviewed service or configuration change.
+
+### 21.5 Client connection refused
+
+Check:
+
+- Service active.
+- Correct host and port.
+- Listener binding.
+- Firewall.
+- Routing.
+- TLS vs non-TLS protocol.
+- Client and server compatibility.
+
+### 21.6 Authentication failed
+
+Check:
+
+- Username.
+- Authentication method.
+- Credential configuration.
+- User network restrictions.
+- Access-management mode.
+- Whether the correct server was reached.
+
+Do not solve authentication failures by enabling unrestricted no-password access.
+
+### 21.7 Configuration parse failure
+
+Check recent changes and inspect logs. Validate XML well-formedness, included fragments and release-specific setting names.
+
+A generic XML parser can check syntax but cannot guarantee ClickHouse configuration validity.
+
+## 22. Practical DBA Labs
+
+| Lab | Task | Main commands or concepts |
+|---|---|---|
+| 1 | Review deployment architecture | Server, client, Keeper, shard, replica |
+| 2 | Prepare a Linux host | `uname`, `lscpu`, `free`, `lsblk` |
+| 3 | Inspect official package source | APT/DNF metadata |
+| 4 | Install server and client | Official packages |
+| 5 | Verify server binary and version | `clickhouse-server --version` |
+| 6 | Connect with client | `clickhouse-client` |
+| 7 | Explore Keeper requirements | Architecture and package documentation |
+| 8 | Manage systemd service | `systemctl`, `journalctl` |
+| 9 | Inspect directory layout | `find`, `ls`, `stat` |
+| 10 | Review configuration files | `config.xml`, `users.xml` |
+| 11 | Design user configuration | Users, networks, authentication |
+| 12 | Design settings profiles | Read-only and application profiles |
+| 13 | Inspect network listeners | `ss`, `curl`, `nc` |
+| 14 | Test HTTP and native protocols | HTTP request and native client |
+| 15 | Review storage and logs | Paths, filesystems, log configuration |
+| 16 | Practice safe reload and restart | Reload validation and service checks |
+| 17 | Build single-node environment | Complete deployment workflow |
+| 18 | Troubleshoot a lab failure | Logs, ports, permissions and storage |
+
+## 23. Production Installation Checklist
+
+### Packages and version
+
+- [ ] Official repository or approved package source.
+- [ ] Package signature and origin reviewed.
+- [ ] Version recorded and approved.
+- [ ] Upgrade policy documented.
+- [ ] OS compatibility confirmed.
+
+### Service
+
+- [ ] Server service installed.
+- [ ] Service account verified.
+- [ ] Service starts successfully.
+- [ ] Boot enablement configured.
+- [ ] Logs reviewed.
+- [ ] Service resource limits reviewed.
+
+### Configuration
+
+- [ ] Main configuration backed up.
+- [ ] User configuration reviewed.
+- [ ] Configuration fragments documented.
+- [ ] Listener addresses reviewed.
+- [ ] HTTP and native ports reviewed.
+- [ ] Storage paths verified.
+- [ ] Log settings reviewed.
+- [ ] Reload and restart behavior documented.
+
+### Security
+
+- [ ] Default and administrative users reviewed.
+- [ ] Authentication configured.
+- [ ] User network restrictions configured.
+- [ ] Least-privilege roles planned.
+- [ ] Firewall rules restricted.
+- [ ] TLS requirements assessed.
+- [ ] Secrets protected.
+- [ ] Administrative access audited.
+
+### Operations
+
+- [ ] Data filesystem mounted persistently.
+- [ ] Capacity monitoring enabled.
+- [ ] Backup plan documented.
+- [ ] Restore test planned.
+- [ ] Monitoring enabled.
+- [ ] Alert delivery tested.
+- [ ] Maintenance and rollback procedures documented.
+
+## 24. Interview Questions
+
+1. What are the main components of a ClickHouse deployment?
+2. What is the role of ClickHouse Server?
+3. What is the role of clickhouse-client?
+4. What is ClickHouse Keeper?
+5. Is Keeper required for every single-node ClickHouse installation?
+6. What is the difference between a shard and a replica?
+7. How do you install ClickHouse on Ubuntu?
+8. How do you verify the installed ClickHouse version?
+9. What is the purpose of `config.xml`?
+10. What is the purpose of `users.xml`?
+11. What are `config.d` and `users.d` used for?
+12. What is a ClickHouse settings profile?
+13. How do you restrict a user by source network?
+14. What is the purpose of `listen_host`?
+15. What are the common native and HTTP ports?
+16. What is the difference between the native protocol and HTTP?
+17. Where is ClickHouse data commonly stored?
+18. How do you inspect ClickHouse service logs?
+19. How do you start and stop ClickHouse?
+20. What is the difference between reload and restart?
+21. How do you troubleshoot a service startup failure?
+22. How do you verify that ClickHouse is listening on the expected ports?
+23. What should be checked before changing the data directory?
+24. Why is a single-node deployment not highly available?
+25. What should be recorded in a production installation document?
+
+## 25. Module Completion Checklist
+
+- [ ] Explain ClickHouse single-node and cluster architecture.
+- [ ] Explain shard, replica and Keeper roles.
+- [ ] Install ClickHouse from official Linux packages.
+- [ ] Install and use the server and client.
+- [ ] Explain when Keeper is required.
+- [ ] Manage the ClickHouse systemd service.
+- [ ] Identify configuration, data and log directories.
+- [ ] Explain `config.xml` and `users.xml`.
+- [ ] Understand configuration fragments.
+- [ ] Design users and settings profiles.
+- [ ] Configure and inspect listeners and ports.
+- [ ] Test native and HTTP connectivity.
+- [ ] Understand data and temporary storage paths.
+- [ ] Inspect application and query logs.
+- [ ] Apply safe service reload and restart procedures.
+- [ ] Complete a single-node deployment.
+- [ ] Troubleshoot common installation and configuration failures.
+
+## 26. Recommended Learning Sequence
+
+1. Study deployment architecture.
+2. Prepare the Linux server.
+3. Configure the official package repository.
+4. Install server and client packages.
+5. Verify binaries, service and version.
+6. Understand Keeper and its role in replicated deployments.
+7. Inspect ClickHouse directories and service files.
+8. Study `config.xml` and `users.xml`.
+9. Learn users, roles and profiles.
+10. Configure network listeners and protocols.
+11. Review storage and logging.
+12. Practice service management and reload behavior.
+13. Complete the single-node deployment.
+14. Perform troubleshooting and validation.
+15. Review the production checklist.
+
+## 27. Official Documentation
+
+Use current official documentation for version-specific installation and configuration instructions.
+
+- [ClickHouse Installation](https://clickhouse.com/docs/install)
+- [ClickHouse Documentation](https://clickhouse.com/docs)
+- [ClickHouse Server Configuration Parameters](https://clickhouse.com/docs/operations/server-configuration-parameters)
+- [Configuration Files](https://clickhouse.com/docs/operations/configuration-files)
+- [Access Control and Account Management](https://clickhouse.com/docs/operations/access-rights)
+- [Settings Profiles](https://clickhouse.com/docs/operations/settings/settings-profiles)
+- [ClickHouse Keeper](https://clickhouse.com/docs/guides/sre/keeper/clickhouse-keeper)
+- [ClickHouse Client](https://clickhouse.com/docs/interfaces/cli)
+- [HTTP Interface](https://clickhouse.com/docs/interfaces/http)
+- [System Tables](https://clickhouse.com/docs/operations/system-tables)
+
+---
+
+## Module completion outcome
+
+After completing Module 03, you should be able to install ClickHouse on Linux, understand its core components, manage the service, interpret the main configuration files, configure users and profiles, validate network access and operate a basic single-node deployment.
+
+**Next module:** Module 04 – ClickHouse SQL and Data Types.

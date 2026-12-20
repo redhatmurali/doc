@@ -1,0 +1,2494 @@
+---
+title: Module 07 – PostgreSQL Backup and Recovery
+description: Practical PostgreSQL DBA guide to logical and physical backups, pg_dump, pg_restore, pg_basebackup, WAL archiving, PITR, recovery testing, automation, retention, disaster recovery, RPO and RTO.
+sidebar_position: 7
+---
+
+# Module 07 – Backup and Recovery
+
+## Module objective
+
+This module explains how to protect PostgreSQL data and recover it after logical mistakes, database corruption, storage failure, host loss or a site-level disaster. It covers logical backups, physical backups, base backups, WAL archiving, point-in-time recovery, validation, automation, retention and disaster recovery planning.
+
+The focus is not simply on creating backup files. A backup strategy is successful only when the organization can restore the required data within its recovery objectives.
+
+**Lab environment:** Use a disposable PostgreSQL cluster and separate backup storage. Do not test destructive recovery procedures on a production cluster. Keep the PostgreSQL major version and operating-system details documented.
+
+## Learning outcomes
+
+After completing this module, you should be able to:
+
+- Explain PostgreSQL backup architecture and recovery options.
+- Select logical or physical backup methods for a given requirement.
+- Use `pg_dump`, `pg_dumpall` and `pg_restore`.
+- Understand plain SQL, custom and directory dump formats.
+- Run parallel backup and restore operations.
+- Explain why copying a live data directory is not a valid ordinary backup.
+- Create and restore physical base backups with `pg_basebackup`.
+- Configure and monitor WAL archiving.
+- Explain continuous archiving and point-in-time recovery.
+- Configure recovery targets and perform controlled PITR.
+- Validate backups and conduct recovery drills.
+- Automate backup jobs and enforce retention.
+- Design disaster recovery plans using RPO and RTO.
+
+## Critical safety rules
+
+1. A successful backup command does not prove that the backup is restorable.
+2. Never copy a live PostgreSQL data directory with ordinary `cp` or `rsync` and assume it is a valid physical backup.
+3. A physical base backup must be paired with the WAL required to make it consistent and recoverable.
+4. WAL archives and base backups must be protected from the same failure domain as the primary server.
+5. Never delete WAL files manually from `pg_wal`.
+6. Never overwrite a live `PGDATA` during a recovery exercise.
+7. Test recovery on an isolated target with the correct PostgreSQL major version.
+8. Protect backup credentials, encryption keys, configuration files and global role dumps.
+9. Retention deletion must not remove WAL still required by any retained base backup or recovery objective.
+10. Record and verify recovery results, not just backup job exit codes.
+
+---
+
+# 1. PostgreSQL Backup Architecture
+
+## 1.1 Why backups are required
+
+Backups protect against:
+
+- Accidental `DROP TABLE`, `DROP DATABASE` or destructive updates.
+- Application bugs and bad deployments.
+- Data corruption.
+- Storage or filesystem failure.
+- Host or virtual machine loss.
+- Ransomware and malicious deletion.
+- Regional or site-level disasters.
+- Failed upgrades and migrations.
+- Human error during administration.
+
+Replication improves availability but is not a backup. A replicated `DROP TABLE` or unwanted update can be replicated to the standby.
+
+## 1.2 PostgreSQL recovery building blocks
+
+PostgreSQL backup and recovery uses several complementary mechanisms:
+
+- Logical dumps: SQL-level object and data export.
+- Physical base backups: copies of the physical cluster files.
+- WAL: write-ahead log records required for crash recovery and point-in-time recovery.
+- WAL archiving: preservation of completed WAL segments outside the primary cluster.
+- Recovery configuration: instructions for replaying WAL and optionally stopping at a target.
+- Backup catalog and metadata: records describing backup contents, time, source and required WAL range.
+
+## 1.3 Logical versus physical backup
+
+| Area | Logical backup | Physical backup |
+|---|---|---|
+| Contents | SQL-level schema and data | Cluster files and physical relation storage |
+| Common tools | `pg_dump`, `pg_dumpall` | `pg_basebackup`, supported backup tools |
+| Scope | Database or selected objects | Entire PostgreSQL cluster |
+| Restore | Recreate objects and load data | Restore cluster files and recover using WAL |
+| Portability | Useful for migration and selective restore | Tied to PostgreSQL major version and physical compatibility |
+| Parallelism | Custom/directory formats support parallel restore | Depends on backup tool and storage |
+| PITR | Not by itself a WAL-based PITR base | Base backup plus required WAL supports PITR |
+| Typical use | Object-level recovery, migration, exports | Full cluster recovery and PITR |
+
+A production strategy often uses both.
+
+## 1.4 Backup architecture overview
+
+```text
+                    PostgreSQL Primary
+                           |
+              +------------+------------+
+              |                         |
+         Logical dump               Physical backup
+       pg_dump/pg_dumpall          pg_basebackup/tool
+              |                         |
+              v                         v
+        Backup repository         Base backup repository
+              |                         |
+              +------------+------------+
+                           |
+                    WAL archiving
+                           |
+                           v
+                    WAL repository
+                           |
+                           v
+              Restore base + replay WAL
+                           |
+                           v
+                  Recovery / PITR target
+```
+
+## 1.5 Backup scope
+
+Define exactly what is protected:
+
+- Database schemas and data.
+- Roles and role memberships.
+- Tablespaces and their filesystem layout.
+- Extensions and required shared libraries.
+- PostgreSQL configuration.
+- HBA and identity mapping files.
+- TLS certificates and keys.
+- WAL archives.
+- Backup metadata and manifests.
+- Application configuration and secrets needed for service restoration.
+
+A database dump does not automatically preserve every operating-system, server configuration or external dependency.
+
+## 1.6 Backup strategy by recovery need
+
+| Requirement | Suitable approach |
+|---|---|
+| Export one database | `pg_dump` |
+| Restore selected tables or schemas | Custom or directory dump with `pg_restore` |
+| Save cluster-wide roles and tablespaces | `pg_dumpall --globals-only` |
+| Full cluster recovery | Physical base backup plus WAL |
+| Recover to a time before an error | Base backup plus continuous WAL archive and PITR |
+| Migrate selected objects | Logical dump/restore |
+| Recover a failed primary quickly | Physical standby or HA system plus tested DR backups |
+
+---
+
+# 2. Logical Backup
+
+## 2.1 What is a logical backup?
+
+A logical backup exports database objects and data in a logical representation. It is independent of the source relation file layout and can be restored by recreating objects and loading data.
+
+PostgreSQL's main logical backup utilities are:
+
+- `pg_dump`: one database.
+- `pg_dumpall`: all databases and cluster-wide global objects.
+- `pg_restore`: restore non-plain formats produced by `pg_dump`.
+
+## 2.2 Advantages
+
+- Can restore individual tables, schemas or selected objects.
+- Useful for database migration.
+- Can inspect plain SQL output.
+- Can restore into a different supported environment.
+- Does not require copying the source cluster's physical files.
+
+## 2.3 Limitations
+
+- Large restores can take significant time.
+- Logical dumps do not provide WAL-based PITR.
+- Cluster-wide roles and tablespaces need separate handling.
+- Extensions and external dependencies may need installation.
+- Restore ordering and ownership can require planning.
+- A dump taken at one point in time does not include changes made afterward.
+
+## 2.4 Consistent snapshots
+
+`pg_dump` uses a consistent snapshot for the database contents it exports. Normal application writes can continue during a standard dump, although schema changes and long-running transactions can affect operational behavior.
+
+For multiple databases, separate `pg_dump` executions do not automatically produce one globally synchronized cross-database snapshot.
+
+## 2.5 Backup account
+
+Create a dedicated backup role with only the permissions required by the chosen backup process.
+
+Example role creation by an administrator:
+
+```sql
+CREATE ROLE backup_user LOGIN;
+```
+
+Grant required database connection and object read access according to the database design. Some backup scenarios require broader access, especially for objects with restricted permissions or large objects. Test the role against all objects and record any required grants.
+
+Use a secure credential mechanism such as a protected `.pgpass` file, service file or secret manager. Do not put passwords directly in command-line arguments.
+
+Example `.pgpass` permissions:
+
+```bash
+chmod 600 ~/.pgpass
+```
+
+## 2.6 Logical backup checklist
+
+- [ ] Correct source host and database.
+- [ ] Correct PostgreSQL client utility version.
+- [ ] Backup account has required access.
+- [ ] Destination has enough free space.
+- [ ] Backup output is protected.
+- [ ] Exit status is checked.
+- [ ] File size and metadata are recorded.
+- [ ] Restore test is scheduled.
+- [ ] Retention policy is applied.
+
+---
+
+# 3. Physical Backup
+
+## 3.1 What is a physical backup?
+
+A physical backup captures the PostgreSQL cluster's physical data files. It is used for full-cluster recovery and, with the required WAL, point-in-time recovery.
+
+Physical backups are generally specific to the PostgreSQL major version and physical platform compatibility. Follow the supported tool's requirements.
+
+## 3.2 Physical backup components
+
+A recoverable physical backup normally requires:
+
+- Base backup data.
+- Required WAL to make the backup consistent.
+- WAL archive continuity for the desired recovery period.
+- Backup metadata and integrity information.
+- Compatible PostgreSQL binaries and required extensions.
+- Required configuration and tablespace paths.
+
+## 3.3 Physical backup methods
+
+Common methods include:
+
+- `pg_basebackup`.
+- `pg_backup_start()` and `pg_backup_stop()` with a carefully implemented supported backup process.
+- A backup solution that uses PostgreSQL's backup APIs and manages WAL, metadata, retention and verification.
+
+For most DBAs learning native PostgreSQL physical backup, start with `pg_basebackup`.
+
+## 3.4 Physical backup advantages
+
+- Suitable for full-cluster restoration.
+- Supports PITR when combined with continuous WAL archiving.
+- Preserves physical cluster state.
+- Often efficient for large clusters compared with a full logical export.
+
+## 3.5 Physical backup limitations
+
+- Generally restores the full cluster, not one table directly.
+- Requires compatible major version and physical environment.
+- Tablespace paths and permissions must be handled.
+- Backup size can be large.
+- WAL continuity is essential for recovery.
+- A physical backup alone does not guarantee the required PITR window.
+
+## 3.6 Backup consistency
+
+A physical backup copied while PostgreSQL is running must be taken through a supported online backup mechanism. PostgreSQL's backup APIs and `pg_basebackup` coordinate the backup with WAL so the restored cluster can become consistent.
+
+Do not improvise by copying the data directory while the server is running.
+
+---
+
+# 4. pg_dump
+
+## 4.1 What is pg_dump?
+
+`pg_dump` creates a logical backup of one PostgreSQL database.
+
+It can produce:
+
+- Plain SQL script.
+- Custom archive.
+- Directory archive.
+- Tar archive.
+
+It does not dump cluster-wide roles and tablespaces as a complete cluster-wide globals backup.
+
+## 4.2 Check pg_dump version
+
+```bash
+pg_dump --version
+psql --version
+```
+
+Use a client version that supports the source server. A newer `pg_dump` generally supports dumping older servers within documented compatibility limits, but an older `pg_dump` cannot dump a newer server major version. Check the release documentation.
+
+## 4.3 Basic plain SQL dump
+
+```bash
+pg_dump -h db01.example.internal \
+  -p 5432 \
+  -U backup_user \
+  -d appdb \
+  -f appdb.sql
+```
+
+The output is a SQL script that can be executed by `psql`.
+
+## 4.4 Custom-format dump
+
+```bash
+pg_dump -h db01.example.internal \
+  -p 5432 \
+  -U backup_user \
+  -d appdb \
+  -Fc \
+  -f appdb.dump
+```
+
+Custom format is commonly used because it supports selective restore and parallel restore through `pg_restore`.
+
+## 4.5 Directory-format dump
+
+```bash
+pg_dump -h db01.example.internal \
+  -p 5432 \
+  -U backup_user \
+  -d appdb \
+  -Fd \
+  -j 4 \
+  -f appdb_directory
+```
+
+Directory format supports parallel dump. The destination is a directory containing multiple archive files.
+
+## 4.6 Tar-format dump
+
+```bash
+pg_dump -h db01.example.internal \
+  -p 5432 \
+  -U backup_user \
+  -d appdb \
+  -Ft \
+  -f appdb.tar
+```
+
+Tar format has limitations compared with custom and directory formats, including parallel restore support.
+
+## 4.7 Schema-only dump
+
+```bash
+pg_dump -h db01.example.internal \
+  -U backup_user \
+  -d appdb \
+  --schema-only \
+  -f appdb_schema.sql
+```
+
+Useful for schema review, migration preparation and source control workflows. Protect sensitive definitions and review whether the output includes security-sensitive object definitions.
+
+## 4.8 Data-only dump
+
+```bash
+pg_dump -h db01.example.internal \
+  -U backup_user \
+  -d appdb \
+  --data-only \
+  -Fc \
+  -f appdb_data.dump
+```
+
+A data-only restore depends on the target schema already existing and being compatible.
+
+## 4.9 Select a schema
+
+```bash
+pg_dump -h db01.example.internal \
+  -U backup_user \
+  -d appdb \
+  --schema=sales \
+  -Fc \
+  -f sales.dump
+```
+
+## 4.10 Select a table
+
+```bash
+pg_dump -h db01.example.internal \
+  -U backup_user \
+  -d appdb \
+  --table=sales.orders \
+  -Fc \
+  -f orders.dump
+```
+
+A selective dump may omit dependencies required by the selected object. Inspect the archive and test restore into a disposable target.
+
+## 4.11 Exclude a table
+
+```bash
+pg_dump -h db01.example.internal \
+  -U backup_user \
+  -d appdb \
+  --exclude-table='audit.large_history' \
+  -Fc \
+  -f appdb_without_history.dump
+```
+
+Quoting and wildcard matching depend on shell and `pg_dump` pattern rules. Test the exact pattern.
+
+## 4.12 Compression
+
+Custom and directory formats support compression options. The exact compression methods and options depend on the `pg_dump` version.
+
+Inspect:
+
+```bash
+pg_dump --help
+```
+
+Compression trades CPU for storage and I/O. Benchmark using representative data.
+
+## 4.13 Backup with metadata
+
+Use clear names that include environment, database, date and format.
+
+Example:
+
+```bash
+backup_file="appdb_$(date -u +%Y%m%dT%H%M%SZ).dump"
+
+pg_dump -h db01.example.internal \
+  -U backup_user \
+  -d appdb \
+  -Fc \
+  -f "/backup/postgresql/${backup_file}"
+```
+
+Record:
+
+- Source cluster and database.
+- PostgreSQL server and client versions.
+- Backup start and end time.
+- Command and options.
+- Exit status.
+- File size.
+- Backup checksum.
+- Encryption status.
+- Restore test reference.
+
+---
+
+# 5. pg_dumpall
+
+## 5.1 What is pg_dumpall?
+
+`pg_dumpall` creates a logical dump of an entire PostgreSQL cluster, including database definitions and global objects such as roles and tablespaces.
+
+It typically uses `pg_dump` internally for each database and emits a plain SQL script.
+
+## 5.2 Full cluster logical dump
+
+```bash
+pg_dumpall -h db01.example.internal \
+  -p 5432 \
+  -U postgres \
+  -f cluster_all.sql
+```
+
+This can be a large operation. Ensure adequate destination space and a secure location.
+
+## 5.3 Globals-only dump
+
+```bash
+pg_dumpall -h db01.example.internal \
+  -U postgres \
+  --globals-only \
+  -f globals.sql
+```
+
+This includes global objects such as roles and tablespaces. Treat it as sensitive because role definitions can include password verifiers and other security-related details.
+
+## 5.4 Roles-only dump
+
+```bash
+pg_dumpall -h db01.example.internal \
+  -U postgres \
+  --roles-only \
+  -f roles.sql
+```
+
+Review the options supported by the installed version. Use a role with adequate catalog visibility and privileges.
+
+## 5.5 Restore pg_dumpall output
+
+A plain SQL dump is restored using `psql`:
+
+```bash
+psql -h target-db \
+  -U postgres \
+  -d postgres \
+  -X \
+  -v ON_ERROR_STOP=1 \
+  -f cluster_all.sql
+```
+
+The script may create databases and connect to them. Run it with a role authorized to perform all included operations.
+
+## 5.6 Important limitations
+
+- `pg_dumpall` output is plain SQL; it is not a custom archive.
+- It does not provide physical PITR.
+- Separate databases are dumped individually, not as one globally synchronized snapshot.
+- Cluster-wide role and tablespace restore can conflict with objects already present on the target.
+- Password verifiers and security definitions require protection.
+
+## 5.7 Recommended approach
+
+For many production environments, keep separate logical backups of each database plus a globals-only dump. This can make selective restore and operational handling easier.
+
+---
+
+# 6. pg_restore
+
+## 6.1 What is pg_restore?
+
+`pg_restore` restores archive formats created by `pg_dump`, such as custom, directory and tar.
+
+It does not restore a plain SQL script. Use `psql` for plain SQL dumps.
+
+## 6.2 List archive contents
+
+```bash
+pg_restore --list appdb.dump
+```
+
+Save a table of contents:
+
+```bash
+pg_restore --list appdb.dump > appdb.toc
+```
+
+Inspect the archive before restore, especially when restoring selected objects or into a different ownership model.
+
+## 6.3 Restore into an existing database
+
+Create the target database first:
+
+```sql
+CREATE DATABASE appdb_restore OWNER app_owner;
+```
+
+Then restore:
+
+```bash
+pg_restore \
+  -h target-db \
+  -U restore_user \
+  -d appdb_restore \
+  --verbose \
+  appdb.dump
+```
+
+## 6.4 Restore and create database
+
+If the dump includes database creation metadata:
+
+```bash
+pg_restore \
+  -h target-db \
+  -U postgres \
+  --create \
+  --dbname=postgres \
+  --verbose \
+  appdb.dump
+```
+
+With `--create`, the database named in the archive is created and the connection database is used as the initial administrative connection. Review archive contents and target naming before execution.
+
+## 6.5 Clean before restore
+
+```bash
+pg_restore \
+  -h target-db \
+  -U restore_user \
+  -d appdb_restore \
+  --clean \
+  --if-exists \
+  --verbose \
+  appdb.dump
+```
+
+`--clean` drops objects before recreating them. It is destructive. Confirm the target database and object scope.
+
+## 6.6 No owner
+
+```bash
+pg_restore \
+  -h target-db \
+  -U restore_user \
+  -d appdb_restore \
+  --no-owner \
+  appdb.dump
+```
+
+Use this when restoring into a different role environment and ownership will be assigned separately. Understand the security and operational consequences.
+
+## 6.7 No privileges
+
+```bash
+pg_restore \
+  -h target-db \
+  -U restore_user \
+  -d appdb_restore \
+  --no-acl \
+  appdb.dump
+```
+
+`--no-acl` skips restoration of grants and revokes. Apply a deliberate target permission model afterward.
+
+## 6.8 Selective restore
+
+List archive objects:
+
+```bash
+pg_restore --list appdb.dump
+```
+
+Create and edit a table-of-contents list, then restore only the selected entries:
+
+```bash
+pg_restore \
+  -h target-db \
+  -U restore_user \
+  -d appdb_restore \
+  --use-list=appdb.toc \
+  appdb.dump
+```
+
+Alternatively, use supported schema/table selection options. Dependency ordering matters; selective restores may fail when required types, functions, schemas or referenced objects are missing.
+
+## 6.9 Restore error handling
+
+Use:
+
+```bash
+pg_restore --exit-on-error ...
+```
+
+For automation, capture:
+
+- Exit code.
+- Standard output and error.
+- Restore duration.
+- Objects restored and skipped.
+- Target database state.
+- Validation results.
+
+A restore that completes with warnings or skipped objects still requires investigation.
+
+---
+
+# 7. SQL Dump Formats
+
+## 7.1 Plain format
+
+Create:
+
+```bash
+pg_dump -Fp -d appdb -f appdb.sql
+```
+
+Restore:
+
+```bash
+psql -X -v ON_ERROR_STOP=1 -d appdb_restore -f appdb.sql
+```
+
+Characteristics:
+
+- Human-readable SQL.
+- Easy to inspect and edit.
+- Can be compressed with external tools.
+- No `pg_restore` selective archive interface.
+- No parallel restore through `pg_restore`.
+
+## 7.2 Custom format
+
+Create:
+
+```bash
+pg_dump -Fc -d appdb -f appdb.dump
+```
+
+Restore:
+
+```bash
+pg_restore -d appdb_restore appdb.dump
+```
+
+Characteristics:
+
+- Compressed archive format.
+- Supports archive listing.
+- Supports selective restore.
+- Supports parallel restore.
+- Common choice for operational database backups.
+
+## 7.3 Directory format
+
+Create:
+
+```bash
+pg_dump -Fd -j 4 -d appdb -f appdb_dir
+```
+
+Characteristics:
+
+- Directory containing archive files.
+- Supports parallel dump and restore.
+- Useful for large databases and parallel workflows.
+- Must preserve the complete directory structure.
+
+## 7.4 Tar format
+
+Create:
+
+```bash
+pg_dump -Ft -d appdb -f appdb.tar
+```
+
+Characteristics:
+
+- Tar archive.
+- Can be inspected with archive tools.
+- Supports some selective restore operations through `pg_restore`.
+- Does not support parallel restore in the same way as custom/directory formats.
+
+## 7.5 Format comparison
+
+| Format | Output | Parallel dump | Parallel restore | Selective restore |
+|---|---|---:|---:|---:|
+| Plain (`-Fp`) | SQL file | No | No | By editing SQL or targeted dump |
+| Custom (`-Fc`) | One archive file | No | Yes | Yes |
+| Directory (`-Fd`) | Directory of files | Yes | Yes | Yes |
+| Tar (`-Ft`) | Tar archive | No | No | Yes |
+
+Check the installed utility's help and documentation for version-specific behavior.
+
+---
+
+# 8. Custom and Directory Formats
+
+## 8.1 Choosing custom format
+
+Custom format is a practical default for many database-level logical backups because it combines one archive file with selective and parallel restore capabilities.
+
+Example:
+
+```bash
+pg_dump -Fc -d appdb -f appdb.dump
+```
+
+Inspect:
+
+```bash
+pg_restore --list appdb.dump
+```
+
+## 8.2 Choosing directory format
+
+Directory format is useful when parallel dump is important.
+
+```bash
+pg_dump -Fd -j 6 -d appdb -f /backup/appdb_dir
+```
+
+The output is a directory, not a single file. Ensure the backup system copies and retains the entire directory tree.
+
+## 8.3 Directory format integrity
+
+Validate that:
+
+- The dump command completed successfully.
+- The directory contains expected files.
+- Files are readable by the restore account.
+- The directory has been fully copied to backup storage.
+- Checksums or storage integrity checks pass.
+- `pg_restore --list` can read the archive.
+- A restore test succeeds.
+
+## 8.4 Compression and CPU
+
+Compression can reduce network and storage costs but can consume CPU. Measure:
+
+- Source CPU.
+- Target CPU.
+- Storage throughput.
+- Network bandwidth.
+- Backup duration.
+- Restore duration.
+- Compressed and uncompressed size.
+
+## 8.5 Archive encryption
+
+`pg_dump` archive output is not a complete encryption-at-rest strategy by itself. Use approved encrypted storage, encryption tooling or a backup platform with key management.
+
+Protect encryption keys separately from the backup data. Losing the key can make a backup unusable.
+
+---
+
+# 9. Parallel Backup and Restore
+
+## 9.1 Parallel dump
+
+Parallel dump is supported with directory format:
+
+```bash
+pg_dump -Fd -j 4 -d appdb -f appdb_dir
+```
+
+`-j 4` uses four worker jobs. The leader also performs coordination and other work.
+
+## 9.2 Parallel restore
+
+Custom and directory archives support parallel restore:
+
+```bash
+pg_restore -j 4 -d appdb_restore appdb.dump
+```
+
+Or:
+
+```bash
+pg_restore -j 4 -d appdb_restore appdb_dir
+```
+
+## 9.3 Choosing worker count
+
+More workers do not always mean faster backups. Consider:
+
+- CPU cores.
+- Storage IOPS and throughput.
+- Network bandwidth.
+- Source query workload.
+- Target write capacity.
+- Memory.
+- WAL generation.
+- Lock contention and connection limits.
+
+Benchmark with representative data.
+
+## 9.4 Parallel restore dependencies
+
+The restore scheduler respects archive dependencies, but some objects must be restored in sequence. A high worker count can increase I/O contention and resource consumption.
+
+## 9.5 Monitor restore
+
+During restore, monitor:
+
+- Active sessions.
+- CPU and memory.
+- Disk throughput and free space.
+- WAL generation.
+- Replication lag, if target is replicated.
+- Long-running operations.
+- Error output.
+
+Useful query:
+
+```sql
+SELECT
+    pid,
+    usename,
+    application_name,
+    state,
+    wait_event_type,
+    wait_event,
+    now() - query_start AS query_age,
+    left(query, 160) AS query
+FROM pg_stat_activity
+WHERE datname = 'appdb_restore'
+ORDER BY query_start NULLS LAST;
+```
+
+---
+
+# 10. File System Level Backup
+
+## 10.1 Why ordinary file copying is unsafe
+
+PostgreSQL modifies data files while running. Copying the data directory with ordinary filesystem commands can capture files from inconsistent points in time.
+
+The result may not be a valid recoverable backup.
+
+Do not use this as an ordinary live backup:
+
+```bash
+# UNSAFE for a live PostgreSQL data directory
+cp -a "$PGDATA" /backup/pgdata
+```
+
+The same warning applies to ordinary `rsync` of a live data directory unless it is part of a specifically supported snapshot/backup design.
+
+## 10.2 Valid physical backup approaches
+
+Supported approaches include:
+
+- `pg_basebackup`.
+- PostgreSQL backup APIs used correctly by a backup tool.
+- Storage snapshots coordinated with PostgreSQL backup procedures and WAL requirements.
+- A PostgreSQL-aware backup solution.
+
+## 10.3 Offline filesystem copy
+
+A cold copy can be made only after PostgreSQL has been cleanly stopped and all relevant storage, including tablespaces, is handled correctly.
+
+Even then, use a documented and tested procedure. A cold copy is not a substitute for a managed backup strategy and may require a full outage.
+
+## 10.4 Storage snapshots
+
+A storage snapshot is not automatically a valid PostgreSQL backup.
+
+The process must account for:
+
+- Snapshot consistency across all relevant volumes.
+- PostgreSQL backup mode or a supported coordination method.
+- WAL required for recovery.
+- Tablespace volumes.
+- Snapshot crash consistency.
+- Snapshot retention and export.
+- Recovery testing.
+
+Follow the storage vendor and PostgreSQL backup tool documentation.
+
+## 10.5 Filesystem backup checklist
+
+- [ ] Backup method is PostgreSQL-aware.
+- [ ] All data and tablespace volumes are included.
+- [ ] WAL requirements are satisfied.
+- [ ] Snapshot consistency is documented.
+- [ ] Backup metadata is retained.
+- [ ] Restore procedure is tested.
+- [ ] Backup is stored outside the primary failure domain.
+
+---
+
+# 11. Base Backups
+
+## 11.1 What is a base backup?
+
+A base backup is a physical copy of the PostgreSQL cluster taken using a supported backup process. It provides the starting point for physical recovery.
+
+For PITR, the base backup must be combined with a continuous and complete sequence of required WAL.
+
+## 11.2 Base backup requirements
+
+Plan for:
+
+- Compatible PostgreSQL major version.
+- Sufficient destination capacity.
+- Backup role with replication privilege and required access.
+- `max_wal_senders` capacity.
+- Network bandwidth.
+- Tablespace mapping.
+- WAL inclusion or archive strategy.
+- Backup completion metadata.
+- Secure transport and storage.
+
+## 11.3 Backup label and metadata
+
+Physical backup tools record metadata required for recovery. Preserve the backup manifest and associated metadata.
+
+Do not rename or remove files inside a base backup arbitrarily.
+
+## 11.4 Base backup plus WAL
+
+A base backup represents a physical cluster state during a backup interval. WAL makes it possible for PostgreSQL to bring the restored files to a consistent state and replay subsequent transactions.
+
+The required WAL range depends on the backup method and recovery target.
+
+## 11.5 Base backup retention
+
+Do not remove a base backup while it is still needed for the recovery window or by a dependent backup chain. For incremental backup systems, follow the tool's chain and retention rules.
+
+---
+
+# 12. pg_basebackup
+
+## 12.1 What is pg_basebackup?
+
+`pg_basebackup` is PostgreSQL's native utility for taking a physical backup of a running cluster using the replication protocol.
+
+It can create a base backup in plain or tar format and can include or stream WAL depending on options and version.
+
+## 12.2 Configure the backup role
+
+An administrator can create a dedicated replication role:
+
+```sql
+CREATE ROLE physical_backup
+WITH LOGIN REPLICATION;
+```
+
+Configure `pg_hba.conf` to permit the backup connection from the approved backup host and use an approved secure authentication method.
+
+Reload configuration after an HBA change:
+
+```sql
+SELECT pg_reload_conf();
+```
+
+The exact HBA record must match the source, user, database/replication connection type and authentication policy. Do not open replication access broadly.
+
+## 12.3 Check replication settings
+
+```sql
+SHOW max_wal_senders;
+SHOW wal_level;
+SHOW max_replication_slots;
+```
+
+`pg_basebackup` requirements depend on selected options and PostgreSQL version. Ensure enough WAL sender capacity for backup and replication workloads.
+
+## 12.4 Basic base backup
+
+```bash
+pg_basebackup \
+  -h db01.example.internal \
+  -p 5432 \
+  -U physical_backup \
+  -D /backup/pg_base/appdb_cluster \
+  -Fp \
+  -P
+```
+
+`-Fp` selects plain output and `-P` displays progress.
+
+Use a destination that does not already contain conflicting data. Protect credentials using a secure method.
+
+## 12.5 Include WAL
+
+A common approach is to use streaming WAL:
+
+```bash
+pg_basebackup \
+  -h db01.example.internal \
+  -U physical_backup \
+  -D /backup/pg_base/base_01 \
+  -Fp \
+  -X stream \
+  -P
+```
+
+The `-X` modes and exact behavior are version-dependent. Review the installed `pg_basebackup --help` and official documentation.
+
+## 12.6 Tar format
+
+```bash
+pg_basebackup \
+  -h db01.example.internal \
+  -U physical_backup \
+  -D /backup/pg_base/base_tar \
+  -Ft \
+  -X stream \
+  -P
+```
+
+Tar output produces tar archives for the data and tablespaces. Restore requires extracting them into the correct layout and handling tablespace paths.
+
+## 12.7 Create a backup manifest
+
+Modern PostgreSQL versions support backup manifests and verification options. Inspect:
+
+```bash
+pg_basebackup --help
+```
+
+Where supported, use manifest verification:
+
+```bash
+pg_verifybackup /backup/pg_base/base_01
+```
+
+`pg_verifybackup` checks a backup manifest and file checksums where available. It does not prove that the cluster can start or that the application can operate after recovery.
+
+## 12.8 Tablespace mapping
+
+If the source uses tablespaces, the backup must preserve or map their locations appropriately.
+
+`pg_basebackup` supports tablespace mapping options. Consult the exact version documentation and plan destination directories with correct ownership and permissions.
+
+Do not assume that a backup directory on one filesystem automatically includes all tablespace data.
+
+## 12.9 Monitor backup progress
+
+On supported releases, inspect backup progress:
+
+```sql
+SELECT *
+FROM pg_stat_progress_basebackup;
+```
+
+Also monitor source load, network, destination disk and WAL sender usage.
+
+## 12.10 Base backup operational checklist
+
+- [ ] Correct source cluster.
+- [ ] Correct PostgreSQL utility version.
+- [ ] Backup role and HBA access validated.
+- [ ] Destination path empty and secure.
+- [ ] Sufficient disk capacity.
+- [ ] Tablespace mapping handled.
+- [ ] WAL strategy selected.
+- [ ] Backup exit code checked.
+- [ ] Manifest verified where available.
+- [ ] Restore test completed.
+
+---
+
+# 13. WAL Archiving
+
+## 13.1 What is WAL?
+
+Write-ahead logging records changes before modified data pages are written to their final relation files. WAL supports crash recovery, replication and point-in-time recovery.
+
+WAL files are stored in `pg_wal` while needed by the running cluster.
+
+## 13.2 What is WAL archiving?
+
+WAL archiving copies completed WAL segments to an archive destination. These archived segments can be used with a base backup to recover a cluster to a later point.
+
+## 13.3 Key settings
+
+Inspect:
+
+```sql
+SHOW wal_level;
+SHOW archive_mode;
+SHOW archive_command;
+SHOW archive_timeout;
+```
+
+Typical configuration example:
+
+```conf
+wal_level = replica
+archive_mode = on
+archive_command = 'test ! -f /pgarchive/%f && cp %p /pgarchive/%f'
+```
+
+This is an illustrative local-filesystem example, not a complete production archive design. It needs secure permissions, reliable storage, monitoring, error handling and retention management.
+
+## 13.4 Archive command behavior
+
+- `%p` represents the source WAL file path.
+- `%f` represents the WAL file name.
+
+The archive command must return success only when the WAL file has been safely archived. If it fails, PostgreSQL retries.
+
+Do not return success before the destination has safely received the file. Do not overwrite an existing archive file without verifying that it is the same WAL segment.
+
+## 13.5 Archive destination
+
+A production archive destination should be:
+
+- Outside the primary data filesystem failure domain.
+- Protected against unauthorized modification.
+- Monitored for capacity and write failures.
+- Included in backup and disaster recovery procedures.
+- Durable enough for the required recovery objectives.
+- Protected by encryption and access controls.
+
+## 13.6 Reload or restart
+
+`archive_command` and some related settings have different context requirements. Check:
+
+```sql
+SELECT name, setting, context, pending_restart
+FROM pg_settings
+WHERE name IN ('archive_mode', 'archive_command', 'archive_timeout');
+```
+
+`archive_mode` requires server restart when changed. Other settings may be reloadable. Confirm the parameter context for the installed version.
+
+## 13.7 Monitor archiver
+
+```sql
+SELECT
+    archived_count,
+    last_archived_wal,
+    last_archived_time,
+    failed_count,
+    last_failed_wal,
+    last_failed_time,
+    stats_reset
+FROM pg_stat_archiver;
+```
+
+A rising `failed_count` or stale `last_archived_time` can indicate archive problems. Interpret this with write workload and WAL generation.
+
+## 13.8 WAL archive validation
+
+Verify that:
+
+- WAL files arrive at the archive destination.
+- File names are preserved.
+- Files are complete and readable.
+- Archive failures alert promptly.
+- The archive has enough capacity.
+- Retention does not delete WAL needed by retained base backups.
+- Recovery can retrieve the files.
+
+## 13.9 Avoid unsafe WAL cleanup
+
+Never delete files from `pg_wal` manually. Resolve retention through PostgreSQL settings, replication slot management, archive repair and supported operational procedures.
+
+---
+
+# 14. Continuous Archiving
+
+## 14.1 What is continuous archiving?
+
+Continuous archiving combines a physical base backup with a continuous sequence of archived WAL segments. This allows PostgreSQL to replay changes after the base backup and recover to a later point.
+
+## 14.2 Recovery sequence
+
+```text
+Base backup
+    |
+    v
+Restore physical cluster
+    |
+    v
+Retrieve required WAL
+    |
+    v
+Replay WAL records
+    |
+    +---- Continue to latest available WAL
+    |
+    +---- Stop at configured recovery target (PITR)
+```
+
+## 14.3 Required components
+
+- A valid base backup.
+- All WAL required to make the backup consistent.
+- Continuous archived WAL after the base backup.
+- Correct archive retrieval configuration.
+- Compatible PostgreSQL binaries and extensions.
+- Correct tablespace locations.
+- Recovery target, if PITR is required.
+
+## 14.4 WAL continuity
+
+Missing WAL segments can prevent recovery beyond the point where the gap occurs.
+
+Maintain a reliable archive and verify that the archive covers the intended recovery window.
+
+## 14.5 Backup and WAL retention relationship
+
+A retained base backup requires the WAL needed to recover it. Retention design must preserve a usable base backup and its complete WAL chain for every promised recovery point.
+
+Do not use a simplistic independent age-based deletion policy for base backups and WAL.
+
+## 14.6 Archive retrieval
+
+During recovery, PostgreSQL can retrieve archived WAL using `restore_command`.
+
+Example:
+
+```conf
+restore_command = 'cp /pgarchive/%f %p'
+```
+
+This is a local path example. Production retrieval may use a secure backup tool, object storage client or archive management utility.
+
+The command must return a nonzero status when the requested file is unavailable so PostgreSQL can follow the recovery process correctly.
+
+## 14.7 Continuous archive monitoring
+
+Monitor:
+
+- Last successful archive time.
+- Archive failure count.
+- WAL generation rate.
+- Archive destination free space.
+- Missing or delayed segments.
+- Backup age.
+- Latest recoverable time.
+- Recovery test success.
+
+---
+
+# 15. Point-in-Time Recovery (PITR)
+
+## 15.1 What is PITR?
+
+Point-in-Time Recovery restores a physical base backup and replays WAL until a specified recovery target. The target can be a timestamp, transaction ID, named restore point or other supported target.
+
+PITR is useful when a destructive action or data corruption event occurs and the organization needs to recover to a point before the event.
+
+## 15.2 PITR requirements
+
+- Valid physical base backup.
+- Required WAL from the base backup through the target.
+- Working archive retrieval.
+- Correct PostgreSQL major version.
+- Correct configuration and tablespace paths.
+- A separate recovery destination.
+- A clearly selected target and validation plan.
+
+## 15.3 Recovery target types
+
+Depending on PostgreSQL version, supported targets include:
+
+- `recovery_target_time`
+- `recovery_target_xid`
+- `recovery_target_lsn`
+- `recovery_target_name`
+- `recovery_target = 'immediate'`
+
+Check the exact version documentation for target syntax and semantics.
+
+## 15.4 Named restore points
+
+Before a planned risky operation, an administrator can create a named restore point:
+
+```sql
+SELECT pg_create_restore_point('before_release_2026_12');
+```
+
+The restore point is recorded in WAL. It can be used as a recovery target if the corresponding WAL is archived and retained.
+
+A restore point does not replace a backup.
+
+## 15.5 Recovery target time
+
+Example recovery configuration:
+
+```conf
+restore_command = 'cp /pgarchive/%f %p'
+recovery_target_time = '2026-12-20 10:30:00+00'
+recovery_target_action = 'pause'
+```
+
+The timestamp must be selected with the correct timezone and incident timeline. Use an isolated recovery environment.
+
+## 15.6 Recovery target name
+
+```conf
+restore_command = 'cp /pgarchive/%f %p'
+recovery_target_name = 'before_release_2026_12'
+recovery_target_action = 'pause'
+```
+
+Use a named restore point created before the event, and confirm that the required WAL is available.
+
+## 15.7 Recovery target action
+
+Common target actions include:
+
+- `pause`: pause at the target so the operator can inspect the recovered state.
+- `promote`: promote the recovered instance after reaching the target.
+- `shutdown`: stop recovery at the target.
+
+The default and supported behavior can vary by version. Choose deliberately and test it.
+
+## 15.8 PITR workflow
+
+1. Identify the incident and desired recovery target.
+2. Preserve the original primary and archive evidence.
+3. Select a base backup that predates the target.
+4. Confirm required WAL is available.
+5. Prepare an isolated recovery host or directory.
+6. Restore the base backup.
+7. Restore tablespace paths and permissions.
+8. Configure archive retrieval and recovery target.
+9. Start PostgreSQL in recovery.
+10. Monitor recovery logs.
+11. Pause or stop at the target as designed.
+12. Validate database state and application data.
+13. Obtain approval before making the recovered instance authoritative.
+14. Preserve incident evidence and document the recovery.
+
+## 15.9 Recovery timeline and transaction selection
+
+When recovering before an accidental change:
+
+- Identify the time of the event.
+- Account for timezone differences.
+- Check application and PostgreSQL logs.
+- Use transaction or restore-point information where available.
+- Recover to a safe point before the destructive action.
+- Validate that expected transactions are present and unwanted changes are absent.
+
+Timestamp selection should be based on evidence, not guesswork.
+
+## 15.10 PostgreSQL 12 and later recovery configuration
+
+In PostgreSQL 12 and later, recovery configuration is stored in normal PostgreSQL configuration settings, and recovery is triggered by the presence of `recovery.signal` or `standby.signal` in the data directory.
+
+A PITR setup typically uses:
+
+- `recovery.signal`
+- `restore_command`
+- `recovery_target_*` settings
+
+The old `recovery.conf` file is no longer used in PostgreSQL 12 and later.
+
+For PostgreSQL 11 and earlier, recovery configuration used `recovery.conf`. Follow the documentation for that exact major version; do not mix the two approaches.
+
+## 15.11 Create recovery.signal
+
+For PostgreSQL 12 and later, after restoring the base backup into an isolated target:
+
+```bash
+touch /path/to/recovery/PGDATA/recovery.signal
+chown postgres:postgres /path/to/recovery/PGDATA/recovery.signal
+chmod 600 /path/to/recovery/PGDATA/recovery.signal
+```
+
+Use the correct PostgreSQL OS account and actual recovery data directory. Confirm the file is present before starting the recovery instance.
+
+## 15.12 Example recovery configuration
+
+In `postgresql.conf` or an included configuration file for PostgreSQL 12 and later:
+
+```conf
+restore_command = 'cp /pgarchive/%f %p'
+recovery_target_time = '2026-12-20 10:30:00+00'
+recovery_target_action = 'pause'
+```
+
+Then create `recovery.signal` in the restored data directory and start the recovery instance.
+
+Do not point the recovery instance at the production archive using credentials or paths that permit destructive changes.
+
+## 15.13 Timeline handling
+
+After recovery and promotion, PostgreSQL can create a new timeline. Preserve archived WAL and timeline history files. They are required to understand and recover across timeline changes.
+
+Do not combine unrelated clusters' WAL archives.
+
+## 15.14 PITR cautions
+
+- A target before the base backup cannot be reached from that backup.
+- Missing WAL breaks the recovery chain.
+- Tablespace paths must be valid.
+- Required extensions must be available.
+- Recovery target timestamps must use the correct timezone.
+- Do not promote before validating the recovered state.
+- Preserve the original failed system for investigation where possible.
+
+---
+
+# 16. Recovery Configuration
+
+## 16.1 Configuration files
+
+For PostgreSQL 12 and later, recovery settings are regular PostgreSQL configuration parameters. Recovery is initiated by signal files in the data directory.
+
+Common settings include:
+
+```conf
+restore_command = '...'
+recovery_target = '...'
+recovery_target_time = '...'
+recovery_target_xid = '...'
+recovery_target_lsn = '...'
+recovery_target_name = '...'
+recovery_target_action = 'pause'
+recovery_target_timeline = 'latest'
+```
+
+Only configure the target parameter needed for the recovery scenario. Do not set conflicting recovery targets.
+
+## 16.2 restore_command
+
+`restore_command` retrieves a requested WAL file from the archive and copies it to the path PostgreSQL supplies.
+
+The command must:
+
+- Handle the requested filename safely.
+- Return success only when the file is retrieved.
+- Return failure when the file is not available.
+- Avoid exposing archive credentials.
+- Log useful errors without leaking secrets.
+
+## 16.3 recovery_target_timeline
+
+A recovery target timeline determines which timeline PostgreSQL follows during recovery. `latest` is commonly used to follow the latest available timeline, but recovery design must account for forks and timeline history.
+
+Do not combine WAL from unrelated clusters.
+
+## 16.4 Recovery configuration verification
+
+Before starting:
+
+- Confirm restored data directory.
+- Confirm signal file.
+- Confirm PostgreSQL version.
+- Confirm restore command and archive access.
+- Confirm target settings.
+- Confirm tablespace links and mounts.
+- Confirm permissions.
+- Confirm target port and network isolation.
+- Confirm logs and monitoring.
+
+## 16.5 Recovery logs
+
+Monitor PostgreSQL logs for:
+
+- Entering archive recovery.
+- Requested WAL segment.
+- Archive retrieval success or failure.
+- WAL replay progress.
+- Reaching recovery target.
+- Pause, shutdown or promotion.
+- Missing WAL or timeline errors.
+
+Use the logs to establish the actual recovery point.
+
+---
+
+# 17. Recovery Testing
+
+## 17.1 Why recovery testing matters
+
+A backup file can exist and still be unusable due to:
+
+- Incomplete archive.
+- Missing WAL.
+- Corrupt backup data.
+- Wrong PostgreSQL version.
+- Missing extension.
+- Incorrect permissions.
+- Invalid tablespace path.
+- Lost encryption key.
+- Incomplete global objects.
+- Incorrect restore procedure.
+
+Recovery tests expose these issues before an incident.
+
+## 17.2 Types of tests
+
+| Test | Purpose |
+|---|---|
+| Archive listing | Confirm logical archive is readable |
+| Checksum/manifest validation | Detect file integrity issues |
+| Isolated restore | Confirm backup can be restored |
+| Application validation | Confirm application can use recovered data |
+| PITR test | Confirm base backup and WAL chain work |
+| DR exercise | Confirm people, process and infrastructure meet RTO/RPO |
+
+## 17.3 Restore into an isolated environment
+
+Never test destructive restore commands against the production database.
+
+Use:
+
+- Separate VM or host.
+- Separate data directory.
+- Separate port.
+- Isolated network.
+- Separate service identity where appropriate.
+- Controlled credentials.
+- Adequate disk capacity.
+
+## 17.4 Logical restore validation
+
+Check:
+
+- Database created.
+- Schemas and tables present.
+- Expected row counts.
+- Constraints and indexes.
+- Functions, triggers and extensions.
+- Roles and grants.
+- Sequences and identity behavior.
+- Large objects.
+- Application connectivity.
+
+## 17.5 Physical restore validation
+
+Check:
+
+- Cluster starts successfully.
+- Required WAL is replayed.
+- Tablespaces are accessible.
+- Database catalogs are readable.
+- Roles and databases are present.
+- Extensions load.
+- Applications can connect.
+- Data consistency checks pass.
+
+## 17.6 PITR validation
+
+Create a lab restore point, generate known transactions before and after it, restore to the target and verify that the recovered state matches expectations.
+
+Record the actual recovered timestamp and timeline from logs and database state.
+
+## 17.7 Recovery test report
+
+Record:
+
+- Backup identifier.
+- Backup start and end.
+- Backup type and format.
+- Source version.
+- Restore target version.
+- Recovery start and finish.
+- Recovered point in time.
+- Errors and warnings.
+- Validation queries.
+- Application test result.
+- Measured RTO.
+- Observed data loss window.
+- Follow-up actions.
+
+---
+
+# 18. Backup Validation
+
+## 18.1 Validation layers
+
+Use several layers rather than relying on one check:
+
+1. Job exit status.
+2. Expected file or directory exists.
+3. File size is plausible.
+4. Checksums or manifest verification pass.
+5. Archive can be listed.
+6. Backup can be restored.
+7. Restored database passes validation.
+8. Application can use the restored data.
+
+## 18.2 Validate a logical archive
+
+```bash
+pg_restore --list /backup/appdb.dump >/tmp/appdb_contents.txt
+test -s /tmp/appdb_contents.txt
+```
+
+This verifies that the archive can be read and listed. It is not a full restore test.
+
+## 18.3 Verify file checksum
+
+```bash
+sha256sum /backup/appdb.dump > /backup/appdb.dump.sha256
+sha256sum -c /backup/appdb.dump.sha256
+```
+
+Store checksum metadata separately enough to detect unintended replacement or corruption. A checksum generated after corruption does not prove the original backup was valid.
+
+## 18.4 Verify physical backup manifest
+
+Where supported:
+
+```bash
+pg_verifybackup /backup/pg_base/base_01
+```
+
+Use the matching PostgreSQL version's tool and follow its requirements. Verification checks manifest integrity and checksums; it does not replace starting the backup and testing recovery.
+
+## 18.5 Logical data validation
+
+Example table counts:
+
+```sql
+SELECT count(*) FROM sales.orders;
+SELECT count(*) FROM sales.customers;
+```
+
+For large databases, full row counts can be expensive. Select critical tables and business reconciliation queries based on service requirements.
+
+## 18.6 Object validation
+
+Inspect:
+
+```text
+\dn+
+\dt *.*
+\di *.*
+\df *.*
+\dp
+```
+
+Also inspect extensions:
+
+```sql
+SELECT extname, extversion
+FROM pg_extension
+ORDER BY extname;
+```
+
+## 18.7 Application validation
+
+Test:
+
+- Authentication.
+- Read operations.
+- Controlled write operations.
+- Critical reports.
+- Background jobs.
+- External integrations.
+- Connection pool behavior.
+- Performance-sensitive queries.
+
+Do not connect production applications to an isolated recovery instance unless the test plan explicitly requires it.
+
+---
+
+# 19. Backup Automation
+
+## 19.1 Automation principles
+
+A backup job should be:
+
+- Repeatable.
+- Idempotent where possible.
+- Secure.
+- Observable.
+- Failure-aware.
+- Retention-aware.
+- Restore-tested.
+- Documented.
+
+Do not build a backup script that silently overwrites the previous successful backup.
+
+## 19.2 Example logical backup script
+
+This example uses custom format and basic error handling. Adapt paths, authentication, logging and retention to your environment.
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+DB_HOST="127.0.0.1"
+DB_PORT="5432"
+DB_NAME="appdb"
+DB_USER="backup_user"
+BACKUP_DIR="/backup/postgresql/logical"
+LOG_DIR="/var/log/postgresql-backup"
+
+TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+BACKUP_FILE="${BACKUP_DIR}/${DB_NAME}_${TIMESTAMP}.dump"
+LOG_FILE="${LOG_DIR}/${DB_NAME}_${TIMESTAMP}.log"
+
+mkdir -p "$BACKUP_DIR" "$LOG_DIR"
+chmod 700 "$BACKUP_DIR" "$LOG_DIR"
+
+{
+  echo "Backup started: $(date -u --iso-8601=seconds)"
+  pg_dump \
+    -h "$DB_HOST" \
+    -p "$DB_PORT" \
+    -U "$DB_USER" \
+    -d "$DB_NAME" \
+    -Fc \
+    -f "$BACKUP_FILE"
+
+  test -s "$BACKUP_FILE"
+  pg_restore --list "$BACKUP_FILE" >/dev/null
+  sha256sum "$BACKUP_FILE" > "${BACKUP_FILE}.sha256"
+
+  echo "Backup completed: $(date -u --iso-8601=seconds)"
+  stat "$BACKUP_FILE"
+} >>"$LOG_FILE" 2>&1
+```
+
+Use `.pgpass`, a service file or a secret manager for credentials. Ensure the script runs under a dedicated operating-system account and that directory permissions are appropriate.
+
+## 19.3 Add failure notification
+
+Production automation should send an alert when:
+
+- Backup command fails.
+- Destination is unavailable.
+- File size is unexpectedly small.
+- Archive validation fails.
+- Checksum validation fails.
+- Backup age exceeds the policy.
+- Retention job fails.
+- Backup repository is near capacity.
+
+The notification system itself must be monitored.
+
+## 19.4 Schedule with systemd timer or cron
+
+Cron example:
+
+```cron
+0 1 * * * /usr/local/sbin/pg-logical-backup.sh
+```
+
+Systemd timers provide structured service status, journal logging and dependency handling. Use the scheduling mechanism standardized by your operations team.
+
+## 19.5 Avoid overlapping jobs
+
+Use a lock mechanism to prevent multiple backup jobs from writing to the same destination concurrently.
+
+Example using `flock`:
+
+```bash
+flock -n /run/lock/pg-logical-backup.lock \
+  /usr/local/sbin/pg-logical-backup.sh
+```
+
+Ensure lock path permissions and service account are correct.
+
+## 19.6 Backup monitoring table
+
+Track at least:
+
+| Field | Meaning |
+|---|---|
+| Backup ID | Unique identifier |
+| Cluster | Source cluster |
+| Database | Database name or cluster scope |
+| Type | Logical or physical |
+| Start time | Job start |
+| End time | Job completion |
+| Status | Success, failed or warning |
+| Size | Output size |
+| Checksum | Integrity reference |
+| Location | Repository |
+| WAL coverage | Relevant WAL range for physical recovery |
+| Restore test | Last successful test |
+| Retention expiry | Planned deletion date |
+
+---
+
+# 20. Backup Retention Policies
+
+## 20.1 What is retention?
+
+Retention defines how long backups and associated recovery data are preserved.
+
+A retention policy must match:
+
+- Business requirements.
+- Regulatory obligations.
+- RPO and RTO.
+- Storage capacity.
+- Restore performance.
+- Disaster scenarios.
+- Backup chain dependencies.
+
+## 20.2 Example retention policy
+
+Illustrative policy only:
+
+| Backup type | Example retention |
+|---|---|
+| Daily logical backups | 14 days |
+| Weekly logical backups | 8 weeks |
+| Monthly backups | 12 months |
+| Physical base backups | Enough generations for required recovery window |
+| WAL archives | Continuous coverage for retained base backups and PITR window |
+| Off-site copies | Defined by disaster recovery policy |
+
+Actual retention must be approved by business, security and compliance owners.
+
+## 20.3 Retention dependency
+
+WAL retention must preserve the WAL required by each retained base backup and desired recovery window.
+
+Deleting old WAL based only on file age can invalidate a base backup's recovery chain.
+
+Use a PostgreSQL-aware backup manager or a carefully designed retention process.
+
+## 20.4 Backup repository protection
+
+Apply:
+
+- Encryption at rest.
+- Encryption in transit.
+- Role-based access.
+- Immutable or write-once retention where appropriate.
+- Separate administrative credentials.
+- Off-site or cross-region copies.
+- Audit logging.
+- Periodic access review.
+
+## 20.5 Ransomware considerations
+
+Protect backup repositories from the same credentials and network paths used by production servers. Use immutable storage, separate accounts and controlled deletion permissions where possible.
+
+## 20.6 Retention cleanup
+
+Before deletion:
+
+1. Identify backup dependencies.
+2. Confirm a newer valid backup exists.
+3. Confirm required WAL coverage remains.
+4. Confirm retention and legal hold rules.
+5. Verify off-site copy status.
+6. Record the deletion.
+7. Monitor repository capacity.
+
+Do not use broad `rm` commands against active backup repositories without a validated retention design.
+
+---
+
+# 21. Disaster Recovery Planning
+
+## 21.1 What is disaster recovery?
+
+Disaster recovery (DR) is the coordinated process of restoring database service after a major incident such as host loss, storage failure, ransomware, data corruption or site outage.
+
+A DR plan includes technology, people, communications, decision authority and validation.
+
+## 21.2 DR architecture components
+
+- Primary PostgreSQL cluster.
+- Physical standby or alternate recovery environment where required.
+- Base backup repository.
+- WAL archive repository.
+- Off-site or cross-region copy.
+- Backup catalog and metadata.
+- Secrets and encryption key recovery.
+- Infrastructure-as-code or host build procedures.
+- DNS and application cutover process.
+- Monitoring and alerting.
+- Recovery runbooks and contacts.
+
+## 21.3 Failure scenarios
+
+| Scenario | Recovery approach |
+|---|---|
+| Accidental table deletion | Logical restore to alternate DB or PITR to a separate instance |
+| Database corruption | Restore physical backup and WAL, then validate |
+| Primary host failure | Promote standby if designed and safe; otherwise restore physical backup |
+| Storage volume failure | Restore to replacement storage or alternate host |
+| Site outage | Activate alternate region/site according to DR plan |
+| Ransomware | Isolate affected systems and restore protected immutable backups |
+| Failed upgrade | Restore tested pre-upgrade backup or follow documented rollback plan |
+
+## 21.4 DR runbook sections
+
+A practical runbook should contain:
+
+1. Incident declaration and severity.
+2. Decision authority.
+3. Affected cluster and service identification.
+4. Source preservation and forensic requirements.
+5. Recovery method selection.
+6. Backup and WAL selection.
+7. Infrastructure provisioning.
+8. Restore and recovery execution.
+9. Database validation.
+10. Application cutover.
+11. Monitoring and stabilization.
+12. Communication and status updates.
+13. Failback plan.
+14. Incident review and corrective actions.
+
+## 21.5 DR isolation
+
+During recovery:
+
+- Keep the recovery target isolated until validated.
+- Prevent applications from writing to both old and recovered systems.
+- Avoid duplicate service identities and conflicting replication.
+- Protect original data for forensic or reconciliation purposes.
+- Confirm DNS, load balancers and connection pools point to the intended system.
+
+## 21.6 Failback
+
+Failback is the controlled return from the DR environment to the preferred production environment. It may require replication or a new migration.
+
+Do not assume that simply starting the original primary is safe after a DR promotion. Prevent split-brain and define which cluster is authoritative.
+
+## 21.7 DR exercise
+
+Run exercises that test:
+
+- Infrastructure availability.
+- Credential and key retrieval.
+- Backup access.
+- WAL archive access.
+- Restore procedure.
+- Application configuration.
+- DNS/network cutover.
+- RPO and RTO measurement.
+- Stakeholder communication.
+- Failback.
+
+---
+
+# 22. RPO and RTO
+
+## 22.1 Recovery Point Objective (RPO)
+
+RPO is the maximum acceptable amount of data loss measured in time.
+
+Example:
+
+- RPO = 15 minutes.
+- The organization accepts losing at most 15 minutes of data changes in a disaster.
+
+A 15-minute RPO requires a backup and replication/archive design that can meet that data-loss window under the defined failure scenario. A daily dump alone cannot meet it.
+
+## 22.2 Recovery Time Objective (RTO)
+
+RTO is the target time to restore the service to an agreed usable state after an incident.
+
+Example:
+
+- RTO = 2 hours.
+- The database and dependent application service should be restored and validated within two hours.
+
+RTO includes detection, decision-making, infrastructure provisioning, restore/recovery, validation and application cutover—not just the time taken by the restore command.
+
+## 22.3 RPO and RTO comparison
+
+| Metric | Question answered | Example |
+|---|---|---|
+| RPO | How much data can we lose? | 15 minutes |
+| RTO | How long can service be unavailable? | 2 hours |
+
+## 22.4 Backup frequency and RPO
+
+Backup frequency alone does not define RPO.
+
+For example:
+
+- Daily logical backups may provide a long data-loss window.
+- Frequent base backups plus continuous WAL archiving can provide a smaller recovery point.
+- Synchronous or asynchronous replication has its own failure and data-loss characteristics.
+- Archive delay and missing WAL can make the actual recoverable point older than expected.
+
+Measure the latest recoverable point, not just the scheduled backup time.
+
+## 22.5 RTO factors
+
+RTO depends on:
+
+- Backup size.
+- Storage throughput.
+- Network throughput.
+- Compression and decompression.
+- WAL replay volume.
+- Number of objects.
+- Index build time.
+- Extension availability.
+- Infrastructure provisioning.
+- Application validation.
+- DNS and connection cutover.
+- Staff availability and approval process.
+
+## 22.6 RPO/RTO service tiers
+
+Illustrative service tiers:
+
+| Tier | Example RPO | Example RTO | Possible design direction |
+|---|---:|---:|---|
+| Critical | Seconds to minutes | Minutes to under an hour | HA/replication plus protected backups and tested failover |
+| Important | 15–60 minutes | 1–4 hours | Frequent WAL archiving and prepared recovery infrastructure |
+| Standard | Several hours | 4–12 hours | Scheduled backups with tested restore process |
+| Non-critical | 24 hours | 24–72 hours | Daily backups and documented manual recovery |
+
+These are examples, not universal standards. Business owners must approve targets and test that the architecture can meet them.
+
+## 22.7 Measure actual RPO
+
+Record:
+
+- Time of last known successful transaction.
+- Latest archived WAL and archive time.
+- Latest recoverable timestamp from tests.
+- Replica state, if relevant.
+- Time when failure was detected.
+
+Do not use the timestamp of the most recent base backup as the only RPO measure when continuous WAL is available.
+
+## 22.8 Measure actual RTO
+
+Measure each stage:
+
+1. Incident declaration.
+2. Access to backup and infrastructure.
+3. Restore start.
+4. Base restore completion.
+5. WAL replay completion.
+6. Database validation.
+7. Application validation.
+8. Traffic cutover.
+
+Use timed exercises to identify bottlenecks.
+
+---
+
+# 23. Practical Backup and Recovery Labs
+
+Use a disposable cluster, separate backup destination and a separate recovery instance. Confirm that no command targets production.
+
+## Lab 1 – Logical backup
+
+**Objective:** Create and inspect a custom-format dump.
+
+Tasks:
+
+1. Create a lab database with tables and sample data.
+2. Run `pg_dump -Fc`.
+3. Check exit status and file size.
+4. Run `pg_restore --list`.
+5. Calculate a SHA-256 checksum.
+6. Record backup metadata.
+
+**Deliverable:** Logical backup report.
+
+## Lab 2 – Plain SQL dump and restore
+
+**Objective:** Understand plain SQL format.
+
+Tasks:
+
+1. Create a plain SQL dump.
+2. Create a new target database.
+3. Restore using `psql -X -v ON_ERROR_STOP=1`.
+4. Compare schema and row counts.
+5. Record any ownership or extension differences.
+
+**Deliverable:** Plain dump restore report.
+
+## Lab 3 – pg_dumpall globals
+
+**Objective:** Protect cluster-wide objects.
+
+Tasks:
+
+1. Create lab roles and a lab tablespace if available.
+2. Run `pg_dumpall --globals-only`.
+3. Inspect the SQL output securely.
+4. Restore into a disposable cluster.
+5. Verify roles and global objects.
+
+**Deliverable:** Globals backup and restore record.
+
+## Lab 4 – Selective restore
+
+**Objective:** Restore selected objects.
+
+Tasks:
+
+1. Create a custom-format dump with multiple schemas.
+2. List archive contents.
+3. Restore one schema into a test database.
+4. Restore a selected table.
+5. Identify missing dependencies.
+6. Document a safe dependency-aware approach.
+
+**Deliverable:** Selective restore procedure.
+
+## Lab 5 – Parallel dump and restore
+
+**Objective:** Compare parallel performance.
+
+Tasks:
+
+1. Generate a representative lab dataset.
+2. Dump in directory format with multiple jobs.
+3. Restore with multiple jobs.
+4. Record elapsed time and resource use.
+5. Repeat with a different job count.
+6. Compare throughput and contention.
+
+**Deliverable:** Parallel backup benchmark.
+
+## Lab 6 – pg_basebackup
+
+**Objective:** Create a physical base backup.
+
+Tasks:
+
+1. Create a dedicated replication backup role.
+2. Configure a restricted HBA entry.
+3. Validate `max_wal_senders`.
+4. Run `pg_basebackup`.
+5. Inspect output and metadata.
+6. Run `pg_verifybackup` if supported.
+7. Record backup size and duration.
+
+**Deliverable:** Physical base backup report.
+
+## Lab 7 – WAL archive configuration
+
+**Objective:** Configure and monitor WAL archiving.
+
+Tasks:
+
+1. Prepare a dedicated lab archive destination.
+2. Configure `archive_mode` and `archive_command`.
+3. Restart where required.
+4. Generate lab writes.
+5. Inspect `pg_stat_archiver`.
+6. Verify archived WAL files.
+7. Simulate a controlled archive failure in the lab.
+8. Restore archive operation and verify recovery.
+
+**Deliverable:** WAL archive operations runbook.
+
+## Lab 8 – Recover a base backup
+
+**Objective:** Restore a physical backup.
+
+Tasks:
+
+1. Stop the isolated recovery instance.
+2. Prepare a clean recovery data directory.
+3. Restore the base backup.
+4. Verify ownership and tablespace paths.
+5. Configure WAL retrieval.
+6. Start recovery.
+7. Review logs and validate the database.
+
+**Deliverable:** Physical restore report.
+
+## Lab 9 – Named restore point and PITR
+
+**Objective:** Recover to a known restore point.
+
+Tasks:
+
+1. Generate a known initial row.
+2. Create a named restore point.
+3. Insert a second known row.
+4. Ensure WAL is archived.
+5. Restore a base backup to an isolated target.
+6. Configure recovery to the named restore point.
+7. Verify the first row exists and the later row does not.
+8. Record the recovered timeline and time.
+
+**Deliverable:** PITR validation report.
+
+## Lab 10 – Recover before an accidental change
+
+**Objective:** Practise an incident-style PITR.
+
+Tasks:
+
+1. Create and archive a base backup.
+2. Insert known data.
+3. Record the incident timeline.
+4. Perform a destructive operation in the lab.
+5. Select a recovery target before the operation.
+6. Recover to a separate instance.
+7. Validate data.
+8. Document cutover and rollback decisions.
+
+**Deliverable:** Accidental deletion recovery runbook.
+
+## Lab 11 – Backup automation
+
+**Objective:** Build a reliable logical backup job.
+
+Tasks:
+
+1. Write a script with strict error handling.
+2. Use secure credentials.
+3. Prevent overlapping jobs.
+4. Validate archive readability.
+5. Calculate checksums.
+6. Log start, end, status and size.
+7. Configure scheduled execution.
+8. Test failure notification.
+
+**Deliverable:** Automated backup script and monitoring specification.
+
+## Lab 12 – Retention policy
+
+**Objective:** Design safe retention.
+
+Tasks:
+
+1. Define recovery window.
+2. Inventory base backups.
+3. Inventory WAL archives.
+4. Identify backup-to-WAL dependencies.
+5. Define deletion rules.
+6. Test policy against a copy of repository metadata.
+7. Document immutable and off-site retention.
+
+**Deliverable:** Backup retention policy.
+
+## Lab 13 – Recovery time exercise
+
+**Objective:** Measure actual RTO.
+
+Tasks:
+
+1. Prepare a representative backup.
+2. Start a timed recovery exercise.
+3. Record each recovery stage.
+4. Validate database and application.
+5. Calculate total elapsed time.
+6. Identify the slowest stages.
+7. Propose improvements.
+
+**Deliverable:** RTO measurement report.
+
+## Lab 14 – Disaster recovery exercise
+
+**Objective:** Test end-to-end DR readiness.
+
+Tasks:
+
+1. Declare a simulated primary-site failure.
+2. Confirm decision authority and contacts.
+3. Access off-site backup and WAL.
+4. Provision recovery infrastructure.
+5. Restore and validate PostgreSQL.
+6. Validate application connectivity.
+7. Perform controlled cutover.
+8. Measure RPO and RTO.
+9. Document failback.
+10. Conduct a post-exercise review.
+
+**Deliverable:** DR exercise report and action plan.
+
+---
+
+# 24. Production Backup and Recovery Checklist
+
+## Backup design
+
+- [ ] Logical and physical backup requirements documented.
+- [ ] Backup scope is clear.
+- [ ] Roles and tablespaces are included where required.
+- [ ] PostgreSQL and utility versions recorded.
+- [ ] Backup destinations are outside the primary failure domain.
+- [ ] Encryption and key management implemented.
+- [ ] Backup access is least-privilege.
+
+## Logical backups
+
+- [ ] `pg_dump` format selected deliberately.
+- [ ] `pg_dumpall --globals-only` scheduled where required.
+- [ ] Selective restore dependencies understood.
+- [ ] Exit status checked.
+- [ ] Archive listing validated.
+- [ ] Checksums recorded.
+- [ ] Restore test completed.
+
+## Physical backups
+
+- [ ] `pg_basebackup` or supported backup tool configured.
+- [ ] Backup role and HBA restrictions verified.
+- [ ] Tablespace mapping documented.
+- [ ] WAL strategy defined.
+- [ ] Backup manifest verified where available.
+- [ ] Physical restore tested.
+- [ ] Base backup and WAL retention linked.
+
+## WAL and PITR
+
+- [ ] WAL archiving enabled where required.
+- [ ] Archive failures monitored.
+- [ ] Archive destination protected.
+- [ ] WAL continuity verified.
+- [ ] Replication slot retention monitored.
+- [ ] Recovery target procedure documented.
+- [ ] Named restore points used for appropriate planned changes.
+- [ ] PITR tested on an isolated instance.
+
+## Automation and retention
+
+- [ ] Jobs cannot silently overwrite successful backups.
+- [ ] Overlapping execution prevented.
+- [ ] Failure notifications tested.
+- [ ] Backup age monitored.
+- [ ] Retention dependencies understood.
+- [ ] Immutable/off-site copies protected.
+- [ ] Deletion is logged and controlled.
+
+## Disaster recovery
+
+- [ ] RPO approved by business.
+- [ ] RTO approved by business.
+- [ ] Recovery infrastructure documented.
+- [ ] Credentials and keys recoverable.
+- [ ] Recovery runbook current.
+- [ ] DR contacts and escalation clear.
+- [ ] Recovery drills scheduled.
+- [ ] Actual RPO and RTO measured.
+- [ ] Failback procedure documented.
+
+---
+
+# 25. DBA Quick Reference
+
+| Task | Command |
+|---|---|
+| Check pg_dump version | `pg_dump --version` |
+| Plain logical dump | `pg_dump -Fp` |
+| Custom logical dump | `pg_dump -Fc` |
+| Directory dump | `pg_dump -Fd -j 4` |
+| Full cluster SQL dump | `pg_dumpall` |
+| Global objects dump | `pg_dumpall --globals-only` |
+| List archive contents | `pg_restore --list` |
+| Restore custom archive | `pg_restore -d target archive.dump` |
+| Restore plain SQL | `psql -X -v ON_ERROR_STOP=1 -d target -f dump.sql` |
+| Parallel restore | `pg_restore -j 4` |
+| Physical base backup | `pg_basebackup` |
+| Verify physical backup | `pg_verifybackup` |
+| Archiver statistics | `SELECT * FROM pg_stat_archiver;` |
+| Base backup progress | `pg_stat_progress_basebackup` |
+| Create restore point | `pg_create_restore_point()` |
+| Replication slots | `SELECT * FROM pg_replication_slots;` |
+| WAL directory size | `pg_ls_waldir()` |
+| Check filesystem | `df -hT` |
+| Check inodes | `df -i` |
+
+---
+
+# 26. What You Must Master
+
+Prioritize these capabilities:
+
+1. Select logical or physical backup based on recovery requirements.
+2. Create and restore custom-format dumps.
+3. Use `pg_dumpall` for global objects.
+4. Understand plain, custom, directory and tar formats.
+5. Perform parallel backup and restore.
+6. Create a physical base backup using `pg_basebackup`.
+7. Configure and monitor WAL archiving.
+8. Explain continuous archiving and WAL continuity.
+9. Perform PITR using a timestamp or named restore point.
+10. Understand modern recovery configuration using `recovery.signal`.
+11. Validate logical and physical backups.
+12. Automate backups with failure detection.
+13. Design retention without breaking WAL dependencies.
+14. Conduct a DR exercise and measure RPO/RTO.
+
+You should be able to restore a database from a logical archive, rebuild a physical cluster from a base backup, replay WAL to a chosen point and prove the recovery process through a documented test.
+
+## Suggested study sequence
+
+| Stage | Topics | Suggested effort |
+|---|---|---:|
+| 1 | Backup architecture and logical backup | 2 days |
+| 2 | pg_dump, pg_dumpall and pg_restore | 3 days |
+| 3 | Dump formats and parallel operations | 2 days |
+| 4 | Physical backup and pg_basebackup | 2–3 days |
+| 5 | WAL archiving and continuous archiving | 2–3 days |
+| 6 | PITR and recovery configuration | 3 days |
+| 7 | Validation, automation and retention | 2–3 days |
+| 8 | DR planning and recovery drills | 2–3 days |
+
+**Suggested total:** Approximately 18–22 focused study days, including hands-on recovery exercises.
+
+## Next module
+
+**Module 08 – PostgreSQL WAL and Checkpoint Management**
+
+Suggested topics:
+
+1. Write-Ahead Logging architecture.
+2. WAL records and WAL segments.
+3. WAL generation and write process.
+4. WAL buffers.
+5. WAL writer.
+6. Checkpoint architecture.
+7. Checkpoint behavior and tuning.
+8. `max_wal_size` and `min_wal_size`.
+9. WAL retention and recycling.
+10. Replication slots and retained WAL.
+11. WAL monitoring and troubleshooting.
+12. Checkpoint and WAL performance analysis.
+
+---
+
+# Official Documentation and References
+
+Use the documentation matching the installed PostgreSQL major release.
+
+- [PostgreSQL Documentation](https://www.postgresql.org/docs/)
+- [Backup and Restore Overview](https://www.postgresql.org/docs/current/backup.html)
+- [SQL Dump](https://www.postgresql.org/docs/current/backup-dump.html)
+- [pg_dump](https://www.postgresql.org/docs/current/app-pgdump.html)
+- [pg_dumpall](https://www.postgresql.org/docs/current/app-pg-dumpall.html)
+- [pg_restore](https://www.postgresql.org/docs/current/app-pgrestore.html)
+- [File System Level Backup](https://www.postgresql.org/docs/current/backup-file.html)
+- [Continuous Archiving and PITR](https://www.postgresql.org/docs/current/continuous-archiving.html)
+- [pg_basebackup](https://www.postgresql.org/docs/current/app-pgbasebackup.html)
+- [pg_verifybackup](https://www.postgresql.org/docs/current/app-pgverifybackup.html)
+- [WAL Configuration](https://www.postgresql.org/docs/current/runtime-config-wal.html)
+- [Monitoring Statistics](https://www.postgresql.org/docs/current/monitoring-stats.html)
+
+**Version note:** Recovery configuration changed in PostgreSQL 12. PostgreSQL 12 and later use normal configuration parameters with `recovery.signal` or `standby.signal`; PostgreSQL 11 and earlier use `recovery.conf`. Utility options, manifest support and monitoring views also vary by major version. Always consult the documentation for the exact server release.

@@ -1,0 +1,468 @@
+---
+title: Module 15.6 – AI Application Testing and Production Deployment
+description: Test AI applications, containerize services with Docker, use Git workflows and prepare production deployments.
+sidebar_position: 6
+---
+
+# AI Application Testing and Production Deployment
+
+## 1. Learning objectives
+
+- Test API and AI application components.
+- Separate deterministic tests from model evaluations.
+- Use Git for source control.
+- Build Docker images.
+- Deploy backend, frontend and worker components.
+- Monitor application health, latency, cost and failures.
+
+## 2. Testing strategy
+
+AI applications need conventional software tests and AI-specific evaluations.
+
+Testing layers:
+
+1. Unit tests.
+2. API tests.
+3. Database integration tests.
+4. Provider adapter tests.
+5. Tool permission tests.
+6. Frontend tests.
+7. End-to-end tests.
+8. AI output evaluations.
+9. Load and resilience tests.
+10. Security tests.
+
+## 3. Unit testing
+
+Test business logic without calling a real model provider.
+
+Examples:
+
+- Request validation.
+- Permission checks.
+- Cache key construction.
+- Conversation state transitions.
+- Document metadata handling.
+- Rate-limit calculations.
+
+Small deterministic functions are easier to test than logic embedded in large route handlers.
+
+## 4. API testing with FastAPI
+
+FastAPI supports testing through compatible HTTP client tooling.
+
+Illustrative example:
+
+```python
+from fastapi.testclient import TestClient
+from app.main import app
+
+client = TestClient(app)
+
+def test_health():
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+```
+
+Adapt imports and fixtures to your project. Add tests for authentication and authorization, not only successful public endpoints.
+
+## 5. Mock model providers
+
+Avoid relying on live model calls for every unit test.
+
+Mock the provider adapter to test:
+
+- Successful response.
+- Empty response.
+- Timeout.
+- Rate limit.
+- Invalid provider response.
+- Interrupted stream.
+- Provider unavailable.
+
+Maintain a smaller integration suite against a controlled provider environment.
+
+## 6. AI evaluation
+
+Model outputs may vary. Use an evaluation dataset with representative requests and expected criteria.
+
+Evaluate:
+
+- Task completion.
+- Factual correctness.
+- Grounding.
+- Citation correctness.
+- Format compliance.
+- Refusal behaviour.
+- Tool selection.
+- Tool argument validity.
+- Latency.
+- Cost.
+
+Use human-reviewed examples to validate automated scoring.
+
+## 7. Regression testing
+
+Run the evaluation suite after changing:
+
+- Model.
+- Prompt.
+- Provider.
+- Tool schema.
+- Retrieval settings.
+- Chunking.
+- Memory.
+- Framework version.
+- Application code.
+
+Compare with a baseline and investigate meaningful regressions before release.
+
+## 8. Security testing
+
+Test:
+
+- Missing authentication.
+- Invalid tokens.
+- Cross-user resource access.
+- Cross-tenant access.
+- SQL injection attempts.
+- Oversized uploads.
+- Malformed files.
+- Prompt injection.
+- Tool permission bypass.
+- Rate-limit bypass.
+- Secret leakage.
+- Unsafe HTML rendering.
+
+## 9. Git fundamentals
+
+Git tracks source code and supports collaboration.
+
+Important commands:
+
+```bash
+git init
+git status
+git add .
+git commit -m "Initial AI application"
+git branch
+git switch -c feature/chat-api
+git log --oneline
+git diff
+git pull
+git push
+```
+
+Use `.gitignore` for local environments, secrets, generated files and temporary data.
+
+Do not commit `.env` files containing real credentials.
+
+## 10. Branch and release workflow
+
+A simple workflow:
+
+```text
+main
+ |
+ +-- feature branch
+       |
+       v
+    Development
+       |
+       v
+    Tests and review
+       |
+       v
+    Merge
+       |
+       v
+    Build release
+       |
+       v
+    Deploy staging
+       |
+       v
+    Validate
+       |
+       v
+    Production
+```
+
+Use code review, automated checks and controlled release tags.
+
+## 11. Docker fundamentals
+
+Docker packages an application and its runtime dependencies into an image.
+
+Learn:
+
+- Images.
+- Containers.
+- Dockerfiles.
+- Build context.
+- Ports.
+- Volumes.
+- Networks.
+- Environment variables.
+- Health checks.
+- Logs.
+- Image tags.
+
+Containers do not remove the need for application security, resource limits or persistent storage design.
+
+## 12. Example Dockerfile
+
+```dockerfile
+FROM python:3.12-slim
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY app ./app
+
+EXPOSE 8000
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+```
+
+Pin and scan dependencies and base images in production. Run as a non-root user where practical and configure resource limits at the runtime or orchestration layer.
+
+## 13. Build and run
+
+```bash
+docker build -t ai-backend:dev .
+docker run --rm -p 8000:8000 ai-backend:dev
+```
+
+For production, provide configuration through a secure deployment mechanism rather than baking secrets into the image.
+
+## 14. Multi-service deployment
+
+A typical application may include:
+
+```text
+Reverse proxy / gateway
+       |
+       +---- Frontend
+       |
+       +---- FastAPI API
+                 |
+                 +---- PostgreSQL
+                 |
+                 +---- Redis
+                 |
+                 +---- Model provider
+                 |
+                 +---- Job queue
+                          |
+                          v
+                        Worker
+```
+
+Use separate deployment units when API and worker scaling or resource needs differ.
+
+## 15. Database migrations
+
+Use a migration tool and version-controlled migration files.
+
+Deployment sequence:
+
+1. Review migration.
+2. Back up data where appropriate.
+3. Test on staging.
+4. Apply migration using controlled credentials.
+5. Deploy compatible application version.
+6. Verify schema and application health.
+7. Monitor errors.
+
+Design backward-compatible migrations where rolling deployments require old and new application versions to coexist.
+
+## 16. Production configuration
+
+Set:
+
+- Environment name.
+- Database connection.
+- Redis connection.
+- Model provider credentials.
+- Allowed origins.
+- Upload limits.
+- Timeouts.
+- Worker concurrency.
+- Rate limits.
+- Logging configuration.
+
+Use a secret manager or secure platform-specific secret mechanism.
+
+## 17. Monitoring
+
+Monitor infrastructure and application signals.
+
+### Application metrics
+
+- Request count.
+- Error rate.
+- p50/p95/p99 latency.
+- Active requests.
+- Queue depth.
+- Worker failures.
+
+### AI metrics
+
+- Model request count.
+- Tokens consumed.
+- Cost estimate.
+- Provider latency.
+- Model errors.
+- Tool calls.
+- Evaluation results.
+
+### Database metrics
+
+- Connection pool use.
+- Query latency.
+- Slow queries.
+- Cache hit rate.
+- Storage growth.
+
+Avoid logging raw sensitive prompts or files by default.
+
+## 18. Health checks
+
+Use separate checks where appropriate:
+
+- Liveness: is the process running?
+- Readiness: can it serve requests?
+- Dependency status: are required dependencies available?
+
+A health endpoint should not expose secrets or detailed internal infrastructure information.
+
+## 19. Deployment strategies
+
+### Rolling deployment
+
+Replace instances gradually. Ensure application and schema compatibility.
+
+### Blue-green deployment
+
+Maintain two environments and switch traffic after validation.
+
+### Canary deployment
+
+Send a small portion of traffic to the new version and observe behaviour before expanding.
+
+Always define rollback conditions and preserve compatible database changes.
+
+## 20. Backup and recovery
+
+Plan backups for:
+
+- PostgreSQL.
+- Conversation and document metadata.
+- File/object storage.
+- Required configuration.
+- Application secrets using approved backup controls.
+- Evaluation datasets and model configuration.
+
+Test restoration. A backup that has never been restored is not a verified recovery plan.
+
+## 21. Practical capstone project
+
+Build and deploy a small knowledge base chatbot.
+
+Requirements:
+
+1. FastAPI backend.
+2. Pydantic request and response schemas.
+3. Model API adapter.
+4. PostgreSQL conversation storage.
+5. Redis rate limiting or cache.
+6. Document upload and background processing.
+7. Search and source references.
+8. React or Next.js frontend.
+9. Authentication and tenant isolation.
+10. Unit and API tests.
+11. AI evaluation set.
+12. Docker image.
+13. Git repository.
+14. Production configuration and monitoring.
+
+## 22. Production release checklist
+
+### Code and tests
+
+- [ ] Unit tests pass.
+- [ ] API tests pass.
+- [ ] Authorization tests pass.
+- [ ] AI evaluation reviewed.
+- [ ] Dependency versions pinned.
+- [ ] No secrets in Git.
+
+### Deployment
+
+- [ ] Docker image built and scanned.
+- [ ] Health and readiness checks configured.
+- [ ] Database migrations tested.
+- [ ] Secrets injected securely.
+- [ ] Resource limits configured.
+- [ ] Rollback plan documented.
+
+### Operations
+
+- [ ] Logs and metrics available.
+- [ ] Provider errors monitored.
+- [ ] Queue and worker health monitored.
+- [ ] Database backups configured.
+- [ ] Restore tested.
+- [ ] Rate limits enabled.
+- [ ] Incident response process documented.
+
+## 23. Troubleshooting
+
+| Problem | Possible cause | Action |
+|---|---|---|
+| Container exits | Startup or configuration error | Inspect container logs |
+| Works locally but not in container | Missing dependency or file | Review Docker build context |
+| Database migration fails | Schema or permission conflict | Inspect migration and DB role |
+| Tests pass but AI quality falls | Evaluation coverage weak | Add representative regression cases |
+| High production latency | Provider, DB or queue bottleneck | Trace request stages |
+| Worker jobs remain queued | Worker unavailable or overloaded | Inspect worker and queue metrics |
+| Rollback fails | Incompatible schema change | Use backward-compatible migration plan |
+
+## 24. Knowledge check
+
+1. What are the layers of an application testing strategy?
+2. Why mock model providers?
+3. What is an AI regression evaluation?
+4. Why test cross-tenant access?
+5. What is a Docker image?
+6. Why should secrets not be baked into images?
+7. What is a database migration?
+8. How do rolling and canary deployments differ?
+9. What is a readiness check?
+10. Why test backup restoration?
+
+## 25. Lesson checklist
+
+- [ ] Write unit and API tests.
+- [ ] Mock provider calls.
+- [ ] Build an AI evaluation dataset.
+- [ ] Test authorization and security.
+- [ ] Use Git branches and reviews.
+- [ ] Build a Docker image.
+- [ ] Deploy API and worker components.
+- [ ] Manage migrations.
+- [ ] Monitor application and AI metrics.
+- [ ] Test rollback and recovery.
+
+## 26. References
+
+- [pytest documentation](https://docs.pytest.org/)
+- [FastAPI testing](https://fastapi.tiangolo.com/tutorial/testing/)
+- [Docker documentation](https://docs.docker.com/)
+- [Git documentation](https://git-scm.com/doc)
+- [PostgreSQL documentation](https://www.postgresql.org/docs/)
+- [OWASP Cheat Sheet Series](https://cheatsheetseries.owasp.org/)

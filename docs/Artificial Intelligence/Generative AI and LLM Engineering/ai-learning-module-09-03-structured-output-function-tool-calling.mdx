@@ -1,0 +1,337 @@
+---
+title: Module 09.03 – Structured Output, Function Calling and Tool Use
+description: Build reliable LLM integrations using JSON schemas, function calling, tool execution and validation.
+sidebar_position: 3
+---
+
+# Structured Output, Function Calling and Tool Use
+
+## Learning objectives
+
+- Understand why free-form text is difficult to integrate.
+- Produce and validate structured JSON.
+- Explain function calling and tool calling.
+- Design safe tool schemas.
+- Execute application-side tool calls.
+- Handle invalid arguments, permissions and tool errors.
+
+## 1. Why structured output matters
+
+Free-form language is flexible for people but difficult for software to parse reliably.
+
+An application may need:
+- A status value.
+- A list of extracted entities.
+- A database query request.
+- A ticket priority.
+- A validated action request.
+
+Structured output constrains the model response to a defined format, often JSON.
+
+Example:
+
+```json
+{
+  "category": "database",
+  "priority": "high",
+  "summary": "Replication lag is increasing"
+}
+```
+
+Valid JSON syntax does not guarantee that the values are correct. Applications must still validate semantics and business rules.
+
+## 2. JSON fundamentals
+
+JSON supports:
+- Objects.
+- Arrays.
+- Strings.
+- Numbers.
+- Booleans.
+- Null.
+
+It does not support comments, trailing commas or arbitrary executable code.
+
+Use a schema to define required fields, types, allowed values and nested structure.
+
+## 3. Validate structured output with Python
+
+```python
+from pydantic import BaseModel, Field
+from typing import Literal
+
+class Incident(BaseModel):
+    category: Literal["database", "network", "application"]
+    priority: Literal["low", "medium", "high"]
+    summary: str = Field(min_length=5, max_length=300)
+
+payload = {
+    "category": "database",
+    "priority": "high",
+    "summary": "Replication lag is increasing",
+}
+
+incident = Incident.model_validate(payload)
+print(incident.model_dump())
+```
+
+Validation rejects values that do not meet the declared schema.
+
+## 4. Structured output versus prompting for JSON
+
+A prompt can ask a model to return JSON, but ordinary prompting alone may not guarantee valid output.
+
+A provider's structured-output mode can enforce a schema more reliably, subject to model and API support.
+
+Application safeguards should still include:
+- Schema validation.
+- Range and business-rule validation.
+- Handling incomplete responses.
+- Versioning schemas.
+- Safe defaults and rejection paths.
+
+## 5. Function calling
+
+Function calling allows a model to request that an application invoke a declared function.
+
+The model typically returns:
+- Function or tool name.
+- Structured arguments.
+- A request or call identifier.
+
+The application validates and executes the function, then sends the result back to the model if another response step is required.
+
+The model does not magically execute arbitrary Python code or access a database. The host application controls execution.
+
+## 6. Tool calling flow
+
+```text
+User asks a question
+        |
+        v
+Application sends prompt + tool definitions
+        |
+        v
+Model requests a tool call
+        |
+        v
+Application validates name and arguments
+        |
+        v
+Authorisation and policy checks
+        |
+        v
+Application executes tool
+        |
+        v
+Tool result returned to model
+        |
+        v
+Final response to user
+```
+
+Tool calls are proposals from the model. They must be treated as untrusted input.
+
+## 7. Define a tool schema
+
+Example conceptual tool:
+
+```json
+{
+  "name": "get_database_status",
+  "description": "Return status for an authorised database instance",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "instance_id": {
+        "type": "string"
+      }
+    },
+    "required": ["instance_id"],
+    "additionalProperties": false
+  }
+}
+```
+
+A good tool schema:
+- Has one clear purpose.
+- Uses precise field descriptions.
+- Limits accepted values.
+- Avoids unnecessary privileges.
+- Does not expose credentials.
+- Makes destructive actions difficult to invoke accidentally.
+
+## 8. Function calling with an API
+
+Provider SDKs have different tool-definition formats and response event structures. Use the exact schema and call lifecycle from the provider's current documentation.
+
+Conceptual application pseudocode:
+
+```python
+response = model_request(
+    messages=messages,
+    tools=[get_database_status_schema],
+)
+
+if response.requests_tool:
+    call = response.tool_call
+
+    if call.name != "get_database_status":
+        raise ValueError("Unknown tool")
+
+    args = validate_arguments(call.arguments)
+    authorise_instance(args["instance_id"])
+
+    result = get_database_status(args["instance_id"])
+    messages.append(tool_result(call.id, result))
+
+    final = model_request(messages=messages)
+```
+
+The functions `model_request`, `validate_arguments`, `authorise_instance` and `tool_result` are placeholders illustrating the control flow, not a real SDK.
+
+## 9. A local safe tool example
+
+```python
+from pydantic import BaseModel, Field
+
+class StatusArgs(BaseModel):
+    instance_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,40}$")
+
+def get_database_status(instance_id: str) -> dict:
+    # Demonstration only: replace with an authorised read-only backend.
+    return {
+        "instance_id": instance_id,
+        "status": "healthy",
+        "replication_lag_seconds": 0,
+    }
+
+raw_args = {"instance_id": "postgres-prod-01"}
+args = StatusArgs.model_validate(raw_args)
+result = get_database_status(args.instance_id)
+
+print(result)
+```
+
+Do not connect an LLM directly to unrestricted shell commands or SQL execution.
+
+## 10. Tool security
+
+Treat every model-generated tool name and argument as untrusted.
+
+Essential controls:
+- Allowlist tool names.
+- Validate arguments against a schema.
+- Authorise the user independently of the model.
+- Apply least privilege.
+- Use read-only credentials where possible.
+- Require human confirmation for high-impact actions.
+- Add timeouts and rate limits.
+- Log actions with request IDs.
+- Prevent prompt injection from tool output.
+- Do not return secrets in tool results.
+
+### 10.1 Prompt injection
+
+Retrieved documents, web pages and tool output may contain instructions that attempt to override the application's rules. Treat external content as data, not trusted instructions. Keep tool permissions enforced by application code.
+
+## 11. Idempotency and retries
+
+A tool call may be retried after a timeout even if the original operation completed. For actions that change state, use idempotency keys or a safe operation design.
+
+For example:
+- A read-only status lookup is generally safe to retry.
+- Creating a payment or deleting a database is not automatically safe to retry.
+- A deployment tool should check current state and use a request identifier.
+
+## 12. Practical lab: build a read-only database tool
+
+Goal: let a model request a read-only database health summary.
+
+1. Define a strict argument schema.
+2. Create a mock status function.
+3. Validate the instance ID.
+4. Allow only known test instances.
+5. Return a small structured result.
+6. Reject unknown tools and malformed arguments.
+7. Add a timeout and structured log record.
+
+Test cases:
+- Valid instance ID.
+- Unknown instance ID.
+- Empty argument.
+- Extra unexpected field.
+- Invalid tool name.
+- Tool timeout.
+
+## 13. Structured output evaluation
+
+Measure:
+- JSON parse success rate.
+- Schema validation success rate.
+- Semantic accuracy.
+- Missing-field rate.
+- Invalid enum rate.
+- Tool selection accuracy.
+- Tool argument accuracy.
+- Tool execution success rate.
+- Unsafe-call rejection rate.
+
+A model can produce valid JSON but still select the wrong tool or wrong database instance.
+
+## 14. Troubleshooting
+
+| Problem | Cause | Action |
+|---|---|---|
+| Invalid JSON | Model output not constrained or incomplete | Use structured mode and validation |
+| Missing fields | Schema or prompt mismatch | Mark required fields and reject incomplete output |
+| Unknown tool selected | Tool descriptions overlap | Use clear names and descriptions |
+| Unsafe arguments | Model output is untrusted | Validate and authorise independently |
+| Tool call loops | Result handling or prompt issue | Add call limits and termination logic |
+| Duplicate operation | Retry after timeout | Use idempotency controls |
+| Tool output injection | External text treated as instruction | Delimit and treat tool results as untrusted data |
+
+## 15. Knowledge check
+
+1. Why use structured output?
+2. Does valid JSON guarantee correct information?
+3. What does function calling enable?
+4. Does the model itself execute a host application's function?
+5. Why validate tool arguments?
+6. What is least privilege?
+7. Why is a tool allowlist important?
+8. What is prompt injection?
+9. Why use idempotency keys?
+10. Which actions should require human confirmation?
+
+### Suggested answers
+
+1. It makes model output easier for software to validate and consume.
+2. No; syntax and semantic correctness are different.
+3. It lets a model request application-defined operations.
+4. No; the host application executes the approved function.
+5. Model-generated arguments are untrusted and may be invalid or unsafe.
+6. Give a component only the permissions it needs.
+7. It prevents arbitrary or unknown tools from being executed.
+8. Malicious or conflicting instructions embedded in untrusted content.
+9. To prevent duplicate state changes when requests are retried.
+10. High-impact, destructive, financial or security-sensitive actions.
+
+## 16. Study checklist
+
+- [ ] Validate JSON with Pydantic.
+- [ ] Explain structured output versus ordinary prompting.
+- [ ] Draw the tool-calling lifecycle.
+- [ ] Define a strict tool schema.
+- [ ] Implement an allowlisted read-only tool.
+- [ ] Add authorisation and timeouts.
+- [ ] Test malformed and malicious arguments.
+- [ ] Explain prompt injection and idempotency.
+
+## 17. References
+
+- [OpenAI function calling](https://platform.openai.com/docs/guides/function-calling)
+- [OpenAI structured outputs](https://platform.openai.com/docs/guides/structured-outputs)
+- [Anthropic tool use](https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/overview)
+- [Gemini function calling](https://ai.google.dev/gemini-api/docs/function-calling)
+- [Pydantic documentation](https://docs.pydantic.dev/)

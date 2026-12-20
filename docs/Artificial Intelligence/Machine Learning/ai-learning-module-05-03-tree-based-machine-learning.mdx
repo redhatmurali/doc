@@ -1,0 +1,470 @@
+---
+title: Module 05.03 – Tree-Based Machine Learning
+description: Learn decision trees, random forests, gradient boosting, XGBoost, LightGBM and CatBoost.
+sidebar_position: 3
+---
+
+# Module 05.03 – Tree-Based Machine Learning
+
+## 1. Learning objectives
+
+- Explain how decision trees split feature space.
+- Understand impurity, depth, leaves and pruning.
+- Describe bagging and random forests.
+- Explain boosting and gradient boosting.
+- Compare XGBoost, LightGBM and CatBoost.
+- Train and evaluate tree-based models.
+- Recognise overfitting, leakage and feature-importance limitations.
+
+## 2. Why tree-based algorithms?
+
+Tree-based models learn a sequence of feature-based decisions. They can capture nonlinear relationships and interactions without requiring the user to manually create every interaction.
+
+They are widely used for tabular data such as customer records, transactions, operational metrics and business datasets.
+
+A tree model can be:
+- A single decision tree.
+- An ensemble of trees trained independently or with randomness (bagging).
+- An ensemble built sequentially to correct previous errors (boosting).
+
+## 3. Decision Trees
+
+A decision tree repeatedly splits observations based on feature conditions. Internal nodes contain split rules; branches represent outcomes; leaf nodes contain predictions.
+
+Example:
+
+```text
+                 Monthly usage > 500?
+                    /          \
+                  Yes           No
+                  /              \
+          Contract age > 2?     Predict low risk
+             /       \
+           Yes        No
+           /           \
+      Predict low    Predict high
+```
+
+The tree above is illustrative, not a trained business rule.
+
+### 3.1 How a split is selected
+
+For classification, common split criteria include Gini impurity and entropy. A split is useful when it produces child nodes that are purer than the parent.
+
+Gini impurity:
+
+```text
+Gini = 1 - sum(p_k^2)
+```
+
+Entropy:
+
+```text
+Entropy = -sum(p_k * log2(p_k))
+```
+
+For regression, trees commonly choose splits that reduce squared error or variance within child nodes.
+
+### 3.2 Important parameters
+
+| Parameter | Purpose |
+|---|---|
+| `criterion` | Split-quality measure |
+| `max_depth` | Maximum tree depth |
+| `min_samples_split` | Minimum observations required to split a node |
+| `min_samples_leaf` | Minimum observations in a leaf |
+| `max_features` | Features considered for a split |
+| `ccp_alpha` | Cost-complexity pruning strength |
+
+Deeper trees can represent complex patterns but may memorise noise. Limit depth and leaf sizes, then validate.
+
+### 3.3 Python example
+
+```python
+from sklearn.datasets import load_breast_cancer
+from sklearn.model_selection import train_test_split
+from sklearn.tree import DecisionTreeClassifier, plot_tree
+from sklearn.metrics import classification_report
+
+data = load_breast_cancer()
+X_train, X_test, y_train, y_test = train_test_split(
+    data.data, data.target, test_size=0.2,
+    random_state=42, stratify=data.target
+)
+
+tree = DecisionTreeClassifier(
+    max_depth=4, min_samples_leaf=5, random_state=42
+)
+tree.fit(X_train, y_train)
+pred = tree.predict(X_test)
+
+print(classification_report(y_test, pred))
+```
+
+## 4. Random Forest
+
+Random Forest is an ensemble of decision trees. Each tree is trained using a bootstrap sample of the training data, and split decisions consider a random subset of features.
+
+For classification, trees vote across classes. For regression, predictions are typically averaged.
+
+### 4.1 Why it works
+
+Individual trees can be unstable. Combining diverse trees can reduce variance and improve generalisation. Random feature selection helps make trees less correlated.
+
+### 4.2 Important parameters
+
+- `n_estimators`: number of trees.
+- `max_depth`: maximum depth of each tree.
+- `min_samples_leaf`: minimum samples in leaves.
+- `max_features`: number or proportion of features considered.
+- `bootstrap`: whether bootstrap samples are used.
+- `class_weight`: class weighting for classification.
+
+More trees can improve stability but increase training time, memory and inference cost.
+
+### 4.3 Python example
+
+```python
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import classification_report
+
+forest = RandomForestClassifier(
+    n_estimators=300,
+    max_depth=None,
+    min_samples_leaf=2,
+    max_features="sqrt",
+    class_weight="balanced",
+    random_state=42,
+    n_jobs=-1
+)
+forest.fit(X_train, y_train)
+pred = forest.predict(X_test)
+print(classification_report(y_test, pred))
+```
+
+## 5. Gradient Boosting
+
+Boosting builds an ensemble sequentially. Each new learner is trained to improve the current ensemble, often by fitting residual-like signals or gradients of a loss function.
+
+```text
+Initial prediction
+       |
+       v
+Tree 1 improves prediction
+       |
+       v
+Tree 2 focuses on remaining error
+       |
+       v
+Tree 3 adds another correction
+       |
+       v
+Combined boosted model
+```
+
+Gradient boosting generalises this idea by using gradients of a chosen loss function to guide each new learner.
+
+### 5.1 Key parameters
+
+| Parameter | Effect |
+|---|---|
+| `n_estimators` | Number of boosting stages |
+| `learning_rate` | Contribution of each new learner |
+| `max_depth` / leaf limits | Complexity of individual trees |
+| `subsample` | Fraction of rows used per stage in applicable implementations |
+| `min_samples_leaf` | Minimum samples in leaves |
+| Regularisation settings | Limit model complexity |
+
+A lower learning rate often needs more trees. Tune the combination rather than one parameter in isolation.
+
+### 5.2 Scikit-learn example
+
+```python
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.metrics import classification_report
+
+boosted = HistGradientBoostingClassifier(
+    learning_rate=0.08,
+    max_iter=150,
+    max_leaf_nodes=15,
+    l2_regularization=1.0,
+    random_state=42
+)
+boosted.fit(X_train, y_train)
+print(classification_report(y_test, boosted.predict(X_test)))
+```
+
+## 6. XGBoost
+
+XGBoost is a high-performance gradient-boosting library with regularisation, efficient tree construction, missing-value handling and support for several objective functions.
+
+### 6.1 Concepts
+
+- Boosting adds trees sequentially.
+- Regularisation discourages overly complex trees.
+- Learning rate controls each tree's contribution.
+- Row and column subsampling can reduce overfitting and improve efficiency.
+- Early stopping can stop training when validation performance stops improving.
+
+### 6.2 Important parameters
+
+| Parameter | Meaning |
+|---|---|
+| `n_estimators` | Maximum number of boosting rounds/trees |
+| `max_depth` | Tree depth |
+| `learning_rate` / `eta` | Step size |
+| `subsample` | Row sampling fraction |
+| `colsample_bytree` | Feature sampling fraction per tree |
+| `min_child_weight` | Minimum child-weight threshold |
+| `reg_alpha` | L1 regularisation |
+| `reg_lambda` | L2 regularisation |
+| `objective` | Learning objective |
+
+### 6.3 Installation and example
+
+```bash
+python -m pip install xgboost
+```
+
+```python
+from xgboost import XGBClassifier
+from sklearn.metrics import classification_report
+
+xgb = XGBClassifier(
+    n_estimators=300,
+    max_depth=4,
+    learning_rate=0.05,
+    subsample=0.8,
+    colsample_bytree=0.8,
+    reg_lambda=1.0,
+    eval_metric="logloss",
+    random_state=42
+)
+xgb.fit(X_train, y_train)
+print(classification_report(y_test, xgb.predict(X_test)))
+```
+
+For early stopping, provide a validation set through the API supported by the installed XGBoost version. Do not use the final test set as the early-stopping validation set.
+
+## 7. LightGBM
+
+LightGBM is a gradient-boosting framework designed for efficient training, particularly on large or high-dimensional tabular datasets.
+
+It uses histogram-based learning and a leaf-wise tree growth strategy with controls to constrain complexity.
+
+### 7.1 Important considerations
+
+Leaf-wise growth can reduce loss quickly but may overfit when data is limited. Control `num_leaves`, `max_depth`, `min_child_samples` and regularisation.
+
+Important parameters:
+- `n_estimators`
+- `learning_rate`
+- `num_leaves`
+- `max_depth`
+- `min_child_samples`
+- `subsample`
+- `colsample_bytree`
+- `reg_alpha`, `reg_lambda`
+
+### 7.2 Installation and example
+
+```bash
+python -m pip install lightgbm
+```
+
+```python
+from lightgbm import LGBMClassifier
+from sklearn.metrics import classification_report
+
+lgbm = LGBMClassifier(
+    n_estimators=300,
+    learning_rate=0.05,
+    num_leaves=15,
+    max_depth=-1,
+    min_child_samples=20,
+    random_state=42,
+    verbosity=-1
+)
+lgbm.fit(X_train, y_train)
+print(classification_report(y_test, lgbm.predict(X_test)))
+```
+
+LightGBM supports categorical-feature workflows, but handling and configuration should follow the installed version's documentation.
+
+## 8. CatBoost
+
+CatBoost is a gradient-boosting library designed to handle categorical features effectively and reduce certain forms of target leakage through ordered techniques.
+
+It can be especially convenient when tabular data contains many categorical columns.
+
+### 8.1 Important parameters
+
+- `iterations`: boosting iterations.
+- `depth`: tree depth.
+- `learning_rate`: learning rate.
+- `loss_function`: training objective.
+- `eval_metric`: evaluation measure.
+- `l2_leaf_reg`: L2 regularisation.
+- `cat_features`: categorical feature identifiers.
+
+### 8.2 Installation and example
+
+```bash
+python -m pip install catboost
+```
+
+```python
+from catboost import CatBoostClassifier
+from sklearn.metrics import classification_report
+
+cat = CatBoostClassifier(
+    iterations=300,
+    depth=5,
+    learning_rate=0.05,
+    loss_function="Logloss",
+    verbose=False,
+    random_seed=42
+)
+cat.fit(X_train, y_train)
+print(classification_report(y_test, cat.predict(X_test)))
+```
+
+This example uses numeric features. For real categorical columns, pass the appropriate categorical feature indices or names as documented by CatBoost.
+
+## 9. Comparing the algorithms
+
+| Algorithm | Main idea | Strengths | Watch-outs |
+|---|---|---|---|
+| Decision Tree | Single sequence of splits | Easy to inspect; nonlinear | High variance; can overfit |
+| Random Forest | Average many randomised trees | Robust baseline; parallel trees | Larger model; less compact |
+| Gradient Boosting | Sequential error correction | Strong tabular performance | Requires tuning; sequential training |
+| XGBoost | Regularised optimised boosting | Flexible and mature | Parameter complexity |
+| LightGBM | Efficient histogram boosting | Fast on suitable large datasets | Leaf-wise overfitting risk |
+| CatBoost | Boosting with categorical handling | Convenient categorical workflows | Training choices still matter |
+
+No library is always the winner. Compare them on the same split, metric, preprocessing, compute budget and validation protocol.
+
+## 10. Feature importance and interpretation
+
+Tree ensembles provide several importance methods, but they answer different questions.
+
+- **Impurity-based importance:** measures total split-criterion improvement attributed to features. It can favour high-cardinality features and correlated variables.
+- **Permutation importance:** measures performance change after shuffling a feature. It is model- and metric-dependent and can understate importance when features are correlated.
+- **SHAP values:** provide additive feature-attribution explanations under a defined background and modelling setup. They require careful interpretation and are not causal explanations.
+
+Do not claim that feature importance proves causation.
+
+## 11. Practical lab – compare tree models
+
+Use the breast cancer dataset from Scikit-learn.
+
+Tasks:
+1. Create one stratified train/test split.
+2. Train a depth-limited DecisionTreeClassifier.
+3. Train a RandomForestClassifier.
+4. Train HistGradientBoostingClassifier.
+5. If installed, train XGBoost, LightGBM and CatBoost.
+6. Compare precision, recall, F1 and ROC AUC.
+7. Record training time and prediction time.
+8. Explain trade-offs rather than selecting only the highest accuracy.
+
+Suggested experiment table:
+
+| Model | Validation F1 | ROC AUC | Training time | Notes |
+|---|---:|---:|---:|---|
+| Decision Tree | Record result | Record result | Record result | Baseline |
+| Random Forest | Record result | Record result | Record result | Bagging |
+| Gradient Boosting | Record result | Record result | Record result | Boosting |
+| XGBoost | Record result | Record result | Record result | External library |
+| LightGBM | Record result | Record result | Record result | External library |
+| CatBoost | Record result | Record result | Record result | External library |
+
+Do not fill this table with invented performance values. Run the experiment in your environment.
+
+## 12. Common mistakes
+
+- Allowing very deep trees to memorise training data.
+- Comparing models on different data splits.
+- Using the test set for repeated tuning.
+- Assuming feature importance is causal.
+- Setting too many boosting iterations without validation.
+- Ignoring class imbalance.
+- Comparing raw accuracy when error costs differ.
+- Assuming categorical handling is identical across libraries.
+- Ignoring model size, inference latency and memory.
+
+## 13. Interview questions and answers
+
+**1. How does a decision tree work?**
+
+It recursively splits observations using feature conditions to create increasingly homogeneous child groups.
+
+**2. What is Gini impurity?**
+
+A measure of class mixture in a node. Lower values indicate a purer node.
+
+**3. What is pruning?**
+
+Restricting or removing tree branches to reduce complexity and potentially improve generalisation.
+
+**4. What is bagging?**
+
+Training models on sampled datasets and combining their predictions to reduce variance.
+
+**5. How does Random Forest reduce correlation between trees?**
+
+It uses bootstrap sampling and random feature subsets when considering splits.
+
+**6. What is boosting?**
+
+Sequentially adding learners so the ensemble improves its current predictions.
+
+**7. What is the learning rate in boosting?**
+
+It controls how strongly each new learner contributes to the ensemble.
+
+**8. How do XGBoost and LightGBM differ in broad terms?**
+
+Both are gradient-boosting frameworks, but they use different engineering and tree-growth strategies. LightGBM is known for histogram-based, leaf-wise growth; XGBoost provides a broad regularised boosting framework.
+
+**9. Why use CatBoost?**
+
+It offers effective approaches for categorical features and ordered boosting techniques.
+
+**10. Is a feature-importance score a causal explanation?**
+
+No. It describes model behaviour under a particular importance method, not a causal effect.
+
+## 14. Knowledge check
+
+1. Which ensemble uses bootstrap samples and random feature subsets?
+2. Which family builds learners sequentially?
+3. What can happen when a tree is too deep?
+4. What does learning rate control in boosting?
+5. Why should models be compared using the same split?
+
+### Answers
+
+1. Random Forest.
+2. Boosting.
+3. It may overfit the training data.
+4. The contribution of each new learner.
+5. To make the comparison fair and reduce split-related variation.
+
+## 15. Completion checklist
+
+- [ ] I can explain decision-tree splits and impurity.
+- [ ] I understand depth and pruning.
+- [ ] I can explain bagging and Random Forest.
+- [ ] I understand gradient boosting.
+- [ ] I can train XGBoost, LightGBM and CatBoost.
+- [ ] I can compare models with suitable metrics.
+- [ ] I understand feature-importance limitations.
+
+## 16. Official references
+
+- [Scikit-learn decision trees](https://scikit-learn.org/stable/modules/tree.html)
+- [Scikit-learn ensemble methods](https://scikit-learn.org/stable/modules/ensemble.html)
+- [XGBoost documentation](https://xgboost.readthedocs.io/)
+- [LightGBM documentation](https://lightgbm.readthedocs.io/)
+- [CatBoost documentation](https://catboost.ai/en/docs/)

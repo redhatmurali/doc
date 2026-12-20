@@ -1,0 +1,1139 @@
+---
+title: Berkeley SIP Server (repro) – Complete Practical Guide
+description: Practical administration and deployment reference for the reSIProcate repro SIP proxy, registrar and edge server.
+sidebar_position: 1
+---
+
+# Berkeley SIP Server (repro) – Complete Practical Guide
+
+## 1. Introduction
+
+**repro** is the SIP server included in the [reSIProcate](https://www.resiprocate.org/) project. It is an open-source SIP proxy and registrar built on the reSIProcate SIP stack. It provides core SIP services such as proxying, registration, redirection and identity-related services.
+
+This guide focuses on operating repro as SIP infrastructure: understanding SIP message flow, preparing Linux hosts, configuring transports and domains, managing users and registrations, routing calls, securing edge access, monitoring service health and troubleshooting production issues.
+
+> **Naming note:** “Berkeley SIP Server” commonly refers to **repro**, the SIP server in reSIProcate. Berkeley DB is one possible storage backend; it is not the same thing as the SIP server itself.
+
+### What repro is
+
+- A SIP proxy that forwards SIP requests towards their next hop.
+- A registrar that accepts SIP `REGISTER` requests and maintains contact bindings.
+- A redirect service that can direct clients to another SIP destination.
+- An edge component for SIP networks, including deployments using SIP Outbound.
+- A policy boundary between SIP domains and trusted network peers.
+
+### What repro is not
+
+- It is not a complete PBX with built-in call-control applications such as queues, IVR and voicemail.
+- It is not a media server or RTP relay by itself.
+- It does not replace a complete SBC in every carrier deployment.
+- It does not automatically provide a complete subscriber billing, provisioning or customer-management platform.
+
+A typical deployment uses repro for SIP signaling and a separate PBX, media server or application for call features and media handling.
+
+## 2. Where repro fits in a SIP architecture
+
+### Core components
+
+| Component | Responsibility |
+| --- | --- |
+| SIP user agent (UA) | Softphone, desk phone, PBX or application that sends and receives SIP |
+| Registrar | Accepts registrations and records Address-of-Record to Contact bindings |
+| Location service | Stores active contact information used to locate a registered user |
+| Proxy | Routes SIP requests between clients, domains and gateways |
+| Redirect service | Returns a response directing the requester to another SIP URI |
+| DNS | Resolves SIP domains and service records |
+| Media endpoint | Sends and receives RTP/SRTP audio or video |
+| Database | Stores persistent user, domain, route and configuration data, depending on deployment |
+| Web administration | Provides browser-based administration where enabled |
+
+### Example topology
+
+```text
+                   SIP clients
+             +----------------------+
+             | Softphones / Phones  |
+             +----------+-----------+
+                        |
+                 SIP UDP/TCP/TLS
+                        |
+                +-------v--------+
+                |  repro edge    |
+                | proxy/registrar|
+                +---+---------+--+
+                    |         |
+             SIP routing      | Registration data
+                    |         |
+             +------v---+   +--v----------------+
+             | PBX /    |   | Database /        |
+             | App      |   | local storage     |
+             +------+---+   +-------------------+
+                    |
+              RTP / SRTP media
+                    |
+             +------v-------+
+             | Media system |
+             +--------------+
+```
+
+The exact signaling and media paths depend on the endpoints and downstream systems. A SIP proxy normally handles signaling; RTP media may flow directly between endpoints or through a separate media relay.
+
+### Common deployment patterns
+
+1. **Small SIP domain:** repro acts as registrar and proxy for a limited number of users.
+2. **Federated SIP:** repro routes SIP requests between trusted domains.
+3. **Edge proxy:** repro accepts client connections and forwards requests to an existing PBX or registrar.
+4. **WebRTC signaling edge:** repro accepts SIP over WebSocket or secure WebSocket when built and configured with the required support.
+5. **Redundant proxy pair:** two repro nodes synchronize supported active registration information and are exposed through appropriate DNS or client configuration.
+
+## 3. SIP fundamentals required before administration
+
+### SIP methods
+
+| Method | Purpose |
+| --- | --- |
+| `REGISTER` | Creates, refreshes or removes a contact binding |
+| `INVITE` | Initiates a session |
+| `ACK` | Acknowledges a final response to an INVITE |
+| `BYE` | Terminates an established dialog |
+| `CANCEL` | Cancels a pending request |
+| `OPTIONS` | Queries capabilities or reachability |
+| `MESSAGE` | Sends a SIP instant message |
+| `SUBSCRIBE` | Subscribes to event information |
+| `NOTIFY` | Delivers event notification |
+| `INFO` | Sends application-specific information within a dialog |
+
+### SIP response classes
+
+| Class | Meaning | Examples |
+| --- | --- | --- |
+| 1xx | Provisional | 100 Trying, 180 Ringing, 183 Session Progress |
+| 2xx | Successful | 200 OK |
+| 3xx | Redirection | 301 Moved Permanently, 302 Moved Temporarily |
+| 4xx | Request/client error | 400 Bad Request, 401 Unauthorized, 403 Forbidden, 404 Not Found, 408 Request Timeout, 486 Busy Here |
+| 5xx | Server error | 500 Server Internal Error, 503 Service Unavailable |
+| 6xx | Global failure | 603 Decline |
+
+### Important SIP identifiers
+
+- **SIP URI:** A routable SIP address such as `sip:alice@example.net`.
+- **Address of Record (AOR):** The stable identity of a user, commonly `sip:alice@example.net`.
+- **Contact URI:** The current device or connection address registered for an AOR.
+- **Call-ID:** Identifies a SIP call or registration transaction grouping.
+- **Via:** Records the signaling path through SIP proxies.
+- **Route / Record-Route:** Influences subsequent request routing and dialog path.
+- **From / To:** Identify the logical participants in a request.
+- **CSeq:** Provides sequence information within a SIP dialog or transaction.
+
+### Registration lifecycle
+
+A client sends `REGISTER` to the registrar. The server may challenge with `401 Unauthorized`; the client retries with an Authorization header. A successful response stores or refreshes the contact binding for the requested expiry interval. A client can remove a binding by registering it with an expiry of zero, subject to registrar behavior.
+
+### Proxy versus B2BUA
+
+A SIP proxy forwards SIP requests while maintaining proxy transaction state. A back-to-back user agent (B2BUA) terminates one SIP leg and creates another. repro is primarily a proxy/registrar; do not assume it behaves like a PBX B2BUA.
+
+## 4. Standards and protocol areas
+
+SIP deployments should understand the relevant IETF specifications, particularly:
+
+- RFC 3261 – SIP core protocol.
+- RFC 3263 – locating SIP servers using DNS.
+- RFC 3581 – symmetric response routing (`rport`).
+- RFC 3264 – offer/answer model.
+- RFC 4566 – SDP.
+- RFC 5626 – managing client-initiated connections (SIP Outbound).
+- RFC 5922 – domain certificates for SIP.
+- RFC 3265 and later event framework specifications – SIP event subscriptions.
+- RFC 3550 – RTP.
+- RFC 3711 – SRTP.
+
+Do not treat this list as a claim that every extension is enabled in every repro build. Confirm the feature set of the exact release and build options.
+
+## 5. Plan the deployment
+
+### Information to collect
+
+Before installation, document:
+
+- Linux distribution and supported release.
+- repro package or source version.
+- Public SIP domain, for example `sip.example.net`.
+- Internal hostname and IP address.
+- Public IP address and NAT design.
+- SIP transports required: UDP, TCP, TLS, WS or WSS, as supported by the build.
+- SIP port plan and firewall policy.
+- TLS certificate names, chain and renewal method.
+- Database backend and persistence requirements.
+- Expected registered users and peak signaling rate.
+- Downstream PBX, gateways and trusted peer addresses.
+- Logging, monitoring, backup and recovery requirements.
+- High availability and DNS failover requirements.
+
+### Example lab addressing
+
+| System | Example address | Role |
+| --- | --- | --- |
+| repro01 | `192.0.2.10` | SIP proxy and registrar |
+| pbx01 | `192.0.2.20` | PBX or SIP application |
+| db01 | `192.0.2.30` | Optional SQL database |
+| client01 | `192.0.2.101` | SIP test client |
+| SIP domain | `sip.example.net` | SIP domain |
+
+The addresses above are documentation examples from the TEST-NET range. Replace them with your own lab addresses.
+
+### Capacity planning
+
+Do not size a SIP proxy only by the number of extensions. Consider:
+
+- Registration refresh rate and expiry intervals.
+- Peak concurrent call setup attempts (call attempts per second).
+- Number of SIP transactions per call.
+- Number of domains, routes and authentication lookups.
+- TLS handshake rate and certificate operations.
+- Database latency and connection behavior.
+- Logging volume and retention.
+- Network packet rate, NAT state and firewall capacity.
+
+Measure with a representative load test before production. Avoid assuming a benchmark from another server or release applies to your environment.
+
+## 6. Linux host preparation
+
+The following commands are examples for Debian/Ubuntu. Confirm the package names and supported distribution for the repro release you deploy.
+
+```bash
+sudo apt update
+sudo apt upgrade
+sudo apt install ca-certificates curl wget gnupg \
+  openssl dnsutils tcpdump sngrep
+```
+
+Create an operations record for the server:
+
+```bash
+hostnamectl
+uname -a
+ip -br address
+ip route
+timedatectl
+df -h
+free -h
+```
+
+### Time synchronization
+
+Accurate time helps correlate SIP logs, TLS certificate validity and events across systems.
+
+```bash
+timedatectl status
+```
+
+Use the distribution's supported time synchronization service and verify that the host remains synchronized.
+
+### Firewall planning
+
+Only expose transports that are intentionally enabled. Typical SIP defaults include UDP/TCP 5060 and TLS 5061, but actual repro configuration can use different ports. WebSocket ports may also be configured separately.
+
+Do not copy a generic “open every SIP port” firewall rule. Build the firewall from the actual listener configuration and trusted peer requirements. Remember that SIP signaling ports are not the same as RTP media port ranges on downstream PBX/media systems.
+
+## 7. Install repro
+
+### Package installation
+
+Some Debian/Ubuntu distributions have provided a `repro` package. Availability and version can vary by distribution and release.
+
+```bash
+apt-cache policy repro
+```
+
+If the expected package is available from a trusted repository:
+
+```bash
+sudo apt install repro
+```
+
+On other platforms, the project may provide source releases or distribution-specific packages. Follow the build instructions for the exact reSIProcate release. Do not assume that a package command from an older wiki page is valid for a current distribution.
+
+### Source build overview
+
+A source build generally involves:
+
+1. Install the compiler toolchain and required development libraries.
+2. Obtain a tagged reSIProcate source release.
+3. Read the release's build documentation.
+4. Select the required components and optional database/transport features.
+5. Configure and compile.
+6. Run the project's tests where practical.
+7. Install into a controlled prefix or package the build.
+8. Create a service unit and filesystem permissions appropriate to the package/build.
+
+Example toolchain preparation (package names may vary):
+
+```bash
+sudo apt install build-essential cmake pkg-config \
+  libssl-dev libsqlite3-dev libdb-dev
+```
+
+This is only a starting point. Do not infer that every listed dependency is required or sufficient for every build. SQL support depends on the build options and linked client libraries.
+
+### Confirm installation
+
+Use the package's documented binary and service names:
+
+```bash
+command -v repro
+repro --help
+```
+
+Check the package documentation for the service unit name before using `systemctl`.
+
+## 8. Configuration file and administration
+
+A common packaged configuration path is:
+
+```text
+/etc/repro/repro.config
+```
+
+The exact path can differ by package, source installation and release. The current upstream sample configuration is the authoritative reference for option names and defaults.
+
+Configuration uses `SettingName = value` syntax in the documented format. Comments begin with `#` when it is the first non-whitespace character. Be careful with trailing comments: the parser may treat everything after `=` as part of the value.
+
+### Configuration management practices
+
+- Keep a version-controlled template with secrets removed.
+- Store passwords and private keys with restrictive permissions.
+- Back up the active configuration before changes.
+- Change one logical area at a time.
+- Validate the configuration using the release's supported mechanism.
+- Review logs after every restart.
+- Record the change, test result and rollback procedure.
+
+### Web administration
+
+Some repro deployments include an embedded web administration interface. Historical documentation describes a default web administration port of 5080, but the actual listener and authentication configuration must be checked in the installed release's configuration.
+
+Do not expose an administrative interface directly to the public Internet. Bind it to a management interface or protect it behind a VPN/restricted reverse proxy and strong authentication. Change any initial/default credentials immediately.
+
+## 9. Configure SIP transports
+
+repro releases and builds can support multiple SIP transports. Commonly documented transports include UDP, TCP and TLS; WebSocket, secure WebSocket and DTLS support depends on version/build configuration.
+
+### UDP
+
+UDP is common for SIP signaling and has low connection overhead. It is connectionless and requires careful NAT and response-routing behavior.
+
+### TCP
+
+TCP provides a persistent transport and can be useful for larger SIP messages or environments where UDP is restricted. It does not encrypt signaling.
+
+### TLS
+
+TLS encrypts SIP signaling between peers. It requires valid certificates, correct names, certificate-chain configuration and a deliberate client-certificate policy.
+
+TLS signaling encryption does not automatically encrypt RTP media. Use SRTP-capable endpoints and an appropriate media architecture when media confidentiality is required.
+
+### WS and WSS
+
+WebSocket transports support browser-based SIP signaling and WebRTC-related deployments when the required repro features are present and configured. WSS should be used for production browser traffic. Ensure that reverse proxies, TLS termination, `Record-Route` and flow handling are consistent with the deployment.
+
+### Listener checklist
+
+- [ ] Only required transports are enabled.
+- [ ] Each listener binds to the intended interface.
+- [ ] Port exposure matches the firewall.
+- [ ] TLS certificate names match the SIP service identity.
+- [ ] Certificate chain and renewal are tested.
+- [ ] Client certificate verification policy is intentional.
+- [ ] SIP ALG behavior has been checked on network devices.
+- [ ] NAT and symmetric response routing have been tested.
+
+## 10. Configure SIP domains
+
+A SIP domain tells repro which SIP URIs it is responsible for. A domain such as `example.net` is used in AORs such as `sip:alice@example.net`.
+
+Operational steps:
+
+1. Select the SIP domain.
+2. Add the domain using the release's supported WebAdmin or configuration method.
+3. Configure DNS so the domain resolves to the correct SIP service.
+4. Configure TLS certificates for the service names clients use.
+5. Restart repro if the release requires it for domain changes.
+6. Test registration and routing using the domain, not only an IP address.
+
+Do not confuse the operating system hostname with the SIP domain. They may be related, but they serve different purposes.
+
+## 11. DNS for SIP
+
+### A and AAAA records
+
+Provide address records for the SIP hostnames used by clients and peers.
+
+Example:
+
+```dns
+sip.example.net.  300  IN  A     192.0.2.10
+sip.example.net.  300  IN  AAAA  2001:db8::10
+```
+
+Use real assigned addresses in production. The example IPv4/IPv6 addresses are documentation ranges.
+
+### SRV records
+
+SIP clients can use DNS SRV records to discover transport-specific services. A simplified example:
+
+```dns
+_sip._udp.example.net. 300 IN SRV 10 10 5060 sip.example.net.
+_sip._tcp.example.net. 300 IN SRV 10 10 5060 sip.example.net.
+_sips._tcp.example.net. 300 IN SRV 10 10 5061 sip.example.net.
+```
+
+Only publish records for transports that are actually available and intended for clients. Confirm the correct service naming and priority/weight strategy for the deployment.
+
+### Validate DNS
+
+```bash
+dig A sip.example.net
+dig AAAA sip.example.net
+dig SRV _sip._udp.example.net
+dig SRV _sip._tcp.example.net
+dig SRV _sips._tcp.example.net
+```
+
+DNS changes do not guarantee that clients immediately discard cached records. Plan TTLs and migration windows.
+
+## 12. User and authentication management
+
+### SIP user identity
+
+A typical user AOR is:
+
+```text
+sip:alice@example.net
+```
+
+The authentication username may be `alice`, depending on the user configuration. The SIP AOR, authentication username and Contact URI are related but not interchangeable.
+
+### User provisioning checklist
+
+For each user, define:
+
+- SIP username and domain.
+- Strong, unique SIP digest password.
+- Allowed registration policy.
+- Device/contact limits if supported.
+- Caller identity policy.
+- Access restrictions and account lifecycle.
+- Whether the account is a human user, service account or gateway peer.
+
+Avoid shared credentials across phones, sites or customers. Rotate credentials when a device is lost or an account is compromised.
+
+### Digest authentication
+
+SIP digest authentication uses a challenge-response mechanism. It avoids sending the cleartext password in the SIP Authorization response, but it does not encrypt the entire SIP message. Use TLS to protect signaling in untrusted networks and use strong credentials.
+
+### RADIUS
+
+Some repro builds/deployments document RADIUS-backed authentication. Confirm that the exact release was built with the required support and that the authentication scheme is compatible with the RADIUS service. Test failure behavior and network outage behavior before relying on it.
+
+## 13. Registration and location service
+
+### Registration flow
+
+```text
+Phone                  repro
+  |                      |
+  |------ REGISTER ----->|
+  |<----- 401 Challenge--|
+  |                      |
+  |-- REGISTER + Auth --->|
+  |<------ 200 OK --------|
+  |                      |
+```
+
+### Registration operations
+
+- Monitor successful and failed registration attempts.
+- Check contact expiry and refresh behavior.
+- Investigate duplicate or stale contacts.
+- Confirm that NAT-reachable contact information is being used.
+- Verify that the client refreshes before its registration expires.
+- Test unregister behavior when a device shuts down.
+- Understand how multiple devices for one AOR are handled in the configured release.
+
+### Troubleshooting registration
+
+If a phone cannot register, inspect:
+
+1. DNS resolution and destination port.
+2. Transport compatibility.
+3. Network ACL and firewall rules.
+4. SIP domain configuration.
+5. Username, realm and digest password.
+6. Server time and TLS certificate validity.
+7. Contact and NAT behavior.
+8. Server logs and packet capture.
+
+Do not repeatedly weaken authentication to make a registration succeed. Identify the actual failure.
+
+## 14. SIP request routing
+
+### Basic routing model
+
+A proxy receives a request, evaluates whether it is responsible for the destination domain, consults its routing/location information and forwards the request to one or more next hops according to its policy.
+
+### Local registered user
+
+For a request to `sip:alice@example.net`, repro can use the location information learned from Alice's registration to route the request to the registered contact.
+
+### Static routes and gateways
+
+Static routes can match and rewrite SIP URIs. Historical repro administration documentation describes POSIX-style regular expressions and capture substitutions for static route rules.
+
+Example conceptual mapping:
+
+```text
+Input:  sip:18005550100@example.net
+Route:  match the numeric user part
+Output: sip:18005550100@pstn-gateway.example.net
+```
+
+This is a routing concept, not a ready-to-paste expression. Build and test the exact expression in the route-testing facility or release-specific configuration interface.
+
+### Route design principles
+
+- Use explicit destination domains and gateway identities.
+- Avoid broad regular expressions that match unintended users.
+- Document rule order and all matching destinations.
+- Test positive and negative examples.
+- Prevent routing loops.
+- Restrict expensive or premium-rate destinations.
+- Ensure that trusted gateway routes cannot be invoked by unauthenticated Internet users.
+
+### Routing test matrix
+
+| Test | Expected result |
+| --- | --- |
+| Registered local AOR | Routed to active contact |
+| Unknown local user | Controlled failure or configured fallback |
+| Known external domain | Forwarded according to policy |
+| Numeric PSTN-style destination | Sent only to approved gateway route |
+| Untrusted source attempting gateway route | Rejected or challenged |
+| Route loop | Detected during test; never deployed |
+
+## 15. Address Control List and trusted peers
+
+An Address Control List (ACL) can identify trusted network peers that are permitted to send requests without normal subscriber authentication, depending on configuration.
+
+Use ACLs carefully:
+
+- Prefer exact peer IPs or tightly scoped networks.
+- Avoid trusting broad public address ranges.
+- Use TLS peer identity where supported and correctly configured.
+- Revalidate ACL entries when gateways are replaced.
+- Document why each peer is trusted.
+- Do not use an ACL as a substitute for firewall policy.
+- Monitor traffic from trusted peers for abuse or compromise.
+
+A compromised trusted PBX or gateway can become a path for toll fraud. Apply outbound destination restrictions even to trusted peers.
+
+## 16. Edge proxy and SIP Outbound
+
+repro can be used as an edge proxy in deployments that require client-initiated connection handling and SIP Outbound behavior, where supported by the build.
+
+### Why an edge proxy is useful
+
+- Clients behind NAT can maintain outbound signaling flows.
+- The edge can provide a stable signaling entry point.
+- The core PBX or registrar can remain on a protected network.
+- Transport and trust boundaries can be centralized.
+
+### Design considerations
+
+- Confirm the exact RFC 5626 and flow-token support in the release.
+- Ensure clients support the required behavior.
+- Configure Record-Route and edge identity consistently.
+- Test connection loss and reconnection.
+- Do not assume that all registration state can be replicated: registrations tied to a particular live connection may not be portable to another node.
+- Consider registering clients with multiple proxies when required by the client and architecture.
+
+## 17. WebRTC and SIP over WebSocket
+
+Some repro versions document WebSocket and secure WebSocket support for browser-based SIP signaling.
+
+A production design should include:
+
+- WSS with a valid certificate.
+- Correct WebSocket listener and advertised SIP URI.
+- Correct Record-Route behavior.
+- Flow handling and keepalive testing.
+- Browser-compatible SIP client.
+- ICE/STUN/TURN and media-server planning outside the proxy where required.
+- Strict origin and access policy at any reverse proxy.
+- Rate limits and authentication controls.
+
+**Important:** WebSocket transports SIP signaling. They do not by themselves provide WebRTC media, NAT traversal for media or audio transcoding.
+
+## 18. Database and persistence
+
+repro has documented support for Berkeley DB and, depending on build options, SQL backends such as MySQL and PostgreSQL. The actual backends available depend on how the binary was packaged or compiled.
+
+### Berkeley DB
+
+Berkeley DB is an embedded key-value database library. It can be convenient for a self-contained deployment. Plan for:
+
+- Data directory ownership and permissions.
+- Persistent storage and backup.
+- Consistent backup procedure.
+- Disk capacity and filesystem monitoring.
+- Recovery testing after an unclean shutdown.
+
+### SQL backend
+
+An SQL backend can be useful where data is managed centrally or integrated with existing database operations. Confirm that the repro binary was built with the relevant backend support.
+
+Example configuration concepts from documented releases:
+
+```ini
+DefaultDatabase = 1
+Database1Type = PostgreSQL
+Database1ConnInfo = host=db01.example.net port=5432 dbname=repro user=repro
+```
+
+This is an illustrative fragment. Add credentials through a secure mechanism supported by the deployed release; do not place production passwords in public repositories or shared examples.
+
+### Database operations
+
+- Use a dedicated database and least-privilege account.
+- Restrict database network access to repro nodes.
+- Encrypt database connections where supported and required.
+- Monitor connection failures, latency, disk and table growth.
+- Back up using a method consistent with the backend.
+- Test restore into an isolated environment.
+- Keep schema and migration procedures aligned with the exact repro release.
+
+## 19. High availability and registration synchronization
+
+Some repro deployments support active registration synchronization between nodes. The documented model includes an initial synchronization followed by updates between peers.
+
+### Conceptual design
+
+```text
+             DNS SRV / client failover
+                    /       \
+                   /         \
+             +----v---+   +---v----+
+             | repro1 |<->| repro2 |
+             +----+---+   +---+----+
+                  |           |
+                  +-----+-----+
+                        |
+                  Shared SIP domain
+```
+
+### Important limitations
+
+- Verify the exact registration and publication replication capabilities of the deployed release.
+- Connection-bound registrations may not be meaningfully replicated because the second node does not own the original socket.
+- Test node failure, recovery and re-synchronization.
+- Decide how clients discover alternate nodes.
+- Ensure both nodes have consistent domains, routes, ACLs, certificates and user data.
+- Avoid assuming that database replication alone provides SIP session failover.
+- A registration replica is not the same as active call-state or RTP media replication.
+
+### HA test plan
+
+1. Register clients against the primary node.
+2. Confirm registration synchronization.
+3. Stop the primary node in a controlled test.
+4. Verify client re-registration or alternate-node behavior.
+5. Place test calls after failover.
+6. Restore the primary node.
+7. Verify synchronization convergence and duplicate-contact behavior.
+8. Record the impact on active dialogs and media.
+
+## 20. TLS and certificate operations
+
+### Certificate requirements
+
+- Certificate Subject Alternative Name (SAN) includes the SIP service hostname.
+- Certificate is within its validity period.
+- Full certificate chain is presented.
+- Private key permissions are restricted.
+- Renewal is automated and monitored.
+- Client certificate requirements are consistent with the peer population.
+
+### Validate a TLS listener
+
+```bash
+openssl s_client -connect sip.example.net:5061 \
+  -servername sip.example.net -showcerts
+```
+
+This checks a TLS connection to the configured endpoint. A successful TLS handshake does not prove that SIP authentication, routing or media works.
+
+### Mutual TLS
+
+Mutual TLS can authenticate peers using client certificates. Define:
+
+- Trusted certificate authorities.
+- Certificate name/identity mapping.
+- Revocation and expiry process.
+- Rotation process.
+- Behavior for missing or invalid client certificates.
+- Whether a peer is also subject to SIP-level authorization.
+
+Do not disable certificate validation in production as a shortcut.
+
+## 21. Security hardening
+
+### Network security
+
+- Expose only required SIP transports.
+- Restrict administration to management networks or VPN.
+- Restrict trusted peer access by source and identity.
+- Use host firewall rules and upstream ACLs.
+- Separate signaling, management and database networks where appropriate.
+- Review NAT and SIP ALG behavior.
+- Rate-limit abusive sources at an appropriate layer.
+
+### SIP security
+
+- Use strong unique digest passwords.
+- Require authentication for subscriber-originated calls.
+- Restrict unauthenticated relay.
+- Prevent open-proxy behavior.
+- Restrict international and premium-rate routes.
+- Apply caller identity policy.
+- Monitor repeated authentication failures.
+- Keep repro and linked libraries patched.
+- Use TLS on untrusted signaling paths.
+- Use SRTP-capable media architecture where confidentiality is required.
+
+### Administration security
+
+- Change initial credentials.
+- Disable unused management listeners.
+- Restrict WebAdmin access.
+- Use least privilege for operating-system and database accounts.
+- Protect configuration files, certificates and private keys.
+- Keep secrets out of Git.
+- Audit administrative changes.
+
+### Toll-fraud prevention
+
+- Do not trust caller-supplied identity as proof of authorization.
+- Apply per-user and per-peer destination policy.
+- Alert on unusual call rates and destination patterns.
+- Set sensible concurrent-call and spending controls in the PBX/billing layer.
+- Block routes not required by the business.
+- Have a documented emergency disable procedure for compromised accounts or gateways.
+
+## 22. Logging and packet-level troubleshooting
+
+### Log review
+
+Use the service's configured logging destination and log level. During diagnosis, increase verbosity only for a controlled period because detailed SIP logging can expose phone numbers, identities and other sensitive metadata.
+
+Review:
+
+- Startup and configuration errors.
+- Listener bind failures.
+- Registration challenges and failures.
+- Authentication errors.
+- Route selection and forwarding.
+- DNS resolution failures.
+- TLS handshake errors.
+- Database connectivity.
+- Registration synchronization status.
+
+### Packet capture
+
+Example capture for a lab interface:
+
+```bash
+sudo tcpdump -ni any 'port 5060 or port 5061'
+```
+
+Write a capture file for controlled analysis:
+
+```bash
+sudo tcpdump -ni any -s 0 -w /var/tmp/sip-test.pcap \
+  'port 5060 or port 5061'
+```
+
+SIP over TLS is encrypted on the wire. Packet capture still helps identify connection setup, resets, retransmissions and timing, but it will not expose encrypted SIP message contents without an authorized decryption method.
+
+### sngrep
+
+If installed, `sngrep` can display SIP call flows in a terminal:
+
+```bash
+sudo sngrep
+```
+
+Use it only on networks and traffic you are authorized to inspect. SIP captures may contain personal data and authentication-related material.
+
+### Troubleshooting sequence
+
+1. Confirm the process is running.
+2. Confirm the expected listener is bound.
+3. Confirm firewall and routing.
+4. Check DNS and SRV records.
+5. Check TLS certificate and transport.
+6. Capture one controlled SIP transaction.
+7. Identify the response code and responding hop.
+8. Inspect authentication and domain configuration.
+9. Inspect route selection and destination reachability.
+10. Check database and registration state.
+11. Compare behavior with a known-good client.
+12. Apply one change and retest.
+
+## 23. Common failure scenarios
+
+| Symptom | Likely areas to inspect |
+| --- | --- |
+| Client cannot resolve SIP domain | A/AAAA/SRV records, resolver cache, domain typo |
+| Connection refused | Listener disabled, wrong port, service not running, firewall reject |
+| TLS handshake fails | Certificate SAN, chain, expiry, protocol policy, client trust |
+| Repeated 401 responses | Wrong username, realm, password, digest algorithm or client configuration |
+| 403 response | ACL, authorization policy, domain or route restrictions |
+| 404 response | Unknown user/domain or no matching route |
+| 408 timeout | Network loss, NAT, remote peer unavailable, retransmission path |
+| 480 Temporarily Unavailable | No reachable contact or downstream availability issue |
+| 503 Service Unavailable | Overload, dependency failure or configured service response |
+| One-way audio | RTP/media path, NAT, firewall, SDP address, media relay—not normally the SIP proxy alone |
+| Calls work internally but not externally | Gateway route, DNS, ACL, trunk policy, NAT or downstream PBX |
+| Registration disappears | Expiry, client refresh, contact handling, restart or synchronization issue |
+| HA node lacks a contact | Sync configuration, peer connectivity, unsupported connection-bound registration |
+
+## 24. Operations and monitoring
+
+Monitor repro as a signaling service, not merely as a Linux process.
+
+### Host metrics
+
+- CPU utilization and load.
+- Memory and swap.
+- Disk usage and I/O latency.
+- Network throughput, drops and errors.
+- File descriptor usage.
+- System time synchronization.
+
+### SIP service indicators
+
+Where the release or surrounding telemetry exposes them, track:
+
+- Registration attempts and success/failure rates.
+- Authentication failures.
+- SIP request and response rates.
+- Response code distribution.
+- Transaction timeouts and retransmissions.
+- TLS handshake failures.
+- Route/gateway failures.
+- Active registration count.
+- Database errors and latency.
+- Replication/synchronization state.
+
+Do not assume a specific Prometheus exporter or metric name exists. If no native metrics endpoint is available, use supported logs, service checks and external probes, or build a carefully scoped integration.
+
+### Alert examples
+
+- repro process is down.
+- SIP listener is unreachable from an external probe.
+- TLS certificate is nearing expiry.
+- Registration failures exceed a baseline.
+- 5xx responses rise sharply.
+- Database connection errors occur.
+- Registration synchronization is disconnected.
+- Disk space or log growth approaches limits.
+
+### Operational checks
+
+Daily:
+- Check process and listener health.
+- Review authentication failures and unusual routing.
+- Confirm database and synchronization health.
+- Check disk and certificate expiry alerts.
+
+Weekly:
+- Review SIP response-code trends.
+- Review trusted ACL entries and routes.
+- Verify backup completion.
+- Review software/security updates.
+
+Monthly:
+- Test a restore.
+- Test failover where applicable.
+- Review users and service accounts.
+- Review TLS certificates, cipher policy and firewall exposure.
+- Reassess capacity and traffic trends.
+
+## 25. Backup and recovery
+
+Back up the components that define the service:
+
+- repro configuration files.
+- User and domain data.
+- Route and ACL configuration.
+- Database files or SQL database backups.
+- TLS certificates and private keys, protected separately.
+- Service unit overrides and deployment automation.
+- Relevant operational documentation.
+
+### Recovery principles
+
+1. Install the same compatible repro release/build.
+2. Restore configuration and persistent data.
+3. Restore certificates and permissions.
+4. Validate database connectivity.
+5. Start repro in a controlled environment.
+6. Confirm listeners, domains, users and routes.
+7. Register a test client.
+8. Place a controlled test call through the downstream system.
+9. Validate logs and security controls.
+10. Document recovery time and data gaps.
+
+Do not assume active in-memory registration state is restored from a normal configuration backup. Clients may need to re-register after a service restart or disaster recovery.
+
+## 26. Upgrade and change management
+
+Before an upgrade:
+
+- Read release notes and compatibility notes.
+- Check supported OS and compiler/library requirements.
+- Review configuration changes and deprecated settings.
+- Back up configuration and database.
+- Test the upgrade in a staging environment.
+- Validate transports, registration, authentication and routing.
+- Test SQL backend behavior if used.
+- Test HA synchronization if deployed.
+- Define a rollback plan.
+
+After an upgrade:
+
+- Confirm the running binary version.
+- Confirm all intended listeners.
+- Test a client registration.
+- Test local and external routing.
+- Validate TLS and certificate handling.
+- Review logs for warnings and migration issues.
+- Confirm monitoring and backups.
+
+Never copy a configuration file from a different major release without reviewing changed options and defaults.
+
+## 27. Integration with PBX and media systems
+
+repro can provide SIP proxy/registrar functions in front of a PBX or application.
+
+Possible downstream systems include:
+
+- Asterisk.
+- FreePBX (which uses Asterisk).
+- 3CX.
+- Other SIP PBXs and application servers.
+- SIP gateways and carrier trunks.
+- Custom SIP applications built using reSIProcate or another SIP stack.
+
+### Integration checklist
+
+- Define which system owns each SIP domain.
+- Avoid overlapping registrar responsibilities unless deliberately designed.
+- Configure trusted peer identities and source addresses.
+- Define inbound and outbound route ownership.
+- Confirm SIP header and Record-Route behavior.
+- Test authentication on both sides.
+- Confirm SDP and media address behavior.
+- Determine whether a separate RTP relay is needed.
+- Test transfers, re-INVITEs, hold/resume and call teardown.
+- Document fault ownership across repro and the PBX.
+
+### Important media distinction
+
+A successful SIP INVITE exchange does not prove that audio will work. Audio depends on SDP negotiation, RTP reachability, codec compatibility, NAT and any media relay. Diagnose signaling and media as separate layers.
+
+## 28. Practical labs
+
+Use an isolated lab with test identities and no public PSTN access unless you have explicit authorization and controls.
+
+### Lab 1 – Install and inspect
+
+- Install a supported repro package or build.
+- Identify the binary, service unit and configuration path.
+- Inspect help output and startup logs.
+- Record the installed version and build options.
+
+**Success criteria:** repro starts and the expected listener is visible.
+
+### Lab 2 – Create a SIP domain
+
+- Configure a lab SIP domain.
+- Add the domain using the supported administration method.
+- Configure test DNS records.
+- Verify A/AAAA/SRV resolution.
+
+**Success criteria:** the domain resolves to the intended service.
+
+### Lab 3 – Provision two users
+
+- Create two test users.
+- Configure unique digest credentials.
+- Configure two softphones.
+- Register both clients.
+
+**Success criteria:** both clients register and their AORs are correct.
+
+### Lab 4 – Inspect registration
+
+- Capture a REGISTER exchange.
+- Identify the challenge and authenticated retry.
+- Inspect the successful response and expiry.
+- Unregister one test client.
+
+**Success criteria:** you can explain the registration lifecycle and identify the active contact.
+
+### Lab 5 – Route a local call
+
+- Place a call from one registered client to the other.
+- Inspect INVITE, provisional responses, final response, ACK and BYE.
+- Confirm that repro forwards signaling as expected.
+
+**Success criteria:** the call establishes and terminates cleanly.
+
+### Lab 6 – Configure a static gateway route
+
+- Add a lab-only route to a test SIP gateway or PBX.
+- Use a narrow matching rule.
+- Test matching and non-matching URIs.
+- Verify that untrusted users cannot abuse the route.
+
+**Success criteria:** only the intended destination pattern is routed.
+
+### Lab 7 – Enable TLS
+
+- Install a lab certificate.
+- Enable a TLS listener using release-specific settings.
+- Configure a TLS-capable client.
+- Verify the certificate and SIP registration.
+
+**Success criteria:** signaling uses TLS and certificate validation succeeds.
+
+### Lab 8 – Test ACL policy
+
+- Add one trusted lab peer.
+- Confirm expected access.
+- Attempt the same request from an untrusted test source.
+- Remove the ACL entry and verify the change.
+
+**Success criteria:** trust is limited to the intended peer.
+
+### Lab 9 – Test database persistence
+
+- Configure the supported database backend.
+- Create test records.
+- Restart the service.
+- Verify persistent user/configuration data.
+
+**Success criteria:** persistent records remain available after restart.
+
+### Lab 10 – Test redundancy
+
+- Deploy two compatible repro nodes.
+- Configure supported registration synchronization.
+- Register a client and observe synchronization.
+- Stop one node in a controlled test.
+- Validate client failover and re-registration behavior.
+
+**Success criteria:** failover behavior and its limitations are documented.
+
+### Lab 11 – Diagnose a failed call
+
+Introduce one controlled fault at a time: wrong password, missing DNS record, blocked port or unavailable downstream peer. Capture logs and SIP traffic.
+
+**Success criteria:** identify the failing layer and explain the response or timeout.
+
+### Lab 12 – Build an operations runbook
+
+Document service checks, listener checks, log locations, DNS, certificate renewal, backup, restore and escalation steps.
+
+**Success criteria:** another administrator can perform basic operations from the runbook.
+
+## 29. Production readiness checklist
+
+### Architecture
+- [ ] SIP domain and ownership are documented.
+- [ ] Proxy, registrar, PBX and media responsibilities are clear.
+- [ ] Signaling and media paths are documented.
+- [ ] Capacity has been tested under representative load.
+
+### Installation and configuration
+- [ ] Supported release and build options are recorded.
+- [ ] Configuration is version controlled without secrets.
+- [ ] Service runs under an appropriate unprivileged account.
+- [ ] Only required listeners are enabled.
+
+### DNS and transport
+- [ ] A/AAAA/SRV records are validated.
+- [ ] TLS certificate names and chain are correct.
+- [ ] Firewall rules match actual listeners.
+- [ ] NAT and SIP ALG behavior are tested.
+
+### Identity and routing
+- [ ] Unique credentials are used.
+- [ ] Domains and users are correct.
+- [ ] Routes are narrow and tested.
+- [ ] Trusted ACLs are reviewed.
+- [ ] Open relay and toll-fraud tests pass.
+
+### Operations
+- [ ] Logs are collected and protected.
+- [ ] Service and SIP probes are monitored.
+- [ ] Certificate expiry alerts exist.
+- [ ] Backups are automated and restore-tested.
+- [ ] Upgrade and rollback procedures are documented.
+- [ ] HA behavior is tested if deployed.
+
+## 30. Recommended learning sequence
+
+1. SIP fundamentals: URI, AOR, Contact, methods, responses and transactions.
+2. SIP registration and digest authentication.
+3. DNS-based SIP discovery and SRV records.
+4. repro architecture and supported release/build options.
+5. Linux installation and service operations.
+6. `repro.config` and WebAdmin.
+7. Domains, users, registrations and location service.
+8. Static routes, gateways and ACLs.
+9. UDP/TCP/TLS and certificate management.
+10. NAT, SIP Outbound and edge proxy design.
+11. Database backends and persistence.
+12. HA registration synchronization.
+13. Logging, packet capture and troubleshooting.
+14. Security, monitoring, backup and disaster recovery.
+15. Integration with Asterisk/FreePBX or another PBX.
+
+## 31. Official references
+
+Use the official project documentation and the documentation shipped with the exact package/build. Wiki pages may describe older versions; check the current configuration sample and release notes before applying a setting.
+
+- [reSIProcate project](https://www.resiprocate.org/)
+- [About repro](https://github.com/resiprocate/resiprocate/wiki/About-Repro)
+- [Using repro](https://github.com/resiprocate/resiprocate/wiki/Using-Repro)
+- [reSIProcate – Get Started](https://github.com/resiprocate/resiprocate/wiki/Get-Started)
+- [Current repro configuration sample](https://github.com/resiprocate/resiprocate/blob/master/repro/repro.config)
+- [Configuration options](https://github.com/resiprocate/resiprocate/wiki/Configuration-Options)
+- [RTC Quick Start Guide – repro SIP proxy](https://rtcquickstart.org/guide/multi/sip-proxy-repro.html)
+- [Debian repro manual page](https://dyn.manpages.debian.org/testing/repro/repro.8.en.html)
+
+## 32. Version and deployment cautions
+
+- Package availability, service names, configuration paths and default listeners vary by distribution and release.
+- Older wiki instructions may use command-line options that have since moved to a configuration-file model.
+- SQL backend support depends on build-time options and linked libraries.
+- WebAdmin behavior and default port information must be verified on the installed build.
+- WebSocket, WSS, DTLS, SIP Outbound, federation and registration synchronization support must be confirmed for the exact version/build.
+- Do not assume a feature described in upstream documentation is enabled in your package.
+- Treat example IP addresses, domains, routes and configuration fragments as lab examples, not production-ready values.
+
+---
+
+**Practical objective:** Be able to deploy repro as a controlled SIP proxy/registrar, register test endpoints, route signaling to a PBX or gateway, secure signaling and administration, observe SIP transactions, troubleshoot failures and recover the service safely.

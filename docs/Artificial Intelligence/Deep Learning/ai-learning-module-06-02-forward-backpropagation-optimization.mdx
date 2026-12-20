@@ -1,0 +1,517 @@
+---
+title: Module 06.02 – Forward Propagation, Backpropagation and Optimization
+description: Understand forward propagation, backpropagation, loss functions, gradient descent, optimizers and learning rate.
+sidebar_position: 2
+---
+
+# Module 06.02 – Forward Propagation, Backpropagation and Optimization
+
+## 1. Learning objectives
+
+- Trace data through a neural network.
+- Explain forward propagation and backpropagation.
+- Understand loss functions for regression and classification.
+- Explain gradients and gradient descent.
+- Compare SGD, Momentum, RMSprop and Adam.
+- Understand learning-rate effects.
+- Implement a training loop in PyTorch.
+
+## 2. Neural-network training overview
+
+Training adjusts a network's parameters so its predictions become more useful for a defined task.
+
+A typical training iteration follows:
+
+```text
+Input batch
+    |
+    v
+Forward propagation
+    |
+    v
+Predictions
+    |
+    v
+Calculate loss
+    |
+    v
+Backpropagation (gradients)
+    |
+    v
+Optimizer updates parameters
+    |
+    v
+Next batch
+```
+
+The forward pass calculates predictions. The loss compares predictions with targets. Backpropagation calculates gradients of the loss with respect to trainable parameters. The optimizer uses those gradients to update parameters.
+
+## 3. Forward Propagation
+
+Forward propagation passes input data through the layers to produce an output.
+
+For a dense layer:
+
+```text
+z = XW + b
+a = activation(z)
+```
+
+Here:
+- `X` is a batch of inputs.
+- `W` is the weight matrix.
+- `b` is the bias.
+- `z` is the pre-activation value.
+- `a` is the layer output.
+
+The output of one layer becomes the input to the next.
+
+### 3.1 Shape example
+
+Suppose a batch has 32 examples and each example has 10 features. A dense layer with 64 units produces an output with shape:
+
+```text
+Input:  (32, 10)
+Weight: (10, 64)
+Bias:   (64,)
+Output: (32, 64)
+```
+
+Understanding tensor dimensions is essential for debugging deep-learning models.
+
+### 3.2 PyTorch forward pass
+
+```python
+import torch
+from torch import nn
+
+layer = nn.Linear(10, 64)
+x = torch.randn(32, 10)
+
+y = layer(x)
+print(y.shape)  # torch.Size([32, 64])
+```
+
+## 4. Loss Functions
+
+A loss function measures the mismatch between model predictions and targets. Training aims to minimise the chosen objective.
+
+### 4.1 Mean Squared Error
+
+Common for regression:
+
+```text
+MSE = mean((prediction - target)^2)
+```
+
+Large errors receive a stronger penalty due to squaring.
+
+### 4.2 Mean Absolute Error
+
+```text
+MAE = mean(abs(prediction - target))
+```
+
+MAE is less sensitive to large errors than MSE, but its gradient behaviour differs at zero.
+
+### 4.3 Binary cross-entropy
+
+Used for binary classification. It penalises incorrect probability estimates. In PyTorch, `BCEWithLogitsLoss` is generally preferred when the model outputs raw logits because it combines sigmoid and binary cross-entropy in a numerically stable way.
+
+### 4.4 Multiclass cross-entropy
+
+Used for mutually exclusive classes. PyTorch `CrossEntropyLoss` expects raw logits and integer class indices by default. Do not apply softmax to the logits before passing them to this loss.
+
+### 4.5 Choosing a loss
+
+| Problem | Common loss |
+|---|---|
+| Numeric regression | MSE, MAE, Huber |
+| Binary classification | BCEWithLogitsLoss |
+| Multiclass classification | CrossEntropyLoss |
+| Multilabel classification | BCEWithLogitsLoss |
+| Reconstruction | MSE, MAE or task-specific loss |
+
+Loss and evaluation metric are not always the same. A model can train with cross-entropy and be evaluated with F1 or ROC AUC.
+
+## 5. Backpropagation
+
+Backpropagation is an efficient application of the chain rule that computes how the loss changes with respect to each trainable parameter.
+
+It works backward from the loss through the computational graph.
+
+### 5.1 Conceptual steps
+
+1. Run a forward pass.
+2. Calculate the loss.
+3. Compute the derivative of loss with respect to output.
+4. Propagate gradients backward through each operation.
+5. Accumulate gradients for weights and biases.
+6. Let the optimizer update parameters.
+
+A gradient indicates how a small change in a parameter affects the loss locally.
+
+### 5.2 Chain rule intuition
+
+If an output depends on an intermediate value, which depends on a parameter, the derivative can be expressed as a product of local derivatives. Backpropagation applies this systematically across the network.
+
+### 5.3 PyTorch autograd
+
+```python
+import torch
+
+w = torch.tensor(2.0, requires_grad=True)
+x = torch.tensor(3.0)
+target = torch.tensor(10.0)
+
+prediction = w * x
+loss = (prediction - target) ** 2
+
+loss.backward()
+print("Loss:", loss.item())
+print("Gradient:", w.grad.item())
+```
+
+PyTorch constructs a computational graph and calculates gradients when `backward()` is called.
+
+### 5.4 Gradient reset
+
+Gradients accumulate by default in PyTorch. Clear them before each new optimisation step:
+
+```python
+optimizer.zero_grad()
+loss.backward()
+optimizer.step()
+```
+
+## 6. Gradient Descent
+
+Gradient descent updates parameters in the direction that reduces the loss.
+
+```text
+new_parameter = old_parameter - learning_rate * gradient
+```
+
+The learning rate controls the update size.
+
+### 6.1 Batch gradient descent
+
+Uses the entire training dataset to calculate each gradient update. It can be computationally expensive for large datasets.
+
+### 6.2 Stochastic gradient descent
+
+Uses one training example per update. Updates are noisy but frequent.
+
+### 6.3 Mini-batch gradient descent
+
+Uses a small batch of examples per update. This is common in deep learning because it balances computational efficiency and gradient noise.
+
+### 6.4 Batch size
+
+Small batches:
+- May provide noisier updates.
+- Can use less memory.
+- May sometimes improve generalisation.
+
+Large batches:
+- Can improve hardware utilisation.
+- Need more memory.
+- May require learning-rate adjustments.
+
+There is no universally optimal batch size.
+
+## 7. Optimizers
+
+An optimizer determines how parameters are updated using gradients.
+
+### 7.1 SGD
+
+Stochastic Gradient Descent applies gradient-based updates. It is simple and can work well with suitable learning-rate schedules and momentum.
+
+### 7.2 Momentum
+
+Momentum accumulates a moving direction from past gradients. It can reduce oscillation and accelerate progress along consistent directions.
+
+### 7.3 RMSprop
+
+RMSprop adapts update sizes using a moving average of squared gradients. It is useful in some nonstationary optimisation settings.
+
+### 7.4 Adam
+
+Adam combines moving averages of gradients and squared gradients with bias correction. It is a widely used default for many neural-network tasks.
+
+Adam is not always the best choice. Some workloads benefit from SGD with momentum, AdamW or other optimizers.
+
+### 7.5 AdamW
+
+AdamW decouples weight decay from the gradient-based update. It is commonly used for modern deep-learning models.
+
+### 7.6 PyTorch examples
+
+```python
+import torch
+from torch import nn
+
+model = nn.Linear(10, 2)
+
+sgd = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
+adam = torch.optim.Adam(model.parameters(), lr=0.001)
+adamw = torch.optim.AdamW(model.parameters(), lr=0.001, weight_decay=0.01)
+```
+
+Use one optimizer for a given training run; the snippet demonstrates construction alternatives.
+
+## 8. Learning Rate
+
+The learning rate is one of the most important optimisation hyperparameters.
+
+- Too high: training may oscillate, diverge or skip useful minima.
+- Too low: training may progress very slowly or appear stuck.
+- Suitable: loss often decreases steadily, although noisy variation is normal.
+
+### 8.1 Learning-rate schedules
+
+Common schedules:
+- Step decay.
+- Exponential decay.
+- Cosine annealing.
+- Reduce on plateau.
+- Warm-up followed by decay.
+
+Schedules change learning rate during training to support different optimisation phases.
+
+### 8.2 Practical tuning
+
+1. Start from a framework or model baseline.
+2. Monitor training and validation loss.
+3. Test a range of learning rates.
+4. Watch for unstable loss or exploding gradients.
+5. Use a scheduler if the training pattern supports it.
+6. Record the learning rate and schedule in experiment tracking.
+
+## 9. Complete PyTorch training loop
+
+The following example uses synthetic data for a small binary classification problem.
+
+```python
+import torch
+from torch import nn
+from torch.utils.data import TensorDataset, DataLoader
+from sklearn.datasets import make_classification
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+
+X, y = make_classification(
+    n_samples=2000, n_features=20, n_informative=12,
+    n_redundant=4, random_state=42
+)
+
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, stratify=y, random_state=42
+)
+
+scaler = StandardScaler()
+X_train = scaler.fit_transform(X_train)
+X_test = scaler.transform(X_test)
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+train_ds = TensorDataset(
+    torch.tensor(X_train, dtype=torch.float32),
+    torch.tensor(y_train, dtype=torch.float32).view(-1, 1)
+)
+train_loader = DataLoader(train_ds, batch_size=64, shuffle=True)
+
+model = nn.Sequential(
+    nn.Linear(20, 64),
+    nn.ReLU(),
+    nn.Linear(64, 32),
+    nn.ReLU(),
+    nn.Linear(32, 1)
+).to(device)
+
+criterion = nn.BCEWithLogitsLoss()
+optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+
+for epoch in range(20):
+    model.train()
+    running_loss = 0.0
+
+    for xb, yb in train_loader:
+        xb, yb = xb.to(device), yb.to(device)
+
+        optimizer.zero_grad()
+        logits = model(xb)
+        loss = criterion(logits, yb)
+        loss.backward()
+        optimizer.step()
+
+        running_loss += loss.item() * xb.size(0)
+
+    print(f"Epoch {epoch + 1:02d}, loss={running_loss / len(train_ds):.4f}")
+
+model.eval()
+with torch.no_grad():
+    X_test_tensor = torch.tensor(X_test, dtype=torch.float32).to(device)
+    probabilities = torch.sigmoid(model(X_test_tensor)).cpu()
+    predictions = (probabilities >= 0.5).int()
+
+print("Predictions:", predictions[:10].view(-1).tolist())
+```
+
+The example demonstrates the mechanics. Add a separate validation set, early stopping and formal metrics for a complete experiment. The test data should not be used to tune the model.
+
+## 10. TensorFlow/Keras training equivalent
+
+```python
+import tensorflow as tf
+from tensorflow import keras
+from tensorflow.keras import layers
+
+model = keras.Sequential([
+    layers.Input(shape=(20,)),
+    layers.Dense(64, activation="relu"),
+    layers.Dense(32, activation="relu"),
+    layers.Dense(1)
+])
+
+model.compile(
+    optimizer=keras.optimizers.Adam(learning_rate=1e-3),
+    loss=keras.losses.BinaryCrossentropy(from_logits=True),
+    metrics=["accuracy"]
+)
+
+# X_train and y_train must be prepared arrays.
+# history = model.fit(
+#     X_train, y_train,
+#     validation_split=0.2,
+#     epochs=20,
+#     batch_size=64
+# )
+```
+
+For production-quality evaluation, create an explicit validation set rather than relying on an arbitrary split when time or group structure matters.
+
+## 11. Debugging training
+
+| Symptom | Possible cause | Investigation |
+|---|---|---|
+| Loss is NaN | Invalid data, unstable learning rate, numerical issue | Check tensors, learning rate and gradients |
+| Loss does not change | Parameters not updated, wrong target/loss, tiny learning rate | Verify gradients and optimizer step |
+| Loss explodes | Learning rate too high or unstable gradients | Lower rate, inspect gradients |
+| Training loss improves, validation worsens | Overfitting | Regularise and review split |
+| CUDA out of memory | Batch/model too large | Reduce batch size or model footprint |
+| Shape mismatch | Incorrect tensor dimensions | Print shapes at each stage |
+
+Gradient clipping can help with exploding gradients in some models:
+
+```python
+torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+```
+
+Apply it after `loss.backward()` and before `optimizer.step()` when appropriate.
+
+## 12. Practical labs
+
+### Lab 1 – Inspect forward propagation
+
+Create two dense layers and print the tensor shape after each layer. Draw the input-to-output flow.
+
+### Lab 2 – Compare loss functions
+
+Generate regression predictions and calculate MSE and MAE. Create classification logits and compare binary cross-entropy behaviour for correct and incorrect confident predictions.
+
+### Lab 3 – Compare optimizers
+
+Train the same MLP with SGD, SGD plus momentum and Adam. Keep data split and architecture fixed. Record loss curves, validation metrics and training time.
+
+### Lab 4 – Learning-rate experiment
+
+Try several learning rates spanning low to high values. Record whether training is slow, stable or divergent. Do not assume the highest training speed produces the best validation result.
+
+## 13. Common mistakes
+
+- Forgetting `optimizer.zero_grad()`.
+- Calling `optimizer.step()` before calculating gradients.
+- Using probabilities where a logits-based loss expects raw logits.
+- Applying softmax before PyTorch CrossEntropyLoss.
+- Evaluating while the model is in training mode when dropout or batch normalisation is present.
+- Forgetting `model.eval()` and `torch.no_grad()` during inference.
+- Using the test set for tuning.
+- Ignoring tensor shape and device mismatches.
+
+## 14. Interview questions and answers
+
+**1. What is forward propagation?**
+
+Passing inputs through network layers to calculate predictions.
+
+**2. What is backpropagation?**
+
+An application of the chain rule that computes loss gradients with respect to model parameters.
+
+**3. What is a loss function?**
+
+A numeric objective measuring model prediction error during training.
+
+**4. What is gradient descent?**
+
+An iterative parameter-update method that moves in a direction intended to reduce the loss.
+
+**5. What is a mini-batch?**
+
+A subset of training examples used for one gradient update.
+
+**6. What does the learning rate control?**
+
+The scale of parameter updates.
+
+**7. How does Adam differ from basic SGD?**
+
+Adam adapts updates using moving averages of gradients and squared gradients, with bias correction.
+
+**8. Why use AdamW?**
+
+It decouples weight decay from the adaptive gradient update.
+
+**9. Why do gradients accumulate in PyTorch?**
+
+Autograd accumulates gradients in parameter `.grad` fields, so training loops normally clear them before the next backward pass.
+
+**10. What is gradient clipping?**
+
+Limiting gradient magnitude to reduce the risk of excessively large updates.
+
+## 15. Knowledge check
+
+1. Which stage produces model predictions?
+2. Which process calculates parameter gradients?
+3. What does a high learning rate risk?
+4. Which optimizer uses moving averages of gradients and squared gradients?
+5. Why should gradients be reset before each batch?
+
+### Answers
+
+1. Forward propagation.
+2. Backpropagation.
+3. Unstable updates or divergence.
+4. Adam.
+5. PyTorch accumulates gradients by default; clearing them prevents unintended accumulation across batches.
+
+## 16. Completion checklist
+
+- [ ] I can trace forward propagation.
+- [ ] I understand common loss functions.
+- [ ] I can explain backpropagation and gradients.
+- [ ] I can compare batch, stochastic and mini-batch gradient descent.
+- [ ] I understand SGD, Momentum, RMSprop, Adam and AdamW.
+- [ ] I can tune learning rate systematically.
+- [ ] I can write a PyTorch training loop.
+- [ ] I can diagnose common training failures.
+
+## 17. Official references
+
+- [PyTorch autograd](https://pytorch.org/docs/stable/autograd.html)
+- [PyTorch loss functions](https://pytorch.org/docs/stable/nn.html#loss-functions)
+- [PyTorch optimizers](https://pytorch.org/docs/stable/optim.html)
+- [TensorFlow Keras training](https://www.tensorflow.org/guide/keras/training_with_built_in_methods)

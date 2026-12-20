@@ -1,0 +1,390 @@
+---
+title: Module 08.03 – Tokenization, Embeddings and Context Windows
+description: Understand tokenization algorithms, BPE, SentencePiece, positional information, RoPE and context windows.
+sidebar_position: 3
+---
+
+# Tokenization, Embeddings and Context Windows
+
+## Learning objectives
+
+- Explain how text becomes token IDs.
+- Understand subword tokenization and byte-level approaches.
+- Compare BPE and SentencePiece.
+- Explain embedding layers and positional information.
+- Understand absolute and rotary positional embeddings.
+- Estimate token usage and context-window constraints.
+
+## 1. From text to token IDs
+
+A model does not directly consume ordinary text. A tokenizer converts text into a sequence of vocabulary IDs.
+
+```text
+Text: "PostgreSQL performance"
+             |
+             v
+          Tokenizer
+             |
+             v
+      ["Post", "gre", "SQL", ...]
+             |
+             v
+       [integer token IDs]
+             |
+             v
+        Embedding lookup
+             |
+             v
+        Vector sequence
+```
+
+Token boundaries do not necessarily match words. A word may be one token, several subword tokens, or multiple byte-level units.
+
+The tokenization result depends on the tokenizer vocabulary, pre-tokenization rules, normalisation and model-specific configuration.
+
+## 2. Why subword tokenization?
+
+A word-level vocabulary would need entries for many words, including rare words, names, spelling variants and new technical terms. A character-level representation can produce very long sequences.
+
+Subword tokenization balances vocabulary size and sequence length by reusing common units while composing less common words from smaller pieces.
+
+For example, a technical word may be represented by multiple subword tokens. The exact split is tokenizer-specific; never assume a particular split without checking the actual tokenizer.
+
+## 3. Tokenization algorithms
+
+Common approaches include:
+
+- Byte Pair Encoding (BPE).
+- WordPiece.
+- Unigram language-model tokenization.
+- Byte-level BPE.
+- SentencePiece implementations of BPE or Unigram.
+
+A tokenizer usually has several stages:
+
+1. Normalise input according to its rules.
+2. Split or pre-tokenize the text.
+3. Map pieces to vocabulary IDs.
+4. Add special tokens when configured.
+5. Apply truncation or padding if requested.
+
+Special tokens can represent sequence boundaries, unknown tokens, padding, masks, roles or other model-specific functions.
+
+## 4. Byte Pair Encoding (BPE)
+
+BPE begins with a base symbol representation and repeatedly merges frequently occurring adjacent units. The resulting vocabulary contains common merged pieces.
+
+Simplified training concept:
+
+```text
+Initial pieces:  l o w e r
+Frequent pair:   l + o
+Merge:           lo
+Next merges:     lo + w, e + r, ...
+Final pieces:    low + er
+```
+
+This is only a conceptual illustration. Real tokenizers define pre-tokenisation, byte handling, merge ranking and vocabulary details.
+
+At encoding time, the learned merge rules are applied to split new text into vocabulary pieces.
+
+### 4.1 Benefits and trade-offs
+
+Benefits:
+- Reuses common subword units.
+- Handles many unseen words by composing known pieces.
+- Usually gives shorter sequences than character-level tokenization.
+
+Trade-offs:
+- Token boundaries may look unintuitive.
+- Different tokenizers produce different IDs.
+- Rare strings can consume many tokens.
+- Vocabulary and merge rules must match the model.
+
+## 5. SentencePiece
+
+SentencePiece is a tokenizer library that trains and applies subword tokenizers directly from raw text. It supports algorithms such as BPE and Unigram.
+
+Important concepts:
+
+- It treats whitespace as part of the text stream rather than requiring conventional word splitting first.
+- It supports language-independent tokenization workflows.
+- Model files store tokenizer model data and vocabulary information.
+- The selected algorithm and normalisation settings affect output.
+
+SentencePiece is a toolkit, not one single tokenization algorithm. “SentencePiece tokenizer” does not automatically mean “Unigram tokenizer”.
+
+## 6. Tokenizers library
+
+Hugging Face Tokenizers provides fast implementations of tokenization pipelines.
+
+```bash
+pip install tokenizers transformers sentencepiece
+```
+
+Inspect a pretrained tokenizer:
+
+```python
+from transformers import AutoTokenizer
+
+tokenizer = AutoTokenizer.from_pretrained("google-t5/t5-small")
+
+text = "PostgreSQL replication and query optimisation"
+
+encoded = tokenizer(
+    text,
+    add_special_tokens=True,
+    return_tensors="pt"
+)
+
+print("Tokens:", tokenizer.convert_ids_to_tokens(encoded["input_ids"][0]))
+print("IDs:", encoded["input_ids"][0].tolist())
+print("Token count:", encoded["input_ids"].shape[1])
+```
+
+Do not transfer token IDs between models. The same integer can represent different pieces in different vocabularies.
+
+## 7. Token counting and truncation
+
+A context window is measured in tokens, not words or characters. A rough word-to-token ratio is not reliable for code, URLs, identifiers, multilingual text or unusual strings.
+
+```python
+from transformers import AutoTokenizer
+
+tokenizer = AutoTokenizer.from_pretrained("google-t5/t5-small")
+
+text = "Explain PostgreSQL WAL archiving and point-in-time recovery."
+
+tokens = tokenizer(
+    text,
+    add_special_tokens=False,
+    truncation=False
+)
+
+print("Token count:", len(tokens["input_ids"]))
+print(tokenizer.convert_ids_to_tokens(tokens["input_ids"]))
+```
+
+Truncation can silently remove information if not monitored:
+
+```python
+batch = tokenizer(
+    text,
+    max_length=32,
+    truncation=True,
+    padding="max_length",
+    return_tensors="pt"
+)
+```
+
+Use `truncation=True` only when the application has a deliberate policy for what may be removed.
+
+## 8. Embedding layers
+
+An embedding layer is a learned lookup table. Each vocabulary ID selects one row from the embedding matrix.
+
+If vocabulary size is `V` and embedding dimension is `D`, the table has shape:
+
+```text
+[V, D]
+```
+
+For example, vocabulary size 30,000 and embedding dimension 768 gives 23,040,000 scalar embedding parameters.
+
+A token ID is not a semantic vector. The embedding lookup produces a vector that is subsequently updated by transformer layers into contextual hidden states.
+
+### 8.1 PyTorch embedding example
+
+```python
+import torch
+import torch.nn as nn
+
+vocab_size = 1000
+embedding_dim = 64
+
+embedding = nn.Embedding(
+    num_embeddings=vocab_size,
+    embedding_dim=embedding_dim
+)
+
+token_ids = torch.tensor([[12, 54, 99, 8]])
+vectors = embedding(token_ids)
+
+print("Token IDs:", token_ids.shape)
+print("Embeddings:", vectors.shape)
+```
+
+Expected embedding shape:
+
+```text
+[1, 4, 64]
+```
+
+## 9. Positional information
+
+Self-attention alone does not inherently encode the order of tokens. A transformer needs a way to represent position or relative distance.
+
+A common approach adds positional vectors to token embeddings:
+
+```text
+Input representation = token embedding + positional representation
+```
+
+Other architectures apply positional information inside attention, for example through rotary positional embeddings.
+
+## 10. Sinusoidal positional encoding
+
+The original transformer used sine and cosine functions at different frequencies to construct position vectors.
+
+Conceptually:
+
+- Each position receives a vector.
+- Different dimensions vary at different frequencies.
+- The representation lets the model distinguish positions and learn relative relationships.
+
+The original paper gives the exact formula. Implementations may instead use learned absolute embeddings or other positional schemes.
+
+## 11. Rotary Positional Embeddings (RoPE)
+
+RoPE applies position-dependent rotations to query and key vectors. The rotation makes attention dot products encode relative position information.
+
+Important points:
+
+- RoPE is applied to Q and K in attention.
+- It is not simply an embedding vector added to every token embedding.
+- Rotation is typically performed on paired dimensions.
+- RoPE is common in modern decoder-only LLMs.
+- Context extension methods may modify RoPE frequencies or scaling; behaviour is model-specific.
+
+Conceptual flow:
+
+```text
+Query vector ----> position-dependent rotation ----> rotated Q
+Key vector ------> position-dependent rotation ----> rotated K
+                                                       |
+                                                       v
+                                              attention scores
+```
+
+RoPE implementations must match the model's configuration, including rotary dimension, base/frequency settings and any scaling method. A mismatch can damage model behaviour.
+
+## 12. Context windows
+
+A context window is the maximum token span a model implementation is configured to process in a single context. The exact supported length depends on the model, training, positional scheme, runtime and memory constraints.
+
+The context can include:
+- System and developer instructions.
+- User messages.
+- Conversation history.
+- Retrieved documents.
+- Tool results.
+- Generated tokens, depending on the interface and runtime.
+
+A larger context window does not guarantee that a model will use every part equally well. Long-context retrieval and reasoning quality must be evaluated.
+
+### 12.1 Context budget example
+
+Suppose a deployment has a 16,000-token context limit. If the prompt and retrieved material consume 12,000 tokens, only about 4,000 tokens remain for generation and other runtime requirements. The actual budgeting policy depends on the serving framework.
+
+## 13. Practical lab: compare tokenizers
+
+```python
+from transformers import AutoTokenizer
+
+models = [
+    "google-t5/t5-small",
+    "distilbert/distilbert-base-uncased",
+]
+
+sample = "PostgreSQL WAL, Kubernetes, and AI model serving."
+
+for model_id in models:
+    tokenizer = AutoTokenizer.from_pretrained(model_id)
+    encoded = tokenizer(sample, add_special_tokens=False)
+    pieces = tokenizer.convert_ids_to_tokens(encoded["input_ids"])
+
+    print("\\nModel:", model_id)
+    print("Count:", len(encoded["input_ids"]))
+    print("Pieces:", pieces)
+```
+
+Compare:
+- Token counts.
+- Punctuation handling.
+- Capitalisation.
+- Technical identifiers.
+- Special token behaviour.
+
+## 14. Practical lab: SentencePiece
+
+```bash
+pip install sentencepiece
+```
+
+```python
+import sentencepiece as spm
+
+sp = spm.SentencePieceProcessor(
+    model_file="tokenizer.model"
+)
+
+text = "Transformers process token sequences."
+print(sp.encode(text, out_type=str))
+print(sp.encode(text, out_type=int))
+```
+
+The example expects a trained or downloaded compatible `tokenizer.model` file. A SentencePiece model must be paired with the model it was designed for.
+
+## 15. Troubleshooting
+
+| Problem | Cause | Action |
+|---|---|---|
+| Token count differs from another tool | Different tokenizer or special-token policy | Use the model's tokenizer |
+| Unknown token or poor handling | Vocabulary or normalisation mismatch | Verify tokenizer files |
+| Input unexpectedly shortened | Truncation enabled | Inspect token count and truncation |
+| Model output is corrupted | Wrong tokenizer/model pairing | Load matching repository assets |
+| RoPE model behaves poorly after extension | Incorrect scaling/configuration | Follow model-specific guidance |
+| Context error | Prompt exceeds supported limit | Reduce input or use supported context configuration |
+
+## 16. Knowledge check
+
+1. What does a tokenizer return?
+2. Why are subword units useful?
+3. What does BPE merge?
+4. Is SentencePiece one specific algorithm?
+5. What is the shape of an embedding table?
+6. Why is positional information required?
+7. How does RoPE differ from adding absolute position embeddings?
+8. What is a context window measured in?
+9. Why should token IDs not be shared across models?
+10. Does a larger context guarantee better long-context reasoning?
+
+### Suggested answers
+
+1. A sequence of vocabulary IDs, optionally with masks and other fields.
+2. They balance vocabulary size and sequence length and can compose rare words.
+3. Frequently occurring adjacent symbol units during tokenizer training.
+4. No; it is a toolkit supporting algorithms such as BPE and Unigram.
+5. Vocabulary size by embedding dimension.
+6. Attention needs positional information to represent order and relationships.
+7. RoPE rotates query and key dimensions using position-dependent transformations.
+8. Tokens.
+9. Each tokenizer has its own vocabulary mapping.
+10. No; quality depends on model training and evaluation as well as context size.
+
+## 17. Study checklist
+
+- [ ] Explain the complete text-to-token-ID pipeline.
+- [ ] Compare BPE, WordPiece and Unigram at a high level.
+- [ ] Run a SentencePiece tokenizer.
+- [ ] Inspect embedding tensor shapes.
+- [ ] Explain absolute positional information and RoPE.
+- [ ] Count tokens before sending long prompts.
+- [ ] Plan a context budget.
+
+## 18. References
+
+- [Hugging Face Tokenizers](https://huggingface.co/docs/tokenizers)
+- [SentencePiece](https://github.com/google/sentencepiece)
+- [RoFormer: Enhanced Transformer with Rotary Position Embedding](https://arxiv.org/abs/2104.09864)
+- [Attention Is All You Need](https://arxiv.org/abs/1706.03762)

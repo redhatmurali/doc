@@ -1,0 +1,2159 @@
+---
+title: Module 17 – Automation and DevOps for ClickHouse
+description: Practical ClickHouse DBA automation guide covering Bash, administration scripts, backups, health checks, user management, Ansible, Git, Terraform, deployment, rolling upgrades, Prometheus, Grafana, Alertmanager, logs, incident detection and runbooks.
+sidebar_position: 17
+---
+
+# Module 17 – Automation and DevOps for ClickHouse
+
+## Module objectives
+
+After completing this module, you should be able to:
+
+- Automate routine ClickHouse administration with safe Bash scripts.
+- Build reusable scripts for service, cluster, disk, replication and query checks.
+- Automate backups while validating completion and restore readiness.
+- Perform health checks and user administration with controlled privileges.
+- Manage configuration through Ansible and Git.
+- Understand Infrastructure as Code and use Terraform for infrastructure provisioning.
+- Automate deployment and plan rolling upgrades.
+- Integrate ClickHouse metrics with Prometheus and Grafana.
+- Configure Alertmanager routing and notification practices.
+- Centralize and analyze ClickHouse logs.
+- Detect operational incidents using metrics, logs and thresholds.
+- Write runbooks that support reliable production operations.
+
+> **Version and environment note:** ClickHouse settings, system-table columns, metric names, backup syntax, package names and integration behavior can vary by release and deployment. Validate commands against the installed version. Test every automation in a non-production environment before granting it production access.
+
+> **Safety principle:** Automation should make operations repeatable, observable and reversible. A script that executes a destructive command without validating its target, reporting its result and preserving a recovery path is not production-ready.
+
+# 1. Bash Automation
+
+## 1.1 Why Bash is useful for ClickHouse DBAs
+
+Bash is useful for operating-system and service-level automation around ClickHouse.
+
+Typical tasks include:
+
+- Service status checks.
+- Disk and filesystem checks.
+- Configuration validation workflows.
+- Backup orchestration.
+- Log collection.
+- Health-check execution.
+- Scheduled maintenance.
+- Alert hooks.
+- Exporting diagnostic information.
+
+Use Bash for orchestration and operating-system tasks. Use ClickHouse SQL for database-native operations where possible.
+
+## 1.2 Script structure
+
+A production-oriented script should include:
+
+1. A clear purpose and usage.
+2. Strict error handling.
+3. Configurable variables.
+4. Dependency checks.
+5. Input validation.
+6. Logging.
+7. Meaningful exit codes.
+8. Timeouts for remote operations.
+9. Safe handling of credentials.
+10. A documented rollback or recovery approach.
+
+## 1.3 Basic script template
+
+```bash
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+SCRIPT_NAME="$(basename "$0")"
+LOG_FILE="/var/log/clickhouse/${SCRIPT_NAME%.sh}.log"
+
+log() {
+    local level="$1"
+    shift
+    printf '%s [%s] [%s] %s\n' \
+        "$(date --iso-8601=seconds)" \
+        "$level" \
+        "$SCRIPT_NAME" \
+        "$*" | tee -a "$LOG_FILE"
+}
+
+die() {
+    log ERROR "$*"
+    exit 1
+}
+
+require_command() {
+    command -v "$1" >/dev/null 2>&1 ||
+        die "Required command not found: $1"
+}
+
+require_command clickhouse-client
+require_command systemctl
+
+log INFO "Starting operation"
+
+# Add validated operation here.
+
+log INFO "Operation completed"
+```
+
+Create the log directory with appropriate ownership and permissions before running the script.
+
+## 1.4 Error handling
+
+`set -Eeuo pipefail` helps detect many script failures:
+
+- `-e`: exit on unhandled command failure.
+- `-E`: inherit error traps in functions and subshell contexts.
+- `-u`: treat unset variables as errors.
+- `pipefail`: return a failing status if a command in a pipeline fails.
+
+It does not eliminate the need to inspect return codes and handle expected failures explicitly.
+
+## 1.5 Run a ClickHouse query from Bash
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+QUERY="SELECT version()"
+
+clickhouse-client \
+    --query "$QUERY"
+```
+
+For production, avoid putting passwords in command-line arguments. Use a protected client configuration or a supported secret-injection method.
+
+## 1.6 Use a protected client configuration
+
+Example client configuration file:
+
+```xml
+<clickhouse>
+    <user>automation_reader</user>
+    <password>REPLACE_WITH_SECRET</password>
+    <host>127.0.0.1</host>
+    <port>9000</port>
+</clickhouse>
+```
+
+Restrict file ownership and permissions:
+
+```bash
+sudo chown root:clickhouse /etc/clickhouse-client/automation.xml
+sudo chmod 0640 /etc/clickhouse-client/automation.xml
+```
+
+The exact location and supported client configuration structure depend on the installation. Ensure the account running the job can read the file and unauthorized users cannot.
+
+## 1.7 Script exit codes
+
+Use consistent exit codes:
+
+| Exit code | Meaning |
+|---:|---|
+| 0 | Success |
+| 1 | General failure |
+| 2 | Invalid input or usage |
+| 3 | Dependency unavailable |
+| 4 | Health check failed |
+| 5 | Backup or restore operation failed |
+| 6 | Timeout |
+
+Document the exit-code contract for scripts called by schedulers or monitoring systems.
+
+# 2. ClickHouse Administration Scripts
+
+## 2.1 Service status script
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SERVICE="clickhouse-server"
+
+if systemctl is-active --quiet "$SERVICE"; then
+    echo "OK: $SERVICE is active"
+else
+    echo "CRITICAL: $SERVICE is not active"
+    systemctl status "$SERVICE" --no-pager || true
+    exit 1
+fi
+```
+
+## 2.2 Version and server identity
+
+```bash
+clickhouse-client --query "
+SELECT
+    hostName() AS host,
+    version() AS version,
+    uptime() AS uptime_seconds;
+"
+```
+
+## 2.3 Database inventory
+
+```bash
+clickhouse-client --query "
+SELECT
+    name,
+    engine
+FROM system.databases
+ORDER BY name
+FORMAT PrettyCompact;
+"
+```
+
+## 2.4 Table inventory
+
+```sql
+SELECT
+    database,
+    name,
+    engine,
+    total_rows,
+    total_bytes
+FROM system.tables
+WHERE database NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA')
+ORDER BY total_bytes DESC;
+```
+
+System-table columns may vary. Check `DESCRIBE TABLE system.tables` if a query fails.
+
+## 2.5 Disk usage script
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+THRESHOLD="${THRESHOLD:-85}"
+
+while read -r filesystem size used available percent mountpoint; do
+    [[ "$percent" == "Use%" ]] && continue
+
+    usage="${percent%%%}"
+
+    if (( usage >= THRESHOLD )); then
+        printf 'CRITICAL: %s at %s%% (%s)\n' \
+            "$mountpoint" "$usage" "$filesystem"
+    fi
+done < <(df -P -x tmpfs -x devtmpfs)
+```
+
+This is a basic filesystem check. In production, distinguish ClickHouse data disks, backup disks, log disks and temporary storage.
+
+## 2.6 Collect diagnostic information
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+OUT_DIR="${1:-/var/tmp/clickhouse-diagnostics-$(date +%Y%m%d-%H%M%S)}"
+mkdir -p "$OUT_DIR"
+
+systemctl status clickhouse-server --no-pager \
+    > "$OUT_DIR/service-status.txt" 2>&1 || true
+
+df -hT > "$OUT_DIR/filesystems.txt"
+free -h > "$OUT_DIR/memory.txt"
+uptime > "$OUT_DIR/uptime.txt"
+ps -eo pid,ppid,stat,%cpu,%mem,cmd --sort=-%cpu \
+    | head -n 30 > "$OUT_DIR/top-processes.txt"
+
+clickhouse-client --query "SELECT version()" \
+    > "$OUT_DIR/clickhouse-version.txt" 2>&1 || true
+
+clickhouse-client --query "
+SELECT *
+FROM system.processes
+FORMAT Vertical
+" > "$OUT_DIR/active-queries.txt" 2>&1 || true
+
+echo "Diagnostics collected in: $OUT_DIR"
+```
+
+Protect diagnostic output. It can contain query text, usernames, hostnames and infrastructure details.
+
+## 2.7 Query execution wrapper
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+QUERY_FILE="${1:?Usage: $0 query.sql}"
+
+[[ -r "$QUERY_FILE" ]] || {
+    echo "Cannot read query file: $QUERY_FILE" >&2
+    exit 2
+}
+
+timeout 120s clickhouse-client --multiquery < "$QUERY_FILE"
+```
+
+Review SQL files before execution. Do not use this wrapper as an unrestricted execution interface for untrusted input.
+
+# 3. Automated Backup Scripts
+
+## 3.1 Backup automation objectives
+
+A reliable backup job should:
+
+- Run with a dedicated least-privilege identity.
+- Use a documented backup method.
+- Write to an approved destination.
+- Check command completion and backup status.
+- Record start and finish times.
+- Verify expected backup artifacts.
+- Apply retention safely.
+- Alert on failure.
+- Preserve incremental backup dependencies.
+- Be tested by restoring data.
+
+A successful shell exit alone is not proof of recoverability.
+
+## 3.2 Native backup example
+
+An illustrative native backup statement:
+
+```sql
+BACKUP DATABASE analytics
+TO Disk('backups', 'analytics_full_20261220');
+```
+
+The destination disk must be configured and accessible. Confirm exact syntax, supported objects and backup behavior for the installed release.
+
+## 3.3 Backup script pattern
+
+The following example runs a native backup query and records its outcome. Adapt destination configuration and authentication to your environment.
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+BACKUP_NAME="analytics_$(date +%Y%m%d_%H%M%S)"
+LOG_DIR="/var/log/clickhouse-backup"
+mkdir -p "$LOG_DIR"
+
+LOG_FILE="$LOG_DIR/${BACKUP_NAME}.log"
+
+log() {
+    printf '%s %s\n' "$(date --iso-8601=seconds)" "$*" \
+        | tee -a "$LOG_FILE"
+}
+
+log "Starting backup: $BACKUP_NAME"
+
+if ! timeout 6h clickhouse-client \
+    --query "BACKUP DATABASE analytics TO Disk('backups', '${BACKUP_NAME}')"; then
+    log "ERROR: backup command failed or timed out"
+    exit 5
+fi
+
+log "Backup command returned successfully"
+log "Run destination-specific validation before declaring recovery point ready"
+```
+
+The example must be extended to query backup status or inspect destination artifacts using the supported backup method. Do not treat command submission as final validation where the backup workflow is asynchronous.
+
+## 3.4 Backup validation
+
+Validation should include:
+- Backup operation status.
+- Destination object or directory existence.
+- Expected database and table coverage.
+- Size and growth checks.
+- Backup metadata integrity where supported.
+- Base backup dependency availability.
+- Restore test.
+
+## 3.5 Retention policy
+
+A retention policy should consider:
+- Daily, weekly and monthly recovery points.
+- Legal and business retention.
+- Storage cost.
+- Incremental dependency chains.
+- Off-site or immutable copies.
+- Recovery-point objectives.
+
+Never delete a base backup while retained incremental backups still depend on it.
+
+## 3.6 Example safe local retention
+
+This example is only for a directory containing independent, completed backup directories whose naming pattern is controlled by the DBA. Do not apply it to a backup repository with dependency relationships.
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+BACKUP_ROOT="/backup/clickhouse/independent"
+RETENTION_DAYS=14
+
+[[ -d "$BACKUP_ROOT" ]] || {
+    echo "Backup directory missing" >&2
+    exit 1
+}
+
+find "$BACKUP_ROOT" \
+    -mindepth 1 \
+    -maxdepth 1 \
+    -type d \
+    -name 'analytics_*' \
+    -mtime "+$RETENTION_DAYS" \
+    -print
+```
+
+The command above is a preview only. After review, a separately approved cleanup process can remove eligible backups. Do not add automatic deletion until ownership, dependency and restore requirements are verified.
+
+## 3.7 Backup scheduling
+
+Use systemd timers or cron with:
+- Non-overlap protection.
+- A defined timeout.
+- Log rotation.
+- Alerting.
+- Explicit environment variables.
+- A documented service account.
+
+Avoid scheduling a new backup while a previous backup is still running.
+
+# 4. Automated Health Checks
+
+## 4.1 Health-check layers
+
+A ClickHouse health check should examine more than whether the process is active.
+
+| Layer | Example check |
+|---|---|
+| Process | systemd service active |
+| Protocol | Native or HTTP query succeeds |
+| SQL | `SELECT 1` succeeds |
+| Storage | Data filesystems have headroom |
+| Memory | No sustained memory pressure |
+| Replication | Replicas and queues are healthy |
+| Mutations | No unexpected mutation backlog |
+| Merges | No abnormal merge backlog |
+| Queries | No runaway or stuck workload |
+| Backups | Recent recovery point validated |
+
+## 4.2 Basic SQL health check
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+timeout 10s clickhouse-client --query "SELECT 1" >/dev/null
+
+echo "OK: ClickHouse SQL health check passed"
+```
+
+## 4.3 HTTP health check
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+URL="${CLICKHOUSE_HEALTH_URL:-http://127.0.0.1:8123/ping}"
+
+if curl --fail --silent --show-error --max-time 5 "$URL"; then
+    echo
+    echo "OK: ClickHouse HTTP endpoint responded"
+else
+    echo "CRITICAL: ClickHouse HTTP health check failed" >&2
+    exit 1
+fi
+```
+
+Use HTTPS and certificate verification for remote endpoints.
+
+## 4.4 Replication check
+
+Example query for replicated tables:
+
+```sql
+SELECT
+    database,
+    table,
+    is_readonly,
+    is_session_expired,
+    queue_size,
+    absolute_delay
+FROM system.replicas
+ORDER BY database, table;
+```
+
+Interpret values in context. A nonzero queue is not automatically an incident. Compare queue age, delay, errors and expected ingestion activity.
+
+## 4.5 Mutation check
+
+```sql
+SELECT
+    database,
+    table,
+    mutation_id,
+    parts_to_do,
+    is_done,
+    latest_fail_reason
+FROM system.mutations
+WHERE is_done = 0
+ORDER BY create_time;
+```
+
+## 4.6 Merge check
+
+```sql
+SELECT
+    database,
+    table,
+    elapsed,
+    progress,
+    num_parts,
+    total_size_bytes_compressed
+FROM system.merges
+ORDER BY elapsed DESC;
+```
+
+## 4.7 Health-check exit status
+
+Define clear thresholds and return:
+- `0` for healthy.
+- `1` for warning if the monitoring integration supports warning.
+- `2` for critical if using a Nagios-style plugin convention.
+- Or use the organization's standard exit-code contract.
+
+Do not silently report success when a required check was skipped.
+
+# 5. Automated User Management
+
+## 5.1 Automation principles
+
+Automated user management should be:
+- Declarative.
+- Reviewed.
+- Idempotent where possible.
+- Least-privilege.
+- Auditable.
+- Protected against accidental privilege escalation.
+
+## 5.2 Create a user
+
+```sql
+CREATE USER IF NOT EXISTS app_reader
+IDENTIFIED WITH sha256_password BY 'REPLACE_WITH_SECRET';
+```
+
+Authentication methods and syntax depend on the version and security policy. Prefer a secure credential provisioning process.
+
+## 5.3 Create a role and grant access
+
+```sql
+CREATE ROLE IF NOT EXISTS analytics_readonly;
+
+GRANT SELECT ON analytics.* TO analytics_readonly;
+
+GRANT analytics_readonly TO app_reader;
+```
+
+Review database, table and column scope before applying grants.
+
+## 5.4 Revoke access
+
+```sql
+REVOKE SELECT ON analytics.* FROM analytics_readonly;
+```
+
+## 5.5 User-management automation workflow
+
+1. Receive an approved access request.
+2. Validate username and scope.
+3. Check whether the user already exists.
+4. Create or update the user through approved SQL.
+5. Apply role membership.
+6. Validate effective grants.
+7. Record the change.
+8. Notify the requester.
+9. Schedule access review or expiry where required.
+
+## 5.6 Avoid unsafe automation
+
+Do not:
+- Accept raw SQL from untrusted request fields.
+- Store passwords in Git.
+- Grant `ALL` by default.
+- Delete accounts without dependency review.
+- Run user-management jobs with unrestricted admin credentials.
+- Print secrets in logs.
+
+# 6. Configuration Management
+
+## 6.1 Why configuration management?
+
+ClickHouse configuration includes:
+- Server configuration.
+- User and profile configuration.
+- Cluster definitions.
+- Keeper connectivity.
+- Storage policies.
+- TLS certificates and settings.
+- Logging.
+- Monitoring.
+- Dictionaries and named collections.
+
+Configuration management provides consistent deployment, review and drift detection.
+
+## 6.2 Configuration hierarchy
+
+A typical installation may use:
+- Main server configuration.
+- Included configuration fragments.
+- User configuration.
+- Configuration directories.
+- Environment-specific secrets and certificates.
+
+The exact paths depend on package and deployment.
+
+## 6.3 Example configuration fragment
+
+```xml
+<clickhouse>
+    <logger>
+        <level>information</level>
+    </logger>
+
+    <max_connections>4096</max_connections>
+</clickhouse>
+```
+
+This is illustrative only. Confirm whether each setting is valid and whether it is reloadable in the installed version.
+
+## 6.4 Configuration validation workflow
+
+Before rollout:
+1. Check XML syntax.
+2. Check setting names and types against the target version.
+3. Review security-sensitive values.
+4. Compare with the current configuration.
+5. Test on a non-production node.
+6. Apply through the supported deployment process.
+7. Verify service and query health.
+8. Preserve rollback material.
+
+A syntactically valid XML file can still contain invalid or inappropriate ClickHouse settings.
+
+# 7. Ansible for ClickHouse
+
+## 7.1 Why Ansible?
+
+Ansible can automate:
+- Package installation.
+- OS prerequisites.
+- Directory and permission setup.
+- Configuration deployment.
+- Service management.
+- Firewall configuration.
+- Monitoring agent installation.
+- Backup job deployment.
+- Rolling maintenance orchestration.
+
+## 7.2 Inventory example
+
+```ini
+[clickhouse]
+ch01 ansible_host=10.10.10.11
+ch02 ansible_host=10.10.10.12
+ch03 ansible_host=10.10.10.13
+
+[clickhouse:vars]
+ansible_user=automation
+ansible_become=true
+```
+
+Use actual addresses and hostnames from your inventory. Store inventory securely.
+
+## 7.3 Playbook structure
+
+```text
+ansible/
+├── inventory/
+│   ├── production.ini
+│   └── staging.ini
+├── group_vars/
+│   └── clickhouse.yml
+├── roles/
+│   └── clickhouse/
+│       ├── tasks/
+│       ├── handlers/
+│       ├── templates/
+│       ├── defaults/
+│       └── vars/
+└── site.yml
+```
+
+## 7.4 Example package and service playbook
+
+```yaml
+---
+- name: Install and manage ClickHouse
+  hosts: clickhouse
+  become: true
+  serial: 1
+
+  tasks:
+    - name: Install ClickHouse packages
+      ansible.builtin.package:
+        name:
+          - clickhouse-server
+          - clickhouse-client
+        state: present
+
+    - name: Ensure ClickHouse service is enabled
+      ansible.builtin.service:
+        name: clickhouse-server
+        enabled: true
+        state: started
+```
+
+Package names and repositories vary by distribution and ClickHouse installation method.
+
+## 7.5 Deploy a configuration template
+
+```yaml
+- name: Deploy ClickHouse configuration fragment
+  ansible.builtin.template:
+    src: monitoring.xml.j2
+    dest: /etc/clickhouse-server/config.d/monitoring.xml
+    owner: root
+    group: clickhouse
+    mode: "0640"
+  notify: Restart ClickHouse
+```
+
+Only notify a restart when the changed setting requires one. Some settings can be reloaded; others cannot.
+
+## 7.6 Handler
+
+```yaml
+handlers:
+  - name: Restart ClickHouse
+    ansible.builtin.service:
+      name: clickhouse-server
+      state: restarted
+```
+
+For a cluster, do not use an unrestricted simultaneous restart. Use controlled batches and health gates.
+
+## 7.7 Ansible safety
+
+- Use `--check` where module behavior supports it.
+- Review diffs.
+- Use `serial` for cluster operations.
+- Add pre- and post-checks.
+- Use Ansible Vault or an approved secret manager.
+- Pin package versions when required.
+- Test on staging.
+- Keep rollback configuration.
+- Do not assume check mode proves runtime validity.
+
+# 8. Git-Based Configuration Management
+
+## 8.1 Why Git?
+
+Git provides:
+- Change history.
+- Review and approval.
+- Rollback references.
+- Branch-based environment changes.
+- Audit trail.
+- Collaboration.
+- CI validation.
+
+## 8.2 Suggested repository
+
+```text
+clickhouse-ops/
+├── ansible/
+├── config/
+│   ├── common/
+│   ├── staging/
+│   └── production/
+├── scripts/
+├── sql/
+├── monitoring/
+│   ├── prometheus/
+│   ├── grafana/
+│   └── alertmanager/
+├── runbooks/
+└── README.md
+```
+
+## 8.3 Branch strategy
+
+A simple model:
+- `main`: approved production state.
+- `develop`: integration branch if needed.
+- Feature branches: one change per branch.
+- Release tags: deployment reference.
+
+Keep the workflow simple enough that emergency changes can still be reviewed and traced.
+
+## 8.4 Example workflow
+
+```bash
+git switch -c change/add-clickhouse-alerts
+
+git add monitoring/
+git commit -m "Add ClickHouse replication alerts"
+
+git push -u origin change/add-clickhouse-alerts
+```
+
+Open a pull request and obtain review before production deployment.
+
+## 8.5 Secret handling
+
+Never commit:
+- Passwords.
+- API tokens.
+- Private keys.
+- Cloud credentials.
+- Production certificates with private key material.
+
+Use secret scanning and `.gitignore`, but remember `.gitignore` does not remove a secret already committed. Revoke and rotate exposed credentials.
+
+# 9. Infrastructure as Code Fundamentals
+
+## 9.1 What is Infrastructure as Code?
+
+Infrastructure as Code (IaC) defines infrastructure through version-controlled declarative or programmatic configuration.
+
+IaC can manage:
+- Compute instances.
+- Networks and subnets.
+- Firewall rules.
+- Storage volumes.
+- Load balancers.
+- DNS.
+- IAM identities.
+- Cloud resources.
+
+## 9.2 Benefits
+
+- Repeatable infrastructure.
+- Reviewable changes.
+- Reduced manual drift.
+- Reusable environments.
+- Easier disaster recovery.
+- Traceable provisioning.
+
+## 9.3 IaC workflow
+
+```text
+Requirement
+    |
+    v
+Code change
+    |
+    v
+Format and validation
+    |
+    v
+Plan / diff review
+    |
+    v
+Approval
+    |
+    v
+Apply
+    |
+    v
+Verify infrastructure
+    |
+    v
+Update inventory and operations documentation
+```
+
+## 9.4 IaC safety
+
+- Protect state files.
+- Use remote state with locking where supported.
+- Restrict state access.
+- Review plans.
+- Avoid storing secrets in plain text.
+- Pin provider versions.
+- Use separate environments.
+- Understand destructive replacements.
+- Maintain backups and recovery procedures.
+
+# 10. Terraform for Infrastructure
+
+## 10.1 Terraform role
+
+Terraform can provision infrastructure for ClickHouse. It does not replace ClickHouse SQL administration or configuration management.
+
+A common division:
+- Terraform: compute, network, storage, IAM, firewall and DNS resources.
+- Ansible: OS setup, package installation and server configuration.
+- SQL automation: database users, roles, schemas and operational SQL.
+- Monitoring stack: metrics, dashboards and alert routing.
+
+## 10.2 Basic project structure
+
+```text
+terraform/
+├── versions.tf
+├── providers.tf
+├── variables.tf
+├── main.tf
+├── outputs.tf
+└── environments/
+    ├── staging.tfvars
+    └── production.tfvars
+```
+
+## 10.3 Version constraints
+
+```hcl
+terraform {
+  required_version = ">= 1.6.0"
+
+  required_providers {
+    # Add provider and tested version constraints here.
+  }
+}
+```
+
+Provider configuration is environment-specific. Pin tested provider versions and commit the dependency lock file.
+
+## 10.4 Typical Terraform workflow
+
+```bash
+terraform fmt -check
+terraform init
+terraform validate
+terraform plan -out=tfplan
+terraform show tfplan
+terraform apply tfplan
+```
+
+Review the plan before applying. Protect the plan file because it can contain sensitive values.
+
+## 10.5 Infrastructure design for ClickHouse
+
+Consider:
+- CPU and memory sizing.
+- Local SSD or network storage characteristics.
+- Separate data and backup capacity.
+- Network bandwidth and latency.
+- Keeper quorum placement.
+- Availability zones.
+- Firewall rules.
+- DNS and service discovery.
+- Monitoring access.
+- Recovery and replacement strategy.
+
+## 10.6 State management
+
+Terraform state can contain sensitive information. Use a protected remote backend with access control, encryption and locking when supported.
+
+Do not manually edit state unless following a documented recovery procedure.
+
+# 11. ClickHouse Deployment Automation
+
+## 11.1 Deployment stages
+
+A repeatable deployment pipeline should include:
+
+1. Infrastructure provisioning.
+2. OS baseline configuration.
+3. Package and repository configuration.
+4. Disk and filesystem preparation.
+5. ClickHouse installation.
+6. Configuration deployment.
+7. Keeper configuration where required.
+8. TLS and access control.
+9. Service startup.
+10. SQL health checks.
+11. Cluster and replication validation.
+12. Monitoring registration.
+13. Backup configuration.
+14. Handover and inventory update.
+
+## 11.2 Pre-deployment checks
+
+- Supported operating system.
+- CPU and RAM capacity.
+- Disk device identity.
+- Filesystem and mount options.
+- DNS and hostname resolution.
+- Network ports and firewall.
+- Time synchronization.
+- Keeper reachability.
+- Credentials and certificates.
+- Existing data and metadata.
+
+Never format a disk based only on an assumed device name. Confirm serial, mount state and intended data ownership.
+
+## 11.3 Post-deployment checks
+
+```sql
+SELECT version();
+
+SELECT
+    hostName(),
+    uptime();
+
+SELECT
+    name,
+    engine
+FROM system.databases
+ORDER BY name;
+```
+
+Then validate:
+- Expected tables.
+- Cluster topology.
+- Replication.
+- Storage policies.
+- Users and grants.
+- Logs and metrics.
+- Backup destination.
+
+## 11.4 Idempotency
+
+A deployment should converge to the intended state without creating duplicate users, duplicate configuration fragments or unnecessary restarts on every run.
+
+# 12. Rolling Upgrade Automation
+
+## 12.1 Why rolling upgrades?
+
+A rolling upgrade updates cluster nodes in controlled batches while preserving service availability where the architecture and workload permit.
+
+A rolling upgrade is not automatically zero-downtime. Compatibility, quorum, replica health, client routing and workload behavior must be assessed.
+
+## 12.2 Pre-upgrade checklist
+
+- Read release notes.
+- Check supported upgrade path.
+- Verify backup and restore readiness.
+- Confirm Keeper health.
+- Confirm replicas are synchronized.
+- Check mutation and replication queues.
+- Check disk headroom.
+- Check workload and client compatibility.
+- Confirm rollback or forward-recovery plan.
+- Freeze unrelated schema and configuration changes.
+
+## 12.3 Rolling sequence
+
+```text
+Pre-flight checks
+      |
+      v
+Select one replica
+      |
+      v
+Drain or redirect traffic if required
+      |
+      v
+Upgrade selected node
+      |
+      v
+Start and verify node
+      |
+      v
+Verify replication and query health
+      |
+      v
+Proceed to next node
+      |
+      v
+Verify cluster-wide health
+```
+
+## 12.4 Example Ansible batching
+
+```yaml
+---
+- name: Controlled ClickHouse maintenance
+  hosts: clickhouse_replicas
+  become: true
+  serial: 1
+  any_errors_fatal: true
+
+  pre_tasks:
+    - name: Confirm maintenance approval
+      ansible.builtin.assert:
+        that:
+          - maintenance_approved | default(false) | bool
+        fail_msg: "Maintenance approval is required."
+
+  tasks:
+    - name: Display node selected for maintenance
+      ansible.builtin.debug:
+        msg: "Maintenance batch on {{ inventory_hostname }}"
+```
+
+This is a skeleton, not a complete upgrade playbook. Add version-specific package tasks, traffic management, health gates and failure handling before use.
+
+## 12.5 Upgrade guardrails
+
+- Never upgrade all replicas simultaneously without an architecture-specific plan.
+- Preserve Keeper quorum.
+- Do not continue if the previous node has not recovered.
+- Check replica queues and read-only state.
+- Validate client compatibility.
+- Track exact package versions.
+- Test rollback feasibility; downgrade may not be supported after data-format changes.
+
+# 13. Prometheus Integration
+
+## 13.1 Monitoring architecture
+
+Prometheus can collect metrics exposed by ClickHouse and supporting exporters.
+
+```text
+ClickHouse nodes
+      |
+      +---- Prometheus metrics endpoint
+      |
+      +---- Host exporter
+      |
+      +---- Optional custom exporter
+                  |
+                  v
+              Prometheus
+                  |
+          +-------+-------+
+          |               |
+          v               v
+       Grafana        Alertmanager
+```
+
+## 13.2 ClickHouse metrics endpoint
+
+ClickHouse can expose metrics through supported HTTP endpoints and configuration. Endpoint and metric details depend on version and configuration.
+
+Check the installed server configuration and official monitoring documentation before enabling endpoints.
+
+## 13.3 Example Prometheus scrape configuration
+
+```yaml
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: clickhouse
+    static_configs:
+      - targets:
+          - ch01.example.internal:9363
+          - ch02.example.internal:9363
+
+  - job_name: node
+    static_configs:
+      - targets:
+          - ch01.example.internal:9100
+          - ch02.example.internal:9100
+```
+
+The ClickHouse metrics port shown is an example only. Use the endpoint configured in your environment. Restrict access to monitoring networks.
+
+## 13.4 Metrics to monitor
+
+### Server health
+- Uptime.
+- Query rate.
+- Active queries.
+- Failed queries.
+- Connection count.
+
+### Resource usage
+- CPU.
+- Memory.
+- Disk space.
+- Disk I/O.
+- Network throughput.
+
+### MergeTree activity
+- Active parts.
+- Merge activity.
+- Mutation backlog.
+- Background pool utilization.
+
+### Replication
+- Queue size.
+- Delayed replication.
+- Read-only replicas.
+- Keeper connectivity.
+
+Metric names vary by release. Discover available metrics from the live endpoint rather than assuming a metric name.
+
+## 13.5 Validate metrics
+
+Use the metrics endpoint and Prometheus Targets page to confirm:
+- Endpoint reachable.
+- Scrape succeeds.
+- Target labels are correct.
+- Samples are changing.
+- No sensitive endpoint is exposed publicly.
+
+# 14. Grafana Dashboards
+
+## 14.1 Dashboard purpose
+
+Grafana should help DBAs answer:
+- Is the cluster healthy?
+- Are queries slowing down?
+- Is the system running out of disk or memory?
+- Are merges falling behind?
+- Are replicas delayed?
+- Are mutations accumulating?
+- Did an incident begin after a deployment?
+
+## 14.2 Recommended dashboard sections
+
+1. Cluster overview.
+2. Query activity and latency.
+3. CPU and memory.
+4. Disk capacity and I/O.
+5. MergeTree parts and merges.
+6. Mutation queue.
+7. Replication and Keeper.
+8. Network.
+9. Errors and exceptions.
+10. Backup freshness and job status.
+
+## 14.3 Dashboard design principles
+
+- Use consistent units.
+- Label nodes, shards and replicas.
+- Show thresholds and historical context.
+- Avoid overcrowding.
+- Use rate calculations for counters.
+- Distinguish per-node and cluster totals.
+- Include links to runbooks.
+- Display scrape gaps clearly.
+
+## 14.4 Example PromQL patterns
+
+Metric names below are placeholders. Replace them with actual names exposed by the deployed ClickHouse metrics endpoint.
+
+```promql
+rate(clickhouse_queries_total[5m])
+```
+
+```promql
+clickhouse_active_queries
+```
+
+```promql
+100 * (1 - node_filesystem_avail_bytes
+  / node_filesystem_size_bytes)
+```
+
+```promql
+rate(node_cpu_seconds_total{mode!="idle"}[5m])
+```
+
+The filesystem expression needs appropriate device and mount filters in a real dashboard.
+
+## 14.5 Dashboard provisioning
+
+Store dashboard JSON and datasource provisioning configuration in Git. Review changes and test dashboards before deployment.
+
+# 15. Alertmanager
+
+## 15.1 Purpose
+
+Alertmanager handles alert grouping, routing, silencing and notification integration for Prometheus alerts.
+
+## 15.2 Example alert rules
+
+The following names are illustrative. Replace metric names and thresholds with actual metrics from your environment.
+
+```yaml
+groups:
+  - name: clickhouse-alerts
+    rules:
+      - alert: ClickHouseTargetDown
+        expr: up{job="clickhouse"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "ClickHouse metrics target is down"
+          description: "Prometheus cannot scrape {{ $labels.instance }}."
+
+      - alert: ClickHouseHighCPU
+        expr: example_clickhouse_cpu_ratio > 0.90
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "ClickHouse CPU utilization is high"
+```
+
+Do not deploy placeholder expressions as production rules.
+
+## 15.3 Alertmanager configuration example
+
+```yaml
+route:
+  receiver: operations-email
+  group_by: ["alertname", "cluster"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+
+receivers:
+  - name: operations-email
+    email_configs:
+      - to: dba-team@example.com
+        from: monitoring@example.com
+        smarthost: smtp.example.com:587
+        auth_username: monitoring@example.com
+        auth_password_file: /etc/alertmanager/smtp-password
+```
+
+Use your approved notification destination and secret-management method. Do not commit credentials to Git.
+
+## 15.4 Alert quality
+
+Good alerts:
+- Identify a real operational condition.
+- Include affected cluster and node.
+- Have an actionable threshold.
+- Avoid excessive duplicates.
+- Link to a runbook.
+- Distinguish warning from critical.
+- Are tested before production use.
+
+## 15.5 Alert lifecycle
+
+```text
+Metric
+  |
+  v
+Prometheus rule
+  |
+  v
+Pending
+  |
+  v
+Firing
+  |
+  v
+Alertmanager grouping and routing
+  |
+  v
+Notification
+  |
+  v
+Triage and runbook
+  |
+  v
+Resolution and review
+```
+
+# 16. Log Management
+
+## 16.1 ClickHouse log sources
+
+Common sources include:
+- ClickHouse server logs.
+- Error logs.
+- Query logs.
+- Query thread logs.
+- Part, merge and mutation system tables.
+- Operating-system journal.
+- Kernel and filesystem logs.
+- Monitoring and exporter logs.
+
+Exact file paths and system-table availability depend on installation and configuration.
+
+## 16.2 systemd journal
+
+```bash
+sudo journalctl -u clickhouse-server -n 200 --no-pager
+```
+
+Follow logs:
+
+```bash
+sudo journalctl -u clickhouse-server -f
+```
+
+Inspect a time range:
+
+```bash
+sudo journalctl -u clickhouse-server \
+    --since "2026-12-20 08:00:00" \
+    --until "2026-12-20 09:00:00"
+```
+
+## 16.3 Query log investigation
+
+```sql
+SELECT
+    event_time,
+    query_duration_ms,
+    read_rows,
+    read_bytes,
+    memory_usage,
+    exception_code,
+    exception
+FROM system.query_log
+WHERE event_time >= now() - INTERVAL 1 HOUR
+ORDER BY event_time DESC
+LIMIT 100;
+```
+
+Query logs may need to be enabled and flushed. Query text and exception data can be sensitive.
+
+## 16.4 Centralized log pipeline
+
+A common design:
+
+```text
+ClickHouse server logs
+        |
+        v
+Log collector / agent
+        |
+        v
+Central log platform
+        |
+        v
+Search, retention and alerting
+```
+
+Use the organization's approved log collector and destination.
+
+## 16.5 Log management checklist
+
+- Define retention.
+- Rotate local logs.
+- Protect log permissions.
+- Restrict access.
+- Mask or avoid sensitive data where possible.
+- Synchronize system clocks.
+- Preserve incident evidence.
+- Monitor collector health.
+- Avoid unbounded debug logging.
+
+# 17. Automated Incident Detection
+
+## 17.1 Detection sources
+
+Combine:
+- Metrics.
+- Logs.
+- SQL system tables.
+- Service state.
+- Backup job results.
+- Deployment events.
+- External dependency status.
+
+No single metric is enough to diagnose every ClickHouse incident.
+
+## 17.2 Common incident signals
+
+| Signal | Possible issue | First checks |
+|---|---|---|
+| Service unavailable | Process or host failure | systemd, journal, host |
+| Disk nearly full | Capacity or retention issue | `df`, parts, logs, backups |
+| Query latency rises | Workload or resource change | query log, active queries, EXPLAIN |
+| Replication delay | Network, Keeper or replica load | `system.replicas`, queue, Keeper |
+| Merge backlog | Write pressure or resource contention | `system.merges`, parts, disks |
+| Mutation backlog | Expensive or blocked data changes | `system.mutations`, logs |
+| Memory pressure | Query concurrency or large operations | processes, metrics, OS |
+| Backup failure | Destination, permission or capacity | backup status, logs, storage |
+
+## 17.3 Detection thresholds
+
+Set thresholds using:
+- Historical baseline.
+- Business impact.
+- Capacity headroom.
+- Duration and persistence.
+- Cluster role.
+- Workload seasonality.
+
+A brief spike may be normal. Use a `for` duration and alert grouping to reduce noise.
+
+## 17.4 Automated response boundaries
+
+Safe automated actions may include:
+- Collecting diagnostics.
+- Creating an incident ticket.
+- Sending a notification.
+- Marking a node for investigation.
+- Running read-only health checks.
+
+High-risk actions should normally require approval:
+- Restarting a database node.
+- Killing queries.
+- Dropping partitions.
+- Running large mutations.
+- Changing cluster configuration.
+- Removing replicas.
+- Deleting backups.
+
+## 17.5 Incident evidence collection
+
+Collect:
+- Incident start time.
+- Affected hosts.
+- ClickHouse version.
+- Recent deployment changes.
+- Service status.
+- Disk and memory state.
+- Active queries.
+- Replication status.
+- Merge and mutation state.
+- Relevant logs.
+- Backup status.
+
+Protect the evidence because query text and logs may contain sensitive information.
+
+# 18. Operational Runbooks
+
+## 18.1 What is a runbook?
+
+A runbook is a step-by-step operational document for diagnosing and responding to a known condition.
+
+A useful runbook includes:
+- Purpose and scope.
+- Severity.
+- Symptoms.
+- Preconditions.
+- Safety warnings.
+- Diagnostic commands.
+- Decision points.
+- Remediation.
+- Verification.
+- Escalation.
+- Rollback or recovery.
+- Evidence to capture.
+
+## 18.2 Runbook: ClickHouse service down
+
+**Severity:** Critical if production traffic is affected.
+
+### Step 1 – Check service state
+
+```bash
+sudo systemctl status clickhouse-server --no-pager
+```
+
+### Step 2 – Inspect recent logs
+
+```bash
+sudo journalctl -u clickhouse-server -n 200 --no-pager
+```
+
+### Step 3 – Check host resources
+
+```bash
+df -hT
+free -h
+uptime
+```
+
+### Step 4 – Check recent changes
+
+Review:
+- Configuration deployment.
+- Package upgrade.
+- Certificate changes.
+- Disk or mount changes.
+- Host maintenance.
+
+### Step 5 – Recover carefully
+
+Do not repeatedly restart the service without understanding the failure. Correct the underlying issue, then use the approved service recovery procedure.
+
+### Step 6 – Verify
+
+```bash
+sudo systemctl is-active clickhouse-server
+clickhouse-client --query "SELECT 1"
+```
+
+Check cluster and replication health before declaring recovery.
+
+## 18.3 Runbook: Disk usage critical
+
+### Diagnose
+
+```bash
+df -hT
+sudo du -xhd1 /var/lib/clickhouse 2>/dev/null | sort -h
+```
+
+Use the correct data path for the installation.
+
+### Inspect ClickHouse storage
+
+```sql
+SELECT
+    database,
+    table,
+    formatReadableSize(sum(bytes_on_disk)) AS disk_size
+FROM system.parts
+WHERE active
+GROUP BY database, table
+ORDER BY sum(bytes_on_disk) DESC
+LIMIT 20;
+```
+
+### Safe response
+
+- Identify the actual consuming path.
+- Check backup and log destinations.
+- Review retention and TTL.
+- Review inactive parts and background operations.
+- Expand capacity if needed.
+- Use supported SQL lifecycle operations.
+
+Never manually delete active MergeTree part directories.
+
+## 18.4 Runbook: Replication delay
+
+### Diagnose
+
+```sql
+SELECT
+    database,
+    table,
+    is_readonly,
+    is_session_expired,
+    queue_size,
+    absolute_delay
+FROM system.replicas
+ORDER BY absolute_delay DESC;
+```
+
+Inspect queue details:
+
+```sql
+SELECT
+    database,
+    table,
+    type,
+    create_time,
+    num_tries,
+    last_exception
+FROM system.replication_queue
+ORDER BY create_time;
+```
+
+### Investigate
+
+- Keeper availability.
+- Network connectivity.
+- Replica disk capacity.
+- Background pool saturation.
+- Failed queue entries.
+- Node resource pressure.
+- Recent schema or configuration changes.
+
+Do not force-reinitialize or remove a replica before identifying the cause and confirming recovery options.
+
+## 18.5 Runbook: Query latency increase
+
+### Diagnose active queries
+
+```sql
+SELECT
+    user,
+    elapsed,
+    read_rows,
+    read_bytes,
+    memory_usage,
+    query
+FROM system.processes
+ORDER BY elapsed DESC;
+```
+
+### Inspect query history
+
+```sql
+SELECT
+    event_time,
+    query_duration_ms,
+    read_rows,
+    read_bytes,
+    memory_usage,
+    exception
+FROM system.query_log
+WHERE event_time >= now() - INTERVAL 30 MINUTE
+ORDER BY query_duration_ms DESC
+LIMIT 20;
+```
+
+### Investigate
+
+- Recent query changes.
+- Data volume changes.
+- Missing or ineffective pruning.
+- Merge and mutation pressure.
+- Disk latency.
+- CPU saturation.
+- Memory pressure.
+- Concurrency.
+
+Use `EXPLAIN` and representative query tests before changing settings.
+
+## 18.6 Runbook: Backup failure
+
+1. Record backup name and time.
+2. Inspect backup job log.
+3. Check ClickHouse backup status and exceptions.
+4. Verify destination reachability.
+5. Check free capacity and credentials.
+6. Check base-backup dependencies.
+7. Correct the cause.
+8. Re-run under the approved procedure.
+9. Validate the backup.
+10. Update recovery-point status.
+
+Do not delete a failed or partial backup until its state and dependency impact are understood.
+
+## 18.7 Runbook: Mutation backlog
+
+1. Inspect `system.mutations`.
+2. Identify affected tables and commands.
+3. Check disk and CPU.
+4. Inspect merges and background pools.
+5. Review mutation failures.
+6. Determine whether the workload is expected.
+7. Avoid submitting duplicate mutations.
+8. Escalate before killing or cancelling work.
+9. Verify completion and application correctness.
+
+---
+
+# Practical Automation Labs
+
+Perform these labs in a test environment.
+
+## Lab 1 – Build a Bash script framework
+
+Create a script with strict mode, logging, dependency checks and exit codes.
+
+**Expected outcome:** A reusable script template.
+
+## Lab 2 – Automate service health
+
+Check systemd service state and execute `SELECT 1`.
+
+**Expected outcome:** A health-check script that fails clearly when either layer is unavailable.
+
+## Lab 3 – Build a diagnostic collector
+
+Collect service status, journal output, disk, memory, uptime and ClickHouse active-query information.
+
+**Expected outcome:** A timestamped diagnostic directory.
+
+## Lab 4 – Build a database inventory report
+
+Export database and table inventory to a controlled report file.
+
+**Expected outcome:** Repeatable inventory output.
+
+## Lab 5 – Automate a test backup
+
+Create a native backup of a test database and record the result.
+
+**Expected outcome:** A backup job with logged status and validation.
+
+## Lab 6 – Add backup retention preview
+
+Use `find` to list eligible independent backup directories without deleting them.
+
+**Expected outcome:** A reviewable retention candidate list.
+
+## Lab 7 – Create a health-check matrix
+
+Check service, SQL, HTTP, disk, replication, merges and mutations.
+
+**Expected outcome:** A structured health report.
+
+## Lab 8 – Automate role-based user provisioning
+
+Create a test role and user, grant limited access, then verify permissions.
+
+**Expected outcome:** A repeatable least-privilege access workflow.
+
+## Lab 9 – Build Ansible inventory
+
+Define staging and production host groups.
+
+**Expected outcome:** Reusable environment inventory.
+
+## Lab 10 – Install ClickHouse with Ansible
+
+Use an approved repository and package set in a disposable environment.
+
+**Expected outcome:** Repeatable package and service installation.
+
+## Lab 11 – Deploy configuration with Ansible
+
+Deploy a harmless test configuration fragment and review the diff.
+
+**Expected outcome:** Configuration deployment with change detection.
+
+## Lab 12 – Store configuration in Git
+
+Create a repository, branch, commit and review a configuration change.
+
+**Expected outcome:** Traceable configuration history.
+
+## Lab 13 – Add secret scanning
+
+Add a secret-scanning step to the repository workflow.
+
+**Expected outcome:** Reduced risk of committing credentials.
+
+## Lab 14 – Validate Terraform
+
+Create a small infrastructure project and run format, init, validate and plan.
+
+**Expected outcome:** Understand the IaC lifecycle without applying destructive changes.
+
+## Lab 15 – Design ClickHouse infrastructure
+
+Document compute, storage, networking, Keeper placement and recovery requirements.
+
+**Expected outcome:** An infrastructure design suitable for implementation.
+
+## Lab 16 – Build a deployment checklist
+
+Create pre-flight, deployment and post-deployment checks.
+
+**Expected outcome:** A repeatable deployment runbook.
+
+## Lab 17 – Simulate a rolling maintenance plan
+
+Use Ansible `serial: 1` against test nodes and add health gates.
+
+**Expected outcome:** Controlled node-by-node orchestration.
+
+## Lab 18 – Configure Prometheus scraping
+
+Scrape ClickHouse and node metrics endpoints.
+
+**Expected outcome:** Healthy Prometheus targets and collected samples.
+
+## Lab 19 – Build a Grafana dashboard
+
+Create panels for query activity, CPU, memory, disk and replication.
+
+**Expected outcome:** An operational dashboard with node labels.
+
+## Lab 20 – Configure Alertmanager routing
+
+Create a test alert, route it to a test receiver and validate grouping.
+
+**Expected outcome:** A tested alert lifecycle.
+
+## Lab 21 – Centralize ClickHouse logs
+
+Forward test logs to the organization's approved log platform.
+
+**Expected outcome:** Searchable logs with host and service labels.
+
+## Lab 22 – Create incident detection rules
+
+Create test rules for target-down and sustained resource pressure conditions.
+
+**Expected outcome:** Alerts with meaningful duration and severity.
+
+## Lab 23 – Write a production runbook
+
+Document one incident with symptoms, commands, decision points, recovery and verification.
+
+**Expected outcome:** An operator-ready runbook.
+
+## Lab 24 – Run a disaster recovery exercise
+
+Restore a test backup and document actual recovery time and missing dependencies.
+
+**Expected outcome:** Evidence-based recovery readiness.
+
+---
+
+# Production Automation Checklist
+
+## Scripts
+
+- [ ] Strict mode and error handling.
+- [ ] Input validation.
+- [ ] Dependencies checked.
+- [ ] Logs protected.
+- [ ] Timeouts defined.
+- [ ] Exit codes documented.
+- [ ] Secrets excluded from command output.
+- [ ] Destructive actions require explicit safeguards.
+
+## Backups
+
+- [ ] Dedicated backup identity.
+- [ ] Destination secured.
+- [ ] Completion validated.
+- [ ] Retention dependency-aware.
+- [ ] Backup failures alert.
+- [ ] Restore tests scheduled.
+- [ ] RPO and RTO documented.
+
+## Configuration and IaC
+
+- [ ] Configuration in Git.
+- [ ] Secrets externalized.
+- [ ] Changes reviewed.
+- [ ] Staging tested.
+- [ ] Terraform state protected.
+- [ ] Provider versions pinned.
+- [ ] Destructive plans reviewed.
+- [ ] Rollback process documented.
+
+## Deployment and upgrades
+
+- [ ] Pre-flight checks.
+- [ ] Capacity and quorum validated.
+- [ ] Rolling batch size defined.
+- [ ] Health gates included.
+- [ ] Failure stops rollout.
+- [ ] Version compatibility reviewed.
+- [ ] Post-upgrade validation completed.
+
+## Monitoring and incidents
+
+- [ ] Prometheus targets healthy.
+- [ ] Grafana dashboards version-controlled.
+- [ ] Alert rules use real metrics.
+- [ ] Alert routing tested.
+- [ ] Logs centralized and protected.
+- [ ] Runbooks linked to alerts.
+- [ ] Incident evidence retained.
+- [ ] Automated remediation risk reviewed.
+
+---
+
+# Interview Questions and Answers
+
+## 1. Why use Bash for ClickHouse administration?
+
+Bash is useful for operating-system tasks, service checks, backup orchestration, diagnostics and scheduling around ClickHouse.
+
+## 2. What does `set -Eeuo pipefail` do?
+
+It enables stricter error handling for unhandled failures, inherited error traps, unset variables and pipeline failures.
+
+## 3. Why should scripts use timeouts?
+
+Timeouts prevent stalled operations from running indefinitely and blocking later scheduled work.
+
+## 4. Why is `SELECT 1` not a complete health check?
+
+It confirms a basic SQL request succeeds, but does not validate disk headroom, replication, merges, mutations, backups or cluster-wide health.
+
+## 5. What should a backup automation script validate?
+
+Execution result, backup status, destination artifacts, expected coverage, dependency chain and restore readiness.
+
+## 6. Why is a successful backup command not enough?
+
+The backup may be incomplete, inaccessible, missing dependencies or impossible to restore. Recovery must be tested.
+
+## 7. Why should backup retention understand incremental dependencies?
+
+Removing a base backup can make dependent incremental recovery points unusable.
+
+## 8. What is idempotent automation?
+
+Automation that can be run repeatedly and converges to the intended state without unintended duplicate or repeated changes.
+
+## 9. Why use roles for ClickHouse user management?
+
+Roles centralize permissions, simplify access review and reduce repeated direct grants to individual users.
+
+## 10. What is configuration drift?
+
+A difference between the approved intended configuration and the actual deployed configuration.
+
+## 11. What is Ansible used for?
+
+Ansible automates server configuration, package installation, service management and operational workflows across hosts.
+
+## 12. What does Ansible `serial: 1` do?
+
+It processes hosts in batches of one, which can support controlled rolling maintenance when combined with health checks.
+
+## 13. Does Ansible check mode guarantee a successful deployment?
+
+No. Check mode is useful but may not fully model runtime behavior or every module's changes.
+
+## 14. Why use Git for ClickHouse configuration?
+
+Git provides change history, peer review, traceability and a controlled path to deployment.
+
+## 15. What should never be committed to Git?
+
+Passwords, tokens, private keys and other secrets.
+
+## 16. What is Infrastructure as Code?
+
+Managing infrastructure through version-controlled definitions that can be validated, reviewed and applied repeatably.
+
+## 17. What is Terraform responsible for in a ClickHouse environment?
+
+Typically infrastructure resources such as compute, network, storage, IAM and firewall rules.
+
+## 18. Does Terraform replace Ansible?
+
+No. Terraform provisions infrastructure; Ansible commonly configures operating systems and applications.
+
+## 19. Why protect Terraform state?
+
+State can contain sensitive infrastructure information and values. It must be access-controlled, encrypted and backed up.
+
+## 20. What is a Terraform plan?
+
+A proposed view of infrastructure changes Terraform intends to make before applying them.
+
+## 21. What should deployment automation validate?
+
+OS compatibility, capacity, disks, networking, Keeper, configuration, security, service startup, SQL, replication and monitoring.
+
+## 22. What is a rolling upgrade?
+
+A controlled node-by-node or batch-by-batch upgrade intended to preserve service availability where the architecture permits.
+
+## 23. Why should replicas not be upgraded simultaneously without a plan?
+
+Doing so can remove redundancy, interrupt service and create recovery or quorum risks.
+
+## 24. What is Prometheus used for?
+
+Prometheus collects and stores time-series metrics and evaluates alert rules.
+
+## 25. What is Grafana used for?
+
+Grafana visualizes metrics and other data sources through dashboards and panels.
+
+## 26. What is Alertmanager used for?
+
+It groups, routes, silences and sends notifications for Prometheus alerts.
+
+## 27. Why should alert thresholds be based on baselines?
+
+A baseline helps distinguish normal workload variation from sustained conditions that need operator attention.
+
+## 28. Why centralize ClickHouse logs?
+
+Centralized logs make cross-node investigation, retention, correlation and incident analysis easier.
+
+## 29. What is automated incident detection?
+
+Using metrics, logs and system state to identify operational conditions and notify responders.
+
+## 30. Should every incident trigger automatic remediation?
+
+No. High-risk actions such as restarts, data deletion and replica removal should generally require explicit approval and safeguards.
+
+## 31. What is a runbook?
+
+A documented sequence of diagnostic and recovery steps for a known operational condition.
+
+## 32. What should every alert include?
+
+A clear symptom, affected resource, severity, useful context and a link to an actionable runbook.
+
+## 33. Why collect incident evidence before remediation?
+
+Evidence supports root-cause analysis, audit requirements and safer recovery decisions.
+
+## 34. What is the difference between monitoring and observability?
+
+Monitoring checks known signals and conditions; observability uses metrics, logs and traces or related telemetry to investigate system behavior.
+
+## 35. What is the most important property of production automation?
+
+Safe, repeatable and observable behavior, including clear failure handling and a recovery path.
+
+---
+
+# Knowledge Assessment
+
+You should be able to:
+
+- [ ] Write reliable Bash scripts.
+- [ ] Automate ClickHouse service and SQL checks.
+- [ ] Collect diagnostics safely.
+- [ ] Automate and validate backups.
+- [ ] Implement dependency-aware retention.
+- [ ] Automate role-based user management.
+- [ ] Manage configuration through Ansible.
+- [ ] Review configuration changes through Git.
+- [ ] Explain IaC and Terraform state.
+- [ ] Provision infrastructure for ClickHouse.
+- [ ] Automate deployment with pre- and post-checks.
+- [ ] Plan rolling upgrades with health gates.
+- [ ] Scrape ClickHouse metrics with Prometheus.
+- [ ] Build operational Grafana dashboards.
+- [ ] Route alerts with Alertmanager.
+- [ ] Centralize and protect logs.
+- [ ] Detect incidents and use runbooks.
+
+# Recommended Learning Sequence
+
+1. Learn Bash strict mode, functions, logging and exit codes.
+2. Write service, SQL, disk and diagnostic scripts.
+3. Build backup automation and restore validation.
+4. Create health checks for SQL, replication, merges and mutations.
+5. Automate users and roles with least privilege.
+6. Learn Ansible inventory, playbooks, templates and handlers.
+7. Store configuration and scripts in Git.
+8. Learn Terraform plan, state and apply workflows.
+9. Build a repeatable ClickHouse deployment process.
+10. Design rolling upgrade automation with health gates.
+11. Integrate ClickHouse and host metrics into Prometheus.
+12. Build Grafana dashboards.
+13. Configure and test Alertmanager.
+14. Centralize logs.
+15. Create incident detection rules and operational runbooks.
+
+# Official Documentation
+
+Use the documentation matching your deployed versions:
+
+- [ClickHouse Documentation](https://clickhouse.com/docs)
+- [ClickHouse Monitoring](https://clickhouse.com/docs/operations/monitoring)
+- [ClickHouse Backup and Restore](https://clickhouse.com/docs/operations/backup)
+- [ClickHouse Configuration](https://clickhouse.com/docs/operations/configuration-files)
+- [ClickHouse Access Control](https://clickhouse.com/docs/operations/access-rights)
+- [Ansible Documentation](https://docs.ansible.com/)
+- [Ansible Playbooks](https://docs.ansible.com/ansible/latest/playbook_guide/playbooks_intro.html)
+- [Ansible Vault](https://docs.ansible.com/ansible/latest/vault_guide/index.html)
+- [Terraform Documentation](https://developer.hashicorp.com/terraform/docs)
+- [Terraform CLI](https://developer.hashicorp.com/terraform/cli)
+- [Prometheus Documentation](https://prometheus.io/docs/)
+- [Prometheus Configuration](https://prometheus.io/docs/prometheus/latest/configuration/configuration/)
+- [Prometheus Alerting Rules](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/)
+- [Alertmanager](https://prometheus.io/docs/alerting/latest/alertmanager/)
+- [Grafana Documentation](https://grafana.com/docs/grafana/latest/)
+- [systemd Documentation](https://www.freedesktop.org/software/systemd/man/)
+
+---
+
+**Module 17 complete – Automation and DevOps for ClickHouse.**
+
+Next recommended module: **Module 18 – ClickHouse Production Architecture and Capacity Planning**, covering workload sizing, cluster topology, storage and network planning, workload isolation, scaling strategy, availability design, cost control and production readiness.

@@ -1,0 +1,311 @@
+---
+title: Module 13.3 – LoRA, QLoRA and Parameter-Efficient Training
+description: Understand parameter-efficient fine-tuning, LoRA, QLoRA, adapters, PEFT and practical training workflows.
+sidebar_position: 3
+---
+
+# LoRA, QLoRA and Parameter-Efficient Training
+
+## 1. Learning objectives
+
+- Explain parameter-efficient fine-tuning (PEFT).
+- Understand LoRA and adapter-based training.
+- Explain QLoRA and quantized base models.
+- Understand trainable parameters and adapter checkpoints.
+- Identify the role of PEFT, bitsandbytes and Unsloth.
+- Plan a safe and reproducible adapter training experiment.
+
+## 2. Why parameter-efficient fine-tuning?
+
+Full fine-tuning updates many or all model parameters. For a large model, this can require substantial GPU memory and storage.
+
+Parameter-efficient fine-tuning methods update a smaller set of parameters while keeping most pretrained weights frozen.
+
+Potential benefits:
+
+- Lower training memory.
+- Smaller trainable parameter count.
+- Smaller adapter checkpoints.
+- Multiple task-specific adapters.
+- Easier experimentation on limited hardware.
+
+PEFT does not remove all memory requirements. The base model, activations, gradients, optimizer state and temporary buffers still consume resources.
+
+## 3. LoRA
+
+LoRA means **Low-Rank Adaptation**.
+
+Instead of updating a full weight matrix directly, LoRA learns a low-rank update that is added to the frozen base weight.
+
+Conceptually:
+
+```text
+Original pretrained weight: W
+
+Learned update:
+ΔW = B × A
+
+Adapted weight:
+W' = W + scaling × (B × A)
+```
+
+The matrices A and B have a smaller intermediate rank than the full matrix. This reduces the number of trainable parameters.
+
+Important LoRA settings:
+
+- Rank (`r`).
+- Alpha or scaling.
+- Dropout.
+- Target modules.
+- Bias handling.
+- Modules to save fully, where required.
+
+The best target modules and rank depend on architecture and task. Use model-specific guidance and evaluation.
+
+## 4. Adapter-based training
+
+An adapter is a small set of trainable parameters inserted into or associated with a pretrained model.
+
+Adapter approaches can:
+
+- Keep the main model frozen.
+- Train task-specific parameters.
+- Store separate task adapters.
+- Reuse a shared base model.
+
+LoRA is a widely used PEFT approach. Other adapter methods have different structures and trade-offs.
+
+## 5. QLoRA
+
+QLoRA combines a quantized frozen base model with trainable LoRA adapters.
+
+Conceptual flow:
+
+1. Load the base model in a reduced-bit representation.
+2. Keep the base weights frozen.
+3. Add trainable LoRA parameters.
+4. Train the adapters.
+5. Save the adapter weights and configuration.
+
+QLoRA can make fine-tuning larger models more accessible on constrained hardware, but actual feasibility depends on model size, sequence length, batch size, GPU memory and implementation.
+
+Quantized training introduces compatibility and numerical considerations. Verify the supported quantization method and hardware.
+
+## 6. Quantization concepts used by QLoRA
+
+Quantization represents weights with fewer bits than standard floating-point formats.
+
+Common concepts:
+
+- 8-bit weight representation.
+- 4-bit weight representation.
+- Quantization scales and codebooks.
+- Compute dtype.
+- Double quantization in supported methods.
+- Dequantization during computation.
+
+bitsandbytes provides quantization and optimizer functionality used in some Hugging Face workflows. Supported features depend on operating system, GPU, CUDA and package versions.
+
+## 7. PEFT library
+
+Hugging Face PEFT provides implementations of parameter-efficient methods.
+
+Install:
+
+```bash
+pip install peft transformers accelerate
+```
+
+Conceptual LoRA configuration:
+
+```python
+from peft import LoraConfig, TaskType
+
+peft_config = LoraConfig(
+    task_type=TaskType.CAUSAL_LM,
+    r=16,
+    lora_alpha=32,
+    lora_dropout=0.05,
+    target_modules=["q_proj", "v_proj"]
+)
+```
+
+The target module names above are architecture-dependent examples. Inspect the base model's module names before using this configuration.
+
+## 8. Attach an adapter
+
+A conceptual pattern:
+
+```python
+from peft import get_peft_model
+
+model = get_peft_model(model, peft_config)
+model.print_trainable_parameters()
+```
+
+The `model` must already be loaded using a compatible Transformers model class. Confirm task type, target modules and model architecture.
+
+## 9. Adapter checkpoint versus merged model
+
+An adapter checkpoint commonly stores:
+
+- Adapter weights.
+- Adapter configuration.
+- Base model reference or expected base model identity.
+
+A merged model combines adapter changes with the base model weights where supported.
+
+Advantages of separate adapters:
+
+- Smaller files.
+- Multiple task adapters.
+- Shared base weights.
+
+Advantages of a merged model:
+
+- Simpler inference packaging in some deployments.
+- No separate adapter-loading step.
+
+Merging may have precision and quantization constraints. Keep the original base model and adapter artefacts.
+
+## 10. Unsloth
+
+Unsloth provides tooling intended to make supported model fine-tuning workflows more efficient.
+
+Investigate:
+
+- Supported model architectures.
+- LoRA and QLoRA workflows.
+- Hardware requirements.
+- Training configuration.
+- Export options.
+- Compatibility with Transformers and PEFT.
+
+Do not assume every model or GPU is supported. Use the current installation guide and compatibility matrix.
+
+## 11. Example QLoRA loading pattern
+
+The exact configuration is model- and version-dependent. A conceptual Hugging Face pattern is:
+
+```python
+import torch
+from transformers import BitsAndBytesConfig, AutoModelForCausalLM
+
+quant_config = BitsAndBytesConfig(
+    load_in_4bit=True,
+    bnb_4bit_quant_type="nf4",
+    bnb_4bit_compute_dtype=torch.bfloat16
+)
+
+model = AutoModelForCausalLM.from_pretrained(
+    "YOUR_BASE_MODEL",
+    quantization_config=quant_config,
+    device_map="auto"
+)
+```
+
+Before using this example, verify that the GPU supports the selected compute dtype and that the installed Transformers and bitsandbytes versions support the configuration.
+
+Do not use `device_map="auto"` as a substitute for understanding distributed training. It may place model components across available devices for inference or supported workflows, but it is not a general distributed training strategy.
+
+## 12. Training memory considerations
+
+Memory use includes:
+
+- Base model weights.
+- Trainable adapter weights.
+- Gradients.
+- Optimizer states.
+- Activations.
+- Temporary workspaces.
+- CUDA context and runtime allocations.
+
+QLoRA reduces base weight storage, but activations can still dominate memory for long sequences or large batches.
+
+Possible techniques:
+
+- Smaller microbatch.
+- Gradient accumulation.
+- Gradient checkpointing.
+- Shorter sequence length.
+- Efficient attention implementation.
+- Lower-rank adapters.
+- Supported quantization.
+- More memory-efficient optimizer.
+
+Benchmark each change.
+
+## 13. Choosing LoRA settings
+
+| Setting | What it affects |
+|---|---|
+| Rank | Capacity and trainable parameter count |
+| Alpha | Update scaling |
+| Dropout | Regularisation |
+| Target modules | Where adaptation is applied |
+| Learning rate | Adapter update magnitude |
+| Sequence length | Context and activation memory |
+| Batch size | Throughput and memory |
+
+A higher rank is not automatically better. Compare validation quality, training time and adapter size.
+
+## 14. Practical lab: adapter fine-tuning
+
+Use a small open model that your hardware can support and a permitted dataset.
+
+1. Load the base model and tokenizer.
+2. Inspect model architecture and target modules.
+3. Configure LoRA.
+4. Print trainable parameter count.
+5. Run a short training pilot.
+6. Save the adapter.
+7. Reload the base model and adapter.
+8. Compare outputs before and after training.
+9. Evaluate on held-out examples.
+10. Record memory and latency.
+
+Repeat with at least two LoRA ranks.
+
+## 15. Troubleshooting
+
+| Problem | Possible cause | Action |
+|---|---|---|
+| Target modules not found | Model architecture differs | Inspect module names |
+| CUDA out of memory | Activations or batch too large | Reduce sequence length and microbatch |
+| Unsupported quantization | Package or hardware mismatch | Check compatibility |
+| Adapter has no visible effect | Wrong adapter load or training | Verify adapter config and evaluation |
+| Poor validation quality | Data or hyperparameter issue | Inspect examples and learning rate |
+| Cannot merge adapter | Quantized or unsupported model path | Follow model-specific merge guidance |
+| Slow training | Input pipeline or hardware bottleneck | Profile data and GPU utilisation |
+
+## 16. Knowledge check
+
+1. What is PEFT?
+2. What problem does LoRA address?
+3. What does LoRA rank control?
+4. What is QLoRA?
+5. Why is the base model commonly frozen in LoRA?
+6. What does bitsandbytes provide?
+7. Why are target modules architecture-dependent?
+8. What is an adapter checkpoint?
+9. Why can activation memory remain high in QLoRA?
+10. What should be tested before merging an adapter?
+
+## 17. Lesson checklist
+
+- [ ] Explain PEFT.
+- [ ] Explain LoRA's low-rank update.
+- [ ] Explain QLoRA.
+- [ ] Configure a LoRA adapter.
+- [ ] Inspect trainable parameter count.
+- [ ] Understand quantization dependencies.
+- [ ] Save and reload an adapter.
+- [ ] Compare adapter configurations.
+
+## 18. References
+
+- [PEFT documentation](https://huggingface.co/docs/peft/)
+- [Transformers documentation](https://huggingface.co/docs/transformers/)
+- [bitsandbytes documentation](https://huggingface.co/docs/bitsandbytes/)
+- [Unsloth documentation](https://docs.unsloth.ai/)
+- [TRL documentation](https://huggingface.co/docs/trl/)

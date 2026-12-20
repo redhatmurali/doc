@@ -1,0 +1,2050 @@
+---
+title: Module 08 – WAL and Checkpoint Management
+description: Practical PostgreSQL DBA guide to write-ahead logging, WAL architecture and records, WAL buffers and generation, archiving, checkpoints, retention, monitoring, disk management, troubleshooting and crash recovery.
+sidebar_position: 8
+---
+
+# Module 08 – WAL and Checkpoint Management
+
+## Module objective
+
+This module explains how PostgreSQL records database changes in Write-Ahead Logging (WAL), writes and flushes WAL, manages WAL segments, performs checkpoints, archives WAL, and uses WAL during crash recovery and replication.
+
+For a PostgreSQL DBA, WAL and checkpoint management are central to durability, recovery, replication, storage planning and write performance. The objective is not to tune settings blindly, but to understand the relationship between transaction commits, WAL generation, checkpoints, archive retention and recovery requirements.
+
+**Lab environment:** Use a disposable PostgreSQL cluster. Generate test writes and observe WAL statistics and checkpoint behavior without changing production settings. Configuration defaults and monitoring views differ by PostgreSQL major release.
+
+## Learning outcomes
+
+After completing this module, you should be able to:
+
+- Explain the write-ahead logging principle.
+- Describe WAL architecture and the WAL write path.
+- Understand WAL records, pages, segments and LSNs.
+- Explain WAL buffers and WAL generation.
+- Inspect WAL activity using SQL and PostgreSQL utilities.
+- Understand WAL archiving and archive failure behavior.
+- Explain checkpoint purpose and operation.
+- Configure checkpoint-related parameters responsibly.
+- Understand `max_wal_size` and `min_wal_size`.
+- Explain WAL retention, recycling and replication-slot retention.
+- Monitor WAL disk usage and diagnose growth.
+- Troubleshoot archive, checkpoint and WAL-related incidents.
+- Explain crash recovery and consistency after an unclean shutdown.
+
+## Critical DBA safety rules
+
+1. Never delete files manually from `pg_wal`.
+2. Never reduce WAL retention without understanding replicas, replication slots and archive requirements.
+3. Never treat `max_wal_size` as a strict disk-usage cap.
+4. Never disable `fsync` or `full_page_writes` in production to chase performance without understanding the durability consequences.
+5. Do not change WAL-related parameters based only on a single metric.
+6. Check parameter context and restart requirements before changing configuration.
+7. Monitor the archive destination separately from the primary `pg_wal` filesystem.
+8. A replication slot can retain WAL and fill a disk if its consumer is inactive.
+9. Checkpoint tuning affects write I/O, recovery time and WAL volume.
+10. Validate changes under representative workload and preserve a rollback plan.
+
+---
+
+# 1. Write-Ahead Logging Fundamentals
+
+## 1.1 What is WAL?
+
+Write-Ahead Logging is PostgreSQL's mechanism for recording database changes in a sequential log before the corresponding modified data pages are considered safely written to their final data files.
+
+Instead of requiring every changed table or index page to be written to disk at transaction commit, PostgreSQL records the changes in WAL. The database can later use WAL to redo changes during crash recovery.
+
+WAL is fundamental to:
+
+- Transaction durability.
+- Crash recovery.
+- Physical replication.
+- Continuous archiving.
+- Point-in-time recovery.
+- Consistent physical backups.
+
+## 1.2 The write-ahead principle
+
+The key rule is:
+
+**The WAL records describing a change must be safely flushed before the modified data page is written to permanent storage.**
+
+This allows PostgreSQL to recover data pages even if the server crashes after WAL has been written but before the modified data pages have reached disk.
+
+## 1.3 Simplified transaction write path
+
+```text
+Application
+    |
+    v
+SQL statement
+    |
+    v
+Backend modifies shared buffer
+    |
+    +------> WAL records generated
+    |              |
+    |              v
+    |          WAL buffers
+    |              |
+    |              v
+    |          WAL files
+    |              |
+    |              v
+    |          WAL flush
+    |
+    v
+Transaction COMMIT acknowledged
+    |
+    v
+Data pages written later
+    |
+    v
+Checkpoint helps bound recovery work
+```
+
+The actual implementation includes concurrency, group commit, background processes and multiple synchronization paths.
+
+## 1.4 Why not write every data page at commit?
+
+A transaction may modify many pages. Writing every modified page synchronously at commit would create expensive random I/O and increase commit latency.
+
+WAL provides a sequential logging path. Data pages can be written later by background processes or during checkpoints.
+
+## 1.5 WAL and ACID durability
+
+For a transaction committed under normal durable settings, PostgreSQL ensures the required WAL has been flushed according to the configured commit policy before acknowledging the commit.
+
+Important settings include:
+
+- `fsync`
+- `synchronous_commit`
+- `wal_sync_method`
+- `full_page_writes`
+- `wal_buffers`
+
+Do not assume every transaction has identical durability semantics if applications or sessions change commit settings.
+
+## 1.6 WAL is not a user-readable SQL log
+
+WAL is a physical change log, not a chronological text record of SQL statements. It contains internal records required to redo database changes and maintain consistency.
+
+WAL inspection tools can decode record metadata, but the output is not a substitute for application audit logging.
+
+## 1.7 WAL and replication
+
+Physical streaming replication sends WAL from a primary to a standby. The standby replays the WAL to maintain a physical copy of the primary cluster.
+
+WAL also supports logical decoding, which interprets changes for logical replication and change-data-capture systems. Physical WAL and logical change streams serve related but different purposes.
+
+## 1.8 Key terminology
+
+| Term | Meaning |
+|---|---|
+| WAL | Write-Ahead Log |
+| LSN | Log Sequence Number |
+| Segment | File containing a range of WAL |
+| Record | Encoded change or control information in WAL |
+| WAL buffer | Shared memory used to buffer WAL data |
+| Flush | Ensure WAL has reached durable storage according to the configured sync method |
+| Checkpoint | Establish a recovery starting point and coordinate dirty-page flushing |
+| Archive | Copy completed WAL segments to an external archive |
+| Replay | Apply WAL records during recovery or standby operation |
+| Timeline | History branch used after recovery or promotion |
+
+---
+
+# 2. WAL Architecture
+
+## 2.1 Main components
+
+WAL architecture involves:
+
+- Backend processes generating WAL records.
+- Shared WAL buffers.
+- WAL writer and backend WAL flush paths.
+- WAL segment files in `pg_wal`.
+- Checkpointer coordinating checkpoints.
+- Background writer writing dirty shared buffers.
+- Archiver copying completed WAL segments when archiving is enabled.
+- Standby receiver and startup/recovery processes in replication and recovery scenarios.
+
+## 2.2 WAL architecture diagram
+
+```text
+                  Client Backend
+                       |
+                 Modify data page
+                       |
+                 Generate WAL
+                       |
+                       v
+                  WAL Buffers
+                       |
+             +---------+---------+
+             |                   |
+         WAL Writer          Backend flush
+             |                   |
+             +---------+---------+
+                       |
+                       v
+                  WAL Segment
+                    pg_wal
+                       |
+           +-----------+-----------+
+           |                       |
+       Checkpoint              Archiver
+           |                       |
+           v                       v
+     Data-page flush          WAL archive
+           |
+           v
+      Checkpoint complete
+
+        WAL also supports:
+        - Crash recovery
+        - Physical replication
+        - PITR
+        - Logical decoding
+```
+
+## 2.3 WAL and shared buffers
+
+A backend modifies a data page in shared buffers and generates corresponding WAL records. The page's LSN identifies the WAL position associated with its latest change.
+
+Before a dirty page is safely written to its data file, the WAL up to the page's required LSN must be flushed.
+
+## 2.4 WAL writer
+
+The WAL writer is a background process that periodically writes WAL buffers to WAL files. Backends can also write or flush WAL when required, especially for commit durability.
+
+The WAL writer's existence does not mean all transactions wait for it. Commit behavior depends on WAL state and transaction settings.
+
+## 2.5 Checkpointer
+
+The checkpointer coordinates checkpoint operations. A checkpoint records a recovery starting position and ensures required dirty buffers are written so crash recovery does not need to replay an unbounded history.
+
+## 2.6 Archiver
+
+When WAL archiving is enabled, completed WAL segments are copied to the configured archive destination using the archive command or library.
+
+Archiving is separate from writing WAL to `pg_wal`. A successful local WAL write does not prove the archive copy succeeded.
+
+## 2.7 Startup and recovery process
+
+At server startup after an unclean shutdown, PostgreSQL performs crash recovery by reading WAL from the required recovery starting point and redoing changes as needed.
+
+During standby recovery or PITR, WAL may be received from a primary or retrieved from an archive.
+
+---
+
+# 3. WAL Segments
+
+## 3.1 What is a WAL segment?
+
+A WAL segment is a file that stores a defined range of WAL data. PostgreSQL stores current WAL files in the `pg_wal` directory.
+
+The default segment size is commonly 16 MB, but it is determined when the PostgreSQL cluster is initialized and can differ between clusters.
+
+Check the segment size:
+
+```sql
+SHOW wal_segment_size;
+```
+
+## 3.2 WAL file naming
+
+WAL file names encode timeline and log sequence information. The file name is not a timestamp.
+
+Example format:
+
+```text
+00000001000000000000000A
+```
+
+Do not infer exact time or transaction details from a file name alone.
+
+## 3.3 WAL segments and LSN
+
+An LSN identifies a position in the WAL stream. It is commonly displayed in hexadecimal as two parts separated by a slash.
+
+Example:
+
+```text
+0/16B6C50
+```
+
+The LSN is a byte-position reference in the WAL stream, not a wall-clock timestamp.
+
+## 3.4 WAL segment size and capacity
+
+A larger segment size can reduce the number of segment files but changes the granularity of segment recycling and archiving. Segment size is not a normal runtime tuning knob; it is established at cluster initialization.
+
+## 3.5 Inspect WAL directory
+
+On the database host, as an authorized administrator:
+
+```bash
+ls -lh "$PGDATA/pg_wal"
+du -sh "$PGDATA/pg_wal"
+```
+
+Find the data directory:
+
+```sql
+SHOW data_directory;
+```
+
+Use filesystem tools carefully and do not modify the directory manually.
+
+## 3.6 WAL directory functions
+
+Where supported, inspect WAL files through SQL:
+
+```sql
+SELECT *
+FROM pg_ls_waldir()
+ORDER BY modification DESC;
+```
+
+The function requires suitable privileges. Use it for observation, not deletion.
+
+## 3.7 Segment recycling
+
+PostgreSQL can recycle WAL segments for reuse rather than always creating new files. `min_wal_size` influences how much WAL is retained for recycling.
+
+This is different from archiving. A segment can be recycled locally after PostgreSQL no longer needs it, while the archive copy is managed separately.
+
+---
+
+# 4. WAL Records
+
+## 4.1 What is a WAL record?
+
+A WAL record contains information describing a database change or an internal operation needed for recovery.
+
+Examples include changes involving:
+
+- Heap pages.
+- Index pages.
+- Transaction status.
+- Database metadata.
+- Checkpoint and control information.
+- Other internal storage operations.
+
+## 4.2 Record structure
+
+Conceptually, a WAL record includes:
+
+- Record length and metadata.
+- Resource manager information.
+- Operation information.
+- Transaction identity where applicable.
+- References to affected blocks and data.
+- Integrity information.
+
+The exact internal record format is implementation-specific and can change between PostgreSQL major releases.
+
+## 4.3 Resource managers
+
+PostgreSQL uses resource managers to describe different classes of WAL operations. They are internal implementation components, not application-facing APIs.
+
+## 4.4 WAL record and page LSN
+
+A data page stores an LSN indicating the WAL position associated with its latest modification.
+
+During recovery, PostgreSQL can determine whether a WAL record needs to be applied to a page by comparing record position with page state.
+
+## 4.5 Inspect WAL records
+
+`pg_waldump` is a command-line utility for decoding WAL record information.
+
+Example:
+
+```bash
+pg_waldump -p "$PGDATA/pg_wal" -n 20
+```
+
+The exact options depend on PostgreSQL version. Use:
+
+```bash
+pg_waldump --help
+```
+
+WAL inspection should normally be performed against copied or archived WAL where practical, not by interfering with files being actively written.
+
+## 4.6 What pg_waldump is useful for
+
+- Learning WAL record types.
+- Investigating WAL activity.
+- Inspecting record positions and resource managers.
+- Supporting advanced troubleshooting.
+- Understanding WAL generation patterns.
+
+It is not a replacement for PostgreSQL logs, SQL statistics or application audit trails.
+
+## 4.7 WAL decoding and logical changes
+
+Logical decoding uses WAL to produce a logical stream of changes. It is used by logical replication and CDC systems.
+
+Logical decoding requires suitable configuration and a replication slot or another supported decoding workflow. It is not the same as reading raw WAL as SQL statements.
+
+---
+
+# 5. WAL Buffers
+
+## 5.1 What are WAL buffers?
+
+WAL buffers are shared memory buffers used to hold WAL data before it is written to WAL segment files.
+
+They reduce the need for every backend to perform independent low-level writes for every WAL record.
+
+## 5.2 wal_buffers
+
+Inspect:
+
+```sql
+SHOW wal_buffers;
+```
+
+The setting controls the shared memory allocated for WAL buffers. The default is automatically selected in modern releases, subject to version-specific behavior and limits.
+
+## 5.3 WAL buffer flow
+
+```text
+Backend generates WAL record
+          |
+          v
+   WAL shared buffers
+          |
+          v
+   WAL writer / backend
+          |
+          v
+     WAL segment file
+          |
+          v
+     Durable flush
+```
+
+## 5.4 WAL buffers and commit
+
+A transaction commit may require WAL flush to durable storage depending on `synchronous_commit` and related settings.
+
+A transaction can be acknowledged before its WAL is flushed only under configurations that permit asynchronous commit behavior. This creates a bounded potential data-loss window after a crash.
+
+## 5.5 Inspect WAL buffer-related settings
+
+```sql
+SELECT name, setting, unit, context, source
+FROM pg_settings
+WHERE name IN (
+    'wal_buffers',
+    'wal_writer_delay',
+    'wal_writer_flush_after',
+    'synchronous_commit',
+    'wal_sync_method'
+)
+ORDER BY name;
+```
+
+Some settings may not exist or may differ by major version.
+
+## 5.6 When should wal_buffers be tuned?
+
+Do not increase `wal_buffers` without evidence. Consider:
+
+- Very high write concurrency.
+- WAL buffer allocation behavior.
+- Commit latency.
+- WAL write/flush statistics.
+- CPU and storage throughput.
+- Current automatic default.
+
+A larger buffer is not automatically faster and consumes shared memory.
+
+---
+
+# 6. WAL Generation
+
+## 6.1 What causes WAL generation?
+
+WAL is generated by database changes and internal operations. Common sources include:
+
+- INSERT, UPDATE and DELETE.
+- Index creation and maintenance.
+- Bulk data loading.
+- DDL operations.
+- Vacuum and other maintenance activity.
+- Checkpoint-related full-page images.
+- Replication and other database features.
+
+## 6.2 Measure WAL generation
+
+On supported PostgreSQL releases:
+
+```sql
+SELECT
+    wal_records,
+    wal_fpi,
+    wal_bytes,
+    wal_buffers_full,
+    stats_reset
+FROM pg_stat_wal;
+```
+
+`pg_stat_wal` is cumulative since the statistics reset. Take two samples over a known interval to calculate a rate.
+
+## 6.3 Calculate WAL generation rate
+
+Conceptually:
+
+```text
+WAL generation rate =
+    (WAL bytes at sample 2 - WAL bytes at sample 1)
+    / elapsed seconds
+```
+
+Example:
+
+- First sample: 10 GB.
+- Second sample after 600 seconds: 16 GB.
+- Generated WAL: 6 GB.
+- Average rate: 10 MB/s.
+
+This is an illustrative calculation, not a recommended capacity target.
+
+## 6.4 Measure with SQL
+
+```sql
+SELECT
+    now() AS sample_time,
+    wal_bytes,
+    wal_records,
+    wal_fpi,
+    wal_buffers_full
+FROM pg_stat_wal;
+```
+
+Capture samples in a monitoring system and calculate deltas outside the query or with a time-series platform.
+
+## 6.5 WAL generation and workload
+
+High WAL generation may be caused by:
+
+- Bulk writes.
+- Large index builds.
+- High update/delete volume.
+- Full-page images after checkpoints.
+- Large transactions.
+- Maintenance operations.
+- Application retry loops or unexpectedly repeated writes.
+
+Correlate WAL generation with application workload and checkpoint statistics before tuning.
+
+## 6.6 Full-page images
+
+With `full_page_writes` enabled, PostgreSQL can write a full-page image for a page's first modification after a checkpoint to protect against torn-page writes.
+
+This can increase WAL volume, especially after checkpoints under write-heavy workloads.
+
+Do not disable `full_page_writes` casually. It is a key part of crash safety.
+
+## 6.7 WAL compression
+
+Some PostgreSQL versions support WAL compression for full-page images. Inspect:
+
+```sql
+SHOW wal_compression;
+```
+
+Compression can reduce WAL volume at the cost of CPU. Supported algorithms and options depend on the release and build.
+
+## 6.8 WAL generation and bulk loads
+
+For large data loads:
+
+- Use an appropriate loading strategy.
+- Evaluate index build timing.
+- Monitor WAL volume and archive capacity.
+- Ensure replicas can keep up.
+- Ensure replication slots do not retain unbounded WAL.
+- Test recovery and replication impact.
+
+Do not disable durability settings as a shortcut.
+
+---
+
+# 7. WAL Archiving
+
+## 7.1 What is WAL archiving?
+
+WAL archiving copies completed WAL segments from the primary cluster to an archive destination.
+
+The archive is used for:
+
+- PITR.
+- Physical backup recovery.
+- Standby recovery where configured.
+- Long-term recovery requirements.
+
+## 7.2 Main configuration settings
+
+```sql
+SHOW archive_mode;
+SHOW archive_command;
+SHOW archive_timeout;
+```
+
+Example configuration:
+
+```conf
+archive_mode = on
+archive_command = 'test ! -f /pgarchive/%f && cp %p /pgarchive/%f'
+```
+
+This is a basic illustrative example. Production systems need secure storage, durable transfer, collision handling, monitoring, error handling and retention controls.
+
+## 7.3 Archive command placeholders
+
+- `%p`: source path of the WAL file.
+- `%f`: WAL file name.
+
+The command must return success only after the file is safely archived.
+
+If the command returns failure, PostgreSQL will retry archiving. Persistent failure can cause WAL to accumulate in `pg_wal`.
+
+## 7.4 Archive mode
+
+`archive_mode` is a server-start setting and requires a restart to change. Confirm the parameter context on the installed release:
+
+```sql
+SELECT name, setting, context, pending_restart
+FROM pg_settings
+WHERE name = 'archive_mode';
+```
+
+## 7.5 Archive timeout
+
+`archive_timeout` can force a segment switch after a period of activity, which can reduce the time before recent WAL becomes available to the archive.
+
+It can also increase archive volume by causing partially filled segments to be archived. It is not a guarantee of an exact recovery point or end-to-end archive latency.
+
+## 7.6 Monitor archiver
+
+```sql
+SELECT
+    archived_count,
+    last_archived_wal,
+    last_archived_time,
+    failed_count,
+    last_failed_wal,
+    last_failed_time,
+    stats_reset
+FROM pg_stat_archiver;
+```
+
+Interpret these fields together with WAL generation and archive destination state.
+
+## 7.7 Archive backlog
+
+If archiving fails or slows:
+
+- Completed WAL files remain in `pg_wal`.
+- Disk usage can grow.
+- The cluster can eventually run out of disk space.
+- Recovery and backup objectives may be affected.
+
+Investigate archive command exit status, permissions, connectivity, destination capacity and archive service health.
+
+## 7.8 Archive command design
+
+A production archive process should:
+
+- Avoid overwriting a different file with the same name.
+- Be safe to retry.
+- Verify transfer completion.
+- Use secure credentials.
+- Log failures.
+- Alert on delay and backlog.
+- Preserve WAL needed for recovery.
+- Handle temporary network outages.
+
+## 7.9 Archive library
+
+PostgreSQL supports archive libraries through `archive_library` in versions that provide it. A library can implement archive behavior instead of a shell `archive_command`.
+
+Check release-specific documentation and installed extensions before using it.
+
+---
+
+# 8. Checkpoints
+
+## 8.1 What is a checkpoint?
+
+A checkpoint is a process that establishes a known point in the WAL stream from which crash recovery can begin and coordinates the writing of dirty shared buffers to data files.
+
+A checkpoint helps limit how far back crash recovery must scan and replay WAL.
+
+## 8.2 Why checkpoints are required
+
+Without checkpoints, crash recovery could need to replay an increasingly large amount of WAL from an older starting point.
+
+A checkpoint ensures that dirty pages required for consistency up to the checkpoint are flushed and that checkpoint metadata is recorded safely.
+
+## 8.3 Checkpoint sequence
+
+```text
+Checkpoint requested or scheduled
+             |
+             v
+    Establish checkpoint state
+             |
+             v
+   Flush required dirty buffers
+             |
+             v
+    Write checkpoint WAL record
+             |
+             v
+    Update control information
+             |
+             v
+       Checkpoint complete
+```
+
+This is a simplified conceptual sequence; implementation details are more complex.
+
+## 8.4 Checkpoint triggers
+
+Checkpoints can occur due to:
+
+- Time-based scheduling through `checkpoint_timeout`.
+- WAL volume reaching the `max_wal_size`-related trigger.
+- Explicit administrative request.
+- Certain server lifecycle operations.
+
+## 8.5 Manual checkpoint
+
+An administrator can request a checkpoint:
+
+```sql
+CHECKPOINT;
+```
+
+Use this deliberately. Frequent manual checkpoints can increase I/O and full-page-image WAL generation.
+
+## 8.6 Checkpoint and crash recovery
+
+After an unclean shutdown, PostgreSQL starts from the checkpoint-related recovery position and replays WAL as required.
+
+A checkpoint is not a backup. It does not provide historical recovery or protection against deletion, ransomware or storage loss.
+
+## 8.7 Checkpoint I/O
+
+Checkpoint activity writes dirty pages to their relation files. This can create substantial storage I/O, particularly on write-heavy systems.
+
+`checkpoint_completion_target` spreads checkpoint writes over a portion of the checkpoint interval to smooth I/O.
+
+## 8.8 Checkpoint frequency trade-off
+
+More frequent checkpoints:
+
+- Can reduce crash recovery replay work.
+- Can increase checkpoint write activity.
+- Can increase full-page-image WAL volume.
+- Can create more storage pressure.
+
+Less frequent checkpoints:
+
+- Can reduce checkpoint frequency.
+- Can increase potential recovery work after a crash.
+- Can allow more WAL to accumulate.
+- Must be balanced with disk and recovery requirements.
+
+---
+
+# 9. Automatic Checkpoints
+
+## 9.1 What are automatic checkpoints?
+
+PostgreSQL schedules checkpoints automatically based on configured time and WAL-related limits.
+
+The checkpointer coordinates checkpoint activity without requiring an administrator to issue `CHECKPOINT` manually.
+
+## 9.2 checkpoint_timeout
+
+Inspect:
+
+```sql
+SHOW checkpoint_timeout;
+```
+
+This controls the maximum time between automatic checkpoints, subject to other checkpoint triggers.
+
+## 9.3 WAL-triggered checkpoint
+
+`max_wal_size` influences when PostgreSQL requests a checkpoint based on WAL volume. It is not a hard limit because WAL may exceed it due to workload, archive failures, replication slots and other retention requirements.
+
+## 9.4 checkpoint_completion_target
+
+Inspect:
+
+```sql
+SHOW checkpoint_completion_target;
+```
+
+This controls the target fraction of the checkpoint interval over which checkpoint writes are spread.
+
+The goal is to smooth write I/O rather than write all dirty pages in a sudden burst.
+
+## 9.5 Checkpoint warnings
+
+Review logs for messages indicating:
+
+- Checkpoints are occurring too frequently.
+- Checkpoints are being forced by WAL volume.
+- Checkpoint duration is high.
+- Write or sync times are high.
+
+Exact log messages vary by PostgreSQL release.
+
+## 9.6 Automatic checkpoint monitoring
+
+PostgreSQL versions differ in checkpoint statistics views. In PostgreSQL 17 and later, checkpoint statistics are available in `pg_stat_checkpointer`.
+
+Example for PostgreSQL 17 and later:
+
+```sql
+SELECT *
+FROM pg_stat_checkpointer;
+```
+
+For older releases, checkpoint statistics were included in `pg_stat_bgwriter`. Always consult the view definition for the installed major version.
+
+---
+
+# 10. Checkpoint Configuration
+
+## 10.1 Key parameters
+
+| Parameter | Purpose |
+|---|---|
+| `checkpoint_timeout` | Maximum time between automatic checkpoints |
+| `max_wal_size` | WAL volume threshold that can trigger a checkpoint |
+| `min_wal_size` | Minimum WAL size retained for recycling |
+| `checkpoint_completion_target` | Spreads checkpoint writes over the interval |
+| `checkpoint_warning` | Logs warnings when checkpoints occur too frequently due to WAL pressure |
+| `full_page_writes` | Enables full-page images for torn-page protection |
+| `wal_compression` | Compresses full-page images where supported |
+
+## 10.2 Inspect current settings
+
+```sql
+SELECT
+    name,
+    setting,
+    unit,
+    context,
+    pending_restart,
+    source
+FROM pg_settings
+WHERE name IN (
+    'checkpoint_timeout',
+    'checkpoint_completion_target',
+    'max_wal_size',
+    'min_wal_size',
+    'checkpoint_warning',
+    'full_page_writes',
+    'wal_compression'
+)
+ORDER BY name;
+```
+
+## 10.3 Example configuration
+
+The following values are illustrative, not universal production recommendations:
+
+```conf
+checkpoint_timeout = '15min'
+checkpoint_completion_target = 0.9
+max_wal_size = '4GB'
+min_wal_size = '1GB'
+```
+
+Actual settings should be based on write workload, storage capacity, WAL generation, checkpoint frequency and recovery objectives.
+
+## 10.4 Apply configuration safely
+
+First check parameter context:
+
+```sql
+SELECT name, context, pending_restart
+FROM pg_settings
+WHERE name IN (
+    'checkpoint_timeout',
+    'checkpoint_completion_target',
+    'max_wal_size',
+    'min_wal_size'
+);
+```
+
+For reloadable settings, apply:
+
+```sql
+SELECT pg_reload_conf();
+```
+
+Verify:
+
+```sql
+SHOW checkpoint_timeout;
+SHOW checkpoint_completion_target;
+SHOW max_wal_size;
+SHOW min_wal_size;
+```
+
+Do not assume every WAL-related parameter is reloadable. `wal_level`, `archive_mode` and other settings can require restart.
+
+## 10.5 Tuning workflow
+
+1. Capture baseline WAL and checkpoint statistics.
+2. Measure WAL generation during normal and peak periods.
+3. Review checkpoint frequency and duration.
+4. Check archive and replication-slot retention.
+5. Check filesystem capacity and I/O performance.
+6. Change one relevant setting at a time.
+7. Observe under representative workload.
+8. Compare performance and recovery implications.
+9. Document the change and rollback value.
+
+## 10.6 Avoid tuning by copied values
+
+A configuration used on a 64-core write-heavy server may be unsuitable for a small VM. Disk performance, database size, workload and RPO/RTO all matter.
+
+---
+
+# 11. WAL Retention
+
+## 11.1 What is WAL retention?
+
+WAL retention is the period or amount of WAL that PostgreSQL keeps available because it is still needed by the database, replicas, replication slots, backup/recovery processes or archiving.
+
+WAL files can remain in `pg_wal` for multiple reasons.
+
+## 11.2 WAL retention sources
+
+- WAL needed for crash recovery.
+- WAL retained for replication slots.
+- WAL retained for standby requirements.
+- WAL awaiting successful archive.
+- WAL retained by configured size and recycling behavior.
+- WAL required by backup or recovery workflows.
+
+## 11.3 Replication slots
+
+A replication slot can retain WAL until its consumer has confirmed it no longer needs it.
+
+Inspect:
+
+```sql
+SELECT
+    slot_name,
+    slot_type,
+    active,
+    restart_lsn,
+    confirmed_flush_lsn,
+    wal_status,
+    safe_wal_size
+FROM pg_replication_slots;
+```
+
+Some columns depend on PostgreSQL major version. Check the installed view definition.
+
+## 11.4 Inactive slot risk
+
+An inactive slot can retain WAL for a long period and cause `pg_wal` to grow until storage is exhausted.
+
+Do not drop a slot simply because it is inactive. First identify its owner and whether a standby or CDC consumer needs it.
+
+## 11.5 max_slot_wal_keep_size
+
+Where supported, `max_slot_wal_keep_size` limits how much WAL replication slots can retain. If the required WAL is removed due to this limit, a lagging consumer may lose the ability to continue from its slot and require reinitialization.
+
+Inspect:
+
+```sql
+SHOW max_slot_wal_keep_size;
+```
+
+Understand the trade-off between protecting disk capacity and preserving replica continuity.
+
+## 11.6 wal_keep_size
+
+`wal_keep_size` specifies a minimum amount of WAL to keep in `pg_wal` for standby needs, subject to other retention rules.
+
+It is not a replacement for replication slots or a complete backup retention policy.
+
+```sql
+SHOW wal_keep_size;
+```
+
+## 11.7 Retention and archiving
+
+WAL archive retention is managed separately from local `pg_wal` retention. A successful archive copy does not mean it is safe to delete that archive file; it may be required for PITR.
+
+## 11.8 Diagnose retained WAL
+
+Check:
+
+- `pg_replication_slots`.
+- `pg_stat_replication`.
+- `pg_stat_archiver`.
+- `pg_ls_waldir()`.
+- Filesystem capacity.
+- Backup and archive manager status.
+- Standby and CDC consumer health.
+
+---
+
+# 12. max_wal_size and min_wal_size
+
+## 12.1 max_wal_size
+
+`max_wal_size` is a soft limit that influences when PostgreSQL requests a checkpoint due to WAL volume.
+
+It is not a strict maximum size for the `pg_wal` directory.
+
+Actual WAL usage can exceed this setting due to:
+
+- High write workload.
+- Checkpoint timing.
+- Archive failures.
+- Replication slots.
+- Standby requirements.
+- Other retention constraints.
+
+## 12.2 min_wal_size
+
+`min_wal_size` influences the minimum amount of WAL retained for recycling. PostgreSQL can reuse retained WAL segments rather than repeatedly creating and deleting them.
+
+It does not define the total maximum WAL size.
+
+## 12.3 Inspect settings
+
+```sql
+SHOW max_wal_size;
+SHOW min_wal_size;
+```
+
+## 12.4 Example relationship
+
+Illustrative configuration:
+
+```conf
+min_wal_size = '1GB'
+max_wal_size = '4GB'
+```
+
+The values are examples only. The appropriate relationship depends on workload and capacity.
+
+## 12.5 Estimate WAL storage
+
+For initial capacity planning, estimate:
+
+```text
+Estimated WAL generated =
+    Average WAL generation rate × time interval
+```
+
+For example, at an average of 8 MB/s:
+
+```text
+8 MB/s × 3,600 seconds = 28,800 MB per hour
+```
+
+This is an approximate estimate. Peak generation, full-page images, archive delays and slot retention must also be considered.
+
+## 12.6 Capacity planning factors
+
+Reserve space for:
+
+- Normal WAL generation.
+- Peak workload.
+- Archive outage duration.
+- Replica or CDC lag.
+- Replication slot retention.
+- Checkpoint behavior.
+- Operational recovery margin.
+
+Do not size `pg_wal` only from `max_wal_size`.
+
+## 12.7 Check filesystem usage
+
+```bash
+df -hT
+du -sh "$PGDATA/pg_wal"
+```
+
+Monitor both the data filesystem and archive destination.
+
+---
+
+# 13. WAL Monitoring
+
+## 13.1 Monitoring objectives
+
+Monitor WAL to answer:
+
+- How quickly is WAL being generated?
+- Is WAL being written and flushed normally?
+- Are archive operations succeeding?
+- Is WAL accumulating in `pg_wal`?
+- Are replicas or logical consumers falling behind?
+- Are checkpoints too frequent or slow?
+- Is the WAL filesystem approaching capacity?
+
+## 13.2 pg_stat_wal
+
+```sql
+SELECT
+    wal_records,
+    wal_fpi,
+    wal_bytes,
+    wal_buffers_full,
+    wal_write,
+    wal_sync,
+    wal_write_time,
+    wal_sync_time,
+    stats_reset
+FROM pg_stat_wal;
+```
+
+Columns depend on PostgreSQL version and statistics configuration. Inspect the view definition before building dashboards.
+
+## 13.3 pg_stat_archiver
+
+```sql
+SELECT
+    archived_count,
+    last_archived_wal,
+    last_archived_time,
+    failed_count,
+    last_failed_wal,
+    last_failed_time
+FROM pg_stat_archiver;
+```
+
+Alert on sustained archive failures and excessive age of the last successful archive, adjusted for workload.
+
+## 13.4 Checkpoint statistics
+
+PostgreSQL 17 and later:
+
+```sql
+SELECT *
+FROM pg_stat_checkpointer;
+```
+
+Older releases:
+
+```sql
+SELECT *
+FROM pg_stat_bgwriter;
+```
+
+The statistics layout changed in PostgreSQL 17. Do not use one dashboard query across versions without checking compatibility.
+
+## 13.5 Replication monitoring
+
+```sql
+SELECT
+    application_name,
+    client_addr,
+    state,
+    sync_state,
+    sent_lsn,
+    write_lsn,
+    flush_lsn,
+    replay_lsn
+FROM pg_stat_replication;
+```
+
+Calculate lag using appropriate LSN difference functions and interpret it with workload and standby state.
+
+## 13.6 WAL directory monitoring
+
+```sql
+SELECT
+    count(*) AS wal_file_count,
+    pg_size_pretty(sum(size)) AS wal_size
+FROM pg_ls_waldir();
+```
+
+The view/function requires sufficient privileges. Use filesystem metrics as an independent check.
+
+## 13.7 Important monitoring metrics
+
+| Metric | Why it matters |
+|---|---|
+| WAL bytes generated | Write workload and capacity |
+| WAL records | Change activity |
+| Full-page images | Checkpoint-related WAL overhead |
+| WAL buffers full | Potential WAL buffer pressure |
+| WAL write/sync counts and time | WAL I/O behavior |
+| Archive success/failure | Archive health |
+| Last archived time | Archive freshness |
+| WAL directory size | Local disk pressure |
+| Replication slot retained WAL | Potential disk growth |
+| Replica lag | Recovery and HA readiness |
+| Checkpoint count and duration | Checkpoint behavior |
+
+## 13.8 Monitoring with Prometheus
+
+A PostgreSQL exporter can expose WAL and checkpoint statistics. Metric names vary by exporter version and collector configuration.
+
+Recommended dashboard panels:
+
+- WAL bytes generated per second.
+- WAL full-page images per second.
+- WAL write and sync time.
+- WAL buffer full events.
+- Archive failures.
+- Age of last successful archive.
+- `pg_wal` filesystem usage.
+- Replication slot retained bytes.
+- Replica write/flush/replay lag.
+- Checkpoint count and duration.
+
+Do not assume metric names; inspect the exporter `/metrics` endpoint and enabled collectors.
+
+## 13.9 Alert examples
+
+Design alerts for:
+
+- Archive failures increasing.
+- Archive timestamp stale during active writes.
+- WAL filesystem above warning or critical threshold.
+- Inactive slot retaining large WAL volume.
+- Replica lag beyond the service objective.
+- Checkpoint frequency unexpectedly high.
+- Checkpoint write/sync duration abnormal.
+- Backup recovery window no longer covered.
+
+Thresholds should be based on measured workload and operational objectives.
+
+---
+
+# 14. WAL Disk Management
+
+## 14.1 Why WAL disk usage grows
+
+Common causes include:
+
+- High write activity.
+- Failed archive command.
+- Archive destination unavailable.
+- Inactive replication slot.
+- Lagging standby.
+- Long-running or disconnected replication consumer.
+- Backup or recovery process retaining required WAL.
+- Unexpected workload spike.
+
+## 14.2 Inspect data directory
+
+```sql
+SHOW data_directory;
+```
+
+Then on the database host:
+
+```bash
+df -hT
+du -sh "$PGDATA/pg_wal"
+findmnt "$PGDATA"
+```
+
+Use the actual `data_directory` value. Do not assume the default path.
+
+## 14.3 Inspect archive status
+
+```sql
+SELECT *
+FROM pg_stat_archiver;
+```
+
+Look for increasing failures and stale success timestamps.
+
+## 14.4 Inspect slots
+
+```sql
+SELECT
+    slot_name,
+    slot_type,
+    active,
+    restart_lsn,
+    wal_status
+FROM pg_replication_slots;
+```
+
+Where supported, calculate retained WAL:
+
+```sql
+SELECT
+    slot_name,
+    active,
+    pg_size_pretty(
+        pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::bigint
+    ) AS retained_wal
+FROM pg_replication_slots
+WHERE restart_lsn IS NOT NULL;
+```
+
+The calculation is an approximation of WAL distance and can differ from exact filesystem usage.
+
+## 14.5 Safe response to WAL growth
+
+1. Confirm the filesystem and actual `pg_wal` usage.
+2. Check archive failures.
+3. Check replication slots and their owners.
+4. Check standby and logical consumer lag.
+5. Check backup processes and archive destination.
+6. Restore the failed consumer or archive path.
+7. Allow PostgreSQL to recycle WAL when safe.
+8. Increase disk capacity if required to protect service.
+9. Validate recovery coverage.
+10. Document root cause and prevention.
+
+## 14.6 Never manually remove WAL
+
+Do not run:
+
+```bash
+# NEVER do this against an active PostgreSQL cluster
+rm -f "$PGDATA/pg_wal/"*
+```
+
+Do not move or rename active WAL files. PostgreSQL manages WAL lifecycle. Manual deletion can make the cluster unrecoverable.
+
+## 14.7 Emergency disk pressure
+
+If `pg_wal` is filling the filesystem:
+
+- Protect the running database from immediate disk exhaustion.
+- Add or extend storage where possible.
+- Resolve archive destination failures.
+- Identify stalled replication slots.
+- Consult the exact PostgreSQL release documentation and an experienced DBA before altering slots or retention.
+- Do not delete WAL files manually.
+
+If the filesystem reaches 100%, PostgreSQL may be unable to write WAL and can stop accepting writes or fail. Treat this as a high-priority incident.
+
+---
+
+# 15. WAL Troubleshooting
+
+## 15.1 Archive command failing
+
+**Symptoms:**
+
+- `failed_count` increases.
+- `last_archived_time` stops advancing.
+- `pg_wal` usage increases.
+- PostgreSQL logs show archive command failures.
+
+**Checks:**
+
+```sql
+SELECT * FROM pg_stat_archiver;
+SHOW archive_command;
+SHOW archive_mode;
+```
+
+On the host:
+
+```bash
+df -hT
+ls -ld /pgarchive
+```
+
+**Possible causes:**
+
+- Archive destination full.
+- Incorrect permissions.
+- Missing mount.
+- Network failure.
+- Command quoting or path error.
+- Archive collision.
+- Remote storage unavailable.
+
+**Resolution:** Restore archive availability, verify permissions and command behavior, then monitor successful archiving. Do not delete queued WAL.
+
+## 15.2 WAL directory growing continuously
+
+**Checks:**
+
+```sql
+SELECT * FROM pg_replication_slots;
+SELECT * FROM pg_stat_archiver;
+SELECT * FROM pg_stat_replication;
+```
+
+Check filesystem:
+
+```bash
+du -sh "$PGDATA/pg_wal"
+df -hT
+```
+
+**Likely causes:** Archive backlog, inactive slot, lagging replica or unusually high WAL generation.
+
+## 15.3 Frequent checkpoints
+
+**Symptoms:**
+
+- Checkpoint log messages appear more frequently than expected.
+- I/O spikes.
+- Increased full-page-image WAL.
+- Checkpoints triggered by WAL volume.
+
+**Checks:**
+
+```sql
+SHOW checkpoint_timeout;
+SHOW max_wal_size;
+SHOW checkpoint_completion_target;
+```
+
+Review checkpoint statistics for the installed major version.
+
+**Resolution:** Measure WAL generation, check storage capacity and adjust checkpoint settings based on workload and recovery objectives.
+
+## 15.4 High WAL generation
+
+**Investigate:**
+
+- Bulk loads.
+- High update/delete rates.
+- Index maintenance.
+- Full-page-image volume.
+- Large index builds.
+- Maintenance operations.
+- Application retries.
+- Checkpoint frequency.
+
+Use `pg_stat_wal`, application metrics and workload logs to correlate changes.
+
+## 15.5 Replica cannot continue
+
+A replica may be unable to continue if required WAL has been removed or is unavailable.
+
+Check:
+
+- Replica logs.
+- Primary slot state.
+- WAL archive availability.
+- `wal_keep_size`.
+- `max_slot_wal_keep_size`.
+- Replication lag.
+- Timeline history.
+
+Depending on the incident, the standby may require a new base backup. Do not assume increasing a retention setting can restore already missing WAL.
+
+## 15.6 Slow WAL writes or syncs
+
+Review:
+
+- `pg_stat_wal` write and sync time.
+- Storage latency.
+- Filesystem and mount health.
+- Controller cache and power-loss protection.
+- Virtualized storage contention.
+- `wal_sync_method`.
+- Commit concurrency and group commit.
+- Operating-system I/O metrics.
+
+Do not disable `fsync` as a production workaround.
+
+## 15.7 Checkpoint write spikes
+
+Review:
+
+- Checkpoint duration.
+- Dirty buffer volume.
+- Storage throughput.
+- Checkpoint completion target.
+- Concurrent workload.
+- Background writer activity.
+
+Checkpoint smoothing can reduce sudden I/O pressure, but the correct settings depend on storage performance and recovery requirements.
+
+## 15.8 WAL and filesystem alerts
+
+When a WAL filesystem alert fires:
+
+1. Identify exact mount point.
+2. Determine whether usage is in `pg_wal`, archive staging or unrelated files.
+3. Inspect archive and slot health.
+4. Estimate time to full based on recent growth.
+5. Add capacity or restore failed consumers.
+6. Monitor recovery of normal recycling.
+7. Confirm no WAL has been manually removed.
+
+---
+
+# 16. Recovery and Crash Consistency
+
+## 16.1 What is crash recovery?
+
+Crash recovery is the process PostgreSQL performs after an unclean shutdown to bring the database to a consistent state using WAL.
+
+It replays required WAL records from the recovery starting point.
+
+## 16.2 Why crash recovery is needed
+
+A crash can occur after WAL has been written but before all modified data pages have been written to their relation files.
+
+WAL provides the information required to redo changes and restore consistency.
+
+## 16.3 Simplified crash recovery sequence
+
+```text
+PostgreSQL starts after unclean shutdown
+                |
+                v
+       Read control/checkpoint state
+                |
+                v
+       Identify recovery start point
+                |
+                v
+          Read WAL records
+                |
+                v
+       Redo required changes
+                |
+                v
+       Reach consistent state
+                |
+                v
+          Open for service
+```
+
+This is a conceptual view. Startup recovery can include additional validation and coordination.
+
+## 16.4 Redo and undo
+
+PostgreSQL primarily uses WAL redo for crash recovery. It does not use a traditional database undo log in the same way as some other database systems.
+
+MVCC tuple visibility and transaction status are important to understanding how committed and uncommitted changes are treated after recovery.
+
+## 16.5 Full-page writes and torn pages
+
+A torn page can occur if a page write is interrupted and only part of the page reaches storage.
+
+`full_page_writes` protects against this by logging a full-page image on the first modification after a checkpoint, subject to WAL behavior.
+
+Inspect:
+
+```sql
+SHOW full_page_writes;
+```
+
+Do not disable this setting unless the storage platform and durability design explicitly justify it and the consequences are fully understood.
+
+## 16.6 fsync
+
+`fsync` controls whether PostgreSQL requests that the operating system flush data to durable storage.
+
+Inspect:
+
+```sql
+SHOW fsync;
+```
+
+Disabling `fsync` can result in unrecoverable corruption after an operating-system or hardware crash. It is not an acceptable general production tuning shortcut.
+
+## 16.7 synchronous_commit
+
+Inspect:
+
+```sql
+SHOW synchronous_commit;
+```
+
+This controls the commit acknowledgment behavior with respect to WAL flush and, in synchronous replication configurations, standby acknowledgment.
+
+The exact semantics depend on the value and replication configuration. Understand the data-loss trade-off before changing it.
+
+## 16.8 Crash recovery and checkpoints
+
+A more recent checkpoint can reduce the amount of WAL that must be replayed after a crash. However, checkpoint frequency and write behavior also influence performance and WAL volume.
+
+## 16.9 Recovery monitoring
+
+Review:
+
+- PostgreSQL startup logs.
+- WAL replay progress where exposed by the release.
+- Recovery conflicts on standby.
+- Missing WAL errors.
+- Timeline history.
+- Filesystem and storage health.
+- Application readiness after recovery.
+
+Do not declare recovery complete until the database and dependent application have passed validation.
+
+## 16.10 Crash recovery versus PITR
+
+| Area | Crash recovery | PITR |
+|---|---|---|
+| Purpose | Restore consistency after unclean shutdown | Recover to a selected historical point |
+| Starting point | Checkpoint/recovery state | Physical base backup |
+| WAL source | Local WAL and required recovery data | Archived WAL, plus required backup WAL |
+| Target | Latest valid state available | Selected timestamp, LSN, transaction or restore point |
+| Typical trigger | Process, OS or power failure | Logical error, corruption or operational recovery |
+
+---
+
+# 17. WAL and Checkpoint Operational SQL Reference
+
+## 17.1 Current WAL location
+
+```sql
+SELECT pg_current_wal_lsn();
+```
+
+## 17.2 WAL location in readable form
+
+```sql
+SELECT pg_size_pretty(
+    pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')
+);
+```
+
+This expresses the distance from the beginning of the WAL address space; it is not the current directory size.
+
+## 17.3 WAL statistics
+
+```sql
+SELECT *
+FROM pg_stat_wal;
+```
+
+## 17.4 Archive statistics
+
+```sql
+SELECT *
+FROM pg_stat_archiver;
+```
+
+## 17.5 Replication slots
+
+```sql
+SELECT
+    slot_name,
+    slot_type,
+    active,
+    restart_lsn
+FROM pg_replication_slots;
+```
+
+## 17.6 Replication status
+
+```sql
+SELECT
+    application_name,
+    state,
+    sync_state,
+    sent_lsn,
+    write_lsn,
+    flush_lsn,
+    replay_lsn
+FROM pg_stat_replication;
+```
+
+## 17.7 WAL directory size
+
+```sql
+SELECT
+    pg_size_pretty(sum(size)) AS wal_directory_size
+FROM pg_ls_waldir();
+```
+
+## 17.8 Checkpoint configuration
+
+```sql
+SELECT name, setting, unit, context, pending_restart
+FROM pg_settings
+WHERE name LIKE 'checkpoint%'
+   OR name IN ('max_wal_size', 'min_wal_size')
+ORDER BY name;
+```
+
+## 17.9 PostgreSQL 17+ checkpoint statistics
+
+```sql
+SELECT *
+FROM pg_stat_checkpointer;
+```
+
+For earlier releases, inspect the relevant fields in `pg_stat_bgwriter`.
+
+---
+
+# 18. Practical DBA Labs
+
+Use a disposable PostgreSQL cluster and test workload. Record a baseline before changing configuration.
+
+## Lab 1 – Understand WAL location and segment size
+
+**Objective:** Identify the WAL directory and segment size.
+
+Tasks:
+
+1. Run `SHOW data_directory`.
+2. Run `SHOW wal_segment_size`.
+3. Inspect `pg_wal` using `ls` and `du`.
+4. Query `pg_ls_waldir()`.
+5. Compare SQL and filesystem observations.
+
+**Deliverable:** WAL directory inventory.
+
+## Lab 2 – Observe WAL generation
+
+**Objective:** Measure WAL generated by a workload.
+
+Tasks:
+
+1. Capture `pg_stat_wal`.
+2. Insert a controlled batch of lab rows.
+3. Capture statistics again.
+4. Calculate the WAL byte delta.
+5. Repeat with a different batch size.
+6. Compare results.
+
+**Deliverable:** WAL generation benchmark.
+
+## Lab 3 – Inspect WAL records
+
+**Objective:** Explore WAL record metadata.
+
+Tasks:
+
+1. Generate controlled lab writes.
+2. Identify current WAL location.
+3. Use `pg_waldump` against an appropriate WAL source.
+4. Inspect resource manager and record information.
+5. Record limitations of raw WAL inspection.
+
+**Deliverable:** WAL record observation notes.
+
+## Lab 4 – Understand WAL buffers
+
+**Objective:** Inspect WAL buffer settings and statistics.
+
+Tasks:
+
+1. Inspect `wal_buffers`.
+2. Inspect `wal_buffers_full`.
+3. Generate concurrent lab writes.
+4. Observe WAL statistics.
+5. Explain why a buffer change may or may not help.
+
+**Deliverable:** WAL buffer analysis.
+
+## Lab 5 – Configure WAL archiving
+
+**Objective:** Configure a lab archive destination.
+
+Tasks:
+
+1. Create a protected archive directory.
+2. Configure `archive_mode` and `archive_command`.
+3. Restart the lab server if required.
+4. Generate writes.
+5. Observe `pg_stat_archiver`.
+6. Verify archived files.
+
+**Deliverable:** WAL archive setup notes.
+
+## Lab 6 – Simulate archive failure
+
+**Objective:** Understand WAL backlog.
+
+Tasks:
+
+1. Record current `pg_wal` size.
+2. Make the lab archive destination unavailable in a controlled way.
+3. Generate writes.
+4. Observe archive failure statistics and WAL growth.
+5. Restore archive availability.
+6. Confirm archiving resumes.
+7. Document the recovery.
+
+**Deliverable:** Archive failure incident report.
+
+## Lab 7 – Observe automatic checkpoints
+
+**Objective:** Understand checkpoint triggers.
+
+Tasks:
+
+1. Inspect checkpoint settings.
+2. Capture checkpoint statistics.
+3. Generate a controlled write workload.
+4. Observe checkpoint counters and logs.
+5. Explain time-triggered and WAL-triggered checkpoints.
+
+**Deliverable:** Checkpoint behavior report.
+
+## Lab 8 – Compare checkpoint configurations
+
+**Objective:** Evaluate checkpoint smoothing.
+
+Tasks:
+
+1. Record a baseline.
+2. Change one checkpoint parameter in the lab.
+3. Generate the same workload.
+4. Record checkpoint duration and I/O.
+5. Compare WAL generation and recovery implications.
+6. Restore the original setting.
+
+**Deliverable:** Checkpoint tuning comparison.
+
+## Lab 9 – Identify retained WAL
+
+**Objective:** Diagnose WAL retained by replication slots.
+
+Tasks:
+
+1. Inspect `pg_replication_slots`.
+2. Identify a lab slot.
+3. Observe `restart_lsn`.
+4. Calculate approximate retained WAL.
+5. Stop the lab consumer in a controlled way.
+6. Observe retention.
+7. Resume or safely remove the lab slot according to the exercise.
+
+**Deliverable:** Replication slot retention report.
+
+## Lab 10 – WAL disk capacity analysis
+
+**Objective:** Build a WAL capacity estimate.
+
+Tasks:
+
+1. Measure WAL generation during normal load.
+2. Measure peak generation.
+3. Estimate WAL for a defined archive outage.
+4. Add replica/slot retention allowance.
+5. Include a safety margin.
+6. Document alert thresholds.
+
+**Deliverable:** WAL capacity worksheet.
+
+## Lab 11 – Monitor WAL using Prometheus and Grafana
+
+**Objective:** Build a WAL dashboard.
+
+Tasks:
+
+1. Enable PostgreSQL exporter collectors as appropriate.
+2. Inspect actual exported metric names.
+3. Add WAL generation rate.
+4. Add archive failure and freshness panels.
+5. Add WAL filesystem usage.
+6. Add replication lag and slot retention.
+7. Create alerts.
+
+**Deliverable:** WAL monitoring dashboard.
+
+## Lab 12 – Crash recovery observation
+
+**Objective:** Understand crash recovery safely.
+
+Tasks:
+
+1. Create a disposable cluster.
+2. Insert and commit known data.
+3. Stop the lab server cleanly.
+4. Review the recovery behavior after a separately controlled unclean-shutdown simulation using an isolated test VM.
+5. Start PostgreSQL.
+6. Inspect startup logs.
+7. Validate committed data.
+8. Document why this must never be simulated on production.
+
+**Deliverable:** Crash recovery report.
+
+## Lab 13 – WAL and PITR integration
+
+**Objective:** Connect WAL management with backup and recovery.
+
+Tasks:
+
+1. Create a physical base backup.
+2. Configure WAL archiving.
+3. Generate known transactions.
+4. Create a named restore point.
+5. Generate additional transactions.
+6. Restore to the named point in an isolated environment.
+7. Validate the recovered state.
+
+**Deliverable:** PITR exercise report.
+
+## Lab 14 – Production incident tabletop
+
+**Objective:** Diagnose a WAL filesystem incident.
+
+Scenario: The WAL filesystem is growing rapidly and archive failures are increasing.
+
+Tasks:
+
+1. Identify the data directory and WAL mount.
+2. Check `pg_stat_archiver`.
+3. Check replication slots.
+4. Check standby lag.
+5. Check archive destination capacity.
+6. Estimate time to filesystem exhaustion.
+7. Propose safe remediation.
+8. Define communication and escalation.
+9. Document root cause and prevention.
+
+**Deliverable:** WAL incident runbook.
+
+---
+
+# 19. Production WAL and Checkpoint Checklist
+
+## WAL architecture
+
+- [ ] WAL directory location documented.
+- [ ] WAL segment size recorded.
+- [ ] WAL generation baseline measured.
+- [ ] WAL storage capacity planned.
+- [ ] `fsync` and `full_page_writes` reviewed.
+- [ ] Commit durability requirements documented.
+
+## WAL archiving
+
+- [ ] Archive mode configured where required.
+- [ ] Archive destination outside primary failure domain.
+- [ ] Archive command or library tested.
+- [ ] Archive retries and failure behavior understood.
+- [ ] Archive freshness monitored.
+- [ ] Archive retention protects PITR requirements.
+- [ ] Archive credentials protected.
+
+## Checkpoints
+
+- [ ] `checkpoint_timeout` reviewed.
+- [ ] `checkpoint_completion_target` reviewed.
+- [ ] `max_wal_size` sized from workload.
+- [ ] `min_wal_size` understood.
+- [ ] Checkpoint frequency monitored.
+- [ ] Checkpoint duration and I/O monitored.
+- [ ] Checkpoint changes tested.
+
+## Retention and replication
+
+- [ ] Replication slots inventoried.
+- [ ] Inactive slots alerted.
+- [ ] Slot-retained WAL monitored.
+- [ ] Standby lag monitored.
+- [ ] `wal_keep_size` understood.
+- [ ] `max_slot_wal_keep_size` evaluated where supported.
+- [ ] WAL archive and base backup dependencies documented.
+
+## Disk and incident response
+
+- [ ] `pg_wal` filesystem monitored.
+- [ ] Archive filesystem monitored.
+- [ ] Time-to-full alerting configured.
+- [ ] No manual WAL deletion procedure exists.
+- [ ] WAL growth runbook documented.
+- [ ] Storage expansion process documented.
+- [ ] Recovery and PITR tested.
+
+---
+
+# 20. What You Must Master
+
+Prioritize these capabilities:
+
+1. Explain the write-ahead logging principle.
+2. Understand WAL buffers, WAL files, segments and LSNs.
+3. Explain how WAL supports commit durability and crash recovery.
+4. Measure WAL generation using `pg_stat_wal`.
+5. Understand full-page images and `full_page_writes`.
+6. Configure and monitor WAL archiving.
+7. Understand checkpoint triggers and checkpoint I/O.
+8. Explain `checkpoint_timeout` and `checkpoint_completion_target`.
+9. Understand `max_wal_size` and `min_wal_size`.
+10. Diagnose WAL retention caused by replication slots.
+11. Monitor WAL filesystem usage and archive health.
+12. Troubleshoot archive failures and WAL growth safely.
+13. Explain crash recovery and PITR.
+14. Build a WAL monitoring dashboard and incident runbook.
+
+You should be able to explain why WAL grows, identify what is retaining it, distinguish archive backlog from replication-slot retention, and make checkpoint changes based on measured evidence.
+
+## Suggested study sequence
+
+| Stage | Topics | Suggested effort |
+|---|---|---:|
+| 1 | WAL fundamentals and architecture | 2 days |
+| 2 | Segments, records, LSNs and buffers | 2 days |
+| 3 | WAL generation and monitoring | 2 days |
+| 4 | WAL archiving and retention | 2–3 days |
+| 5 | Checkpoints and configuration | 2–3 days |
+| 6 | Disk management and troubleshooting | 2 days |
+| 7 | Crash recovery and PITR integration | 2–3 days |
+| 8 | Monitoring dashboard and incident labs | 2 days |
+
+**Suggested total:** Approximately 16–19 focused study days, including hands-on labs.
+
+## Next module
+
+**Module 09 – PostgreSQL Vacuum and Autovacuum Management**
+
+Suggested topics:
+
+1. MVCC and dead tuples.
+2. VACUUM fundamentals.
+3. VACUUM operation and visibility.
+4. VACUUM FULL.
+5. ANALYZE and statistics.
+6. Autovacuum architecture.
+7. Autovacuum launcher and workers.
+8. Autovacuum configuration.
+9. Table and index bloat.
+10. Transaction ID wraparound.
+11. Freeze and vacuum freeze.
+12. Vacuum monitoring and troubleshooting.
+
+---
+
+# Official Documentation and References
+
+Always use documentation matching the installed PostgreSQL major release.
+
+- [PostgreSQL Documentation](https://www.postgresql.org/docs/)
+- [WAL Introduction](https://www.postgresql.org/docs/current/wal-intro.html)
+- [WAL Configuration](https://www.postgresql.org/docs/current/runtime-config-wal.html)
+- [WAL Internals](https://www.postgresql.org/docs/current/wal-internals.html)
+- [Reliability and the Write-Ahead Log](https://www.postgresql.org/docs/current/wal-reliability.html)
+- [Continuous Archiving and PITR](https://www.postgresql.org/docs/current/continuous-archiving.html)
+- [Monitoring Statistics](https://www.postgresql.org/docs/current/monitoring-stats.html)
+- [pg_waldump](https://www.postgresql.org/docs/current/pgwaldump.html)
+- [pg_basebackup](https://www.postgresql.org/docs/current/app-pgbasebackup.html)
+- [Replication Configuration](https://www.postgresql.org/docs/current/runtime-config-replication.html)
+
+**Version notes:**
+
+- Checkpoint statistics moved to `pg_stat_checkpointer` in PostgreSQL 17; older releases expose checkpoint-related statistics through `pg_stat_bgwriter`.
+- Statistics columns and view definitions can change between major versions.
+- WAL compression algorithms and configuration options depend on release and build.
+- WAL segment size is fixed when the cluster is initialized.
+- Always validate parameter context and restart requirements using `pg_settings` and the exact release documentation.

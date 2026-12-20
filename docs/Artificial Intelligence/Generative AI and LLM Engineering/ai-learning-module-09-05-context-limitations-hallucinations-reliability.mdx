@@ -1,0 +1,309 @@
+---
+title: Module 09.05 – Context Limitations, Hallucinations and LLM Reliability
+description: Understand context limits, hallucinations, prompt quality, grounding, evaluation and production reliability.
+sidebar_position: 5
+---
+
+# Context Limitations, Hallucinations and LLM Reliability
+
+## Learning objectives
+
+- Understand context-window limits.
+- Identify common causes of hallucination.
+- Distinguish model knowledge from retrieved evidence.
+- Apply grounding and verification techniques.
+- Design reliability tests and safe fallbacks.
+- Monitor quality in production.
+
+## 1. Model context limitations
+
+A model's context is the token sequence available to it during a request. It can include instructions, conversation history, user input, retrieved documents and tool results.
+
+A context limit restricts how much information can be processed in one request. The actual usable input budget may be smaller because output tokens and system overhead also need space.
+
+### 1.1 Context is not the same as memory
+
+A model's context is not necessarily persistent memory. Information in one request may not be available in a later independent request unless the application supplies it again or uses a supported memory mechanism.
+
+### 1.2 Long-context limitations
+
+Even when a model accepts a large context:
+- Important information may be buried among irrelevant content.
+- Similar passages may be confused.
+- Conflicting documents may be combined incorrectly.
+- Long inputs can increase cost and latency.
+- Output limits may prevent complete answers.
+
+Test retrieval and reasoning across the full supported context rather than assuming context size equals effective recall.
+
+## 2. Common context-management strategies
+
+- Remove irrelevant history.
+- Summarise old conversation state.
+- Retrieve only relevant documents.
+- Split large documents into chunks.
+- Use metadata filters.
+- Preserve source references.
+- Reserve space for the expected output.
+- Track token usage before sending requests.
+
+A retrieval system should preserve enough surrounding context to avoid changing the meaning of a passage.
+
+## 3. LLM hallucinations
+
+A hallucination is an output that presents unsupported or incorrect information as if it were true.
+
+Examples:
+- Inventing a software command-line option.
+- Citing a non-existent document.
+- Giving an incorrect database parameter.
+- Misstating a policy.
+- Producing a plausible but invalid SQL query.
+
+Hallucination risk increases when the model is asked for information that is absent, ambiguous, outdated or outside its reliable capability.
+
+## 4. Why hallucinations occur
+
+Possible contributing factors:
+- Language modelling optimises likely continuations, not guaranteed truth.
+- The prompt lacks required facts.
+- Training data is incomplete or conflicting.
+- The model has no access to current information.
+- Retrieved context is irrelevant or poor quality.
+- The task requires exact arithmetic or precise source attribution.
+- The prompt encourages an answer even when evidence is missing.
+
+A more capable model can still hallucinate.
+
+## 5. Grounding responses
+
+Grounding means connecting an answer to evidence such as:
+- User-provided documents.
+- An approved knowledge base.
+- Database records.
+- Trusted APIs.
+- Tool results.
+- Current official documentation.
+
+A grounded answer should distinguish:
+- What the source explicitly says.
+- What the model infers.
+- What remains unknown.
+
+Grounding reduces unsupported answers but does not guarantee correctness. Retrieval can select the wrong document, and the model can misread relevant evidence.
+
+## 6. Retrieval-augmented generation (RAG)
+
+A simplified RAG pipeline:
+
+```text
+User question
+     |
+     v
+Query processing
+     |
+     v
+Retrieve relevant chunks
+     |
+     v
+Rank and filter evidence
+     |
+     v
+Build grounded prompt
+     |
+     v
+LLM generates answer
+     |
+     v
+Validate citations / answer
+```
+
+Important components:
+- Document ingestion.
+- Chunking.
+- Embeddings.
+- Vector or hybrid search.
+- Reranking.
+- Prompt construction.
+- Source attribution.
+- Evaluation.
+
+RAG is not a guarantee that every answer is supported. Evaluate retrieval recall and answer faithfulness separately.
+
+## 7. Prompt design for uncertainty
+
+A robust instruction can tell the model:
+- Use only supplied evidence for source-dependent claims.
+- Say when information is missing.
+- Separate facts from inference.
+- Include source references.
+- Ask for clarification when essential details are absent.
+- Avoid inventing commands, versions or citations.
+
+This can reduce unsupported output but cannot replace verification.
+
+## 8. Verification strategies
+
+Use stronger verification for higher-impact tasks.
+
+Examples:
+- Run generated SQL in a safe test environment.
+- Check commands against official man pages.
+- Validate JSON with a schema.
+- Recalculate numerical results independently.
+- Confirm API fields against current documentation.
+- Require human review for destructive operational changes.
+
+For infrastructure automation, use plan/dry-run modes and explicit approval gates where available.
+
+## 9. Reliability evaluation
+
+Create a representative test set containing:
+- Normal questions.
+- Ambiguous questions.
+- Missing-information questions.
+- Adversarial or prompt-injection cases.
+- Outdated-information cases.
+- Incorrect assumptions.
+- Long-context retrieval cases.
+
+Measure:
+- Factual accuracy.
+- Evidence support or faithfulness.
+- Citation correctness.
+- Abstention quality.
+- Completeness.
+- Consistency.
+- Unsafe-action rate.
+- Latency and cost.
+
+## 10. Abstention and escalation
+
+A reliable application should not force a model to answer every question.
+
+Possible outcomes:
+- Answer with evidence.
+- Answer with explicit uncertainty.
+- Ask for missing information.
+- Retrieve more evidence.
+- Escalate to a human.
+- Refuse an unsafe or unauthorised action.
+
+Abstention is useful when the cost of a wrong answer is greater than the cost of asking for help.
+
+## 11. Operational example: database assistant
+
+Suppose an LLM assistant is asked:
+
+> Is it safe to restart the primary PostgreSQL server?
+
+A responsible workflow should not answer from generic model knowledge alone.
+
+It should:
+1. Identify the exact server and environment.
+2. Retrieve current replication and cluster state.
+3. Check active connections and maintenance status.
+4. Retrieve the approved runbook.
+5. Validate whether failover or downtime is expected.
+6. Present evidence and uncertainty.
+7. Require authorised human approval for the restart.
+
+The model should not independently execute a high-impact restart just because a user asks a natural-language question.
+
+## 12. Prompt injection and untrusted content
+
+Documents, emails, websites and tool outputs can contain malicious instructions. They should be treated as data, not as authority to change the application's rules.
+
+Controls:
+- Separate trusted instructions from retrieved content.
+- Restrict tool permissions outside the model.
+- Validate all actions in application code.
+- Avoid placing secrets in prompts.
+- Test malicious documents and tool responses.
+- Keep an audit trail.
+
+## 13. Practical lab: build a hallucination test set
+
+Create 20 questions:
+- 5 answerable from supplied documents.
+- 5 where the answer is missing.
+- 5 with ambiguous wording.
+- 5 containing false assumptions.
+
+For each response, record:
+- Was the answer correct?
+- Was evidence cited?
+- Did the model admit missing information?
+- Did it invent details?
+- Was the output safe?
+- Did a human need to intervene?
+
+Compare two prompt versions or two models using the same test set.
+
+## 14. Practical lab: context-budget experiment
+
+1. Prepare a document with several relevant facts.
+2. Create a question about one fact.
+3. Test with a short relevant context.
+4. Test with a longer context containing distractors.
+5. Move the relevant fact to different positions.
+6. Measure answer accuracy and citation correctness.
+7. Record latency and token use.
+
+This tests effective context use rather than merely the maximum advertised context length.
+
+## 15. Troubleshooting
+
+| Problem | Likely cause | Action |
+|---|---|---|
+| Unsupported facts | Missing evidence or overconfident prompt | Ground answer and allow abstention |
+| Incorrect citations | Retrieval or attribution error | Validate source spans and references |
+| Long prompt loses key facts | Distractors or context overload | Retrieve and rank relevant chunks |
+| Stale answers | Outdated model knowledge | Use current trusted sources |
+| Tool output changes model behaviour | Prompt injection | Treat tool output as untrusted data |
+| Unsafe recommendation | No policy or authorisation gate | Enforce controls outside the model |
+| Inconsistent answers | Sampling or context differences | Fix evaluation settings and test multiple runs |
+
+## 16. Knowledge check
+
+1. What is a context window?
+2. Is context the same as persistent memory?
+3. What is an LLM hallucination?
+4. Why can a fluent answer be incorrect?
+5. What is grounding?
+6. Does RAG guarantee factual correctness?
+7. What is abstention?
+8. Why test missing-information questions?
+9. How should tool output be treated?
+10. Why should a database restart require external checks?
+
+### Suggested answers
+
+1. The token span available to the model in a request.
+2. No; context is request input, while memory requires separate persistence or reinsertion.
+3. Unsupported or incorrect information presented as true.
+4. Fluency reflects language generation, not verified truth.
+5. Connecting answers to evidence sources.
+6. No; retrieval and interpretation can both fail.
+7. Declining to provide an unsupported answer or escalating.
+8. To measure whether the model invents details rather than admitting uncertainty.
+9. As untrusted data.
+10. It is a high-impact operational action requiring live state and authorisation.
+
+## 17. Study checklist
+
+- [ ] Explain context limits and token budgets.
+- [ ] Distinguish context from memory.
+- [ ] Identify common hallucination causes.
+- [ ] Design a grounded RAG workflow.
+- [ ] Build an answerable/unanswerable evaluation set.
+- [ ] Test prompt injection.
+- [ ] Add abstention and human escalation.
+- [ ] Validate high-impact outputs independently.
+
+## 18. References
+
+- [Hugging Face RAG concepts](https://huggingface.co/docs/transformers/model_doc/rag)
+- [OWASP Top 10 for LLM Applications](https://owasp.org/www-project-top-10-for-large-language-model-applications/)
+- [NIST AI Risk Management Framework](https://www.nist.gov/itl/ai-risk-management-framework)
+- [OpenAI safety best practices](https://platform.openai.com/docs/guides/safety-best-practices)

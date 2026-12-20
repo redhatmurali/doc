@@ -1,0 +1,2159 @@
+---
+title: Module 11 – ClickHouse Performance Tuning
+description: Practical ClickHouse DBA guide to query analysis, EXPLAIN, profiling, query logs, primary and skipping indexes, projections, materialized views, compression, memory, CPU, disk I/O, concurrency, distributed queries and benchmarking.
+sidebar_position: 11
+---
+
+# Module 11 – ClickHouse Performance Tuning
+
+## Module objectives
+
+After completing this module, you should be able to:
+
+- Understand ClickHouse performance fundamentals and its columnar execution model.
+- Analyze query plans and pipelines using `EXPLAIN`.
+- Profile queries and interpret query logs.
+- Optimize primary keys, partition keys and sorting order.
+- Evaluate data-skipping indexes, projections and materialized views.
+- Tune compression based on storage and query workload.
+- Diagnose memory, CPU and disk I/O bottlenecks.
+- Understand parallel execution and query concurrency.
+- Optimize slow and distributed queries.
+- Build repeatable benchmarks and measure improvements safely.
+
+> **Version note:** `EXPLAIN` output, system-table columns, index types, settings and optimizer behavior vary across ClickHouse versions. Use `DESCRIBE TABLE system.query_log`, `DESCRIBE TABLE system.query_thread_log` and the documentation for the exact installed release before automating queries.
+
+> **Tuning principle:** Measure first, form a hypothesis, change one variable, benchmark again and verify correctness. A setting that improves one query can make another workload slower.
+
+# 1. ClickHouse Performance Fundamentals
+
+ClickHouse is a column-oriented analytical database designed for large scans, aggregation and analytical workloads.
+
+## 1.1 Main performance characteristics
+
+- Columnar storage reads only required columns for many queries.
+- MergeTree sorting order can improve data locality and pruning.
+- Sparse primary indexes help skip granules that cannot match.
+- Compression reduces storage and often reduces I/O.
+- Vectorized execution processes data in batches.
+- Parallel execution uses multiple threads and cores.
+- Background merges consolidate data parts.
+- Distributed execution can parallelize work across shards.
+
+## 1.2 Performance dimensions
+
+| Dimension | What to measure |
+|---|---|
+| Latency | Time to return a query result |
+| Throughput | Queries or rows processed per second |
+| CPU | Compute consumed by query and background work |
+| Memory | Peak and concurrent memory use |
+| Disk I/O | Read/write throughput and latency |
+| Network | Remote data transfer and replication traffic |
+| Storage | Data size, compression and part count |
+| Concurrency | Impact of simultaneous workloads |
+
+## 1.3 Query performance model
+
+A query's latency can be affected by:
+
+1. Parsing and planning.
+2. Reading data parts.
+3. Decompression.
+4. Filtering and expression evaluation.
+5. Joins and aggregation.
+6. Sorting and limiting.
+7. Network transfer.
+8. Result serialization.
+
+The slowest stage depends on the query and system state.
+
+## 1.4 Common bottleneck categories
+
+- Read-bound: too much data is scanned or storage is slow.
+- CPU-bound: expressions, decompression, joins or aggregation consume compute.
+- Memory-bound: large joins, sorts or aggregations need substantial memory.
+- Network-bound: distributed data transfer dominates.
+- Concurrency-bound: too many simultaneous queries compete for resources.
+- Merge-bound: background merges compete with foreground queries.
+- Design-bound: poor table ordering or data model forces expensive work.
+
+## 1.5 Establish a baseline
+
+Before changing a table or server setting, capture:
+- Query text and query ID.
+- Query duration and peak memory.
+- Rows and bytes read.
+- Result rows and bytes.
+- CPU and disk metrics.
+- Cache state where relevant.
+- Concurrent workload.
+- Table size, active parts and partition layout.
+
+# 2. Query Execution Analysis
+
+Query analysis explains how ClickHouse reads and processes data.
+
+## 2.1 Start with the query
+
+Example:
+
+```sql
+SELECT
+    service,
+    count() AS requests,
+    avg(duration_ms) AS avg_duration
+FROM observability.events
+WHERE event_time >= now() - INTERVAL 1 DAY
+  AND status >= 500
+GROUP BY service
+ORDER BY requests DESC
+LIMIT 20;
+```
+
+Questions to ask:
+
+- Does the query filter on the partition key?
+- Does it filter efficiently using the sorting key?
+- How many columns are read?
+- How many rows and bytes are scanned?
+- Is the aggregation high-cardinality?
+- Does the final sort process too many rows?
+- Is the query distributed?
+- Are there expensive expressions or joins?
+
+## 2.2 Inspect table definition
+
+```sql
+SHOW CREATE TABLE observability.events;
+```
+
+Review:
+- Engine.
+- Partition key.
+- `ORDER BY`.
+- Primary key.
+- Data types.
+- Codecs.
+- Skipping indexes.
+- Projections.
+- TTL.
+- Storage policy.
+
+## 2.3 Inspect table size and parts
+
+```sql
+SELECT
+    database,
+    table,
+    countIf(active) AS active_parts,
+    sumIf(rows, active) AS active_rows,
+    formatReadableSize(sumIf(bytes_on_disk, active)) AS active_size
+FROM system.parts
+WHERE database = 'observability'
+  AND table = 'events'
+GROUP BY database, table;
+```
+
+A very large number of small active parts can increase metadata and merge overhead.
+
+## 2.4 Inspect query metrics
+
+```sql
+SELECT
+    query_id,
+    query_duration_ms,
+    read_rows,
+    read_bytes,
+    result_rows,
+    result_bytes,
+    memory_usage,
+    query
+FROM system.query_log
+WHERE type = 'QueryFinish'
+ORDER BY event_time DESC
+LIMIT 50;
+```
+
+Check the schema and logging settings before relying on these columns.
+
+## 2.5 Compare rows read to rows returned
+
+A query returning 100 rows after reading billions of rows may be a candidate for table-order, filter, index or pre-aggregation improvements.
+
+Do not treat a large read-to-result ratio as automatically bad: some analytical queries intentionally aggregate large datasets.
+
+# 3. EXPLAIN Statement
+
+`EXPLAIN` displays information about how ClickHouse plans or executes a query.
+
+## 3.1 Basic use
+
+```sql
+EXPLAIN
+SELECT count()
+FROM observability.events
+WHERE service = 'api';
+```
+
+## 3.2 Why use EXPLAIN?
+
+It can help answer:
+- Which table is read?
+- Which filters are applied?
+- Whether a primary or skipping index is considered.
+- Whether a projection is selected.
+- How joins are planned.
+- What execution stages are expected.
+
+## 3.3 EXPLAIN is not runtime profiling
+
+A plan describes planned execution. It does not replace runtime metrics such as actual rows read, memory, elapsed time and CPU.
+
+## 3.4 Compare plans
+
+When changing a sorting key, projection or query structure:
+1. Capture the original plan.
+2. Make one change in a test environment.
+3. Capture the new plan.
+4. Benchmark both queries.
+5. Validate result equivalence.
+6. Compare actual read and runtime metrics.
+
+# 4. EXPLAIN PLAN
+
+`EXPLAIN PLAN` shows a plan tree describing the operations used to execute a query.
+
+## 4.1 Example
+
+```sql
+EXPLAIN PLAN
+SELECT
+    service,
+    count()
+FROM observability.events
+WHERE event_time >= now() - INTERVAL 1 DAY
+GROUP BY service;
+```
+
+## 4.2 Read the plan
+
+Look for operations such as:
+- Read from MergeTree.
+- Filter.
+- Expression calculation.
+- Aggregation.
+- Sorting.
+- Limit.
+- Join.
+
+Exact plan node names and details vary by release.
+
+## 4.3 Index analysis
+
+Where supported, use index-related explain options:
+
+```sql
+EXPLAIN indexes = 1
+SELECT count()
+FROM observability.events
+WHERE service = 'api';
+```
+
+The output can show parts, granules and index conditions. Verify supported options for your version.
+
+## 4.4 Questions to answer
+
+- How many parts are selected?
+- How many granules are selected?
+- Which predicates are used for pruning?
+- Are filters applied early?
+- Is the query reading more data than expected?
+- Is a projection or skipping index being used?
+
+# 5. EXPLAIN PIPELINE
+
+`EXPLAIN PIPELINE` shows the execution pipeline and its processors.
+
+## 5.1 Example
+
+```sql
+EXPLAIN PIPELINE
+SELECT
+    service,
+    count()
+FROM observability.events
+GROUP BY service;
+```
+
+## 5.2 What it helps identify
+
+- Parallel source streams.
+- Read and processing stages.
+- Transformations.
+- Aggregation stages.
+- Merge and sorting stages.
+- Pipeline width and parallelism.
+
+## 5.3 Pipeline width
+
+A wider pipeline may permit more parallel processing, but more threads can increase memory use, CPU contention and scheduling overhead.
+
+Do not assume that the widest possible pipeline is always the fastest.
+
+## 5.4 Pipeline analysis workflow
+
+1. Capture the pipeline.
+2. Identify scan and transformation stages.
+3. Look for expensive serial or merge stages.
+4. Compare with runtime thread metrics.
+5. Benchmark with representative data and concurrency.
+
+# 6. Query Profiling
+
+Query profiling measures where execution time and resources are spent.
+
+## 6.1 Profiling sources
+
+- `system.query_log`
+- `system.query_thread_log`, if enabled
+- `system.trace_log`, if enabled and supported
+- Server logs.
+- ClickHouse metrics.
+- Linux `top`, `pidstat`, `iostat`, `vmstat`.
+- External monitoring such as Prometheus and Grafana.
+
+## 6.2 Query-level profiling
+
+```sql
+SELECT
+    query_id,
+    query_duration_ms,
+    read_rows,
+    read_bytes,
+    written_rows,
+    memory_usage,
+    result_rows,
+    query
+FROM system.query_log
+WHERE type = 'QueryFinish'
+ORDER BY event_time DESC
+LIMIT 30;
+```
+
+## 6.3 Thread-level profiling
+
+If query thread logging is enabled:
+
+```sql
+SELECT *
+FROM system.query_thread_log
+ORDER BY event_time DESC
+LIMIT 20;
+```
+
+Inspect the table schema first. Thread-level metrics can help identify uneven work across threads.
+
+## 6.4 Sampling profiler
+
+ClickHouse can expose sampled stack traces through supported system logs and profiling facilities. Use the release documentation to enable and query them safely.
+
+Sampling is useful for identifying CPU hotspots such as:
+- Decompression.
+- Hashing.
+- String functions.
+- Expression evaluation.
+- Aggregation.
+- Serialization.
+
+## 6.5 Linux profiling commands
+
+```bash
+top -H -p "$(pidof clickhouse-server)"
+pidstat -p "$(pidof clickhouse-server)" 1
+iostat -xz 1
+vmstat 1
+```
+
+Use the correct PID and tools available on the host.
+
+# 7. Query Log Analysis
+
+The query log is one of the most useful sources for identifying slow and resource-heavy queries.
+
+## 7.1 Query log types
+
+Common query-log events include:
+- Query start.
+- Query finish.
+- Exception before execution.
+- Exception during execution.
+
+Exact event types and columns depend on version and settings.
+
+## 7.2 Top slow queries
+
+```sql
+SELECT
+    query,
+    count() AS executions,
+    round(avg(query_duration_ms), 2) AS avg_ms,
+    quantile(0.95)(query_duration_ms) AS p95_ms,
+    max(query_duration_ms) AS max_ms
+FROM system.query_log
+WHERE type = 'QueryFinish'
+  AND event_time >= now() - INTERVAL 1 DAY
+GROUP BY query
+ORDER BY p95_ms DESC
+LIMIT 20;
+```
+
+Queries may contain literals, so grouping by full query text can create many groups. Consider normalized query hashes where supported.
+
+## 7.3 Highest memory queries
+
+```sql
+SELECT
+    event_time,
+    query_id,
+    formatReadableSize(memory_usage) AS memory,
+    query
+FROM system.query_log
+WHERE type = 'QueryFinish'
+ORDER BY memory_usage DESC
+LIMIT 20;
+```
+
+`memory_usage` meaning and availability should be checked for the release. Peak memory metrics may be available separately in newer versions or through other logs.
+
+## 7.4 Highest read volume
+
+```sql
+SELECT
+    event_time,
+    query_id,
+    read_rows,
+    formatReadableSize(read_bytes) AS read_size,
+    query
+FROM system.query_log
+WHERE type = 'QueryFinish'
+ORDER BY read_bytes DESC
+LIMIT 20;
+```
+
+## 7.5 Failed queries
+
+```sql
+SELECT
+    event_time,
+    query_id,
+    exception_code,
+    exception,
+    query
+FROM system.query_log
+WHERE type LIKE 'Exception%'
+ORDER BY event_time DESC
+LIMIT 50;
+```
+
+Verify exception fields and event types on the installed release.
+
+## 7.6 Query log retention
+
+Query logs are stored in system tables and can be retained according to server settings. Monitor their storage and retention policy. Do not assume all query history is available indefinitely.
+
+# 8. Primary Index Optimization
+
+MergeTree primary indexes are sparse indexes based on the table's sorting key or primary-key expression.
+
+## 8.1 Primary key fundamentals
+
+The `ORDER BY` expression determines the physical sorting order of data parts. The primary key is commonly the same as `ORDER BY`, or a prefix/selected expression defined separately.
+
+The sparse index stores marks for granules rather than an entry for every row.
+
+## 8.2 Example table
+
+```sql
+CREATE TABLE observability.events
+(
+    event_time DateTime,
+    service LowCardinality(String),
+    customer_id UInt64,
+    status UInt16,
+    duration_ms UInt32
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (service, event_time, customer_id);
+```
+
+## 8.3 Query alignment
+
+This query may benefit from the leading `service` key:
+
+```sql
+SELECT count()
+FROM observability.events
+WHERE service = 'api'
+  AND event_time >= now() - INTERVAL 1 DAY;
+```
+
+A filter only on `customer_id` may not benefit as much because it is later in the sorting key.
+
+## 8.4 Primary index design principles
+
+- Put commonly filtered and useful ordering columns early.
+- Consider cardinality and query patterns.
+- Avoid making the key unnecessarily wide.
+- Include columns that support useful range access.
+- Consider `GROUP BY` and `ORDER BY` workloads.
+- Evaluate compression and data locality.
+- Test with representative data.
+
+## 8.5 Primary key is not a uniqueness constraint
+
+MergeTree primary keys do not enforce unique rows. Duplicate key values can exist.
+
+# 9. Partition Key Optimization
+
+Partitioning organizes data into separate partition units, often based on time.
+
+## 9.1 Typical time partitioning
+
+```sql
+PARTITION BY toYYYYMM(event_time)
+```
+
+This creates monthly partitions.
+
+## 9.2 Partition pruning
+
+A query that filters on the partition expression can skip irrelevant partitions.
+
+```sql
+SELECT count()
+FROM observability.events
+WHERE event_time >= toDateTime('2026-12-01 00:00:00')
+  AND event_time <  toDateTime('2027-01-01 00:00:00');
+```
+
+## 9.3 Avoid high-cardinality partitions
+
+Partitioning by a unique ID or highly variable key can create excessive partitions and parts.
+
+## 9.4 Partition key principles
+
+- Use partitioning primarily for data lifecycle and coarse pruning.
+- Keep partition count manageable.
+- Align time-based retention with partition design where appropriate.
+- Do not use partitioning as a substitute for a suitable sorting key.
+- Avoid creating a partition for every customer or event.
+
+## 9.5 Inspect partitions
+
+```sql
+SELECT
+    partition,
+    count() AS active_parts,
+    sum(rows) AS rows,
+    formatReadableSize(sum(bytes_on_disk)) AS size
+FROM system.parts
+WHERE active
+  AND database = 'observability'
+  AND table = 'events'
+GROUP BY partition
+ORDER BY partition;
+```
+
+# 10. ORDER BY Optimization
+
+In MergeTree tables, `ORDER BY` defines the physical sort order within data parts and strongly influences query performance.
+
+## 10.1 Example
+
+```sql
+ORDER BY (tenant_id, event_time, event_type)
+```
+
+This ordering is useful when queries commonly filter by tenant and time.
+
+## 10.2 Choosing column order
+
+Consider:
+- Common filter predicates.
+- Equality and range filters.
+- Data cardinality.
+- Correlation between columns.
+- Grouping and ordering patterns.
+- Compression behavior.
+- Query locality.
+
+## 10.3 Equality and range pattern
+
+For queries such as:
+
+```sql
+WHERE tenant_id = 1001
+  AND event_time >= ...
+```
+
+a key beginning with `(tenant_id, event_time)` may be useful.
+
+## 10.4 Avoid arbitrary ordering
+
+Do not choose `ORDER BY` only because a column is the primary key in the source OLTP database. Analytical access patterns may be different.
+
+## 10.5 Changing ORDER BY
+
+Changing the sorting key generally requires a new table and data rewrite or a carefully planned migration. It is not a casual metadata-only tuning change.
+
+# 11. Data Skipping Indexes
+
+Data-skipping indexes help ClickHouse skip granules when index metadata proves that a granule cannot match a predicate.
+
+They complement, rather than replace, a good sorting key.
+
+## 11.1 When useful
+
+- Filter columns are not well supported by the primary sorting key.
+- Values have useful local distribution characteristics.
+- A predicate can eliminate many granules.
+- Index maintenance cost is justified by query savings.
+
+## 11.2 When not useful
+
+- Most granules contain matching values.
+- Values are random and broadly distributed.
+- Queries rarely filter on the indexed column.
+- Index evaluation costs exceed saved I/O.
+- The primary key already prunes effectively.
+
+## 11.3 Add an index
+
+Index syntax depends on type and version. Example:
+
+```sql
+ALTER TABLE observability.events
+ADD INDEX idx_status status
+TYPE minmax
+GRANULARITY 1;
+```
+
+After adding an index to an existing table, ensure existing parts have index data using the supported materialization procedure for the release.
+
+## 11.4 Verify usage
+
+Use `EXPLAIN indexes = 1` and compare actual rows and bytes read. An index definition alone does not prove that it improves a query.
+
+# 12. MinMax Index
+
+A MinMax skipping index stores minimum and maximum values for indexed expressions over index blocks.
+
+## 12.1 Example
+
+```sql
+ALTER TABLE observability.events
+ADD INDEX idx_duration duration_ms
+TYPE minmax
+GRANULARITY 1;
+```
+
+## 12.2 Suitable use cases
+
+- Numeric ranges.
+- Date/time ranges.
+- Values with local ordering or clustering.
+- Queries that filter on ranges.
+
+## 12.3 Example query
+
+```sql
+SELECT count()
+FROM observability.events
+WHERE duration_ms BETWEEN 500 AND 1000;
+```
+
+## 12.4 Limitation
+
+If every granule has a broad min/max range that overlaps the predicate, the index cannot skip much data.
+
+## 12.5 Evaluate
+
+Compare:
+- Parts and granules selected.
+- Rows and bytes read.
+- Query latency.
+- Index storage overhead.
+
+# 13. Set Index
+
+The `set` skipping index stores a set of distinct values for an index block, subject to its configured capacity.
+
+## 13.1 Example
+
+```sql
+ALTER TABLE observability.events
+ADD INDEX idx_event_type event_type
+TYPE set(100)
+GRANULARITY 1;
+```
+
+The capacity is an example. Choose it based on local cardinality and test results.
+
+## 13.2 Suitable use cases
+
+- Low or moderate distinct values within index blocks.
+- Equality or `IN` predicates.
+- Values that are locally clustered.
+
+## 13.3 Example query
+
+```sql
+SELECT count()
+FROM observability.events
+WHERE event_type IN ('purchase', 'refund');
+```
+
+## 13.4 Limitation
+
+If a block contains more distinct values than the index can represent efficiently, it may become less useful for pruning.
+
+## 13.5 Evaluate
+
+Use explain output and actual query metrics. A set index is not automatically beneficial for a globally low-cardinality column if each block already contains nearly every value.
+
+# 14. Bloom Filter Index
+
+A Bloom filter is a probabilistic structure used to test whether a value may exist in a set.
+
+## 14.1 Characteristics
+
+- Can say a value is definitely absent.
+- Can say a value may be present.
+- May produce false positives.
+- Does not produce false negatives under its intended correct operation.
+- Useful for equality-like filtering in suitable data distributions.
+
+## 14.2 Example
+
+```sql
+ALTER TABLE observability.events
+ADD INDEX idx_customer_bloom customer_id
+TYPE bloom_filter(0.01)
+GRANULARITY 1;
+```
+
+The false-positive probability is an example. Validate supported parameters and syntax for the installed release.
+
+## 14.3 Example query
+
+```sql
+SELECT *
+FROM observability.events
+WHERE customer_id = 123456;
+```
+
+## 14.4 Limitations
+
+A Bloom filter does not establish row ordering and may be ineffective when most granules contain the searched values.
+
+## 14.5 Tuning
+
+Evaluate:
+- False-positive probability.
+- Index size.
+- Granularity.
+- Local data distribution.
+- Query selectivity.
+- CPU cost and I/O saved.
+
+# 15. Token Bloom Filter Index
+
+Token Bloom filter indexes are designed for token-oriented search scenarios on string data, subject to the supported ClickHouse index type and tokenizer behavior.
+
+## 15.1 Example
+
+```sql
+ALTER TABLE observability.events
+ADD INDEX idx_message_tokens message
+TYPE tokenbf_v1(1024, 3, 0)
+GRANULARITY 1;
+```
+
+The parameters are illustrative and must be validated for the release and data characteristics.
+
+## 15.2 Example query
+
+```sql
+SELECT count()
+FROM observability.events
+WHERE hasToken(message, 'timeout');
+```
+
+## 15.3 Use cases
+
+- Log messages.
+- Text fields with token-based predicates.
+- Search for complete tokens in high-volume event data.
+
+## 15.4 Important distinction
+
+Token Bloom filters are not general-purpose full-text search engines. Understand tokenization, case behavior, punctuation and the exact query functions that can use the index.
+
+## 15.5 Evaluation
+
+Test representative messages, common tokens, rare tokens and punctuation-heavy content. Compare query plans and actual read volume.
+
+# 16. Projection Optimization
+
+Projections store an alternative representation of table data to accelerate selected query patterns.
+
+## 16.1 Projection types
+
+A projection can provide:
+- Alternative sorting order.
+- Pre-aggregated data.
+- A representation that reduces work for common queries.
+
+Exact capabilities and optimizer selection behavior depend on the ClickHouse version.
+
+## 16.2 Example projection
+
+```sql
+ALTER TABLE observability.events
+ADD PROJECTION by_service
+(
+    SELECT
+        service,
+        event_time,
+        status,
+        duration_ms
+    ORDER BY (service, event_time)
+);
+```
+
+Materialize the projection for existing data using the supported command:
+
+```sql
+ALTER TABLE observability.events
+MATERIALIZE PROJECTION by_service;
+```
+
+## 16.3 Query example
+
+```sql
+SELECT
+    service,
+    count()
+FROM observability.events
+WHERE service = 'api'
+GROUP BY service;
+```
+
+The optimizer may select the projection when it is beneficial and compatible with the query.
+
+## 16.4 Projection trade-offs
+
+Benefits:
+- Faster reads for matching workloads.
+- Alternative data ordering.
+- Potentially less query-time work.
+
+Costs:
+- More storage.
+- More insert and merge work.
+- Additional materialization time.
+- More operational complexity.
+
+## 16.5 Verify projection usage
+
+Use `EXPLAIN` and query logs. Do not assume the projection is used merely because it exists.
+
+# 17. Materialized View Optimization
+
+Materialized views can precompute transformations or aggregates as data is inserted.
+
+## 17.1 Incremental materialized view
+
+An incremental materialized view processes inserted blocks and writes results to a target table.
+
+## 17.2 Example aggregate target
+
+```sql
+CREATE TABLE observability.service_daily
+(
+    day Date,
+    service LowCardinality(String),
+    requests UInt64,
+    errors UInt64
+)
+ENGINE = SummingMergeTree
+PARTITION BY toYYYYMM(day)
+ORDER BY (service, day);
+```
+
+## 17.3 Materialized view
+
+```sql
+CREATE MATERIALIZED VIEW observability.mv_service_daily
+TO observability.service_daily
+AS
+SELECT
+    toDate(event_time) AS day,
+    service,
+    count() AS requests,
+    countIf(status >= 500) AS errors
+FROM observability.events
+GROUP BY
+    day,
+    service;
+```
+
+Query the aggregate correctly:
+
+```sql
+SELECT
+    day,
+    service,
+    sum(requests) AS requests,
+    sum(errors) AS errors
+FROM observability.service_daily
+GROUP BY day, service;
+```
+
+## 17.4 Optimization considerations
+
+- Keep transformations efficient.
+- Avoid excessive numbers of materialized views.
+- Monitor insert latency.
+- Monitor target-table part creation.
+- Design aggregate keys carefully.
+- Understand merge semantics.
+- Plan backfill separately.
+- Validate data after failures and retries.
+
+## 17.5 Incremental view limitations
+
+Incremental materialized views generally process newly inserted blocks; they do not automatically backfill all historical source data when created. Plan an explicit backfill and avoid double counting.
+
+## 17.6 Refreshable views
+
+Refreshable materialized views periodically recompute results according to their supported definition and schedule. They have different cost and freshness behavior from incremental views.
+
+# 18. Compression Optimization
+
+Compression reduces disk space and can reduce read I/O, but decompression consumes CPU.
+
+## 18.1 Compression trade-off
+
+| Compression behavior | Potential effect |
+|---|---|
+| Higher compression | Less storage and I/O |
+| Lower compression | Less CPU for decompression in some cases |
+| Column-specific codecs | Better fit for data patterns |
+| Delta-like transforms | Can improve ordered numeric/time data |
+| Dictionary-oriented transforms | Can help repetitive values |
+
+## 18.2 Compression codecs
+
+Common codec choices include:
+- `LZ4`
+- `ZSTD`
+- `Delta`
+- `DoubleDelta`
+- `Gorilla`
+- `T64`
+- `NONE`
+
+Codec availability and combinations depend on type and version.
+
+## 18.3 Example column codecs
+
+```sql
+CREATE TABLE observability.metrics
+(
+    event_time DateTime CODEC(Delta, ZSTD(1)),
+    host_id UInt32 CODEC(T64, ZSTD(1)),
+    value Float64 CODEC(Gorilla, ZSTD(1))
+)
+ENGINE = MergeTree
+ORDER BY (host_id, event_time);
+```
+
+This is an illustrative design. Benchmark each codec against actual data.
+
+## 18.4 Inspect compression
+
+```sql
+SELECT
+    column,
+    formatReadableSize(sum(data_compressed_bytes)) AS compressed,
+    formatReadableSize(sum(data_uncompressed_bytes)) AS uncompressed,
+    round(
+        sum(data_uncompressed_bytes)
+        / nullIf(sum(data_compressed_bytes), 0),
+        2
+    ) AS ratio
+FROM system.columns
+WHERE database = 'observability'
+  AND table = 'events'
+GROUP BY column
+ORDER BY sum(data_compressed_bytes) DESC;
+```
+
+Column metadata aggregation may vary by version and system-table schema. Another useful source is `system.parts_columns`.
+
+## 18.5 Compression tuning workflow
+
+1. Identify large columns.
+2. Understand their data patterns.
+3. Measure current compressed and uncompressed size.
+4. Test codecs on representative data.
+5. Benchmark read and write CPU.
+6. Compare storage savings and query latency.
+7. Apply only where the benefit is measurable.
+
+# 19. Memory Optimization
+
+Memory is used by query execution, joins, sorting, aggregation, caches, background work and server components.
+
+## 19.1 Common memory-heavy operations
+
+- Large hash joins.
+- High-cardinality aggregation.
+- Global sorting.
+- Large `GROUP BY`.
+- Large intermediate result sets.
+- Many concurrent queries.
+- Excessive parallelism.
+
+## 19.2 Inspect memory-heavy queries
+
+```sql
+SELECT
+    event_time,
+    query_id,
+    formatReadableSize(memory_usage) AS memory,
+    query
+FROM system.query_log
+WHERE type = 'QueryFinish'
+ORDER BY memory_usage DESC
+LIMIT 20;
+```
+
+## 19.3 Memory optimization techniques
+
+- Filter early where semantically valid.
+- Read only required columns.
+- Reduce unnecessary high-cardinality grouping.
+- Use appropriate join strategies.
+- Limit concurrency.
+- Use pre-aggregation where justified.
+- Review sort requirements.
+- Configure query memory limits carefully.
+
+## 19.4 External aggregation and sorting
+
+ClickHouse can use external processing mechanisms for some operations when memory limits are reached, depending on settings and query support. This can reduce peak memory but may increase disk I/O and latency.
+
+## 19.5 Memory limits
+
+Settings may exist at user, profile, query and server levels. Understand the effective setting scope before changing:
+- Per-query memory.
+- User-level memory.
+- Global memory.
+- Overcommit behavior.
+- External aggregation/sort thresholds.
+
+Do not raise memory limits to hide an inefficient query or allow all concurrent queries to consume the entire host.
+
+# 20. CPU Optimization
+
+CPU is consumed by reading, decompression, expression evaluation, hashing, aggregation, sorting, joins and serialization.
+
+## 20.1 Identify CPU-bound queries
+
+Use:
+- Query duration and read volume.
+- Thread logs.
+- Sampling profiler.
+- Linux `top` and `pidstat`.
+- CPU utilization and run queue.
+- Query-level CPU metrics where available.
+
+## 20.2 Common CPU-heavy operations
+
+- Regex and complex string processing.
+- JSON extraction at query time.
+- Expensive casts.
+- High-cardinality hash aggregation.
+- Large joins.
+- Compression and decompression.
+- Sorting large datasets.
+- Too much concurrency.
+
+## 20.3 CPU optimization techniques
+
+- Store frequently used values in appropriate typed columns.
+- Avoid repeated expensive parsing.
+- Filter earlier.
+- Use precomputed aggregates when justified.
+- Reduce unnecessary columns.
+- Improve primary-key pruning.
+- Tune thread concurrency based on workload.
+- Avoid oversubscribing CPU.
+
+## 20.4 Linux inspection
+
+```bash
+mpstat -P ALL 1
+pidstat -u -p "$(pidof clickhouse-server)" 1
+top -H -p "$(pidof clickhouse-server)"
+```
+
+## 20.5 CPU saturation versus CPU inefficiency
+
+High CPU can indicate healthy utilization during a useful scan or inefficient query work. Compare throughput, latency, rows processed and CPU time rather than treating CPU percentage alone as a problem.
+
+# 21. Disk I/O Optimization
+
+Disk performance matters when queries read large volumes, merges are active or the dataset exceeds memory cache.
+
+## 21.1 Common I/O bottlenecks
+
+- Random or excessive reads.
+- Merge write pressure.
+- Too many small parts.
+- Slow disks.
+- Shared storage contention.
+- Saturated storage network.
+- Insufficient free space.
+- Excessive temporary data.
+
+## 21.2 Linux monitoring
+
+```bash
+iostat -xz 1
+iotop -o
+lsblk
+df -h
+```
+
+Interpret device latency, throughput, queueing and utilization in the context of the storage device and workload. `%util` alone is not a universal saturation measure for modern devices.
+
+## 21.3 ClickHouse disk view
+
+```sql
+SELECT
+    name,
+    path,
+    formatReadableSize(total_space) AS total,
+    formatReadableSize(free_space) AS free
+FROM system.disks;
+```
+
+## 21.4 Optimize reads
+
+- Improve partition pruning.
+- Improve sorting-key alignment.
+- Use suitable skipping indexes.
+- Read fewer columns.
+- Use projections for proven query patterns.
+- Avoid unnecessary full-table scans.
+
+## 21.5 Optimize writes and merges
+
+- Batch inserts.
+- Avoid excessive tiny parts.
+- Monitor merge backlog.
+- Ensure adequate disk headroom.
+- Avoid forcing frequent `OPTIMIZE FINAL`.
+- Review storage policy and tier placement.
+
+# 22. Parallel Query Execution
+
+ClickHouse uses parallel processing to execute query stages across multiple threads.
+
+## 22.1 Parallelism sources
+
+- Reading multiple data parts.
+- Processing independent blocks.
+- Aggregation.
+- Sorting.
+- Remote shard execution.
+- Multiple concurrent queries.
+
+## 22.2 Max threads
+
+A query setting such as `max_threads` can influence query parallelism:
+
+```sql
+SELECT count()
+FROM observability.events
+SETTINGS max_threads = 8;
+```
+
+This is an example, not a universal recommendation.
+
+## 22.3 More threads are not always faster
+
+Higher thread counts can:
+- Increase CPU contention.
+- Increase memory use.
+- Increase disk queueing.
+- Increase network concurrency.
+- Reduce performance under heavy concurrent load.
+
+## 22.4 Analyze pipeline
+
+```sql
+EXPLAIN PIPELINE
+SELECT
+    service,
+    count()
+FROM observability.events
+GROUP BY service;
+```
+
+Compare pipeline structure with actual CPU and query timing.
+
+## 22.5 Parallelism tuning
+
+1. Establish baseline.
+2. Test a small number of thread settings.
+3. Measure single-query latency.
+4. Measure concurrent workload throughput.
+5. Check memory and CPU.
+6. Choose a balanced configuration.
+
+# 23. Query Concurrency Management
+
+Concurrency is the number of queries or query tasks executing at the same time.
+
+## 23.1 Why manage concurrency?
+
+Uncontrolled concurrency can cause:
+- CPU oversubscription.
+- Memory exhaustion.
+- Disk contention.
+- Long queueing delays.
+- High tail latency.
+- Unstable service behavior.
+
+## 23.2 Controls
+
+Depending on the release and deployment, controls can include:
+- User profiles.
+- Per-user limits.
+- Query limits.
+- Workload scheduling.
+- Connection limits.
+- Memory limits.
+- Execution timeouts.
+- Admission control.
+
+## 23.3 Example query limits
+
+Inspect settings available in your release:
+
+```sql
+SELECT name, value, changed
+FROM system.settings
+WHERE name IN
+(
+    'max_threads',
+    'max_memory_usage',
+    'max_execution_time',
+    'max_concurrent_queries'
+);
+```
+
+Not every setting is necessarily present or applicable in every version or scope.
+
+## 23.4 User profiles
+
+Create workload-specific profiles for:
+- Interactive BI.
+- Scheduled reports.
+- ETL.
+- Ad hoc analysts.
+- Administrative queries.
+
+Use least privilege and resource limits appropriate to each class.
+
+## 23.5 Queueing versus rejection
+
+A concurrency policy may queue, delay or reject excess work depending on the system and settings. Decide which behavior is appropriate for interactive and batch workloads.
+
+# 24. Slow Query Optimization
+
+A slow query should be analyzed systematically.
+
+## 24.1 Step-by-step process
+
+1. Capture exact query and parameters.
+2. Capture query ID and duration.
+3. Inspect query log.
+4. Review table DDL and data size.
+5. Run `EXPLAIN`.
+6. Inspect indexes and selected parts/granules.
+7. Check rows and bytes read.
+8. Check CPU, memory and I/O.
+9. Identify the dominant stage.
+10. Change one thing.
+11. Benchmark and validate results.
+
+## 24.2 Example: too much data read
+
+Original:
+
+```sql
+SELECT *
+FROM observability.events
+WHERE toDate(event_time) = today();
+```
+
+Potentially more pruning-friendly form:
+
+```sql
+SELECT
+    event_time,
+    service,
+    status
+FROM observability.events
+WHERE event_time >= toStartOfDay(now())
+  AND event_time < toStartOfDay(now()) + INTERVAL 1 DAY;
+```
+
+The rewrite also avoids reading every column. Verify semantics and timezone requirements before using it.
+
+## 24.3 Example: unnecessary columns
+
+Avoid:
+
+```sql
+SELECT *
+FROM observability.events
+WHERE service = 'api';
+```
+
+Prefer:
+
+```sql
+SELECT
+    event_time,
+    status,
+    duration_ms
+FROM observability.events
+WHERE service = 'api';
+```
+
+Column pruning can reduce I/O and decompression.
+
+## 24.4 Example: pre-aggregation
+
+For a repeatedly used dashboard, a materialized aggregate may be more efficient than recalculating the same aggregation over raw events for every request.
+
+Consider freshness, insert cost, storage and correctness before implementing it.
+
+## 24.5 Validate result equivalence
+
+Performance changes must not alter:
+- Row counts.
+- Null behavior.
+- Timezone semantics.
+- Duplicate handling.
+- Aggregation correctness.
+- Join cardinality.
+- Filtering boundaries.
+
+# 25. Distributed Query Optimization
+
+Distributed query performance depends on both local query efficiency and cross-node execution.
+
+## 25.1 Common costs
+
+- Query fan-out.
+- Remote connection setup.
+- Network transfer.
+- Cross-shard joins.
+- Global aggregation.
+- Coordinator merge work.
+- Slow or skewed shards.
+- Replica selection and lag.
+
+## 25.2 Filter early
+
+Push selective filters into remote execution where possible. Ensure predicates are compatible with the remote table and query plan.
+
+## 25.3 Reduce transferred columns
+
+Select only required columns. Large strings and unnecessary payloads can make network transfer expensive.
+
+## 25.4 Co-locate joins
+
+Use compatible sharding keys for related large tables when it fits the workload. This can reduce cross-shard data movement.
+
+## 25.5 Small dimensions
+
+For small lookup tables, a copy on each shard can enable local joins and avoid large remote exchanges. Keep copies consistent.
+
+## 25.6 Find slow shards
+
+Compare query logs and system metrics on each participating host. One overloaded shard can determine total distributed query latency.
+
+## 25.7 Distributed query diagnostics
+
+```sql
+SELECT
+    hostName() AS host,
+    query_id,
+    initial_query_id,
+    query_duration_ms,
+    read_rows,
+    read_bytes,
+    memory_usage,
+    query
+FROM clusterAllReplicas(
+    'analytics_cluster',
+    system.query_log
+)
+WHERE type = 'QueryFinish'
+ORDER BY event_time DESC
+LIMIT 100;
+```
+
+This example requires a valid cluster definition and appropriate privileges. Query-log schemas and cluster table-function behavior can vary.
+
+# 26. Performance Benchmarking
+
+Benchmarking measures performance under controlled and repeatable conditions.
+
+## 26.1 Benchmark goals
+
+- Establish baseline.
+- Compare schema designs.
+- Compare codecs and indexes.
+- Compare thread settings.
+- Compare node sizes.
+- Measure concurrent throughput.
+- Verify regression risk.
+
+## 26.2 Define workload
+
+A useful benchmark includes:
+- Point filters.
+- Time-range scans.
+- Aggregations.
+- Grouping.
+- Sorting.
+- Joins.
+- Distributed queries.
+- Inserts.
+- Mixed concurrent workloads.
+
+## 26.3 Benchmark dataset
+
+Use representative:
+- Row count.
+- Column types.
+- String lengths.
+- Cardinality.
+- Null frequency.
+- Data skew.
+- Time distribution.
+- Compression characteristics.
+
+Synthetic data is useful, but it may not represent production distributions.
+
+## 26.4 Example test data
+
+```sql
+CREATE TABLE benchmark.events
+(
+    event_time DateTime,
+    tenant_id UInt32,
+    service LowCardinality(String),
+    status UInt16,
+    duration_ms UInt32,
+    payload String
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (tenant_id, event_time, service);
+```
+
+Generate test data:
+
+```sql
+INSERT INTO benchmark.events
+SELECT
+    now() - toIntervalSecond(number % 86400),
+    number % 10000,
+    if(number % 3 = 0, 'api', if(number % 3 = 1, 'web', 'worker')),
+    if(number % 50 = 0, 500, 200),
+    number % 2000,
+    repeat('x', 40)
+FROM numbers(10000000);
+```
+
+Adjust row count to lab capacity.
+
+## 26.5 Benchmark query
+
+```sql
+SELECT
+    service,
+    count() AS requests,
+    avg(duration_ms) AS avg_duration
+FROM benchmark.events
+WHERE tenant_id = 100
+  AND event_time >= now() - INTERVAL 1 DAY
+GROUP BY service;
+```
+
+## 26.6 Metrics to capture
+
+| Metric | Why it matters |
+|---|---|
+| Wall-clock latency | User-visible response time |
+| p50 / p95 / p99 | Latency distribution |
+| Rows read | Scan volume |
+| Bytes read | I/O volume |
+| CPU time | Compute cost |
+| Peak memory | Resource requirement |
+| Result rows | Workload output |
+| Throughput | Capacity |
+| Error rate | Stability |
+| Concurrent query behavior | Real workload performance |
+
+## 26.7 Benchmark procedure
+
+1. Record server and ClickHouse version.
+2. Record table schema and dataset size.
+3. Record server configuration.
+4. Warm or clear caches deliberately and consistently.
+5. Run multiple repetitions.
+6. Record latency distribution.
+7. Record resource metrics.
+8. Change one variable.
+9. Repeat with identical workload.
+10. Compare correctness and performance.
+
+## 26.8 Cache awareness
+
+A warm-cache test and cold-cache test measure different conditions. Do not compare one warm run against one cold run and claim a tuning improvement.
+
+Avoid clearing operating-system caches on production hosts for benchmark purposes.
+
+## 26.9 Benchmark tools
+
+Common options include:
+- `clickhouse-benchmark`.
+- `clickhouse-client` scripts.
+- Application workload replay.
+- Custom test harnesses.
+- Production query-log analysis.
+
+Choose a tool that reproduces realistic query concurrency and parameter distributions.
+
+---
+
+# Practical DBA Labs
+
+Use a non-production ClickHouse server and representative test data.
+
+## Lab 1 – Create a benchmark table
+
+```sql
+CREATE DATABASE IF NOT EXISTS perf_lab;
+
+CREATE TABLE perf_lab.events
+(
+    event_time DateTime,
+    tenant_id UInt32,
+    service LowCardinality(String),
+    status UInt16,
+    duration_ms UInt32,
+    message String
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (tenant_id, event_time, service);
+```
+
+**Expected outcome:** A baseline table with time partitioning and a tenant-oriented sorting key.
+
+## Lab 2 – Generate data
+
+```sql
+INSERT INTO perf_lab.events
+SELECT
+    now() - toIntervalSecond(number % 86400),
+    number % 10000,
+    if(number % 3 = 0, 'api', if(number % 3 = 1, 'web', 'worker')),
+    if(number % 50 = 0, 500, 200),
+    number % 2000,
+    concat('message-', toString(number % 1000))
+FROM numbers(1000000);
+```
+
+**Expected outcome:** A repeatable test dataset.
+
+## Lab 3 – Capture baseline query metrics
+
+```sql
+SELECT
+    tenant_id,
+    count(),
+    avg(duration_ms)
+FROM perf_lab.events
+WHERE tenant_id = 100
+  AND event_time >= now() - INTERVAL 1 DAY
+GROUP BY tenant_id;
+```
+
+Record query duration, read rows and bytes.
+
+**Expected outcome:** A baseline for later comparison.
+
+## Lab 4 – Inspect EXPLAIN PLAN
+
+```sql
+EXPLAIN PLAN
+SELECT count()
+FROM perf_lab.events
+WHERE tenant_id = 100
+  AND event_time >= now() - INTERVAL 1 DAY;
+```
+
+**Expected outcome:** You can identify scan and filter stages.
+
+## Lab 5 – Inspect EXPLAIN indexes
+
+```sql
+EXPLAIN indexes = 1
+SELECT count()
+FROM perf_lab.events
+WHERE tenant_id = 100
+  AND event_time >= now() - INTERVAL 1 DAY;
+```
+
+**Expected outcome:** You can inspect primary index and partition pruning information.
+
+## Lab 6 – Inspect EXPLAIN PIPELINE
+
+```sql
+EXPLAIN PIPELINE
+SELECT
+    service,
+    count()
+FROM perf_lab.events
+GROUP BY service;
+```
+
+**Expected outcome:** You can identify pipeline processors and parallel streams.
+
+## Lab 7 – Query log analysis
+
+```sql
+SELECT
+    event_time,
+    query_id,
+    query_duration_ms,
+    read_rows,
+    read_bytes,
+    memory_usage,
+    query
+FROM system.query_log
+WHERE type = 'QueryFinish'
+ORDER BY event_time DESC
+LIMIT 20;
+```
+
+**Expected outcome:** You can identify expensive queries from history.
+
+## Lab 8 – Add a MinMax index
+
+```sql
+ALTER TABLE perf_lab.events
+ADD INDEX idx_duration duration_ms
+TYPE minmax
+GRANULARITY 1;
+```
+
+Materialize index data for existing parts using the supported procedure for your release, then compare an appropriate range query before and after.
+
+**Expected outcome:** You can measure whether the index skips granules.
+
+## Lab 9 – Test a Bloom filter
+
+```sql
+ALTER TABLE perf_lab.events
+ADD INDEX idx_tenant_bloom tenant_id
+TYPE bloom_filter(0.01)
+GRANULARITY 1;
+```
+
+Choose a predicate and compare plans and read metrics. The primary key already contains `tenant_id`, so this lab also demonstrates why a redundant index may provide little benefit.
+
+**Expected outcome:** You can explain when an additional skipping index is unnecessary.
+
+## Lab 10 – Add a projection
+
+```sql
+ALTER TABLE perf_lab.events
+ADD PROJECTION by_service
+(
+    SELECT
+        service,
+        event_time,
+        tenant_id
+    ORDER BY (service, event_time)
+);
+```
+
+Materialize it for existing data and compare a query that filters by service and time.
+
+**Expected outcome:** You can evaluate alternative ordering.
+
+## Lab 11 – Test codecs
+
+Create two test tables with identical data but different codec definitions. Compare:
+- Compressed size.
+- Insert time.
+- Query time.
+- CPU usage.
+
+**Expected outcome:** You can evaluate compression trade-offs.
+
+## Lab 12 – Test concurrency
+
+Run a fixed query with controlled concurrency levels. Capture:
+- p50 and p95 latency.
+- Throughput.
+- CPU.
+- Memory.
+- Disk I/O.
+
+**Expected outcome:** You can identify the concurrency level that balances throughput and latency.
+
+## Lab 13 – Compare thread settings
+
+Run the same query using a few `max_threads` values. Avoid changing global server settings for this lab.
+
+**Expected outcome:** You can explain why more threads do not always improve performance.
+
+## Lab 14 – Optimize a slow query
+
+Choose a query with high `read_rows` or `read_bytes`. Test:
+- Selecting fewer columns.
+- Rewriting time filters.
+- Improving key alignment in a test table.
+- Pre-aggregation where appropriate.
+
+**Expected outcome:** You can show measured improvement and verify result equivalence.
+
+## Lab 15 – Distributed query analysis
+
+On a lab cluster:
+1. Run a query through a Distributed table.
+2. Capture the initiating query ID.
+3. Inspect query logs on remote nodes.
+4. Compare per-shard latency and rows read.
+5. Identify the slowest shard.
+
+**Expected outcome:** You can diagnose a distributed query bottleneck.
+
+## Lab 16 – Build a benchmark report
+
+Document:
+- ClickHouse version.
+- Server hardware.
+- Table DDL.
+- Dataset size.
+- Query workload.
+- Cache conditions.
+- Concurrency.
+- Baseline metrics.
+- Changed variable.
+- New metrics.
+- Correctness validation.
+- Conclusion.
+
+**Expected outcome:** You can produce a repeatable DBA tuning report.
+
+---
+
+# Production Troubleshooting Scenarios
+
+## Scenario 1 – Query scans too many rows
+
+**Possible causes**
+- Filter not aligned with sorting key.
+- Partition pruning ineffective.
+- Query reads unnecessary columns.
+- Predicate expression prevents effective pruning.
+- Data distribution is unsuitable.
+
+**Actions**
+1. Inspect `EXPLAIN`.
+2. Check parts and granules selected.
+3. Review table `ORDER BY`.
+4. Rewrite filters carefully.
+5. Select only required columns.
+6. Test a projection or skipping index only when justified.
+
+## Scenario 2 – Query uses high memory
+
+**Possible causes**
+- Large hash join.
+- High-cardinality aggregation.
+- Global sort.
+- Excessive concurrency.
+- Large intermediate result.
+
+**Actions**
+- Inspect query logs and thread metrics.
+- Reduce input rows and columns.
+- Review join keys and cardinality.
+- Consider pre-aggregation.
+- Limit concurrency.
+- Review memory limits and external processing.
+
+## Scenario 3 – CPU is high and latency is poor
+
+**Possible causes**
+- Expensive expressions.
+- Decompression.
+- Hash aggregation.
+- Joins.
+- Too many concurrent threads or queries.
+- Poor filtering.
+
+**Actions**
+- Profile CPU.
+- Identify hot functions.
+- Simplify or precompute expensive expressions.
+- Improve pruning.
+- Tune parallelism and concurrency.
+- Compare throughput as well as CPU.
+
+## Scenario 4 – Disk I/O is saturated
+
+**Possible causes**
+- Full-table scans.
+- Merge backlog.
+- Too many small parts.
+- Slow storage.
+- Concurrent background and foreground work.
+
+**Actions**
+- Inspect `iostat`.
+- Review rows and bytes read.
+- Improve query pruning.
+- Batch inserts.
+- Check active parts and merges.
+- Confirm sufficient disk headroom.
+
+## Scenario 5 – Skipping index does not help
+
+**Possible causes**
+- Predicate matches many granules.
+- Local data distribution is broad.
+- Index granularity is unsuitable.
+- Primary index already does the work.
+- Query predicate is not supported by the index.
+
+**Actions**
+- Inspect `EXPLAIN indexes`.
+- Compare selected granules.
+- Review local cardinality.
+- Benchmark index overhead.
+- Remove or avoid indexes without measurable benefit.
+
+## Scenario 6 – Projection is not selected
+
+**Possible causes**
+- Query is not compatible with projection.
+- Projection is not materialized.
+- Optimizer cost favors base data.
+- Projection lacks needed columns or expressions.
+- Version-specific optimizer behavior.
+
+**Actions**
+- Inspect projection metadata.
+- Verify materialization.
+- Review `EXPLAIN`.
+- Simplify query for a controlled test.
+- Benchmark actual performance.
+
+## Scenario 7 – Distributed query is slow
+
+**Possible causes**
+- One slow shard.
+- Cross-shard join.
+- Large intermediate result transfer.
+- Network bottleneck.
+- Uneven data distribution.
+- Coordinator merge overhead.
+
+**Actions**
+- Compare remote query logs.
+- Check per-shard metrics.
+- Align joins with sharding where practical.
+- Reduce columns and intermediate data.
+- Investigate skew and network throughput.
+
+## Scenario 8 – Performance degrades after adding replicas
+
+**Possible causes**
+- More replication traffic.
+- Additional merge workload.
+- Resource contention.
+- Read routing imbalance.
+- Replica synchronization backlog.
+
+**Actions**
+- Compare before/after CPU, I/O and network.
+- Inspect replication queues.
+- Check query routing.
+- Validate replica health.
+- Reassess capacity and workload placement.
+
+---
+
+# Production Performance Checklist
+
+## Query analysis
+
+- [ ] Slow queries identified from query logs.
+- [ ] Query IDs and exact SQL captured.
+- [ ] `EXPLAIN` reviewed.
+- [ ] Pipeline reviewed where necessary.
+- [ ] Rows and bytes read understood.
+- [ ] Peak memory and duration measured.
+- [ ] Result correctness validated.
+
+## Table design
+
+- [ ] Partition key has manageable cardinality.
+- [ ] Sorting key matches important filters.
+- [ ] Only useful skipping indexes are present.
+- [ ] Projections are justified by measured workloads.
+- [ ] Materialized views have backfill and recovery plans.
+- [ ] Codecs are benchmarked.
+
+## Server resources
+
+- [ ] CPU bottlenecks understood.
+- [ ] Memory limits appropriate.
+- [ ] Disk I/O monitored.
+- [ ] Free space and merge headroom adequate.
+- [ ] Query concurrency controlled.
+- [ ] Background workloads considered.
+
+## Distributed workload
+
+- [ ] Shard skew measured.
+- [ ] Slow shards identified.
+- [ ] Distributed joins reviewed.
+- [ ] Network transfer measured.
+- [ ] Replica health checked.
+- [ ] Distributed insert backlog monitored.
+
+## Benchmarking
+
+- [ ] Representative dataset used.
+- [ ] Cache conditions documented.
+- [ ] Repeated runs completed.
+- [ ] p50 and p95 measured.
+- [ ] Concurrent workload tested.
+- [ ] One variable changed at a time.
+- [ ] Before/after results documented.
+
+---
+
+# Interview Questions and Answers
+
+## 1. Why is ClickHouse fast for analytical workloads?
+
+It uses columnar storage, compression, vectorized processing, sparse indexes and parallel execution.
+
+## 2. What is the most important MergeTree performance design decision?
+
+The sorting key, because it determines physical data order and influences pruning and query locality.
+
+## 3. What does EXPLAIN do?
+
+It shows how ClickHouse plans a query and, depending on the option, exposes indexes, plan stages or execution pipeline.
+
+## 4. What is the difference between EXPLAIN PLAN and EXPLAIN PIPELINE?
+
+PLAN shows the logical execution plan; PIPELINE shows processor stages and parallel execution structure.
+
+## 5. Does EXPLAIN provide actual runtime metrics?
+
+No. Use query logs, profiling and system metrics for actual execution behavior.
+
+## 6. What is a sparse primary index?
+
+An index that stores marks for data granules rather than one index entry for every row.
+
+## 7. Is the MergeTree primary key unique?
+
+No. It helps organize and prune data; it does not enforce uniqueness.
+
+## 8. What is partition pruning?
+
+Skipping partitions that cannot match a query's partition-related predicates.
+
+## 9. Should every table be partitioned by customer ID?
+
+No. High-cardinality partitioning can create excessive partitions and operational overhead.
+
+## 10. What is a data-skipping index?
+
+An index that stores metadata about blocks of data so ClickHouse can skip granules that cannot satisfy a predicate.
+
+## 11. What does a MinMax index store?
+
+Minimum and maximum values for an indexed expression within index blocks.
+
+## 12. What is a Set index?
+
+A skipping index that stores distinct values for an index block, subject to configured capacity.
+
+## 13. What is a Bloom filter?
+
+A probabilistic structure that can determine a value is absent or possibly present, with possible false positives.
+
+## 14. What is a token Bloom filter?
+
+A Bloom filter index designed for token-oriented predicates on string data.
+
+## 15. What is a projection?
+
+An alternate representation of table data, potentially with a different sort order or pre-aggregation, used to accelerate suitable queries.
+
+## 16. What is the difference between a projection and a materialized view?
+
+A projection is part of the source table's storage representation and can be selected by the optimizer. A materialized view writes results into a target table through its view processing model.
+
+## 17. Do incremental materialized views backfill historical data automatically?
+
+No. Existing source data generally requires a separate backfill.
+
+## 18. Why does compression improve query performance?
+
+It can reduce disk I/O and data transfer, though decompression consumes CPU.
+
+## 19. What is the trade-off between LZ4 and ZSTD?
+
+LZ4 is often chosen for speed, while ZSTD can provide stronger compression at a higher CPU cost depending on settings and data.
+
+## 20. What causes high memory usage?
+
+Large joins, high-cardinality aggregation, sorting, large intermediate results and excessive concurrency.
+
+## 21. How do you investigate CPU bottlenecks?
+
+Use query logs, thread logs, sampling profiling and Linux tools such as `top`, `pidstat` and `mpstat`.
+
+## 22. Why can more query threads reduce performance?
+
+They can increase contention, memory use, disk queueing and scheduling overhead.
+
+## 23. What causes disk I/O bottlenecks?
+
+Large scans, merge pressure, many small parts, slow storage and competing workloads.
+
+## 24. What is query concurrency management?
+
+Controlling simultaneous work through user profiles, limits, workload policies and admission controls.
+
+## 25. How do you optimize a slow query?
+
+Inspect its plan and runtime metrics, identify the dominant cost, reduce unnecessary reads or computation, change one variable and benchmark again.
+
+## 26. Why are p95 and p99 latency important?
+
+They reveal slow-tail behavior that averages can hide, especially under concurrency.
+
+## 27. Why can a distributed query be slower than a local query?
+
+It may incur fan-out, network transfer, remote execution, cross-shard joins and coordinator merge costs.
+
+## 28. How can you improve distributed joins?
+
+Co-locate related data where possible, reduce transferred columns, replicate small dimensions where appropriate and choose a suitable join strategy.
+
+## 29. What is a good benchmark?
+
+A repeatable test using representative data, query patterns, cache conditions and concurrency, with resource and latency measurements.
+
+## 30. Why should only one tuning variable be changed at a time?
+
+It makes the cause of a performance change easier to identify and allows the result to be reproduced.
+
+---
+
+# Knowledge Assessment
+
+You should be able to:
+
+- [ ] Explain ClickHouse performance fundamentals.
+- [ ] Analyze query execution.
+- [ ] Use EXPLAIN, PLAN and PIPELINE.
+- [ ] Profile queries and inspect query logs.
+- [ ] Optimize primary, partition and sorting keys.
+- [ ] Explain and evaluate MinMax, Set and Bloom filter indexes.
+- [ ] Evaluate token Bloom filters.
+- [ ] Use projections appropriately.
+- [ ] Optimize incremental materialized views.
+- [ ] Benchmark codecs and compression.
+- [ ] Diagnose memory, CPU and disk I/O bottlenecks.
+- [ ] Tune parallelism and concurrency.
+- [ ] Optimize slow queries.
+- [ ] Diagnose distributed query bottlenecks.
+- [ ] Build repeatable performance benchmarks.
+
+# Recommended Learning Sequence
+
+1. Establish query and server performance baselines.
+2. Learn query logs and profiling.
+3. Master `EXPLAIN`, `EXPLAIN PLAN` and `EXPLAIN PIPELINE`.
+4. Optimize partition and sorting keys.
+5. Evaluate data-skipping indexes.
+6. Learn projections and materialized views.
+7. Benchmark compression codecs.
+8. Diagnose memory and CPU.
+9. Diagnose disk I/O and merge contention.
+10. Tune parallel execution and concurrency.
+11. Optimize distributed queries and joins.
+12. Produce a benchmark report with before/after evidence.
+
+# Official Documentation
+
+Use documentation matching your ClickHouse version:
+
+- [ClickHouse Documentation](https://clickhouse.com/docs)
+- [EXPLAIN Statement](https://clickhouse.com/docs/sql-reference/statements/explain)
+- [Query Optimization](https://clickhouse.com/docs/optimize/query-optimization)
+- [Query Profiling](https://clickhouse.com/docs/operations/optimizing-performance/sampling-query-profiler)
+- [Query Log](https://clickhouse.com/docs/operations/system-tables/query_log)
+- [Primary Indexes](https://clickhouse.com/docs/optimize/sparse-primary-indexes)
+- [Data Skipping Indexes](https://clickhouse.com/docs/optimize/skipping-indexes)
+- [Projections](https://clickhouse.com/docs/data-modeling/projections)
+- [Incremental Materialized Views](https://clickhouse.com/docs/materialized-view/incremental-materialized-view)
+- [Compression](https://clickhouse.com/docs/data-compression/compression-in-clickhouse)
+- [Query Complexity Settings](https://clickhouse.com/docs/operations/settings/query-complexity)
+- [System Tables](https://clickhouse.com/docs/operations/system-tables)
+- [ClickHouse Benchmark Tool](https://clickhouse.com/docs/operations/utilities/clickhouse-benchmark)
+
+---
+
+**Module 11 complete – ClickHouse Performance Tuning.**
+
+Next recommended module: **Module 12 – ClickHouse Monitoring and Troubleshooting**, covering system tables, server metrics, Prometheus, Grafana, logs, alerts, resource monitoring, replication monitoring, query monitoring and incident diagnosis.

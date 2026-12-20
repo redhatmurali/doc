@@ -1,0 +1,2157 @@
+---
+title: Module 13 – PostgreSQL Security Administration
+description: Practical PostgreSQL DBA guide to security architecture, authentication, SCRAM, LDAP, certificates, TLS, pg_hba.conf, RBAC, least privilege, row-level security, encryption, audit logging, pgAudit, access monitoring, hardening and vulnerability management.
+sidebar_position: 13
+---
+
+# Module 13 – PostgreSQL Security Administration
+
+## Module objective
+
+This module covers the security controls a PostgreSQL DBA must design, configure, operate and review to protect database services and data.
+
+PostgreSQL security is a layered responsibility. It includes network exposure, client authentication, TLS, role and object privileges, row-level security, encryption, audit trails, monitoring, patch management and operational processes.
+
+The goal is to make access intentional, verifiable and limited to what each application, user and administrator requires.
+
+**Lab environment:** Use a dedicated PostgreSQL instance and test clients. LDAP, certificate authentication, TLS and pgAudit labs may require additional infrastructure and operating-system configuration. Do not change production authentication rules without a tested recovery path and an authorized change window.
+
+## Learning outcomes
+
+After completing this module, you should be able to:
+
+- Explain PostgreSQL's security architecture and trust boundaries.
+- Select and configure authentication methods.
+- Configure password authentication with SCRAM-SHA-256.
+- Understand LDAP and certificate authentication.
+- Configure and verify SSL/TLS.
+- Design secure `pg_hba.conf` rules.
+- Administer roles and privileges using RBAC.
+- Apply least privilege to users, applications and administrators.
+- Configure and test row-level security.
+- Understand encryption at rest and key-management responsibilities.
+- Configure audit logging and pgAudit.
+- Monitor database access and security events.
+- Apply a practical PostgreSQL hardening baseline.
+- Manage vulnerabilities, patching and security reviews.
+
+---
+
+## 1. PostgreSQL Security Architecture
+
+### 1.1 Security is layered
+
+PostgreSQL security should be designed as multiple layers rather than relying on a single password or firewall.
+
+Important layers:
+
+1. **Host security:** Operating-system accounts, filesystem permissions and service isolation.
+2. **Network security:** Firewall rules, private networks, routing and restricted exposure.
+3. **Connection security:** TLS encryption and certificate validation.
+4. **Authentication:** Verification of client identity.
+5. **Authorization:** Roles, grants, ownership and row-level policies.
+6. **Data protection:** Encryption, backup protection and secret management.
+7. **Audit and monitoring:** Recording and reviewing security-relevant events.
+8. **Lifecycle management:** Updates, vulnerability response and access reviews.
+
+### 1.2 PostgreSQL process and trust boundaries
+
+A PostgreSQL client connects to the server through a configured endpoint. The server evaluates connection rules and authenticates the client before allowing database access.
+
+After authentication, the connected role's privileges determine which databases, schemas, tables, sequences, functions and rows it can access.
+
+### 1.3 Authentication versus authorization
+
+- **Authentication:** Who is connecting?
+- **Authorization:** What may the authenticated role do?
+
+A successful login does not automatically grant access to every object. Conversely, a well-designed privilege model cannot compensate for weak authentication or exposed network access.
+
+### 1.4 Security roles
+
+Common role categories:
+
+- Application login roles.
+- Application owner or deployment roles.
+- Read-only reporting roles.
+- Read/write service roles.
+- Monitoring roles.
+- Backup roles.
+- Database administrators.
+- Break-glass emergency administrators.
+
+Separate login identities from object ownership and administrative responsibilities where practical.
+
+### 1.5 Security design principles
+
+- Deny access unless it is explicitly required.
+- Use individual identities for human access.
+- Avoid shared administrator accounts.
+- Keep application roles non-superuser.
+- Restrict network sources.
+- Encrypt connections across untrusted networks.
+- Protect secrets and backups.
+- Log privileged and sensitive activity.
+- Test recovery and administrative access.
+
+---
+
+## 2. Authentication Methods
+
+### 2.1 What is client authentication?
+
+PostgreSQL client authentication is configured in `pg_hba.conf`. Each record defines a connection type, database, role, address and authentication method.
+
+### 2.2 Common authentication methods
+
+| Method | Purpose |
+|---|---|
+| `trust` | Allows matching connections without password verification |
+| `password` | Sends a password in clear text at the PostgreSQL protocol authentication layer; use only over a protected channel |
+| `md5` | Legacy challenge-response method; deprecated in current PostgreSQL documentation |
+| `scram-sha-256` | Modern password challenge-response authentication |
+| `peer` | Uses operating-system identity for local connections |
+| `ident` | Uses an ident service to map client identity |
+| `ldap` | Authenticates using an LDAP service |
+| `cert` | Authenticates using client TLS certificates |
+| `gss` | Uses GSSAPI authentication where configured |
+| `sspi` | Uses Windows SSPI authentication |
+| `pam` | Uses Pluggable Authentication Modules |
+| `radius` | Uses RADIUS authentication |
+
+Availability and exact behavior depend on PostgreSQL build, platform and configuration.
+
+### 2.3 Authentication rule selection
+
+PostgreSQL uses the first matching `pg_hba.conf` record. If authentication fails for that record, PostgreSQL does not continue to a later matching rule.
+
+Rule order is therefore security-critical.
+
+### 2.4 Inspect active HBA file
+
+```sql
+SHOW hba_file;
+```
+
+### 2.5 Validate HBA configuration
+
+After editing, inspect parsing results:
+
+```sql
+SELECT
+    line_number,
+    type,
+    database,
+    user_name,
+    address,
+    auth_method,
+    error
+FROM pg_hba_file_rules
+ORDER BY line_number;
+```
+
+A non-null `error` indicates a configuration problem. This view describes the file contents; it does not prove that every client will match the intended rule.
+
+### 2.6 Reload authentication configuration
+
+```sql
+SELECT pg_reload_conf();
+```
+
+Check the PostgreSQL log for errors and test a new connection. Existing sessions are not necessarily reauthenticated when HBA rules change.
+
+---
+
+## 3. Password Authentication
+
+### 3.1 Password authentication overview
+
+Password authentication verifies a role's password using the configured PostgreSQL authentication method.
+
+The role password is stored as an authentication verifier, not as ordinary plaintext in `pg_authid`.
+
+### 3.2 Set a password
+
+Use an interactive client command to avoid putting a password into shell history or a process argument:
+
+```text
+\password application_user
+```
+
+A superuser or suitably privileged role can also manage role passwords through supported SQL interfaces, but interactive password entry is generally safer.
+
+### 3.3 Create a login role
+
+```sql
+CREATE ROLE app_login
+LOGIN;
+```
+
+Set its password interactively:
+
+```text
+\password app_login
+```
+
+### 3.4 Password policy
+
+PostgreSQL core does not provide a complete enterprise password lifecycle policy by itself. Combine database controls with identity management and organizational policy.
+
+Consider:
+
+- Unique passwords or centrally managed identity.
+- Strong password generation.
+- Secure secret distribution.
+- Rotation after exposure or role changes.
+- No passwords in source control.
+- No passwords in shell history.
+- Restrict access to password stores.
+- Remove unused login roles.
+- Monitor authentication failures.
+
+### 3.5 Password file for clients
+
+The client-side `.pgpass` file can store connection passwords for libpq applications.
+
+Example format:
+
+```text
+hostname:port:database:username:password
+```
+
+Protect the file with restrictive permissions. On Unix-like systems, libpq ignores a password file with overly permissive permissions; use:
+
+```bash
+chmod 0600 ~/.pgpass
+```
+
+Do not place real passwords in documentation, scripts or tickets.
+
+### 3.6 Avoid unsafe password handling
+
+Avoid:
+
+- Passwords embedded in command-line arguments.
+- Passwords committed to Git.
+- Shared credentials across applications.
+- Plaintext credentials in configuration management output.
+- Copying production secrets into lab systems.
+
+---
+
+## 4. SCRAM-SHA-256
+
+### 4.1 What is SCRAM?
+
+SCRAM-SHA-256 is a challenge-response password authentication mechanism supported by PostgreSQL. It avoids sending the plaintext password directly as part of the authentication exchange and uses a stronger verifier mechanism than legacy MD5 password storage.
+
+SCRAM does not encrypt the entire client/server connection. Use TLS to protect query data and other traffic in transit.
+
+### 4.2 Configure password encryption
+
+In `postgresql.conf`:
+
+```conf
+password_encryption = 'scram-sha-256'
+```
+
+This setting controls how newly assigned passwords are stored.
+
+### 4.3 Set or reset role passwords
+
+After applying the setting, reset passwords for roles that need SCRAM verifiers:
+
+```text
+\password app_login
+```
+
+Changing `password_encryption` does not automatically convert existing MD5 verifiers. Existing passwords need to be reset under the new setting.
+
+### 4.4 Configure HBA
+
+Example:
+
+```conf
+hostssl  appdb  app_login  10.20.30.0/24  scram-sha-256
+```
+
+This requires a TLS connection and SCRAM authentication for matching clients.
+
+### 4.5 Inspect verifier type safely
+
+Do not expose password verifier contents. A privileged DBA can inspect the authentication method prefix in `pg_authid.rolpassword`, but access to this catalog must remain highly restricted.
+
+For routine administration, verify the configured policy and test authentication instead of displaying verifier values.
+
+### 4.6 SCRAM migration checklist
+
+1. Confirm client driver and libpq compatibility.
+2. Set `password_encryption` to SCRAM.
+3. Reset affected role passwords securely.
+4. Update HBA rules to `scram-sha-256`.
+5. Test new connections.
+6. Confirm application compatibility.
+7. Remove obsolete MD5 rules when safe.
+8. Review logs for authentication failures.
+
+---
+
+## 5. LDAP Authentication
+
+### 5.1 What is LDAP authentication?
+
+LDAP authentication allows PostgreSQL to verify user credentials against an LDAP directory service.
+
+The database still uses PostgreSQL roles for database authorization. LDAP authentication does not automatically grant table privileges based on directory membership.
+
+### 5.2 LDAP authentication patterns
+
+PostgreSQL supports LDAP authentication modes including:
+
+- Simple bind.
+- Search and bind.
+
+Exact configuration parameters and supported options are documented for the installed release.
+
+### 5.3 Example HBA pattern
+
+Illustrative simple-bind rule:
+
+```conf
+hostssl  appdb  +app_users  10.20.30.0/24  ldap ldapserver=ldap.example.internal ldapport=636 ldaptls=1 ldapbasedn="dc=example,dc=internal"
+```
+
+This is a configuration pattern, not a complete universal LDAP setup. LDAP server certificates, directory schema, bind DN, search filters and TLS behavior must be matched to the directory service.
+
+### 5.4 LDAP security requirements
+
+- Use a trusted LDAP server.
+- Protect LDAP traffic with TLS.
+- Validate server certificates.
+- Use a restricted bind identity for search operations.
+- Protect bind passwords.
+- Restrict database client network sources.
+- Plan for directory outages.
+- Keep PostgreSQL authorization independent and explicit.
+
+### 5.5 LDAP operational considerations
+
+Test:
+
+- Correct user lookup.
+- Incorrect password.
+- Unknown user.
+- Directory outage.
+- Expired or disabled directory identity.
+- TLS certificate expiry.
+- Search filter and group membership behavior.
+
+Do not assume LDAP group membership automatically maps to PostgreSQL roles without an explicit, tested provisioning or authorization design.
+
+---
+
+## 6. Certificate Authentication
+
+### 6.1 What is certificate authentication?
+
+Certificate authentication uses TLS client certificates to authenticate clients. PostgreSQL validates the client certificate according to its TLS trust configuration and can map the certificate identity to a database role.
+
+### 6.2 Certificate authentication versus TLS
+
+TLS encrypts and protects the connection. Certificate authentication uses the client certificate as an identity credential.
+
+A TLS connection does not automatically mean client certificate authentication is enabled.
+
+### 6.3 Configure client certificate authentication
+
+Example HBA rule:
+
+```conf
+hostssl  appdb  cert_login  10.20.30.0/24  cert
+```
+
+The client must present a certificate trusted by the server's configured certificate authority.
+
+### 6.4 Certificate identity mapping
+
+By default, certificate identity mapping is based on the certificate's identity rules. `pg_ident.conf` can define mappings between external identities and PostgreSQL roles.
+
+Example HBA with map:
+
+```conf
+hostssl  appdb  +cert_users  10.20.30.0/24  cert map=client_cert_map
+```
+
+Illustrative `pg_ident.conf` entry:
+
+```conf
+client_cert_map  app-client-01  app_login
+```
+
+The exact certificate identity matching behavior must be verified against the PostgreSQL version and certificate fields used.
+
+### 6.5 Certificate lifecycle
+
+- Issue certificates from an approved CA.
+- Use unique client identities.
+- Protect private keys.
+- Set appropriate validity periods.
+- Renew before expiry.
+- Revoke compromised certificates.
+- Remove obsolete trust anchors.
+- Monitor certificate expiration.
+
+### 6.6 Certificate authentication lab
+
+1. Create a lab CA.
+2. Issue a server certificate and client certificate.
+3. Configure server certificate trust.
+4. Add an HBA `cert` rule.
+5. Configure an identity map if required.
+6. Connect with a client certificate.
+7. Test a certificate from an untrusted CA.
+8. Document renewal and revocation.
+
+---
+
+## 7. SSL/TLS Configuration
+
+### 7.1 Why TLS is important
+
+TLS protects data in transit between PostgreSQL and clients. It can provide:
+
+- Confidentiality.
+- Integrity.
+- Server identity verification.
+- Client identity verification when mutual TLS is configured.
+
+Use TLS for connections crossing untrusted or shared networks.
+
+### 7.2 Enable SSL
+
+In `postgresql.conf`:
+
+```conf
+ssl = on
+ssl_cert_file = 'server.crt'
+ssl_key_file = 'server.key'
+ssl_ca_file = 'root.crt'
+```
+
+The CA file is used for validating client certificates when configured. File names and paths must match the actual certificate deployment.
+
+### 7.3 Private key permissions
+
+Protect the server private key. PostgreSQL requires restrictive permissions or supported ownership and permission arrangements. Follow the official documentation for the operating system and deployment model.
+
+Example on a Unix-like system:
+
+```bash
+chmod 0600 server.key
+```
+
+Ensure the PostgreSQL service account can read the key.
+
+### 7.4 Client connection verification
+
+Use `sslmode=verify-full` with a trusted root certificate and a hostname matching the server certificate:
+
+```bash
+psql "host=db.example.internal dbname=appdb user=app_login sslmode=verify-full sslrootcert=/path/to/root.crt"
+```
+
+`verify-full` verifies the certificate chain and hostname. Do not use `sslmode=disable` or `sslmode=prefer` as a substitute for strict verification on untrusted networks.
+
+### 7.5 Check SSL sessions
+
+```sql
+SELECT
+    a.pid,
+    a.usename,
+    a.datname,
+    a.application_name,
+    s.ssl,
+    s.version,
+    s.cipher,
+    s.bits
+FROM pg_stat_activity a
+JOIN pg_stat_ssl s
+  ON s.pid = a.pid
+ORDER BY a.pid;
+```
+
+### 7.6 Require TLS through HBA
+
+Example:
+
+```conf
+hostssl  all  all  10.20.30.0/24  scram-sha-256
+hostnossl all all  10.20.30.0/24  reject
+```
+
+Rule ordering matters. Ensure the rejection rule does not unintentionally block intended traffic or leave other network ranges unprotected.
+
+### 7.7 TLS verification checklist
+
+- [ ] Server certificate is issued by a trusted CA.
+- [ ] Certificate hostname matches the connection hostname.
+- [ ] Certificate validity and expiry are checked.
+- [ ] Private key is protected.
+- [ ] Clients use strict certificate verification.
+- [ ] TLS protocol and cipher policy meet organizational standards.
+- [ ] Certificate renewal is automated or tracked.
+- [ ] Unencrypted network access is explicitly controlled.
+
+### 7.8 TLS troubleshooting
+
+Check:
+
+- Certificate expiry.
+- Hostname mismatch.
+- CA trust chain.
+- File permissions.
+- HBA `hostssl` matching.
+- Client `sslmode`.
+- Server logs.
+- DNS name used by the client.
+
+---
+
+## 8. pg_hba.conf Security
+
+### 8.1 What is pg_hba.conf?
+
+`pg_hba.conf` is PostgreSQL's host-based authentication configuration file. It defines which client connection attempts are accepted and how they are authenticated.
+
+### 8.2 Rule format
+
+A typical record:
+
+```text
+TYPE  DATABASE  USER  ADDRESS  METHOD  OPTIONS
+```
+
+Connection types include:
+
+- `local`
+- `host`
+- `hostssl`
+- `hostnossl`
+- `hostgssenc`
+- `hostnogssenc`
+
+Supported types vary by version and build.
+
+### 8.3 Example secure baseline
+
+Illustrative configuration:
+
+```conf
+# Local administrative access using OS identity
+local   all       postgres                         peer
+
+# Application access from a restricted subnet over TLS
+hostssl appdb     app_login   10.20.30.0/24       scram-sha-256
+
+# Reject non-TLS TCP connections from that subnet
+hostnossl appdb   app_login   10.20.30.0/24       reject
+
+# Reject all other remote connections unless separately allowed
+host    all       all         0.0.0.0/0           reject
+host    all       all         ::/0                reject
+```
+
+This is an example starting point. Existing replication, monitoring, backup and administrative connections may need separate, narrowly scoped rules.
+
+### 8.4 First matching rule
+
+PostgreSQL evaluates HBA rules in order and uses the first matching record. A failed authentication does not fall through to a later rule.
+
+Place specific rules before broader rules.
+
+### 8.5 Avoid trust
+
+Do not use broad rules such as:
+
+```conf
+host all all 0.0.0.0/0 trust
+```
+
+This permits matching clients to connect without password authentication and is unsafe for exposed or shared networks.
+
+### 8.6 Restrict source addresses
+
+Prefer explicit subnets or individual addresses over unrestricted ranges. Use firewall controls as an additional layer; HBA is not a replacement for network security.
+
+### 8.7 Validate changes
+
+```sql
+SELECT *
+FROM pg_hba_file_rules
+ORDER BY line_number;
+```
+
+Then reload and test both permitted and denied connection paths.
+
+### 8.8 HBA troubleshooting
+
+Check:
+
+1. Active HBA file path.
+2. Rule order.
+3. Connection type.
+4. Database and role match.
+5. Client source address.
+6. TLS state.
+7. Authentication method.
+8. LDAP/certificate dependencies.
+9. Configuration parse errors.
+10. Server logs.
+
+---
+
+## 9. Role-Based Access Control
+
+### 9.1 What is RBAC?
+
+Role-Based Access Control (RBAC) assigns privileges to roles. Users and applications become members of roles instead of receiving every object privilege individually.
+
+PostgreSQL roles can own objects, log in, inherit privileges and be granted membership in other roles.
+
+### 9.2 Create group roles
+
+```sql
+CREATE ROLE app_read;
+CREATE ROLE app_write;
+CREATE ROLE app_admin;
+```
+
+Group roles are often created as `NOLOGIN` roles that hold privileges.
+
+### 9.3 Create login roles
+
+```sql
+CREATE ROLE service_api LOGIN;
+CREATE ROLE report_user LOGIN;
+```
+
+Assign passwords or configure an external authentication method according to policy.
+
+### 9.4 Grant role membership
+
+```sql
+GRANT app_read TO report_user;
+GRANT app_read, app_write TO service_api;
+```
+
+Membership options and inheritance behavior have evolved across PostgreSQL versions. Review the `INHERIT`, `SET` and `ADMIN` options supported by the installed release.
+
+### 9.5 Database privileges
+
+```sql
+GRANT CONNECT ON DATABASE appdb TO app_read;
+```
+
+Other database-level privileges include `CREATE` and `TEMPORARY`.
+
+### 9.6 Schema privileges
+
+```sql
+GRANT USAGE ON SCHEMA app TO app_read;
+GRANT USAGE, CREATE ON SCHEMA app TO app_admin;
+```
+
+Grant `CREATE` only where required. A role with schema creation privileges can create objects in that schema.
+
+### 9.7 Table privileges
+
+```sql
+GRANT SELECT ON ALL TABLES IN SCHEMA app TO app_read;
+
+GRANT SELECT, INSERT, UPDATE, DELETE
+ON ALL TABLES IN SCHEMA app
+TO app_write;
+```
+
+### 9.8 Sequence privileges
+
+```sql
+GRANT USAGE, SELECT
+ON ALL SEQUENCES IN SCHEMA app
+TO app_write;
+```
+
+Sequence privileges may be needed for identity or serial-backed insert patterns, depending on the application and column definitions.
+
+### 9.9 Default privileges
+
+Default privileges affect objects created in the future by the specified object-creating role.
+
+```sql
+ALTER DEFAULT PRIVILEGES
+FOR ROLE app_owner
+IN SCHEMA app
+GRANT SELECT ON TABLES TO app_read;
+```
+
+Default privileges are not retroactive and apply to objects created by the specified role. Configure them for each relevant owner.
+
+### 9.10 Inspect role attributes
+
+```sql
+SELECT
+    rolname,
+    rolsuper,
+    rolinherit,
+    rolcreaterole,
+    rolcreatedb,
+    rolcanlogin,
+    rolreplication,
+    rolbypassrls
+FROM pg_roles
+ORDER BY rolname;
+```
+
+### 9.11 Inspect memberships
+
+```sql
+SELECT
+    member.rolname AS member_role,
+    granted.rolname AS granted_role,
+    m.admin_option
+FROM pg_auth_members m
+JOIN pg_roles member
+  ON member.oid = m.member
+JOIN pg_roles granted
+  ON granted.oid = m.roleid
+ORDER BY member.rolname, granted.rolname;
+```
+
+Membership columns and options can vary by release.
+
+### 9.12 Avoid unnecessary superuser privileges
+
+Application roles should not be superusers. Reserve superuser access for tightly controlled administration and emergency operations.
+
+---
+
+## 10. Least Privilege Principle
+
+### 10.1 What is least privilege?
+
+Least privilege means granting each identity only the minimum access required to perform its assigned work.
+
+It reduces the impact of compromised credentials, application defects and human error.
+
+### 10.2 Separate responsibilities
+
+A practical role model:
+
+| Role | Intended responsibility |
+|---|---|
+| `app_owner` | Owns application schema and objects; normally no interactive login |
+| `app_read` | Read-only access to required application objects |
+| `app_write` | Required application DML privileges |
+| `app_login` | Application connection identity |
+| `monitor_role` | Approved monitoring visibility |
+| `backup_role` | Required backup privileges and access |
+| `dba_admin` | Controlled database administration |
+
+Actual backup and monitoring privileges depend on tools and PostgreSQL version.
+
+### 10.3 Avoid granting all privileges
+
+Avoid broad grants such as:
+
+```sql
+GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO app_login;
+```
+
+unless there is a clearly documented and justified requirement.
+
+### 10.4 Revoke unnecessary defaults
+
+Review default privileges and schema access. In a new database, decide whether the default `PUBLIC` privileges on schemas and functions are appropriate for the application.
+
+Example:
+
+```sql
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+```
+
+Test application and extension behavior before changing existing environments.
+
+### 10.5 Access review
+
+Periodically review:
+
+- Login roles.
+- Superusers.
+- Roles with `CREATEROLE` or `CREATEDB`.
+- Roles with `BYPASSRLS`.
+- Role memberships.
+- Object owners.
+- Public grants.
+- Dormant accounts.
+- Application service identities.
+
+### 10.6 Remove unused login capability
+
+Where appropriate:
+
+```sql
+ALTER ROLE former_user NOLOGIN;
+```
+
+Do not drop a role until ownership, grants and dependencies have been reviewed.
+
+---
+
+## 11. Row-Level Security
+
+### 11.1 What is Row-Level Security?
+
+Row-Level Security (RLS) restricts which rows a role can read or modify using policies attached to a table.
+
+RLS is useful for multi-tenant applications and data separation requirements.
+
+### 11.2 Enable RLS
+
+```sql
+ALTER TABLE app.customer_records
+ENABLE ROW LEVEL SECURITY;
+```
+
+### 11.3 Create a policy
+
+Example using a tenant identifier:
+
+```sql
+CREATE POLICY tenant_isolation
+ON app.customer_records
+USING (
+    tenant_id = current_setting('app.tenant_id', true)::bigint
+)
+WITH CHECK (
+    tenant_id = current_setting('app.tenant_id', true)::bigint
+);
+```
+
+This is an illustrative policy. The application must set tenant context safely and consistently. A user-controlled session variable is not, by itself, a trustworthy identity boundary if clients can freely choose it.
+
+### 11.4 Set tenant context
+
+An application may set a transaction-local value:
+
+```sql
+BEGIN;
+
+SELECT set_config('app.tenant_id', '1001', true);
+
+SELECT *
+FROM app.customer_records;
+
+COMMIT;
+```
+
+The third argument to `set_config` makes the setting local to the transaction. The application must derive the tenant identity from an authenticated, trusted authorization context rather than accepting an arbitrary tenant ID from an untrusted caller.
+
+### 11.5 USING and WITH CHECK
+
+- `USING` controls which existing rows are visible or targetable.
+- `WITH CHECK` controls whether inserted or updated row values satisfy the policy.
+
+If omitted, PostgreSQL's default policy behavior applies according to the command and policy definition.
+
+### 11.6 Restrictive and permissive policies
+
+PostgreSQL supports permissive and restrictive policies. Permissive policies combine with OR behavior; restrictive policies combine with AND behavior. Understand policy composition before adding multiple policies.
+
+### 11.7 RLS bypass considerations
+
+- Table owners normally bypass RLS unless `FORCE ROW LEVEL SECURITY` is enabled.
+- Superusers bypass RLS.
+- Roles with `BYPASSRLS` bypass RLS.
+- `FORCE ROW LEVEL SECURITY` subjects the table owner to policies in normal operation, but does not override superuser or `BYPASSRLS` privileges.
+
+### 11.8 Force RLS
+
+```sql
+ALTER TABLE app.customer_records
+FORCE ROW LEVEL SECURITY;
+```
+
+Use this only after testing ownership, maintenance and application behavior.
+
+### 11.9 Inspect RLS policies
+
+```sql
+SELECT
+    schemaname,
+    tablename,
+    policyname,
+    permissive,
+    roles,
+    cmd,
+    qual,
+    with_check
+FROM pg_policies
+ORDER BY schemaname, tablename, policyname;
+```
+
+### 11.10 RLS testing checklist
+
+Test as the actual application role:
+
+1. Read rows for the permitted tenant.
+2. Attempt to read another tenant's rows.
+3. Insert a permitted tenant row.
+4. Attempt an unauthorized tenant insert.
+5. Update an allowed row.
+6. Attempt to move a row into another tenant.
+7. Test DELETE behavior.
+8. Test owner and administrative behavior.
+9. Test connection pooling and transaction context reset.
+10. Verify policies after migrations.
+
+### 11.11 RLS is not a complete security boundary by itself
+
+RLS does not replace authentication, object privileges, application authorization, secure tenant identity propagation or careful control of privileged roles.
+
+---
+
+## 12. Data Encryption
+
+### 12.1 Encryption in transit
+
+TLS protects data while it travels between PostgreSQL and clients. Use trusted certificates and strict hostname verification.
+
+### 12.2 Encryption at rest
+
+Encryption at rest protects database files, backups and storage media when they are not actively being used.
+
+PostgreSQL core does not provide transparent, general-purpose encryption of all data files at rest as a built-in database setting. Common approaches include:
+
+- Full-disk encryption.
+- Encrypted logical or physical backup storage.
+- Storage-system encryption.
+- Cloud-provider managed disk encryption.
+- Application-level field encryption for selected sensitive values.
+
+### 12.3 Application-level encryption
+
+Applications can encrypt selected fields before storing them in PostgreSQL. This can reduce the data exposed to database operators, but affects searching, indexing, sorting and key management.
+
+### 12.4 Encryption trade-offs
+
+Consider:
+
+- Key ownership and custody.
+- Key rotation.
+- Backup and restore access.
+- Performance overhead.
+- Search and indexing requirements.
+- Disaster recovery.
+- Application compatibility.
+- Regulatory requirements.
+
+### 12.5 Protect encryption keys
+
+Do not store encryption keys alongside encrypted data without a suitable security design. Use an approved KMS, HSM or secret-management service where appropriate.
+
+### 12.6 Backups
+
+Ensure backup encryption is included in the design. Database encryption does not automatically encrypt exported SQL dumps, copied WAL archives or external backup repositories.
+
+---
+
+## 13. Encryption at Rest
+
+### 13.1 Storage-level encryption
+
+A common approach is to encrypt the block device, volume or filesystem hosting PostgreSQL data.
+
+On Linux, technologies may include LUKS/dm-crypt. Cloud environments may offer managed volume encryption.
+
+### 13.2 What should be encrypted?
+
+Consider:
+
+- PGDATA.
+- WAL storage.
+- Tablespaces.
+- Temporary files.
+- Backup destinations.
+- WAL archives.
+- Replication and staging storage.
+- Database logs where sensitive.
+- Snapshots and exported data.
+
+### 13.3 Example Linux inspection
+
+```bash
+lsblk -f
+```
+
+```bash
+findmnt
+```
+
+Use these commands to inspect storage layout. Do not apply encryption to an active production filesystem without a migration and recovery plan.
+
+### 13.4 Encryption design checklist
+
+- [ ] Data volumes encrypted.
+- [ ] WAL volumes encrypted.
+- [ ] Backup repository encrypted.
+- [ ] Snapshot policy reviewed.
+- [ ] Key access restricted.
+- [ ] Key recovery documented.
+- [ ] Key rotation procedure tested.
+- [ ] Restore procedure tested.
+- [ ] Temporary and staging storage included.
+- [ ] Encryption status monitored.
+
+### 13.5 Key loss risk
+
+If encryption keys are lost, database files and backups may become unrecoverable. Protect key backups and recovery procedures with controls at least as strong as the encrypted data.
+
+---
+
+## 14. Audit Logging
+
+### 14.1 What is audit logging?
+
+Audit logging records security-relevant database activity so administrators can investigate access, changes and suspicious behavior.
+
+### 14.2 PostgreSQL logging capabilities
+
+Core PostgreSQL logging can record:
+
+- Connection and disconnection events.
+- Authentication failures.
+- DDL statements.
+- Selected statement categories.
+- Slow statements.
+- Lock waits and deadlocks.
+- Errors and server events.
+
+### 14.3 Example settings
+
+```conf
+log_connections = on
+log_disconnections = on
+log_min_error_statement = error
+log_lock_waits = on
+log_statement = 'ddl'
+```
+
+These settings may create substantial log volume. `log_statement` can expose sensitive SQL content and should be configured with privacy and compliance requirements in mind.
+
+### 14.4 Audit log design
+
+Define:
+
+- Events to record.
+- Users and roles in scope.
+- Required detail.
+- Retention duration.
+- Log destination.
+- Access permissions.
+- Integrity and centralization.
+- Time synchronization.
+- Review responsibilities.
+- Incident response process.
+
+### 14.5 Centralized logging
+
+Ship PostgreSQL logs to a protected log platform where appropriate. Examples include systems built around syslog, OpenSearch, Elasticsearch, Loki or a SIEM.
+
+Protect transport, storage, access and retention.
+
+### 14.6 Audit logs are not tamper-proof by default
+
+A database administrator or host administrator may be able to alter local logs. For stronger audit integrity, forward logs to a separately controlled system with appropriate access controls and retention protections.
+
+---
+
+## 15. pgAudit
+
+### 15.1 What is pgAudit?
+
+pgAudit is an extension that provides detailed session and object audit logging through PostgreSQL's logging system.
+
+It can record database activity categories useful for compliance, investigation and accountability.
+
+### 15.2 Compatibility
+
+Install a pgAudit build compatible with the PostgreSQL major version and operating-system package. Extension packaging and installation steps vary by distribution.
+
+### 15.3 Load pgAudit
+
+In `postgresql.conf`, configure the preload library:
+
+```conf
+shared_preload_libraries = 'pgaudit'
+```
+
+If other libraries are already configured, preserve them in the comma-separated list.
+
+A server restart is required for a change to `shared_preload_libraries`.
+
+### 15.4 Create the extension
+
+After restart:
+
+```sql
+CREATE EXTENSION pgaudit;
+```
+
+Create it in the database where the extension's SQL objects are required, following the installed pgAudit version's instructions.
+
+### 15.5 Configure audit categories
+
+Illustrative settings:
+
+```conf
+pgaudit.log = 'read, write, ddl, role'
+pgaudit.log_catalog = off
+```
+
+Available categories and exact behavior depend on pgAudit release. Review the matching version documentation.
+
+### 15.6 Audit categories
+
+Common categories include:
+
+- READ
+- WRITE
+- FUNCTION
+- ROLE
+- DDL
+- MISC
+- MISC_SET
+
+Use only the categories required by the audit policy. Logging every operation can create significant volume.
+
+### 15.7 Object audit logging
+
+pgAudit supports object audit logging through its role-based configuration. This can target selected objects rather than logging all activity globally.
+
+Object audit setup requires careful privilege and policy design. Follow the extension documentation for the installed release.
+
+### 15.8 pgAudit operational considerations
+
+- High audit volume can affect performance and storage.
+- Audit records may contain sensitive query text.
+- Log access must be restricted.
+- Log retention must meet policy.
+- Central forwarding should be reliable.
+- Test expected events before production rollout.
+- Review extension compatibility before PostgreSQL upgrades.
+
+### 15.9 Verify audit output
+
+Perform controlled SELECT, DML and DDL operations using test roles. Confirm the expected audit records appear and that unwanted categories are not being logged.
+
+---
+
+## 16. Security Auditing
+
+### 16.1 What is a security audit?
+
+A PostgreSQL security audit is a structured review of configuration, identities, privileges, data protection and operational controls.
+
+### 16.2 Review authentication
+
+Check:
+
+- HBA rule order.
+- Unrestricted address ranges.
+- `trust` rules.
+- Legacy MD5 use.
+- TLS requirements.
+- Password verifier policy.
+- LDAP and certificate dependencies.
+- Failed login patterns.
+
+### 16.3 Review privileged roles
+
+```sql
+SELECT
+    rolname,
+    rolsuper,
+    rolcreaterole,
+    rolcreatedb,
+    rolreplication,
+    rolbypassrls,
+    rolcanlogin
+FROM pg_roles
+WHERE rolsuper
+   OR rolcreaterole
+   OR rolcreatedb
+   OR rolreplication
+   OR rolbypassrls
+ORDER BY rolname;
+```
+
+Investigate every privileged role and confirm its owner and business purpose.
+
+### 16.4 Review database privileges
+
+```sql
+SELECT
+    datname,
+    datacl
+FROM pg_database
+ORDER BY datname;
+```
+
+### 16.5 Review schema privileges
+
+```sql
+SELECT
+    nspname,
+    nspacl
+FROM pg_namespace
+WHERE nspname NOT LIKE 'pg_%'
+  AND nspname <> 'information_schema'
+ORDER BY nspname;
+```
+
+### 16.6 Review table privileges
+
+```sql
+SELECT
+    table_schema,
+    table_name,
+    grantee,
+    privilege_type
+FROM information_schema.role_table_grants
+ORDER BY table_schema, table_name, grantee;
+```
+
+### 16.7 Review public grants
+
+Review privileges granted to `PUBLIC` on databases, schemas, tables, sequences and functions. Do not remove defaults blindly; extensions and application behavior may rely on them.
+
+### 16.8 Review RLS
+
+```sql
+SELECT
+    schemaname,
+    tablename,
+    rowsecurity,
+    forcerowsecurity
+FROM pg_tables
+WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+ORDER BY schemaname, tablename;
+```
+
+Use `pg_policies` to inspect policy definitions.
+
+### 16.9 Review security configuration
+
+```sql
+SELECT
+    name,
+    setting,
+    source,
+    pending_restart
+FROM pg_settings
+WHERE name IN (
+    'ssl',
+    'password_encryption',
+    'log_connections',
+    'log_disconnections',
+    'log_statement',
+    'log_min_duration_statement',
+    'shared_preload_libraries'
+)
+ORDER BY name;
+```
+
+### 16.10 Audit evidence
+
+Maintain:
+
+- Configuration snapshots.
+- Role and membership reports.
+- Privilege reports.
+- HBA rule review.
+- TLS certificate inventory.
+- Audit log samples.
+- Patch inventory.
+- Backup encryption evidence.
+- Access review approvals.
+- Findings and remediation records.
+
+---
+
+## 17. Database Access Monitoring
+
+### 17.1 Monitor connections
+
+```sql
+SELECT
+    usename,
+    datname,
+    application_name,
+    client_addr,
+    state,
+    count(*) AS sessions
+FROM pg_stat_activity
+GROUP BY usename, datname, application_name, client_addr, state
+ORDER BY sessions DESC;
+```
+
+### 17.2 Monitor failed authentication
+
+Failed authentication events are generally identified in PostgreSQL server logs. Use a centralized log platform or log parsing pipeline to count and correlate them.
+
+Do not assume `pg_stat_activity` provides a durable history of failed connection attempts.
+
+### 17.3 Monitor privileged sessions
+
+```sql
+SELECT
+    pid,
+    usename,
+    datname,
+    application_name,
+    client_addr,
+    backend_start,
+    state,
+    left(query, 300) AS query
+FROM pg_stat_activity
+WHERE usename IN (
+    SELECT rolname
+    FROM pg_roles
+    WHERE rolsuper
+)
+ORDER BY backend_start DESC;
+```
+
+Adapt this query to the organization's definition of privileged access, including non-superuser roles with elevated capabilities.
+
+### 17.4 Monitor TLS usage
+
+```sql
+SELECT
+    a.usename,
+    a.datname,
+    a.application_name,
+    a.client_addr,
+    s.ssl,
+    s.version,
+    s.cipher,
+    count(*) OVER (
+        PARTITION BY a.usename, s.ssl
+    ) AS matching_sessions
+FROM pg_stat_activity a
+JOIN pg_stat_ssl s
+  ON s.pid = a.pid
+ORDER BY a.usename, a.pid;
+```
+
+### 17.5 Monitor unusual access
+
+Look for:
+
+- New source IP addresses.
+- Unexpected application names.
+- Login activity outside expected windows.
+- Privileged roles used by applications.
+- Unusual database access patterns.
+- Repeated authentication failures.
+- Unexpected DDL.
+- Access after role disablement or staff departure.
+
+Use a baseline and investigate legitimate changes before declaring an incident.
+
+### 17.6 Monitoring permissions
+
+Use appropriate monitoring roles and restrict access to session query text and security metadata. Monitoring accounts should not need superuser access merely to read approved statistics.
+
+---
+
+## 18. Security Hardening
+
+### 18.1 Host hardening
+
+- Run PostgreSQL under a dedicated operating-system account.
+- Restrict access to PGDATA.
+- Restrict configuration and private key permissions.
+- Patch the operating system.
+- Disable unnecessary services.
+- Apply host firewall policy.
+- Restrict shell access.
+- Monitor privileged operating-system actions.
+
+### 18.2 Network hardening
+
+- Bind only to required interfaces.
+- Restrict port 5432 to approved sources.
+- Use private networks or VPN/ZTNA where appropriate.
+- Require TLS for untrusted network paths.
+- Avoid public database exposure.
+- Separate application, administration and replication networks where practical.
+
+### 18.3 PostgreSQL configuration
+
+Inspect:
+
+```sql
+SHOW listen_addresses;
+SHOW port;
+SHOW ssl;
+SHOW password_encryption;
+SHOW shared_preload_libraries;
+```
+
+Choose settings based on deployment needs rather than copying a generic hardening file.
+
+### 18.4 Role hardening
+
+- No application superusers.
+- Separate login and ownership roles.
+- Restrict `CREATEROLE` and `CREATEDB`.
+- Restrict `BYPASSRLS`.
+- Review replication privileges.
+- Remove dormant logins.
+- Avoid shared human accounts.
+- Grant only required object privileges.
+
+### 18.5 Schema hardening
+
+Review `PUBLIC` privileges and schema ownership. Ensure untrusted roles cannot create objects in schemas used by privileged applications or search paths.
+
+### 18.6 Search path security
+
+Avoid placing schemas writable by untrusted users ahead of trusted schemas in privileged code paths.
+
+For security-sensitive functions, consider a fixed safe `search_path` and schema-qualified object references. Review `SECURITY DEFINER` functions carefully.
+
+### 18.7 SECURITY DEFINER functions
+
+A `SECURITY DEFINER` function executes with the privileges of its owner. Risks include unsafe search paths and unintended privilege escalation.
+
+Best practices:
+
+- Use a dedicated, minimally privileged owner.
+- Set a safe `search_path`.
+- Schema-qualify referenced objects.
+- Revoke unnecessary `PUBLIC` EXECUTE privileges.
+- Review function code and dependencies.
+- Audit changes.
+
+### 18.8 Backup hardening
+
+- Encrypt backups.
+- Restrict backup role privileges.
+- Restrict repository access.
+- Protect WAL archives.
+- Keep independent copies.
+- Test restores.
+- Protect encryption keys separately.
+- Monitor backup access and deletion.
+
+### 18.9 Extension hardening
+
+- Install only required extensions.
+- Use trusted package sources.
+- Review extension privileges and ownership.
+- Track versions and security advisories.
+- Remove unused extensions only after dependency review.
+
+---
+
+## 19. Vulnerability Management
+
+### 19.1 What is vulnerability management?
+
+Vulnerability management is the ongoing process of identifying, prioritizing, remediating and verifying weaknesses in PostgreSQL, its extensions, the operating system and supporting infrastructure.
+
+### 19.2 Components in scope
+
+Review:
+
+- PostgreSQL server binaries.
+- PostgreSQL client libraries.
+- Extensions.
+- Operating system and packages.
+- OpenSSL and TLS libraries.
+- Database drivers.
+- Backup and monitoring agents.
+- Container base images.
+- Administrative tools.
+- Cloud and storage services.
+
+### 19.3 Inventory versions
+
+SQL:
+
+```sql
+SELECT version();
+```
+
+```sql
+SHOW server_version;
+```
+
+Linux package examples:
+
+```bash
+# Debian/Ubuntu
+apt list --installed | grep -E 'postgresql|libpq|openssl'
+```
+
+```bash
+# RHEL-family
+rpm -qa | grep -E 'postgresql|libpq|openssl'
+```
+
+Package names vary by distribution and PostgreSQL repository.
+
+### 19.4 Vulnerability sources
+
+Use authoritative sources:
+
+- PostgreSQL security announcements.
+- PostgreSQL release notes.
+- Distribution security advisories.
+- Extension maintainer advisories.
+- OpenSSL security advisories.
+- Relevant CVE databases.
+- Vendor and cloud-provider security notices.
+
+### 19.5 Prioritize vulnerabilities
+
+Consider:
+
+- Severity and exploitability.
+- Whether the vulnerable component is exposed.
+- Authentication requirements.
+- Privileges required.
+- Data sensitivity.
+- Availability impact.
+- Available mitigations.
+- Vendor support status.
+
+Do not prioritize using a CVSS score alone.
+
+### 19.6 Patch management process
+
+1. Inventory installed versions.
+2. Identify applicable advisories.
+3. Determine exposure and impact.
+4. Review supported upgrade paths.
+5. Check extension and driver compatibility.
+6. Test patches in staging.
+7. Confirm backup and recovery readiness.
+8. Schedule maintenance.
+9. Apply the update.
+10. Validate service and application behavior.
+11. Record evidence and close the finding.
+
+### 19.7 Minor and major upgrades
+
+Minor updates within a supported PostgreSQL major release generally use the normal package update process, subject to platform and vendor guidance.
+
+Major upgrades require a planned upgrade method such as `pg_upgrade`, logical migration or another supported approach. Test extensions, drivers, application behavior and rollback/recovery procedures.
+
+### 19.8 Unsupported versions
+
+A PostgreSQL major version outside its support period may no longer receive community security fixes. Plan migration to a supported major release and verify the current lifecycle policy.
+
+### 19.9 Vulnerability register
+
+Track:
+
+- Component.
+- Installed version.
+- Advisory or CVE.
+- Severity.
+- Exposure.
+- Affected systems.
+- Remediation owner.
+- Target date.
+- Mitigation.
+- Validation evidence.
+- Closure date.
+
+---
+
+# 20. Practical DBA Security SQL Reference
+
+## 20.1 List roles and attributes
+
+```sql
+SELECT
+    rolname,
+    rolsuper,
+    rolinherit,
+    rolcreaterole,
+    rolcreatedb,
+    rolreplication,
+    rolbypassrls,
+    rolcanlogin
+FROM pg_roles
+ORDER BY rolname;
+```
+
+## 20.2 Find login roles
+
+```sql
+SELECT
+    rolname,
+    rolsuper,
+    rolcreatedb,
+    rolcreaterole,
+    rolreplication,
+    rolbypassrls
+FROM pg_roles
+WHERE rolcanlogin
+ORDER BY rolname;
+```
+
+## 20.3 Find superusers
+
+```sql
+SELECT rolname
+FROM pg_roles
+WHERE rolsuper
+ORDER BY rolname;
+```
+
+## 20.4 Inspect role memberships
+
+```sql
+SELECT
+    member.rolname AS member,
+    granted.rolname AS granted_role,
+    m.admin_option
+FROM pg_auth_members m
+JOIN pg_roles member ON member.oid = m.member
+JOIN pg_roles granted ON granted.oid = m.roleid
+ORDER BY member.rolname, granted.rolname;
+```
+
+## 20.5 Inspect HBA rules
+
+```sql
+SELECT *
+FROM pg_hba_file_rules
+ORDER BY line_number;
+```
+
+## 20.6 Inspect SSL connections
+
+```sql
+SELECT
+    pid,
+    usename,
+    datname,
+    ssl,
+    version,
+    cipher
+FROM pg_stat_ssl
+ORDER BY pid;
+```
+
+## 20.7 Inspect RLS policies
+
+```sql
+SELECT *
+FROM pg_policies
+ORDER BY schemaname, tablename, policyname;
+```
+
+## 20.8 Inspect tables with RLS
+
+```sql
+SELECT
+    schemaname,
+    tablename,
+    rowsecurity,
+    forcerowsecurity
+FROM pg_tables
+WHERE rowsecurity
+ORDER BY schemaname, tablename;
+```
+
+## 20.9 Inspect extension inventory
+
+```sql
+SELECT
+    extname,
+    extversion
+FROM pg_extension
+ORDER BY extname;
+```
+
+## 20.10 Inspect privileged role attributes
+
+```sql
+SELECT
+    rolname,
+    rolsuper,
+    rolcreaterole,
+    rolcreatedb,
+    rolreplication,
+    rolbypassrls
+FROM pg_roles
+WHERE rolsuper
+   OR rolcreaterole
+   OR rolcreatedb
+   OR rolreplication
+   OR rolbypassrls
+ORDER BY rolname;
+```
+
+---
+
+# 21. Practical DBA Labs
+
+Use a disposable PostgreSQL cluster. Do not experiment with authentication changes on a production server without a tested recovery route and a second administrative session.
+
+## Lab 1 – Review PostgreSQL security architecture
+
+**Objective:** Map the security layers.
+
+Tasks:
+
+1. Identify the PostgreSQL service account.
+2. Inspect PGDATA and configuration permissions.
+3. Identify listening interfaces and port.
+4. Locate `pg_hba.conf`.
+5. Inspect roles and memberships.
+6. Identify TLS status.
+7. Document backup and log protection.
+
+**Deliverable:** PostgreSQL security architecture diagram and findings.
+
+## Lab 2 – Test authentication methods
+
+**Objective:** Understand HBA authentication behavior.
+
+Tasks:
+
+1. Inspect current HBA rules.
+2. Create a test login role.
+3. Add a narrowly scoped test rule.
+4. Test a valid connection.
+5. Test an invalid password.
+6. Test a denied source or database.
+7. Inspect logs.
+8. Restore the original test configuration.
+
+**Deliverable:** Authentication test report.
+
+## Lab 3 – Migrate a lab role to SCRAM
+
+**Objective:** Configure SCRAM-SHA-256.
+
+Tasks:
+
+1. Check current `password_encryption`.
+2. Set it to SCRAM in the lab.
+3. Reset the test role password.
+4. Add an HBA SCRAM rule.
+5. Connect using a compatible client.
+6. Test incorrect credentials.
+7. Document client compatibility.
+
+**Deliverable:** SCRAM migration checklist.
+
+## Lab 4 – LDAP authentication
+
+**Objective:** Understand directory-backed authentication.
+
+Tasks:
+
+1. Prepare a test LDAP service or approved lab directory.
+2. Create a test directory identity.
+3. Configure PostgreSQL LDAP parameters.
+4. Protect LDAP traffic using TLS.
+5. Add a restricted HBA rule.
+6. Test valid and invalid credentials.
+7. Test directory unavailability.
+8. Document PostgreSQL role authorization separately.
+
+**Deliverable:** LDAP integration notes.
+
+## Lab 5 – Configure certificate authentication
+
+**Objective:** Authenticate a client with a TLS certificate.
+
+Tasks:
+
+1. Create a lab CA.
+2. Issue server and client certificates.
+3. Configure PostgreSQL certificate trust.
+4. Add an HBA `cert` rule.
+5. Configure role mapping if needed.
+6. Connect with a trusted certificate.
+7. Test an untrusted certificate.
+8. Record renewal and revocation steps.
+
+**Deliverable:** Certificate authentication runbook.
+
+## Lab 6 – Configure TLS with hostname verification
+
+**Objective:** Encrypt and verify client connections.
+
+Tasks:
+
+1. Configure a server certificate.
+2. Enable SSL in PostgreSQL.
+3. Configure the client root CA.
+4. Connect with `sslmode=verify-full`.
+5. Confirm TLS using `pg_stat_ssl`.
+6. Test a hostname mismatch.
+7. Test an untrusted CA.
+8. Document certificate renewal.
+
+**Deliverable:** TLS deployment checklist.
+
+## Lab 7 – Harden pg_hba.conf
+
+**Objective:** Build a least-exposure HBA policy.
+
+Tasks:
+
+1. Inventory application and administration source networks.
+2. Identify required connection types.
+3. Create narrow rules.
+4. Require TLS for remote application access.
+5. Reject unwanted paths.
+6. Validate with `pg_hba_file_rules`.
+7. Test permitted and denied connections.
+8. Document rule order.
+
+**Deliverable:** Reviewed HBA policy.
+
+## Lab 8 – Implement RBAC
+
+**Objective:** Separate login roles from privilege roles.
+
+Tasks:
+
+1. Create a non-login owner role.
+2. Create read and write group roles.
+3. Create separate login roles.
+4. Grant schema, table and sequence privileges.
+5. Configure default privileges.
+6. Test allowed operations.
+7. Test denied operations.
+8. Review role memberships.
+
+**Deliverable:** Role and privilege matrix.
+
+## Lab 9 – Apply least privilege
+
+**Objective:** Remove excessive application permissions.
+
+Tasks:
+
+1. Inspect existing role attributes.
+2. Identify superuser and elevated roles.
+3. Review application object grants.
+4. Create narrower group roles.
+5. Move application logins into required groups.
+6. Remove unnecessary grants.
+7. Test application workflows.
+8. Document rollback.
+
+**Deliverable:** Least-privilege review.
+
+## Lab 10 – Implement row-level security
+
+**Objective:** Isolate tenant rows.
+
+Tasks:
+
+1. Create a tenant-aware test table.
+2. Create two test tenants.
+3. Enable RLS.
+4. Create SELECT and write policies.
+5. Test with the actual non-owner application role.
+6. Attempt cross-tenant reads and writes.
+7. Test transaction-local tenant context with a pool-like connection reuse pattern.
+8. Review owner and bypass behavior.
+
+**Deliverable:** RLS test report.
+
+## Lab 11 – Review encryption at rest
+
+**Objective:** Build an at-rest encryption design.
+
+Tasks:
+
+1. Map PGDATA, WAL, tablespaces and backup storage.
+2. Identify storage encryption controls.
+3. Inspect encryption status using approved OS or cloud tools.
+4. Document key ownership and access.
+5. Define key rotation and recovery.
+6. Confirm backup encryption.
+7. Review restore dependencies.
+
+**Deliverable:** Encryption and key-management design.
+
+## Lab 12 – Configure audit logging
+
+**Objective:** Capture selected security events.
+
+Tasks:
+
+1. Review current logging configuration.
+2. Enable appropriate connection logging.
+3. Configure DDL logging in the lab.
+4. Generate controlled events.
+5. Inspect log output.
+6. Review sensitive data exposure.
+7. Define retention and forwarding.
+
+**Deliverable:** Audit logging policy and sample evidence.
+
+## Lab 13 – Install and test pgAudit
+
+**Objective:** Configure extension-based auditing.
+
+Tasks:
+
+1. Check package compatibility.
+2. Install the matching pgAudit package.
+3. Add `pgaudit` to `shared_preload_libraries`.
+4. Restart the lab server.
+5. Create the extension.
+6. Configure selected audit categories.
+7. Execute controlled SELECT, DML and DDL.
+8. Review log volume and records.
+
+**Deliverable:** pgAudit deployment and verification notes.
+
+## Lab 14 – Perform a security audit
+
+**Objective:** Review roles, grants and security controls.
+
+Tasks:
+
+1. Export role attributes.
+2. Review role memberships.
+3. Review HBA rules.
+4. Review database and schema privileges.
+5. Review `PUBLIC` grants.
+6. Review RLS tables and policies.
+7. Review TLS connections.
+8. Review extension inventory.
+9. Record findings and owners.
+
+**Deliverable:** PostgreSQL security audit report.
+
+## Lab 15 – Monitor database access
+
+**Objective:** Detect unusual connection behavior.
+
+Tasks:
+
+1. Group sessions by role and source address.
+2. Identify privileged sessions.
+3. Review TLS usage.
+4. Review failed authentication logs.
+5. Define an expected application baseline.
+6. Identify unusual test activity.
+7. Design alerts and escalation.
+
+**Deliverable:** Database access monitoring dashboard requirements.
+
+## Lab 16 – Build a hardening baseline
+
+**Objective:** Create a repeatable secure configuration.
+
+Tasks:
+
+1. Review host and filesystem permissions.
+2. Review network exposure.
+3. Review HBA rules.
+4. Review role attributes and grants.
+5. Review TLS settings.
+6. Review logging and audit.
+7. Review backup protection.
+8. Review extensions and patch status.
+9. Document approved exceptions.
+
+**Deliverable:** PostgreSQL hardening checklist.
+
+## Lab 17 – Vulnerability management exercise
+
+**Objective:** Manage a PostgreSQL security advisory.
+
+Tasks:
+
+1. Inventory PostgreSQL and extension versions.
+2. Identify a relevant published advisory.
+3. Determine affected components.
+4. Assess exposure and impact.
+5. Review supported patch or upgrade path.
+6. Test in staging.
+7. Validate application and extension compatibility.
+8. Record remediation evidence.
+
+**Deliverable:** Vulnerability assessment and patch record.
+
+---
+
+# 22. Production PostgreSQL Security Checklist
+
+## Authentication and network
+
+- [ ] HBA rules reviewed.
+- [ ] No broad `trust` rules.
+- [ ] Remote sources restricted.
+- [ ] SCRAM-SHA-256 used for password authentication where supported.
+- [ ] LDAP traffic protected.
+- [ ] Certificate authentication reviewed where used.
+- [ ] TLS required on untrusted network paths.
+- [ ] Client hostname and CA verification enabled.
+- [ ] Authentication failures monitored.
+
+## Roles and privileges
+
+- [ ] Application roles are not superusers.
+- [ ] Login and ownership roles separated.
+- [ ] Least privilege applied.
+- [ ] Role memberships reviewed.
+- [ ] `CREATEROLE`, `CREATEDB` and replication privileges restricted.
+- [ ] `BYPASSRLS` restricted.
+- [ ] `PUBLIC` grants reviewed.
+- [ ] Default privileges configured.
+- [ ] Dormant login roles disabled or removed after dependency review.
+
+## Data protection
+
+- [ ] Data-at-rest encryption design approved.
+- [ ] WAL and backup storage included.
+- [ ] Encryption keys protected separately.
+- [ ] Key recovery tested.
+- [ ] Backup encryption verified.
+- [ ] TLS certificate lifecycle monitored.
+- [ ] Sensitive data exposure reviewed.
+
+## Auditing and monitoring
+
+- [ ] Connection and authentication events logged.
+- [ ] DDL audit requirements defined.
+- [ ] pgAudit used where required and supported.
+- [ ] Logs centrally protected where appropriate.
+- [ ] Audit retention documented.
+- [ ] Privileged access monitored.
+- [ ] RLS policies reviewed and tested.
+- [ ] Security alerts tested.
+
+## Hardening and vulnerabilities
+
+- [ ] Host access restricted.
+- [ ] PostgreSQL network exposure minimized.
+- [ ] Search path and SECURITY DEFINER functions reviewed.
+- [ ] Extensions inventoried.
+- [ ] PostgreSQL version supported.
+- [ ] OS and dependency patches tracked.
+- [ ] Vulnerability findings assigned and remediated.
+- [ ] Upgrade and recovery procedures tested.
+
+---
+
+# 23. What You Must Master
+
+Prioritize these DBA capabilities:
+
+1. Understand PostgreSQL authentication and authorization.
+2. Configure SCRAM-SHA-256 safely.
+3. Understand LDAP and certificate authentication.
+4. Configure TLS with certificate verification.
+5. Design secure and correctly ordered `pg_hba.conf` rules.
+6. Create role-based privilege models.
+7. Apply least privilege.
+8. Configure and test RLS.
+9. Understand encryption at rest and key management.
+10. Configure PostgreSQL audit logging.
+11. Deploy and operate pgAudit where required.
+12. Audit roles, grants and security configuration.
+13. Monitor database access.
+14. Harden PostgreSQL and manage vulnerabilities.
+
+## Suggested study sequence
+
+| Stage | Topics | Suggested effort |
+|---|---|---:|
+| 1 | Security architecture and authentication | 2 days |
+| 2 | Password authentication and SCRAM | 2 days |
+| 3 | LDAP and certificate authentication | 2–3 days |
+| 4 | TLS and pg_hba.conf | 2 days |
+| 5 | RBAC and least privilege | 3 days |
+| 6 | Row-Level Security | 2 days |
+| 7 | Encryption and key management | 2 days |
+| 8 | Audit logging and pgAudit | 2–3 days |
+| 9 | Security auditing and access monitoring | 2 days |
+| 10 | Hardening and vulnerability management | 2 days |
+| 11 | Practical labs and security review | 2–3 days |
+
+**Suggested total:** Approximately 21–24 focused study days, including practical labs.
+
+## Next module
+
+**Module 14 – PostgreSQL Maintenance and Administration**
+
+Suggested topics:
+
+1. Routine database maintenance.
+2. VACUUM and ANALYZE operations review.
+3. REINDEX and index maintenance.
+4. Database and object size management.
+5. Tablespace administration.
+6. Connection and session administration.
+7. Role and privilege maintenance.
+8. Configuration management.
+9. Extension management.
+10. Database health review.
+11. Maintenance scheduling.
+12. Capacity and lifecycle planning.
+13. PostgreSQL service administration.
+14. Operational runbooks.
+15. Change management.
+16. Production DBA best practices.
+
+---
+
+# Official Documentation and References
+
+Use documentation that matches the installed PostgreSQL and pgAudit versions.
+
+- [PostgreSQL Documentation](https://www.postgresql.org/docs/)
+- [Client Authentication](https://www.postgresql.org/docs/current/client-authentication.html)
+- [The pg_hba.conf File](https://www.postgresql.org/docs/current/auth-pg-hba-conf.html)
+- [Password Authentication](https://www.postgresql.org/docs/current/auth-password.html)
+- [LDAP Authentication](https://www.postgresql.org/docs/current/auth-ldap.html)
+- [Certificate Authentication](https://www.postgresql.org/docs/current/auth-cert.html)
+- [SSL/TLS](https://www.postgresql.org/docs/current/ssl-tcp.html)
+- [Database Roles](https://www.postgresql.org/docs/current/user-manag.html)
+- [Privileges](https://www.postgresql.org/docs/current/ddl-priv.html)
+- [Row Security Policies](https://www.postgresql.org/docs/current/ddl-rowsecurity.html)
+- [Encryption Options](https://www.postgresql.org/docs/current/encryption-options.html)
+- [Error Reporting and Logging](https://www.postgresql.org/docs/current/runtime-config-logging.html)
+- [pgAudit Project](https://github.com/pgaudit/pgaudit)
+
+## Version and operational notes
+
+- Authentication methods and configuration parameters vary by PostgreSQL version and build.
+- SCRAM is preferred over legacy MD5 authentication. Check client and driver compatibility before migration.
+- Changing `password_encryption` does not automatically convert existing role password verifiers; reset passwords as part of migration.
+- `shared_preload_libraries` changes require a PostgreSQL restart.
+- Install pgAudit builds compatible with the exact PostgreSQL major version.
+- RLS does not constrain superusers or roles with `BYPASSRLS`; table owners normally bypass policies unless `FORCE ROW LEVEL SECURITY` is enabled.
+- PostgreSQL core does not provide transparent, general-purpose encryption of all database files at rest as a simple configuration switch. Plan storage, backup or application-level encryption and key management.
+- TLS encrypts transport; it does not replace authentication or authorization.
+- Audit logging can generate substantial volume and may capture sensitive query information.
+- Test authentication and HBA changes using a separate session and preserve a recovery path before applying them to production.

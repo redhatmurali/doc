@@ -1,0 +1,575 @@
+---
+title: Module 06.06 – Autoencoders, GANs and GPU Acceleration
+description: Learn autoencoders, generative adversarial networks, deep-learning optimisation, GPU acceleration and experiment tracking.
+sidebar_position: 6
+---
+
+# Module 06.06 – Autoencoders, GANs and GPU Acceleration
+
+## 1. Learning objectives
+
+- Explain autoencoders and latent representations.
+- Understand encoder, decoder and reconstruction loss.
+- Describe denoising and variational autoencoders at a high level.
+- Explain the generator and discriminator in GANs.
+- Understand adversarial training challenges.
+- Plan deep-learning training and optimisation.
+- Understand GPU acceleration, CUDA and mixed precision.
+- Use TensorBoard and Weights & Biases to monitor experiments.
+- Recognise deployment, reproducibility and resource-management considerations.
+
+## 2. Autoencoders
+
+An autoencoder is a neural network trained to reconstruct its input. It contains an encoder that maps input data into a latent representation and a decoder that reconstructs the input from that representation.
+
+```text
+Input
+  |
+  v
+Encoder
+  |
+  v
+Latent representation (compressed code)
+  |
+  v
+Decoder
+  |
+  v
+Reconstructed input
+```
+
+The training objective commonly minimises reconstruction error between input and reconstruction.
+
+### 2.1 Encoder
+
+The encoder maps an input into a lower-dimensional or otherwise constrained representation. This representation is called the latent code.
+
+### 2.2 Decoder
+
+The decoder maps the latent code back to the original input space.
+
+### 2.3 Reconstruction loss
+
+For numeric data, common reconstruction objectives include MSE or MAE. For binary-valued data, binary cross-entropy may be appropriate when the decoder output and data assumptions match.
+
+The loss must match the input representation and output activation.
+
+### 2.4 Why use autoencoders?
+
+- Learn compact representations.
+- Denoise corrupted inputs.
+- Detect anomalies using reconstruction error.
+- Pretrain or explore representations.
+- Compress or reconstruct data in constrained settings.
+
+A low reconstruction error does not automatically mean a representation is useful for a downstream task.
+
+## 3. PyTorch autoencoder example
+
+This simple example uses flattened 28x28 grayscale images.
+
+```python
+import torch
+from torch import nn
+
+class Autoencoder(nn.Module):
+    def __init__(self, latent_dim=32):
+        super().__init__()
+        self.encoder = nn.Sequential(
+            nn.Linear(28 * 28, 256),
+            nn.ReLU(),
+            nn.Linear(256, latent_dim)
+        )
+        self.decoder = nn.Sequential(
+            nn.Linear(latent_dim, 256),
+            nn.ReLU(),
+            nn.Linear(256, 28 * 28),
+            nn.Sigmoid()
+        )
+
+    def forward(self, x):
+        z = self.encoder(x)
+        reconstruction = self.decoder(z)
+        return reconstruction
+
+model = Autoencoder(latent_dim=32)
+sample = torch.rand(16, 28 * 28)
+reconstruction = model(sample)
+print(reconstruction.shape)
+```
+
+This assumes input values are scaled to [0, 1]. Train with a suitable reconstruction loss and compare original and reconstructed images.
+
+## 4. Denoising Autoencoders
+
+A denoising autoencoder receives a corrupted version of an input and learns to reconstruct the clean original.
+
+```text
+Clean input -> Add noise -> Encoder -> Latent code -> Decoder
+     |                                             |
+     +---------------- Target clean input <--------+
+```
+
+The corruption process should reflect plausible noise for the application. For images, this may be masking or additive noise. For operational data, corruption may represent missing or noisy measurements.
+
+## 5. Variational Autoencoders (VAE)
+
+A Variational Autoencoder learns a probabilistic latent representation. Instead of mapping an input to one fixed latent vector, the encoder estimates parameters of a latent distribution, commonly a mean and log variance.
+
+Training typically combines:
+- Reconstruction loss.
+- A regularisation term such as KL divergence that encourages the latent distribution to follow a chosen prior.
+
+The probabilistic latent space can support sampling and generation. VAEs are conceptually different from ordinary deterministic autoencoders.
+
+## 6. Generative Adversarial Networks (GANs)
+
+A GAN contains two neural networks trained in an adversarial process:
+
+- **Generator:** creates synthetic samples from random noise or conditioning input.
+- **Discriminator:** attempts to distinguish real samples from generated samples.
+
+```text
+Random noise
+     |
+     v
+ Generator ---------> Generated sample
+                          |
+Real sample --------------+----> Discriminator
+                                  |
+                                  v
+                          Real / generated score
+```
+
+The generator tries to produce samples that the discriminator cannot distinguish from real data. The discriminator tries to distinguish them.
+
+### 6.1 Adversarial training
+
+GAN training alternates between updating the discriminator and generator. Both networks influence each other's learning signal.
+
+### 6.2 GAN challenges
+
+- **Mode collapse:** generator produces limited varieties of outputs.
+- **Training instability:** one network can overpower the other.
+- **Vanishing gradients:** generator may receive weak learning signals.
+- **Evaluation difficulty:** visual quality and diversity are not captured by one simple metric.
+
+GAN training requires careful architecture, normalisation, learning-rate and objective choices.
+
+### 6.3 GAN use cases
+
+- Image generation.
+- Image-to-image translation.
+- Data augmentation research.
+- Super-resolution research.
+- Synthetic data generation under suitable validation and governance.
+
+Synthetic data must not be assumed privacy-safe or representative without evaluation.
+
+## 7. Autoencoder versus GAN
+
+| Aspect | Autoencoder | GAN |
+|---|---|---|
+| Main structure | Encoder and decoder | Generator and discriminator |
+| Training objective | Reconstruction or probabilistic objective | Adversarial objective |
+| Main aim | Reconstruct or learn latent representation | Generate realistic samples |
+| Common challenge | Meaningful latent representation | Training instability and mode collapse |
+| Output | Reconstruction | Generated sample |
+
+## 8. Model Training and Optimization
+
+Deep-learning training is an engineering workflow, not only a choice of architecture.
+
+### 8.1 Define the experiment
+
+Record:
+- Task and target.
+- Dataset and version.
+- Preprocessing.
+- Model architecture.
+- Loss function.
+- Optimizer and learning-rate schedule.
+- Batch size and number of epochs.
+- Hardware and framework versions.
+- Validation metrics and stopping criteria.
+
+### 8.2 Efficient training practices
+
+- Use DataLoader workers appropriately.
+- Keep data pipelines efficient.
+- Use pinned memory when beneficial for CPU-to-GPU transfers.
+- Avoid unnecessary synchronisation between CPU and GPU.
+- Profile before optimising.
+- Use mixed precision when supported and validated.
+- Save checkpoints and resume long jobs.
+- Track validation metrics and monitor overfitting.
+
+### 8.3 Checkpointing
+
+Save model state, optimizer state, epoch and relevant configuration so training can resume.
+
+```python
+import torch
+
+checkpoint = {
+    "epoch": epoch,
+    "model_state_dict": model.state_dict(),
+    "optimizer_state_dict": optimizer.state_dict(),
+}
+
+torch.save(checkpoint, "checkpoint.pt")
+```
+
+To resume, instantiate the same model and optimizer architecture, load their states and continue from the recorded epoch. Treat checkpoint files as trusted inputs; loading arbitrary untrusted pickle-based files can be unsafe.
+
+### 8.4 Reproducibility
+
+Set seeds where appropriate, record versions, preserve data splits and store configuration. GPU kernels and distributed operations may still be nondeterministic in some settings.
+
+## 9. GPU Acceleration
+
+A Graphics Processing Unit (GPU) contains many processing units that can execute suitable parallel operations efficiently. Deep-learning workloads often involve large matrix and tensor operations that can benefit from GPU acceleration.
+
+### 9.1 CPU versus GPU
+
+| CPU | GPU |
+|---|---|
+| General-purpose processing | Highly parallel throughput-oriented processing |
+| Often strong for control flow and small workloads | Often strong for large tensor operations |
+| Commonly used for data preparation | Commonly used for neural-network training and inference |
+| Lower parallel arithmetic throughput for many ML workloads | High throughput when workload and memory transfer justify it |
+
+A GPU does not guarantee faster training. Small models, tiny batches, data-loading bottlenecks or frequent transfers may make CPU execution competitive.
+
+### 9.2 CUDA
+
+CUDA is NVIDIA's parallel computing platform and programming model. Deep-learning frameworks use CUDA-enabled libraries and kernels to execute operations on supported NVIDIA GPUs.
+
+CUDA compatibility depends on:
+- GPU architecture.
+- Driver.
+- Framework build.
+- CUDA runtime and library requirements.
+
+Follow the framework's current installation matrix. Installing a system CUDA toolkit is not always required for a prebuilt framework package, but compatible drivers are required.
+
+### 9.3 Check GPU availability in PyTorch
+
+```python
+import torch
+
+print("PyTorch:", torch.__version__)
+print("CUDA available:", torch.cuda.is_available())
+
+if torch.cuda.is_available():
+    print("GPU:", torch.cuda.get_device_name(0))
+```
+
+### 9.4 Move model and tensors to the device
+
+```python
+import torch
+from torch import nn
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+model = nn.Linear(100, 10).to(device)
+x = torch.randn(32, 100).to(device)
+
+output = model(x)
+print(output.device)
+```
+
+The model and input tensors must be on compatible devices.
+
+## 10. Mixed Precision
+
+Mixed-precision training uses lower-precision representations for suitable operations to improve performance and reduce memory use. Some operations may still use higher precision for numerical stability.
+
+PyTorch supports automatic mixed precision (AMP).
+
+```python
+import torch
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# Inside a training loop, for supported CUDA workflows:
+scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
+
+for inputs, targets in train_loader:
+    inputs = inputs.to(device)
+    targets = targets.to(device)
+
+    optimizer.zero_grad()
+
+    with torch.autocast(
+        device_type=device.type,
+        dtype=torch.float16,
+        enabled=(device.type == "cuda")
+    ):
+        outputs = model(inputs)
+        loss = criterion(outputs, targets)
+
+    scaler.scale(loss).backward()
+    scaler.step(optimizer)
+    scaler.update()
+```
+
+This is a template for CUDA float16 training. Exact AMP APIs and supported dtypes vary by framework version and hardware. For some GPUs, bfloat16 is a suitable alternative. Validate numerical stability and model quality.
+
+## 11. GPU memory management
+
+Common practices:
+- Reduce batch size when out of memory.
+- Use smaller input dimensions where appropriate.
+- Use mixed precision when safe.
+- Avoid retaining computation graphs unnecessarily.
+- Use `torch.no_grad()` or inference mode for inference.
+- Release references to large tensors when no longer needed.
+- Profile memory and activation sizes.
+- Consider gradient accumulation if a larger effective batch is required.
+
+Gradient accumulation simulates a larger batch by accumulating gradients over multiple smaller batches before an optimizer update. Scale the loss appropriately and clear gradients only at the correct update boundary.
+
+## 12. TensorBoard
+
+TensorBoard visualises training metrics, model graphs and other experiment information. PyTorch provides `SummaryWriter`.
+
+```python
+from torch.utils.tensorboard import SummaryWriter
+
+writer = SummaryWriter("runs/deep-learning-baseline")
+
+for epoch in range(10):
+    train_loss = 0.5  # Replace with measured training loss
+    validation_loss = 0.6  # Replace with measured validation loss
+
+    writer.add_scalar("Loss/train", train_loss, epoch)
+    writer.add_scalar("Loss/validation", validation_loss, epoch)
+
+writer.close()
+```
+
+Launch:
+
+```bash
+tensorboard --logdir runs --host 127.0.0.1 --port 6006
+```
+
+Use actual measured metrics in a real training loop. Do not log personal or sensitive data unnecessarily.
+
+## 13. Weights & Biases (W&B)
+
+Weights & Biases is a platform for tracking experiments, comparing runs, visualising metrics and managing model-development workflows.
+
+Typical workflow:
+1. Install the client.
+2. Authenticate according to the account and organisation policy.
+3. Initialise a run.
+4. Log configuration and metrics.
+5. Finish the run.
+6. Compare experiments in the dashboard.
+
+Install:
+
+```bash
+python -m pip install wandb
+```
+
+Example:
+
+```python
+import wandb
+
+wandb.init(
+    project="deep-learning-learning",
+    config={
+        "model": "small-mlp",
+        "learning_rate": 0.001,
+        "batch_size": 64,
+        "epochs": 20
+    }
+)
+
+for epoch in range(20):
+    train_loss = 0.5  # Replace with measured value
+    validation_loss = 0.6  # Replace with measured value
+
+    wandb.log({
+        "epoch": epoch,
+        "train_loss": train_loss,
+        "validation_loss": validation_loss
+    })
+
+wandb.finish()
+```
+
+Use approved data-handling settings. Avoid uploading raw sensitive datasets, credentials or personally identifiable information.
+
+## 14. JAX overview
+
+JAX provides NumPy-like numerical APIs, automatic differentiation through `grad`, compilation through `jit` and vectorisation through `vmap`.
+
+A small example:
+
+```python
+import jax
+import jax.numpy as jnp
+
+def loss_fn(w, x, y):
+    predictions = x @ w
+    return jnp.mean((predictions - y) ** 2)
+
+x = jnp.array([[1.0, 2.0], [2.0, 1.0]])
+y = jnp.array([3.0, 3.0])
+w = jnp.array([1.0, 1.0])
+
+gradients = jax.grad(loss_fn)(w, x, y)
+print(gradients)
+```
+
+JAX is valuable for composable numerical transformations and high-performance research. It has a different programming model from PyTorch and Keras. Learn its functional style when you have a reason to use it.
+
+## 15. Practical labs
+
+### Lab 1 – Train an autoencoder
+
+1. Load MNIST or another suitable image dataset.
+2. Scale input values correctly.
+3. Build an encoder and decoder.
+4. Train using reconstruction loss.
+5. Display original and reconstructed samples.
+6. Compare latent dimensions such as 16, 32 and 64.
+
+### Lab 2 – Denoising autoencoder
+
+1. Add controlled noise to training inputs.
+2. Use clean inputs as reconstruction targets.
+3. Train the model.
+4. Compare noisy input and reconstructed output.
+5. Test on a different noise level.
+
+### Lab 3 – GAN concepts
+
+1. Draw generator and discriminator data flow.
+2. Identify the input and output of each network.
+3. Explain the alternating training process.
+4. Research mode collapse and training instability.
+5. If implementing a GAN, begin with a small, established educational dataset and baseline.
+
+### Lab 4 – GPU and experiment tracking
+
+1. Check whether CUDA is available.
+2. Train the same small model on CPU and GPU where possible.
+3. Record training time and device memory.
+4. Add TensorBoard scalar logging.
+5. Log a separate run to W&B if permitted.
+6. Compare results and record environment versions.
+
+## 16. Common mistakes
+
+- Assuming a GPU is being used without checking tensor devices.
+- Installing incompatible CUDA and framework versions.
+- Moving the model to GPU but leaving input tensors on CPU.
+- Measuring training time without synchronising GPU work.
+- Using mixed precision without validating numerical stability.
+- Saving model weights but not the configuration or preprocessing.
+- Logging sensitive data to experiment platforms.
+- Treating autoencoder reconstruction error as a complete anomaly-detection solution.
+- Assuming GAN-generated data is representative or privacy-safe.
+
+## 17. Interview questions and answers
+
+**1. What is an autoencoder?**
+
+A neural network that learns to reconstruct its input through an encoded latent representation.
+
+**2. What is a latent representation?**
+
+A learned internal representation produced by an encoder.
+
+**3. What is a denoising autoencoder?**
+
+An autoencoder trained to reconstruct clean inputs from corrupted versions.
+
+**4. What is a VAE?**
+
+A probabilistic autoencoder that learns a distribution over latent representations and typically combines reconstruction and KL-divergence objectives.
+
+**5. What is a GAN?**
+
+A generative framework with a generator and discriminator trained adversarially.
+
+**6. What is mode collapse?**
+
+A GAN failure where the generator produces limited varieties of outputs.
+
+**7. What is CUDA?**
+
+NVIDIA's parallel computing platform and programming model used to accelerate suitable computations on NVIDIA GPUs.
+
+**8. Why might a GPU not improve training time?**
+
+The workload may be too small, data loading may be slow, or transfer and launch overhead may dominate.
+
+**9. What is mixed precision?**
+
+Using multiple numeric precisions, often lower precision for suitable operations, to improve throughput and memory efficiency.
+
+**10. What is TensorBoard used for?**
+
+Visualising metrics, graphs and other training information.
+
+**11. What is Weights & Biases used for?**
+
+Tracking and comparing machine-learning experiments, metrics, configurations and artefacts.
+
+**12. What is JAX known for?**
+
+NumPy-style APIs, automatic differentiation, compilation and vectorisation.
+
+## 18. Knowledge check
+
+1. What are the two main parts of a basic autoencoder?
+2. What does reconstruction loss measure?
+3. What are the two networks in a GAN?
+4. What is mode collapse?
+5. What does CUDA support?
+6. Why must model and input tensors be on compatible devices?
+7. What is the purpose of TensorBoard?
+8. Why should experiment logs avoid sensitive data?
+
+### Answers
+
+1. Encoder and decoder.
+2. The difference between input and reconstructed output.
+3. Generator and discriminator.
+4. A generator produces limited output diversity.
+5. Parallel computation on supported NVIDIA GPUs.
+6. Operations generally require compatible device placement.
+7. Visualising training metrics and related experiment information.
+8. To protect privacy, security and data governance requirements.
+
+## 19. Completion checklist
+
+- [ ] I can explain an autoencoder architecture.
+- [ ] I understand reconstruction loss and latent representations.
+- [ ] I can distinguish autoencoders and VAEs.
+- [ ] I can explain GAN generator and discriminator.
+- [ ] I understand GAN training challenges.
+- [ ] I can save and resume a training checkpoint.
+- [ ] I can check and use a GPU in PyTorch.
+- [ ] I understand CUDA and mixed precision.
+- [ ] I can monitor metrics with TensorBoard.
+- [ ] I understand experiment tracking with W&B.
+- [ ] I know the basic JAX programming model.
+
+## 20. Official references
+
+- [PyTorch tutorials](https://pytorch.org/tutorials/)
+- [PyTorch CUDA semantics](https://pytorch.org/docs/stable/notes/cuda.html)
+- [PyTorch AMP](https://pytorch.org/docs/stable/amp.html)
+- [TensorBoard](https://www.tensorflow.org/tensorboard)
+- [Weights & Biases documentation](https://docs.wandb.ai/)
+- [JAX documentation](https://docs.jax.dev/)
+- [TensorFlow generative models](https://www.tensorflow.org/tutorials/generative)

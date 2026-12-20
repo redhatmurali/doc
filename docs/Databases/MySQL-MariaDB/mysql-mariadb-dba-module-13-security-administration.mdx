@@ -1,0 +1,1801 @@
+---
+title: Module 13 – Security Administration
+description: Practical MySQL and MariaDB DBA security reference covering authentication, plugins, RBAC, TLS, certificates, network controls, encryption at rest, auditing, hardening and vulnerability management.
+sidebar_position: 13
+---
+
+# Module 13 – Security Administration
+
+## Module objectives
+
+This module explains how to secure MySQL and MariaDB environments through layered access controls, encryption, auditing and operational security practices.
+
+After completing this module, you should be able to:
+
+- Explain database security architecture and defense in depth.
+- Configure users and authentication methods.
+- Understand MySQL Native Authentication and caching SHA-2 Authentication.
+- Compare MySQL and MariaDB authentication plugins.
+- Apply role-based access control and least privilege.
+- Configure SSL/TLS for encrypted client connections.
+- Understand certificate-based client authentication.
+- Restrict network access with database and host controls.
+- Understand encryption at rest and transparent data encryption.
+- Configure and operate audit logging.
+- Apply production hardening practices.
+- Establish a vulnerability and patch-management process.
+
+> **Version and edition note:** Authentication plugins, defaults, encryption features and audit capabilities differ across MySQL and MariaDB versions and editions. MySQL Enterprise features may require a commercial subscription. MariaDB plugin availability depends on the distribution and release. Verify the exact server version and license before applying a procedure.
+
+> **Security warning:** Do not test authentication changes on your only administrative account. Keep a separate verified recovery session, validate application compatibility and maintain a rollback plan. Never place real passwords or private keys in documentation, shell history or source control.
+
+# 1. Database Security Architecture
+
+## 1.1 What is database security?
+
+Database security protects data, database services and supporting infrastructure from unauthorized access, disclosure, alteration, destruction and disruption.
+
+Security objectives include:
+- Confidentiality.
+- Integrity.
+- Availability.
+- Accountability.
+- Authentication.
+- Authorization.
+- Non-repudiation where supported by the wider system.
+
+## 1.2 Defense in depth
+
+Database security should use multiple layers:
+
+```text
+                 Users and Applications
+                          |
+                          v
+                 Identity / Authentication
+                          |
+                          v
+                 Database Authorization
+                          |
+                          v
+                 MySQL / MariaDB Server
+                          |
+            +-------------+-------------+
+            |             |             |
+            v             v             v
+         TLS       Audit / Logs     SQL Controls
+            |             |             |
+            +-------------+-------------+
+                          |
+                          v
+                  Storage Encryption
+                          |
+                          v
+                 OS / Network Security
+                          |
+                          v
+                Backup and Key Security
+```
+
+No single control is sufficient. For example, TLS protects data in transit but does not prevent an authorized account from reading an inappropriate table.
+
+## 1.3 Core security controls
+
+| Control | Purpose |
+|---|---|
+| Authentication | Verify user or service identity |
+| Authorization | Limit permitted operations |
+| Network restrictions | Limit reachable clients and services |
+| TLS | Protect data in transit |
+| Encryption at rest | Protect stored data and media |
+| Auditing | Record security-relevant activity |
+| Hardening | Reduce attack surface |
+| Vulnerability management | Identify and remediate weaknesses |
+| Backup security | Protect recoverable copies of data |
+
+## 1.4 Security boundaries
+
+Consider:
+- Database accounts and roles.
+- Application service accounts.
+- Administrative accounts.
+- Host operating-system users.
+- Network segments.
+- Backup repositories.
+- Monitoring systems.
+- Encryption keys and certificates.
+- Replicas and disaster-recovery systems.
+
+A secure primary server does not guarantee secure replicas or backups.
+
+## 1.5 Security baseline
+
+Document:
+- Server version and edition.
+- Enabled authentication plugins.
+- Administrative accounts.
+- Accounts with broad privileges.
+- Network listeners and firewall rules.
+- TLS configuration.
+- Encryption coverage.
+- Audit configuration.
+- Backup protection.
+- Patch level.
+- Security exceptions.
+
+# 2. User Authentication
+
+## 2.1 What is authentication?
+
+Authentication verifies the identity of a user or service attempting to connect to the database.
+
+Authentication is different from authorization:
+- Authentication answers: Who are you?
+- Authorization answers: What are you allowed to do?
+
+## 2.2 MySQL account identity
+
+MySQL accounts are identified by both user and host:
+
+```text
+'user_name'@'host'
+```
+
+Examples:
+
+```sql
+'app_user'@'10.20.30.15'
+'admin_user'@'localhost'
+'report_user'@'10.20.30.%'
+```
+
+The host part is an access-matching rule. Avoid broad host patterns unless required and protected by network controls.
+
+## 2.3 List database accounts
+
+```sql
+SELECT User, Host, plugin, account_locked
+FROM mysql.user
+ORDER BY User, Host;
+```
+
+Column availability and privileges differ by product and release. Use supported account-management statements rather than editing system tables.
+
+## 2.4 Create an application account
+
+```sql
+CREATE USER 'app_user'@'10.20.30.15'
+IDENTIFIED BY 'REPLACE_WITH_A_STRONG_SECRET';
+```
+
+The example password is a placeholder. Use a secure secret-management process.
+
+## 2.5 Verify account authentication configuration
+
+```sql
+SHOW CREATE USER 'app_user'@'10.20.30.15';
+```
+
+This can expose authentication configuration details. Restrict access to the output.
+
+## 2.6 Authentication lifecycle
+
+A secure lifecycle includes:
+1. Approved account request.
+2. Unique account identity.
+3. Strong authentication.
+4. Least-privilege grants.
+5. Secure secret delivery.
+6. Periodic access review.
+7. Credential rotation where required.
+8. Account lock or removal when no longer needed.
+
+## 2.7 Avoid shared accounts
+
+Use separate identities for:
+- Each application or service.
+- Monitoring.
+- Backup.
+- Deployment automation.
+- Human administration.
+
+Shared accounts reduce accountability and complicate incident investigation.
+
+# 3. Password Authentication
+
+## 3.1 Password authentication overview
+
+Password-based authentication verifies a credential using the selected server authentication plugin and client protocol.
+
+## 3.2 Password policy
+
+A password policy should consider:
+- Length.
+- Uniqueness.
+- Resistance to guessing.
+- Secure storage and delivery.
+- Rotation when compromise or policy requires it.
+- Protection against reuse.
+- Multi-factor controls through external identity systems where available.
+
+## 3.3 Password strength
+
+Use unique, long, randomly generated credentials for service accounts. Store them in a secrets manager rather than application code or configuration repositories.
+
+## 3.4 Password policy controls
+
+MySQL and MariaDB offer different password-validation plugins and variables depending on version and installation.
+
+Inspect available settings:
+
+```sql
+SHOW VARIABLES LIKE '%password%';
+```
+
+Do not assume the same password-validation plugin or variable names exist on both products.
+
+## 3.5 Account locking
+
+MySQL and MariaDB support account locking features, with syntax and behavior varying by release.
+
+Example on supported versions:
+
+```sql
+ALTER USER 'app_user'@'10.20.30.15' ACCOUNT LOCK;
+```
+
+Unlock:
+
+```sql
+ALTER USER 'app_user'@'10.20.30.15' ACCOUNT UNLOCK;
+```
+
+Account locking may not terminate existing sessions. Revoke or terminate active sessions separately when incident response requires it.
+
+## 3.6 Password expiry
+
+Where supported:
+
+```sql
+ALTER USER 'app_user'@'10.20.30.15'
+PASSWORD EXPIRE INTERVAL 90 DAY;
+```
+
+Expiry policy must be compatible with application service-account operation. Do not introduce unexpected password expiry that causes an application outage.
+
+## 3.7 Credential rotation
+
+A safe rotation process:
+1. Create or prepare the replacement credential.
+2. Update the secret store.
+3. Deploy application changes safely.
+4. Confirm new authentication.
+5. Revoke or rotate the old credential.
+6. Review active sessions.
+7. Record the change.
+
+For applications that cannot support overlapping credentials, use a planned maintenance procedure.
+
+# 4. Authentication Plugins
+
+## 4.1 What is an authentication plugin?
+
+An authentication plugin implements the server-side mechanism used to authenticate an account.
+
+It can affect:
+- Credential verification.
+- Client compatibility.
+- Password storage and challenge exchange.
+- External authentication integration.
+- Transport requirements.
+
+## 4.2 Inspect plugins
+
+```sql
+SHOW PLUGINS;
+```
+
+Inspect authentication-related plugins:
+
+```sql
+SELECT PLUGIN_NAME, PLUGIN_STATUS, PLUGIN_TYPE
+FROM information_schema.PLUGINS
+WHERE PLUGIN_TYPE = 'AUTHENTICATION';
+```
+
+Metadata columns and visibility differ by release.
+
+## 4.3 Inspect account plugin
+
+```sql
+SELECT User, Host, plugin
+FROM mysql.user;
+```
+
+Use product-supported account-management commands for changes.
+
+## 4.4 Plugin selection
+
+Before selecting a plugin, evaluate:
+- Server version.
+- Client and connector compatibility.
+- Security properties.
+- External identity dependencies.
+- Operational support.
+- High-availability behavior.
+- Upgrade implications.
+
+## 4.5 Avoid unsupported plugin changes
+
+Changing an account's authentication plugin can break clients that do not support the new handshake or credential mechanism. Test the exact connector and application version.
+
+# 5. MySQL Native Authentication
+
+## 5.1 Overview
+
+`mysql_native_password` is a legacy MySQL authentication plugin based on a challenge-response mechanism.
+
+It is widely known for historical client compatibility, but it is not the preferred choice for new deployments where modern supported authentication is available.
+
+## 5.2 Inspect account plugin
+
+```sql
+SELECT User, Host, plugin
+FROM mysql.user
+WHERE User = 'app_user';
+```
+
+## 5.3 Create an account using native authentication
+
+Where supported and enabled:
+
+```sql
+CREATE USER 'legacy_app'@'10.20.30.15'
+IDENTIFIED WITH mysql_native_password
+BY 'REPLACE_WITH_A_STRONG_SECRET';
+```
+
+Exact syntax and availability are version-dependent.
+
+## 5.4 MySQL version considerations
+
+MySQL 8.0 historically used `mysql_native_password` as the default in many configurations. Newer MySQL releases have changed its status and availability; in MySQL 8.4 it is disabled by default and deprecated, and future releases may remove it.
+
+Check the current official release documentation before relying on it.
+
+## 5.5 Migration considerations
+
+Before changing a legacy account:
+- Identify all clients using it.
+- Confirm connector support for the replacement.
+- Test authentication in a staging environment.
+- Plan a rollback.
+- Monitor application connection failures.
+
+Do not change all application accounts in one untested operation.
+
+# 6. Caching SHA-2 Authentication
+
+## 6.1 Overview
+
+`caching_sha2_password` is a modern MySQL authentication plugin introduced for stronger password authentication than the legacy native mechanism.
+
+It is the default authentication plugin in modern MySQL releases, subject to release configuration.
+
+## 6.2 Create an account
+
+```sql
+CREATE USER 'secure_app'@'10.20.30.15'
+IDENTIFIED WITH caching_sha2_password
+BY 'REPLACE_WITH_A_STRONG_SECRET';
+```
+
+## 6.3 Authentication behavior
+
+The plugin uses SHA-256-based password authentication and supports a server-side authentication cache. The initial or full authentication path requires secure credential exchange.
+
+## 6.4 TLS and secure password exchange
+
+Use TLS for remote database connections. Where TLS is not used, supported clients may need an RSA-based secure password exchange configuration. Prefer properly configured TLS rather than relying on ad hoc client key retrieval.
+
+## 6.5 Client compatibility
+
+Older clients and connectors may not support `caching_sha2_password`. Before migrating:
+- Check connector versions.
+- Test connection pooling.
+- Test TLS.
+- Validate failover and replica connections.
+- Check administrative and backup tools.
+
+## 6.6 Troubleshooting
+
+Common symptoms:
+- Authentication plugin cannot be loaded.
+- Client does not support authentication protocol.
+- Secure connection or RSA exchange failure.
+- Authentication works with one connector but not another.
+
+Check server and client error messages, plugin availability and TLS settings. Do not weaken the server authentication policy as the first response.
+
+# 7. MariaDB Authentication Plugins
+
+## 7.1 Overview
+
+MariaDB provides authentication plugins that can support password and external authentication methods. Plugin availability and configuration depend on the server release and installed packages.
+
+## 7.2 Common plugin families
+
+Examples include:
+- `mysql_native_password`
+- `unix_socket` or `auth_socket`-style operating-system socket authentication, depending on product naming
+- PAM-based authentication where installed and supported
+- LDAP-related authentication integrations where available
+- Other external authentication mechanisms supported by the distribution
+
+Do not assume a plugin name or feature is available without checking the server.
+
+## 7.3 Inspect authentication plugins
+
+```sql
+SHOW PLUGINS;
+```
+
+```sql
+SELECT PLUGIN_NAME, PLUGIN_STATUS, PLUGIN_TYPE
+FROM information_schema.PLUGINS
+WHERE PLUGIN_TYPE = 'AUTHENTICATION';
+```
+
+## 7.4 Unix socket authentication
+
+MariaDB commonly supports `unix_socket` authentication on Linux. It can map operating-system socket peer identity to a database account.
+
+Example account configuration, subject to release syntax:
+
+```sql
+CREATE USER 'local_admin'@'localhost'
+IDENTIFIED VIA unix_socket;
+```
+
+This can be useful for local administration but should be understood carefully. It does not provide a general remote authentication method.
+
+## 7.5 PAM and external identity
+
+PAM or directory-backed authentication can integrate database access with centralized identity infrastructure where supported.
+
+Consider:
+- PAM service configuration.
+- OS and directory dependencies.
+- Fail-open versus fail-closed behavior.
+- Service availability.
+- Group mapping.
+- Audit trail.
+- Emergency local access.
+
+## 7.6 MySQL versus MariaDB
+
+Do not assume MySQL's `caching_sha2_password` is available or configured the same way in MariaDB. Authentication plugin ecosystems and account syntax differ.
+
+# 8. Role-Based Access Control
+
+## 8.1 What is RBAC?
+
+Role-Based Access Control assigns permissions to roles and roles to users. It simplifies access management and supports least privilege.
+
+## 8.2 Create a role
+
+```sql
+CREATE ROLE 'app_readonly';
+```
+
+## 8.3 Grant permissions to a role
+
+```sql
+GRANT SELECT
+ON appdb.*
+TO 'app_readonly';
+```
+
+## 8.4 Assign a role to a user
+
+```sql
+GRANT 'app_readonly'
+TO 'report_user'@'10.20.30.%';
+```
+
+## 8.5 Set a default role
+
+On supported versions:
+
+```sql
+SET DEFAULT ROLE 'app_readonly'
+TO 'report_user'@'10.20.30.%';
+```
+
+Default-role syntax and behavior should be checked for the server release.
+
+## 8.6 Show grants
+
+```sql
+SHOW GRANTS FOR 'report_user'@'10.20.30.%';
+```
+
+## 8.7 Revoke privileges
+
+```sql
+REVOKE SELECT
+ON appdb.*
+FROM 'app_readonly';
+```
+
+Or revoke a role from a user:
+
+```sql
+REVOKE 'app_readonly'
+FROM 'report_user'@'10.20.30.%';
+```
+
+## 8.8 Role design
+
+Common roles:
+- Application read-only.
+- Application read-write.
+- Reporting.
+- Backup operator.
+- Monitoring.
+- Schema deployment.
+- Database administrator.
+
+Avoid giving application accounts global administrative privileges.
+
+## 8.9 Least privilege
+
+Grant only the required:
+- Database.
+- Tables or views.
+- Operations.
+- Execution rights.
+- Host scope.
+
+Review privileges periodically and remove unused grants.
+
+## 8.10 MySQL and MariaDB role differences
+
+Both products support roles, but role activation, default roles, nested roles and privilege behavior can vary by release. Test role behavior with the actual application account.
+
+# 9. SSL/TLS Configuration
+
+## 9.1 Why TLS is important
+
+TLS protects client-server traffic against eavesdropping and tampering while data travels over a network.
+
+TLS can provide:
+- Encryption in transit.
+- Server identity verification.
+- Optional client certificate authentication.
+
+TLS does not replace SQL authorization or encryption at rest.
+
+## 9.2 Inspect TLS variables
+
+```sql
+SHOW VARIABLES LIKE '%ssl%';
+```
+
+Useful variables may include:
+- `have_ssl` on applicable releases.
+- `ssl_ca`
+- `ssl_cert`
+- `ssl_key`
+- `tls_version`
+
+Names and availability vary.
+
+## 9.3 Server configuration example
+
+Illustrative configuration:
+
+```ini
+[mysqld]
+ssl_ca   = /etc/mysql/tls/ca.pem
+ssl_cert = /etc/mysql/tls/server-cert.pem
+ssl_key  = /etc/mysql/tls/server-key.pem
+tls_version = TLSv1.2,TLSv1.3
+```
+
+Confirm supported TLS versions and option names for the product release. Protect the private key so only the database service account and authorized administrators can read it.
+
+## 9.4 Restart and verify
+
+Some TLS settings require a restart or supported dynamic reload. Follow the exact release documentation.
+
+Verify server variables:
+
+```sql
+SHOW VARIABLES LIKE 'ssl_%';
+```
+
+Inspect the current session:
+
+```sql
+SHOW SESSION STATUS LIKE 'Ssl_cipher';
+SHOW SESSION STATUS LIKE 'Ssl_version';
+```
+
+A non-empty cipher indicates TLS is in use for that session on supported releases.
+
+## 9.5 Require encrypted connections
+
+Account-level requirement on supported versions:
+
+```sql
+ALTER USER 'app_user'@'10.20.30.15'
+REQUIRE SSL;
+```
+
+This requires TLS but does not necessarily require client certificate identity.
+
+## 9.6 Require X.509 certificate properties
+
+Example syntax on supported versions:
+
+```sql
+ALTER USER 'cert_app'@'10.20.30.15'
+REQUIRE X509;
+```
+
+Additional subject, issuer and cipher constraints may be available. Confirm product syntax.
+
+## 9.7 Client connection
+
+Example:
+
+```bash
+mysql \
+  --host=db.example.internal \
+  --user=app_user \
+  --password \
+  --ssl-mode=VERIFY_IDENTITY \
+  --ssl-ca=/etc/mysql/client/ca.pem
+```
+
+Client options vary between MySQL and MariaDB clients. Use the appropriate connector documentation.
+
+## 9.8 Certificate validation
+
+A client should verify:
+- Trusted CA chain.
+- Certificate validity period.
+- Server name matches certificate identity.
+- Correct key usage and extended key usage.
+- TLS protocol and cipher policy.
+
+Do not disable hostname verification to work around certificate errors.
+
+# 10. Certificate Authentication
+
+## 10.1 What is certificate authentication?
+
+Certificate-based client authentication uses an X.509 client certificate as part of the authentication and identity process.
+
+It can be combined with database account rules and TLS transport requirements.
+
+## 10.2 Server certificate versus client certificate
+
+- Server certificate: proves the database server identity to the client.
+- Client certificate: proves client identity to the server when mutual TLS is configured and required.
+
+These are different roles and should use appropriate certificates.
+
+## 10.3 Require client certificate
+
+Example on supported MySQL/MariaDB releases:
+
+```sql
+ALTER USER 'cert_app'@'10.20.30.15'
+REQUIRE X509;
+```
+
+The client must present a certificate accepted by the server's configured CA.
+
+## 10.4 Restrict certificate identity
+
+Some releases support restrictions such as:
+- `SUBJECT`
+- `ISSUER`
+- `CIPHER`
+
+Example form:
+
+```sql
+ALTER USER 'cert_app'@'10.20.30.15'
+REQUIRE SUBJECT '/CN=app-client'
+AND ISSUER '/CN=Example-Database-CA';
+```
+
+Certificate subject formatting and matching behavior are release-dependent. Validate using the exact server documentation.
+
+## 10.5 Certificate lifecycle
+
+- Issue from an approved CA.
+- Protect private keys.
+- Track expiry.
+- Rotate before expiry.
+- Revoke compromised certificates.
+- Maintain trust-store governance.
+- Test renewal and failover.
+
+## 10.6 Key protection
+
+Private keys must not be:
+- Committed to Git.
+- Embedded in container images without a secret-management design.
+- World-readable.
+- Sent through ordinary email or chat.
+- Reused across unrelated services without justification.
+
+# 11. Network Access Restrictions
+
+## 11.1 Database network exposure
+
+A database should only be reachable from approved application, administration, backup and monitoring networks.
+
+## 11.2 Bind address
+
+Inspect:
+
+```sql
+SHOW VARIABLES LIKE 'bind_address';
+```
+
+Example configuration for a private interface:
+
+```ini
+[mysqld]
+bind-address = 10.20.30.10
+```
+
+Use the correct private address for the host. Do not bind to all interfaces unless the deployment explicitly requires it and firewall controls are in place.
+
+## 11.3 Account host restrictions
+
+Example:
+
+```sql
+CREATE USER 'app_user'@'10.20.30.15'
+IDENTIFIED BY 'REPLACE_WITH_A_STRONG_SECRET';
+```
+
+Avoid:
+
+```sql
+CREATE USER 'app_user'@'%'
+IDENTIFIED BY 'REPLACE_WITH_A_STRONG_SECRET';
+```
+
+A wildcard host can expand the reachable source set and should not be used casually.
+
+## 11.4 Network segmentation
+
+Separate:
+- Application traffic.
+- Administrative access.
+- Replication.
+- Backup traffic.
+- Monitoring.
+- Public-facing networks.
+
+Use private networking and explicit allowlists.
+
+## 11.5 Database port
+
+MySQL and MariaDB commonly use TCP port 3306, but deployments may customize it.
+
+Inspect:
+
+```sql
+SHOW VARIABLES LIKE 'port';
+```
+
+# 12. Firewall Security
+
+## 12.1 Purpose
+
+A host or network firewall limits which systems can reach the database listener.
+
+## 12.2 UFW example
+
+Allow a single application source:
+
+```bash
+sudo ufw allow from 10.20.30.15 to any port 3306 proto tcp
+```
+
+Check rules:
+
+```bash
+sudo ufw status numbered
+```
+
+## 12.3 firewalld example
+
+```bash
+sudo firewall-cmd --permanent \
+  --add-rich-rule='rule family="ipv4" source address="10.20.30.15/32" port port="3306" protocol="tcp" accept'
+
+sudo firewall-cmd --reload
+```
+
+Validate syntax and zone assignment for the distribution.
+
+## 12.4 Cloud firewall and security groups
+
+Apply equivalent restrictions at the cloud network layer. Host firewall rules and cloud security groups should agree.
+
+## 12.5 Firewall principles
+
+- Deny by default where feasible.
+- Allow only approved sources.
+- Avoid public database exposure.
+- Restrict administrative access.
+- Document rule ownership and purpose.
+- Review rules periodically.
+- Test access before closing existing management paths.
+
+## 12.6 Firewall validation
+
+From an approved client:
+
+```bash
+nc -vz db.example.internal 3306
+```
+
+From an unapproved network, confirm the connection is blocked. Do not test against systems you do not administer.
+
+# 13. Encryption at Rest
+
+## 13.1 What is encryption at rest?
+
+Encryption at rest protects stored database data when the underlying storage media or files are accessed outside the intended running environment.
+
+Possible targets:
+- Database tablespaces.
+- Redo logs.
+- Undo tablespaces.
+- Binary logs.
+- Temporary files.
+- Backups.
+- Snapshots.
+- Storage volumes.
+
+Coverage varies by feature and product.
+
+## 13.2 Encryption layers
+
+| Layer | Example |
+|---|---|
+| Database engine | Tablespace or log encryption |
+| Filesystem | Encrypted filesystem |
+| Block device | LUKS or cloud disk encryption |
+| Backup | Encrypted backup archive |
+| Object storage | Server-side or client-side encryption |
+
+## 13.3 Database encryption versus disk encryption
+
+Database-level encryption can protect selected database files and support database-aware key management. Disk encryption protects the volume or block device.
+
+Disk encryption alone may not protect data from a privileged running host or database process.
+
+## 13.4 Key management
+
+Encryption requires secure key management:
+- Key generation.
+- Secure storage.
+- Access control.
+- Rotation.
+- Backup and recovery.
+- Separation of duties.
+- Disaster-recovery availability.
+
+Loss of required keys can make encrypted data unrecoverable.
+
+## 13.5 Backups
+
+Ensure backups are encrypted independently where appropriate. Do not assume that encrypting the live tablespace automatically encrypts every exported backup.
+
+# 14. Data-at-Rest Encryption
+
+## 14.1 What data-at-rest encryption covers
+
+A complete data-at-rest plan should identify which stored artifacts are protected and which are not.
+
+Create a coverage matrix:
+
+| Data component | Protection method | Verified? |
+|---|---|---|
+| InnoDB tablespaces | Engine encryption or volume encryption | [ ] |
+| Redo logs | Supported engine encryption or volume encryption | [ ] |
+| Undo tablespaces | Supported engine encryption or volume encryption | [ ] |
+| Binary logs | Supported log encryption or volume encryption | [ ] |
+| Temporary files | Secure temporary storage or volume encryption | [ ] |
+| Backups | Backup encryption | [ ] |
+| Snapshots | Platform encryption and key policy | [ ] |
+
+## 14.2 Verify coverage
+
+Review:
+- Server variables.
+- Tablespace metadata.
+- Keyring or key-management configuration.
+- Backup-tool behavior.
+- Filesystem and cloud storage settings.
+- Restore tests.
+
+## 14.3 Protect temporary files
+
+Temporary data can contain sensitive values. Use secure storage, restrictive permissions and encryption controls appropriate to the environment.
+
+## 14.4 Compliance considerations
+
+Requirements may specify:
+- Approved encryption algorithms.
+- Key custody.
+- Key rotation.
+- Audit evidence.
+- Geographic restrictions.
+- Separation of duties.
+- Backup protection.
+
+Map controls to the applicable standard rather than assuming one encryption setting satisfies every requirement.
+
+# 15. Transparent Data Encryption
+
+## 15.1 What is TDE?
+
+Transparent Data Encryption encrypts database storage at the engine or tablespace layer while allowing authorized database operations to work through the database engine.
+
+TDE can protect stored files if storage media or files are accessed outside the running database environment.
+
+## 15.2 Encryption hierarchy
+
+A typical design includes:
+- Master or root key.
+- Tablespace or data-encryption keys.
+- Encrypted database pages.
+- Key-management integration.
+
+The precise hierarchy and supported objects depend on the product and version.
+
+## 15.3 MySQL encryption
+
+MySQL provides InnoDB data-at-rest encryption features in supported editions and releases. Keyring components or plugins are used to manage encryption keys.
+
+Some capabilities, including keyring integrations and enterprise features, are edition-dependent. Verify current licensing and feature documentation.
+
+## 15.4 MariaDB encryption
+
+MariaDB supports data-at-rest encryption for supported InnoDB and other database files using key-management plugins and version-specific configuration.
+
+Encryption coverage and key-management options depend on release and installed plugin.
+
+## 15.5 Example configuration concepts
+
+A deployment may require:
+- Loading a supported keyring or key-management plugin.
+- Configuring a secure key source.
+- Enabling encryption for selected tables or tablespaces.
+- Configuring log and temporary-file encryption where supported.
+- Verifying encrypted objects.
+- Testing restart and recovery with keys available.
+
+Do not copy configuration from a different server release without checking compatibility.
+
+## 15.6 Keyring security
+
+The key store must be:
+- Protected by OS permissions.
+- Backed up securely.
+- Available during database startup and recovery.
+- Separated from ordinary data backups where required.
+- Accessible only to authorized administrators and the database service.
+
+## 15.7 TDE limitations
+
+TDE does not protect:
+- Data from an authorized SQL user with permission to query it.
+- Data after it is decrypted by the running server.
+- Application copies and exports automatically.
+- Every backup format unless the backup is separately protected.
+- Credentials or keys stored insecurely elsewhere.
+
+## 15.8 TDE deployment checklist
+
+1. Confirm product, version and edition support.
+2. Select the key-management design.
+3. Protect and back up keys.
+4. Test encrypted object creation.
+5. Test server restart.
+6. Test backup and restore.
+7. Verify actual encryption coverage.
+8. Document key rotation and disaster recovery.
+
+# 16. Audit Logging
+
+## 16.1 What is audit logging?
+
+Audit logging records selected database activity for security review, compliance, investigation and accountability.
+
+Potential events:
+- Connections and disconnections.
+- Authentication failures.
+- Account changes.
+- Privilege changes.
+- DDL.
+- Sensitive data access.
+- Administrative operations.
+- Policy-relevant SQL activity.
+
+## 16.2 Audit versus general query logging
+
+The general query log records received statements and connection events. An audit facility provides event-oriented controls and filtering, depending on implementation.
+
+## 16.3 Audit requirements
+
+Define:
+- Which events are required.
+- Which users and objects are in scope.
+- Retention period.
+- Storage destination.
+- Access permissions.
+- Integrity protection.
+- Alerting conditions.
+- Privacy and data-minimization requirements.
+
+## 16.4 Audit storage
+
+Audit logs may contain sensitive SQL, account names, host information and data values. Protect logs with:
+- Restricted permissions.
+- Centralized collection.
+- Encryption.
+- Retention controls.
+- Integrity monitoring.
+- Separation of duties.
+
+## 16.5 Audit performance
+
+Broad statement auditing can create significant overhead and storage volume. Test filters and throughput under representative load.
+
+# 17. MySQL Enterprise Audit
+
+## 17.1 Overview
+
+MySQL Enterprise Audit is a commercial MySQL feature for monitoring and logging database activity. Availability depends on MySQL edition and subscription.
+
+Do not assume it is included in every community installation.
+
+## 17.2 Capabilities
+
+Depending on release, it can support:
+- Connection event auditing.
+- SQL statement event auditing.
+- User and account filtering.
+- Event filtering.
+- Audit log output.
+- Administrative audit review.
+
+## 17.3 Verify availability
+
+Check the installed product and plugin documentation. Do not install an Enterprise plugin into a community environment without the appropriate entitlement and supported distribution.
+
+## 17.4 Audit configuration lifecycle
+
+A controlled deployment should:
+1. Confirm edition and support.
+2. Install or enable the supported audit component.
+3. Define filters.
+4. Configure output and rotation.
+5. Restrict log access.
+6. Test event coverage.
+7. Monitor overhead.
+8. Validate retention and export.
+
+## 17.5 Audit policy examples
+
+Consider recording:
+- Failed logins.
+- Privilege grants and revokes.
+- Account creation and deletion.
+- Role changes.
+- Schema changes.
+- Access to selected sensitive schemas.
+
+Use a documented policy and avoid collecting more sensitive SQL content than necessary.
+
+# 18. MariaDB Audit Plugin
+
+## 18.1 Overview
+
+MariaDB Audit Plugin provides audit logging for selected server activity. Availability and configuration depend on the MariaDB release and package.
+
+## 18.2 Check plugin
+
+```sql
+SHOW PLUGINS;
+```
+
+Look for the MariaDB audit plugin and verify its status.
+
+## 18.3 Common audit settings
+
+MariaDB versions commonly provide variables such as:
+- `server_audit_logging`
+- `server_audit_events`
+- `server_audit_incl_users`
+- `server_audit_excl_users`
+- `server_audit_file_path`
+
+Exact variables and supported values must be checked for the installed release.
+
+## 18.4 Inspect settings
+
+```sql
+SHOW VARIABLES LIKE 'server_audit%';
+```
+
+## 18.5 Example event configuration
+
+The event categories and syntax vary by release. A typical configuration concept is to enable connection and query-related event categories, then restrict users and output according to policy.
+
+Do not copy a generic value blindly. Check the plugin manual for the exact event names and supported configuration.
+
+## 18.6 Audit log location
+
+Identify the configured output path and ensure:
+- Directory ownership is correct.
+- Files are not world-readable.
+- Disk capacity is monitored.
+- Rotation and retention are configured.
+- Logs are shipped securely if centralized collection is required.
+
+## 18.7 Validate audit coverage
+
+Perform controlled test actions:
+- Successful connection.
+- Failed connection.
+- SELECT.
+- DDL.
+- GRANT or REVOKE.
+- Account change.
+
+Verify expected events appear without collecting unnecessary sensitive content.
+
+# 19. Security Hardening
+
+## 19.1 What is hardening?
+
+Hardening reduces the attack surface and removes unnecessary privileges, services, interfaces and insecure defaults.
+
+## 19.2 Installation hardening
+
+- Install supported vendor packages.
+- Keep server and client packages patched.
+- Remove unnecessary components.
+- Protect configuration files.
+- Restrict filesystem permissions.
+- Use dedicated service accounts.
+- Disable unnecessary network listeners.
+
+## 19.3 Account hardening
+
+- Remove unused accounts.
+- Remove anonymous accounts where present.
+- Restrict account host patterns.
+- Avoid shared administrative accounts.
+- Use least-privilege grants.
+- Review roles and grants.
+- Lock obsolete accounts.
+- Protect emergency access.
+
+## 19.4 Network hardening
+
+- Bind to approved interfaces.
+- Use private network paths.
+- Restrict port access with firewalls.
+- Require TLS for remote access.
+- Separate application and administrative networks.
+- Avoid public exposure.
+
+## 19.5 File permissions
+
+Check database directory ownership and permissions:
+
+```bash
+sudo stat -c '%U:%G %a %n' /var/lib/mysql
+```
+
+Check configuration files:
+
+```bash
+sudo find /etc/mysql -type f -maxdepth 3 -printf '%m %u:%g %p\n'
+```
+
+Paths differ by distribution. Do not blindly apply recursive permission changes to a live data directory.
+
+## 19.6 Remove insecure defaults
+
+Use the vendor's supported secure-installation process for the installed release. Review:
+- Anonymous users.
+- Test databases.
+- Remote root access.
+- Administrative accounts.
+- Default credentials.
+- Unnecessary grants.
+
+The exact secure-installation utility and options differ by product and release.
+
+## 19.7 Secure configuration
+
+- Restrict access to configuration files.
+- Avoid plaintext credentials in shared files.
+- Use secret-management tools.
+- Protect TLS private keys.
+- Protect keyring configuration.
+- Avoid exposing secrets in command-line arguments.
+
+## 19.8 Logging and monitoring hardening
+
+- Restrict access to logs.
+- Protect monitoring endpoints.
+- Use least-privilege monitoring accounts.
+- Secure exporter credentials.
+- Monitor changes to audit configuration.
+- Alert on failed authentication and privilege changes.
+
+## 19.9 Backup hardening
+
+- Encrypt backups.
+- Restrict repository access.
+- Use separate credentials.
+- Protect backup encryption keys.
+- Keep immutable or offline copies where appropriate.
+- Test restores.
+- Monitor backup deletion and policy changes.
+
+## 19.10 Administrative access
+
+Use controlled administrative access:
+- Named accounts.
+- Strong authentication.
+- Approved jump hosts or VPN.
+- MFA at the access gateway where available.
+- Session logging.
+- Time-limited elevation.
+- Periodic access review.
+
+# 20. Vulnerability Management
+
+## 20.1 What is vulnerability management?
+
+Vulnerability management is the continuous process of identifying, assessing, prioritizing, remediating and verifying security weaknesses.
+
+## 20.2 Vulnerability sources
+
+Monitor:
+- MySQL security advisories.
+- MariaDB security advisories.
+- Linux distribution security notices.
+- Connector and client libraries.
+- Operating-system packages.
+- Backup and monitoring tools.
+- Third-party plugins.
+- Container or VM images.
+
+## 20.3 Inventory
+
+Maintain:
+- Product and version.
+- Edition and build.
+- Operating system.
+- Installed plugins.
+- Client connector versions.
+- Exposed network services.
+- Support status.
+- Patch level.
+
+## 20.4 Prioritization
+
+Consider:
+- Severity score.
+- Exploit availability.
+- Whether the vulnerable component is enabled.
+- Network reachability.
+- Required privileges.
+- Data sensitivity.
+- Business impact.
+- Vendor remediation guidance.
+
+A high CVSS score is useful but should not be the only prioritization factor.
+
+## 20.5 Patch-management workflow
+
+1. Monitor vendor advisories.
+2. Identify affected assets.
+3. Assess exposure and severity.
+4. Review release notes and upgrade path.
+5. Test in staging.
+6. Validate application and connector compatibility.
+7. Back up and prepare rollback.
+8. Deploy through change control.
+9. Verify installed versions.
+10. Confirm the vulnerability is remediated.
+
+## 20.6 Version lifecycle
+
+Avoid running unsupported database releases unless a documented compensating-control and risk-acceptance process exists.
+
+## 20.7 Vulnerability scanning
+
+Use approved authenticated and unauthenticated scanning processes. Coordinate scans to avoid service disruption and protect scan credentials.
+
+## 20.8 Configuration assessment
+
+Review:
+- Weak authentication.
+- Excessive privileges.
+- Public listeners.
+- Missing TLS.
+- Unencrypted storage.
+- Insecure file permissions.
+- Unpatched plugins.
+- Exposed management interfaces.
+- Inadequate audit coverage.
+
+## 20.9 Security incident response
+
+If a database vulnerability or compromise is suspected:
+1. Preserve logs and relevant evidence.
+2. Identify affected hosts and accounts.
+3. Restrict exposure safely.
+4. Rotate credentials and keys when appropriate.
+5. Assess data access and modification.
+6. Apply vendor remediation.
+7. Validate integrity.
+8. Restore from trusted backups if required.
+9. Document scope and actions.
+
+## 20.10 Security evidence
+
+Maintain evidence of:
+- Patch deployment.
+- Access reviews.
+- TLS configuration.
+- Encryption coverage.
+- Audit operation.
+- Backup protection.
+- Vulnerability remediation.
+- Exception approvals.
+
+---
+
+# Practical DBA Security Labs
+
+Use a disposable server and test accounts. Never test password, certificate or firewall changes on the only administrative access path.
+
+## Lab 1 – Inventory database security
+
+Collect version, edition, plugins, accounts, network listeners and TLS settings.
+
+**Expected outcome:** A database security inventory.
+
+## Lab 2 – Review account identities
+
+List accounts and host restrictions. Identify wildcard host entries.
+
+**Expected outcome:** An account exposure review.
+
+## Lab 3 – Create a least-privilege user
+
+Create an application user and grant only the required SELECT or DML privileges on a test schema.
+
+**Expected outcome:** A restricted service account.
+
+## Lab 4 – Review password policy
+
+Inspect available password variables and plugins. Document which controls are active for the installed release.
+
+**Expected outcome:** A version-specific password-policy report.
+
+## Lab 5 – Inspect authentication plugins
+
+Run `SHOW PLUGINS` and inspect account plugin assignments.
+
+**Expected outcome:** An authentication compatibility inventory.
+
+## Lab 6 – Test MySQL Native Authentication compatibility
+
+In a lab only, create a test account using the legacy plugin if supported and test with approved clients.
+
+**Expected outcome:** A client compatibility matrix and migration notes.
+
+## Lab 7 – Test caching SHA-2 authentication
+
+On a supported MySQL version, create a test account and connect using a compatible modern connector.
+
+**Expected outcome:** Verified modern authentication.
+
+## Lab 8 – Review MariaDB authentication plugins
+
+Inspect installed plugins and test an appropriate local authentication mechanism.
+
+**Expected outcome:** A MariaDB authentication configuration report.
+
+## Lab 9 – Implement RBAC
+
+Create read-only and read-write roles, grant privileges and assign users.
+
+**Expected outcome:** Role-based application access.
+
+## Lab 10 – Configure TLS
+
+Use a lab CA and server certificate to configure encrypted client connections.
+
+**Expected outcome:** Verified TLS connection.
+
+## Lab 11 – Require SSL for an account
+
+Apply an account-level TLS requirement and test a connection using an approved client.
+
+**Expected outcome:** Plaintext connection rejected and TLS connection accepted.
+
+## Lab 12 – Test client certificate authentication
+
+Configure a lab client certificate and require X.509 authentication where supported.
+
+**Expected outcome:** Certificate-based client access.
+
+## Lab 13 – Restrict bind address
+
+Configure a test instance to listen only on a private interface and validate access.
+
+**Expected outcome:** Reduced network exposure.
+
+## Lab 14 – Apply firewall restrictions
+
+Allow the database port from one approved source and test from an unapproved source.
+
+**Expected outcome:** Verified network allowlist.
+
+## Lab 15 – Review encryption-at-rest coverage
+
+Create a matrix of tablespaces, logs, temporary files, backups and storage volumes.
+
+**Expected outcome:** A data-at-rest coverage report.
+
+## Lab 16 – Test database encryption
+
+On a supported edition and release, configure the relevant key-management feature and create an encrypted test object.
+
+**Expected outcome:** Verified encryption and restart behavior.
+
+## Lab 17 – Protect backup data
+
+Create a test backup using the approved encryption method and validate restore access with the required key.
+
+**Expected outcome:** A tested encrypted backup.
+
+## Lab 18 – Review audit requirements
+
+Define events and users that should be audited for a test application.
+
+**Expected outcome:** An audit policy and event matrix.
+
+## Lab 19 – Configure MariaDB Audit Plugin
+
+On a supported MariaDB release, enable a limited test audit policy and validate event output.
+
+**Expected outcome:** Verified MariaDB audit records.
+
+## Lab 20 – Review MySQL Enterprise Audit availability
+
+Determine whether the environment is entitled to the Enterprise Audit feature and document supported installation requirements.
+
+**Expected outcome:** An edition and feature compatibility report.
+
+## Lab 21 – Perform a hardening review
+
+Review accounts, grants, listeners, firewall, TLS, file permissions, logs and backups.
+
+**Expected outcome:** A prioritized hardening checklist.
+
+## Lab 22 – Build a vulnerability-management register
+
+Inventory versions and plugins, review vendor advisories and document remediation priorities.
+
+**Expected outcome:** A database vulnerability register.
+
+---
+
+# Production DBA Security Checklist
+
+## Accounts and authentication
+
+- [ ] Every account has an identified owner and purpose.
+- [ ] Application accounts are unique.
+- [ ] Host restrictions are narrow.
+- [ ] Strong authentication is used.
+- [ ] Legacy authentication is identified and planned for migration.
+- [ ] Unused accounts are locked or removed.
+- [ ] Password and secret storage is secure.
+- [ ] Role assignments are reviewed.
+
+## Authorization
+
+- [ ] Least privilege is applied.
+- [ ] Application accounts lack unnecessary administrative rights.
+- [ ] Global grants are justified.
+- [ ] Role defaults are verified.
+- [ ] Sensitive schema access is restricted.
+- [ ] Privilege changes are audited.
+
+## Network and TLS
+
+- [ ] Database listeners use approved interfaces.
+- [ ] Database ports are not publicly exposed.
+- [ ] Firewall rules are allowlisted.
+- [ ] Remote access uses TLS.
+- [ ] Clients verify server identity.
+- [ ] Client certificates are protected where used.
+- [ ] Certificates are tracked and renewed.
+
+## Encryption
+
+- [ ] Data-at-rest requirements are documented.
+- [ ] Tablespace and log coverage is verified.
+- [ ] Temporary data is considered.
+- [ ] Backups are encrypted.
+- [ ] Key management is documented.
+- [ ] Keys are backed up securely.
+- [ ] Restore with encryption keys is tested.
+
+## Auditing
+
+- [ ] Audit scope is defined.
+- [ ] Required connection and administrative events are captured.
+- [ ] Audit logs are protected.
+- [ ] Retention and rotation are configured.
+- [ ] Log collection is monitored.
+- [ ] Audit overhead is tested.
+- [ ] Sensitive content collection is minimized.
+
+## Hardening and vulnerability management
+
+- [ ] Supported database versions are used.
+- [ ] Security advisories are monitored.
+- [ ] Patches are tested and deployed.
+- [ ] Plugins are inventoried.
+- [ ] OS and database file permissions are reviewed.
+- [ ] Monitoring and backup credentials are restricted.
+- [ ] Security exceptions have owners and expiry dates.
+- [ ] Incident-response procedures are tested.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What is database security?
+
+It is the protection of database services and information from unauthorized access, disclosure, modification, destruction and disruption.
+
+## 2. What is defense in depth?
+
+It is the use of multiple independent security controls across identity, database, network, host, storage, logging and backup layers.
+
+## 3. What is the difference between authentication and authorization?
+
+Authentication verifies identity. Authorization determines what an authenticated identity can do.
+
+## 4. How is a MySQL account identified?
+
+By a user and host combination, such as `'app_user'@'10.20.30.15'`.
+
+## 5. Why should wildcard host accounts be avoided?
+
+They may allow connections from a much broader set of sources than the application requires.
+
+## 6. What is an authentication plugin?
+
+A server component that implements an account's authentication mechanism.
+
+## 7. What is MySQL Native Authentication?
+
+A legacy MySQL password authentication plugin with historical client compatibility. It is deprecated or disabled by default in newer MySQL releases, so new deployments should use supported modern mechanisms.
+
+## 8. What is caching SHA-2 Authentication?
+
+A modern MySQL authentication plugin using SHA-256-based password authentication and a server-side authentication cache.
+
+## 9. Why can an older application fail after an authentication-plugin change?
+
+Its client library or connector may not support the new authentication protocol or secure credential exchange.
+
+## 10. Does MariaDB use the same authentication plugins as MySQL?
+
+Not necessarily. Plugin names, availability and behavior differ by product and release.
+
+## 11. What is Unix socket authentication?
+
+A local authentication mechanism that can use the operating-system identity of a Unix socket peer, where supported.
+
+## 12. What is RBAC?
+
+Role-Based Access Control assigns privileges to roles and roles to users.
+
+## 13. What is least privilege?
+
+Granting only the permissions needed to perform an approved task.
+
+## 14. How do you inspect a user's privileges?
+
+Use `SHOW GRANTS FOR 'user'@'host'`.
+
+## 15. What is TLS?
+
+Transport Layer Security protects network communication through encryption and integrity, and can authenticate the server and optionally the client.
+
+## 16. Does TLS encrypt database files?
+
+No. TLS protects data in transit. Data-at-rest encryption is a separate control.
+
+## 17. What is the difference between a server and client certificate?
+
+The server certificate identifies the database server to clients. A client certificate can identify a client to the server when mutual certificate authentication is configured.
+
+## 18. What does REQUIRE SSL do?
+
+It requires an account to connect using TLS, where supported.
+
+## 19. What does REQUIRE X509 do?
+
+It requires a valid client certificate under the server's configured certificate trust conditions.
+
+## 20. Why is certificate hostname validation important?
+
+It helps ensure the client is communicating with the intended database server rather than an impostor.
+
+## 21. What does bind-address control?
+
+It determines which network interface addresses the database server listens on.
+
+## 22. Why use a firewall if MySQL has host restrictions?
+
+The firewall adds a network-level control and can block unwanted traffic before it reaches the database service.
+
+## 23. What is encryption at rest?
+
+Encryption that protects stored database files, backups or storage media.
+
+## 24. What is TDE?
+
+Transparent Data Encryption encrypts database storage while allowing the database engine to operate on authorized data transparently.
+
+## 25. Does TDE protect data from an authorized SQL user?
+
+No. The database decrypts data for authorized operations, so SQL authorization and application controls remain essential.
+
+## 26. What is a keyring?
+
+A key-management component or service that stores and provides encryption keys to supported database features.
+
+## 27. Why is key backup important?
+
+If required encryption keys are lost, encrypted data or backups may become unrecoverable.
+
+## 28. What is audit logging?
+
+Recording selected database activity for security monitoring, accountability and investigation.
+
+## 29. What is the difference between the general query log and an audit plugin?
+
+The general log records received statements and connection activity. Audit plugins provide event-oriented logging and filtering according to their supported policy features.
+
+## 30. What is MySQL Enterprise Audit?
+
+A commercial MySQL audit feature whose availability depends on edition and subscription.
+
+## 31. What is MariaDB Audit Plugin?
+
+A MariaDB plugin that records configured database activity such as connections and query events, subject to release capabilities.
+
+## 32. Why should audit logging be tested before production?
+
+It can add overhead, create large log volumes and collect sensitive information.
+
+## 33. What is database hardening?
+
+Reducing the database attack surface by securing accounts, privileges, network exposure, configuration, files, logs and backups.
+
+## 34. Why should database patches be tested?
+
+Patches can affect server behavior, clients, plugins and application compatibility. Testing reduces upgrade risk.
+
+## 35. What is vulnerability management?
+
+The ongoing process of identifying, prioritizing, remediating and verifying security weaknesses.
+
+## 36. What sources should a DBA monitor for vulnerabilities?
+
+Database vendor advisories, OS security notices, client connector advisories, plugin notices and third-party component updates.
+
+## 37. Is CVSS alone enough to prioritize a vulnerability?
+
+No. Exploitability, exposure, enabled components, privileges, data sensitivity and vendor guidance also matter.
+
+## 38. Why should database backups be encrypted separately?
+
+Live database encryption may not cover every export or backup format. Backup encryption protects copies outside the database engine.
+
+## 39. What should be done when a database credential is compromised?
+
+Preserve evidence, assess affected accounts and access, rotate or revoke credentials safely, review logs, restrict exposure and investigate possible data access.
+
+## 40. What is the most important principle in database security?
+
+Use layered controls and least privilege, verify them continuously, and protect credentials, keys, logs and backups as carefully as the live database.
+
+---
+
+# Recommended Learning Sequence
+
+1. Understand database security architecture and defense in depth.
+2. Learn user and password authentication.
+3. Inspect authentication plugins and account compatibility.
+4. Compare MySQL Native and caching SHA-2 authentication.
+5. Study MariaDB authentication mechanisms.
+6. Implement roles and least privilege.
+7. Configure TLS and validate certificates.
+8. Restrict network listeners and firewall access.
+9. Understand encryption at rest and TDE.
+10. Protect keys and encrypted backups.
+11. Configure and validate audit logging.
+12. Apply database and operating-system hardening.
+13. Build a vulnerability and patch-management process.
+
+# Official Documentation and References
+
+## MySQL
+
+- [MySQL Reference Manual](https://dev.mysql.com/doc/refman/en/)
+- [CREATE USER](https://dev.mysql.com/doc/refman/en/create-user.html)
+- [Authentication Plugins](https://dev.mysql.com/doc/refman/en/authentication-plugins.html)
+- [Native Pluggable Authentication](https://dev.mysql.com/doc/refman/en/native-pluggable-authentication.html)
+- [Caching SHA-2 Pluggable Authentication](https://dev.mysql.com/doc/refman/en/caching-sha2-pluggable-authentication.html)
+- [Roles](https://dev.mysql.com/doc/refman/en/roles.html)
+- [Using Encrypted Connections](https://dev.mysql.com/doc/refman/en/using-encrypted-connections.html)
+- [Encrypted Connection Options](https://dev.mysql.com/doc/refman/en/connection-options.html)
+- [InnoDB Data-at-Rest Encryption](https://dev.mysql.com/doc/refman/en/innodb-data-encryption.html)
+- [MySQL Enterprise Audit](https://dev.mysql.com/doc/refman/en/audit-log.html)
+- [MySQL Security](https://dev.mysql.com/doc/refman/en/security.html)
+
+## MariaDB
+
+- [MariaDB Server Documentation](https://mariadb.com/docs/server/)
+- [Authentication Plugins](https://mariadb.com/docs/server/reference/plugins/authentication-plugins/)
+- [CREATE USER](https://mariadb.com/docs/server/reference/sql-statements/account-management-sql-statements/create-user/)
+- [Roles](https://mariadb.com/docs/server/security/user-account-management/roles/)
+- [Secure Connections Overview](https://mariadb.com/docs/server/security/securing-mariadb/securing-mariadb-encryption/data-in-transit-encryption/)
+- [Data-at-Rest Encryption](https://mariadb.com/docs/server/security/securing-mariadb/encryption/data-at-rest-encryption/)
+- [Encryption Key Management](https://mariadb.com/docs/server/security/securing-mariadb/encryption/key-management-and-encryption-plugins/)
+- [MariaDB Audit Plugin](https://mariadb.com/docs/server/reference/plugins/mariadb-audit-plugin/)
+- [Security](https://mariadb.com/docs/server/security/)
+
+## Security guidance
+
+- [CIS Benchmarks](https://www.cisecurity.org/cis-benchmarks)
+- [NIST Cybersecurity Framework](https://www.nist.gov/cyberframework)
+- [OWASP Database Security Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Database_Security_Cheat_Sheet.html)
+
+---
+
+**Module 13 complete – Security Administration.**
+
+Next recommended module: **Module 14 – Advanced Administration**, covering advanced operational features, partitioning, events, stored programs, resource governance, upgrades and enterprise DBA operations.

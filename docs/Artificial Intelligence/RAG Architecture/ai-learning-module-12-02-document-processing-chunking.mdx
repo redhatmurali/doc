@@ -1,0 +1,411 @@
+---
+title: Module 12.2 – Document Processing and Chunking
+description: Load, parse, extract, clean and chunk PDFs and other document formats for reliable RAG ingestion.
+sidebar_position: 2
+---
+
+# Document Processing and Chunking
+
+## 1. Learning objectives
+
+- Understand document ingestion and parsing.
+- Identify common PDF extraction challenges.
+- Compare document-processing tools.
+- Clean extracted text without losing meaning.
+- Apply fixed-size, recursive and semantic chunking.
+- Preserve document structure and source metadata.
+
+## 2. Document ingestion
+
+Document ingestion is the process of bringing source content into a RAG knowledge pipeline.
+
+A reliable ingestion workflow should:
+
+1. Discover or receive a source.
+2. Validate file type and size.
+3. Check permissions and source ownership.
+4. Calculate a content hash.
+5. Parse or extract content.
+6. Clean and normalize the result.
+7. Split content into chunks.
+8. attach metadata and source locations.
+9. Generate embeddings.
+10. Index the records.
+11. Record success or failure.
+
+Do not assume that a file extension proves the actual file type. Validate content and handle malformed or malicious files safely.
+
+## 3. Document parsing
+
+Parsing converts a source format into a usable representation.
+
+Possible content types:
+
+- Paragraphs and headings.
+- Tables.
+- Lists.
+- Code blocks.
+- Images and diagrams.
+- Page numbers.
+- Footnotes.
+- Links.
+- Document properties.
+
+A parser should preserve structure where possible. Flattening a complex document into one text string can destroy relationships between headings, table cells and captions.
+
+## 4. PDF processing
+
+PDFs can contain:
+
+1. Digitally generated text.
+2. Scanned page images.
+3. Text mixed with images.
+4. Tables and multi-column layouts.
+5. Diagrams and charts.
+6. Headers, footers and page numbers.
+
+A text extraction library may work well for simple PDFs but perform poorly on scans or complex layouts.
+
+### PDF processing workflow
+
+```text
+PDF file
+   |
+   v
+Validate file
+   |
+   v
+Inspect pages
+   |
+   +---- Text PDF ------> Text extraction
+   |
+   +---- Scanned PDF ---> OCR
+   |
+   +---- Complex layout -> Layout-aware parser
+   |
+   v
+Extract text, tables and page references
+   |
+   v
+Review / validate output
+   |
+   v
+Clean and chunk
+```
+
+OCR introduces recognition errors. For high-value documents, validate extracted text against the original pages.
+
+## 5. Document extraction tools
+
+### Unstructured
+
+Unstructured provides document ingestion and partitioning capabilities for different file types. It can extract elements such as titles, paragraphs and tables depending on file type and configuration.
+
+Explore:
+
+- File partitioning.
+- Element types.
+- Metadata.
+- PDF strategies.
+- Table extraction.
+- Image and OCR options.
+
+Official documentation: [Unstructured](https://docs.unstructured.io/)
+
+### Docling
+
+Docling is a document processing toolkit designed to convert documents into structured representations. It is useful to investigate for layout-aware PDF and office document processing.
+
+Explore:
+
+- PDF conversion.
+- Structured document representation.
+- Tables.
+- Reading order.
+- OCR options.
+- Export formats.
+
+Official documentation: [Docling](https://docling-project.github.io/docling/)
+
+### Tool selection
+
+| Requirement | What to test |
+|---|---|
+| Simple PDF text | Extraction accuracy and page references |
+| Scanned documents | OCR quality and language support |
+| Tables | Row/column preservation |
+| Multi-column pages | Reading order |
+| Mixed formats | File coverage and consistent output |
+| Large batch processing | Throughput and memory |
+| Private documents | Local deployment and data handling |
+
+Test with your actual documents rather than selecting a parser from a feature list alone.
+
+## 6. Text cleaning
+
+Cleaning removes extraction artefacts while preserving meaning.
+
+Possible tasks:
+
+- Normalize line endings.
+- Remove repeated page headers and footers.
+- Repair broken line wrapping.
+- Remove irrelevant control characters.
+- Normalize whitespace.
+- Preserve headings and list structure.
+- Detect duplicate pages or repeated content.
+- Preserve table boundaries and code formatting.
+
+Do not remove all punctuation or aggressively normalize technical strings. Commands, file paths, SQL and configuration syntax may depend on exact characters.
+
+Example:
+
+```python
+import re
+
+def clean_text(text: str) -> str:
+    text = text.replace("\r\n", "\n")
+    text = text.replace("\r", "\n")
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+```
+
+This is a basic example. It does not remove page headers, identify columns or repair OCR errors.
+
+## 7. Why chunking is necessary
+
+Embedding models have input limits, and retrieval generally works better when a large document is divided into focused passages.
+
+Chunking affects:
+
+- Retrieval relevance.
+- Context completeness.
+- Number of stored vectors.
+- Embedding cost.
+- Search latency.
+- Citation accuracy.
+- Duplicate content.
+
+Very small chunks may lose context. Very large chunks may mix unrelated topics and consume too much context window.
+
+## 8. Fixed-size chunking
+
+Fixed-size chunking splits text according to a target character or token count, sometimes with overlap.
+
+Example:
+
+```text
+Document: 2,000 tokens
+Chunk size: 500 tokens
+Overlap: 50 tokens
+```
+
+Advantages:
+
+- Simple.
+- Predictable.
+- Easy to benchmark.
+
+Limitations:
+
+- Can split a sentence, code block or table.
+- May separate a heading from its content.
+- Does not understand semantic boundaries.
+
+Use token-based limits when model input tokens are the actual constraint. Character counts are only an approximation.
+
+## 9. Recursive character splitting
+
+Recursive splitting attempts to split on preferred separators before falling back to smaller separators.
+
+A typical separator preference might be:
+
+1. Paragraph boundary.
+2. Line boundary.
+3. Sentence boundary.
+4. Space.
+5. Character boundary.
+
+This helps preserve natural text structure better than blindly cutting at a fixed character position.
+
+Example with LangChain:
+
+```python
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+text = """
+PostgreSQL uses write-ahead logging.
+WAL records support crash recovery.
+
+Streaming replication transfers WAL records to a standby.
+"""
+
+splitter = RecursiveCharacterTextSplitter(
+    chunk_size=500,
+    chunk_overlap=50,
+    separators=["\n\n", "\n", ". ", " ", ""]
+)
+
+chunks = splitter.split_text(text)
+
+for number, chunk in enumerate(chunks, start=1):
+    print(number, chunk)
+```
+
+The exact package and API should be checked against the LangChain version installed.
+
+## 10. Semantic chunking
+
+Semantic chunking attempts to split content where meaning changes, rather than only at fixed character boundaries.
+
+Possible approaches:
+
+- Detect heading and section boundaries.
+- Compare embeddings of adjacent sentences.
+- Identify topic shifts.
+- Use document layout and semantic element types.
+- Apply rules specific to tables, code and technical documentation.
+
+Semantic chunking may improve retrieval for some documents but can add processing cost and complexity. It must be benchmarked against simpler methods.
+
+## 11. Structure-aware chunking
+
+For technical documentation, preserve:
+
+- Heading hierarchy.
+- Command examples.
+- Code fences.
+- Tables.
+- Warning and note blocks.
+- Procedure steps.
+- Configuration file names.
+- Page and section references.
+
+Example metadata:
+
+```json
+{
+  "document_id": "postgres-guide-01",
+  "chunk_id": "postgres-guide-01-004",
+  "title": "PostgreSQL Backup Guide",
+  "section": "Point-in-Time Recovery",
+  "page_start": 18,
+  "page_end": 19,
+  "source_type": "pdf",
+  "content_hash": "..."
+}
+```
+
+The example values are illustrative. Use stable IDs and accurate source locations from the actual parser.
+
+## 12. Chunk overlap
+
+Overlap carries some text from one chunk into the next.
+
+Benefits:
+
+- Reduces loss of boundary context.
+- Helps retrieve a passage when a relevant sentence falls near a split.
+
+Costs:
+
+- More stored tokens and vectors.
+- Duplicate retrieval results.
+- Additional embedding cost.
+- More repeated context in generation.
+
+Do not use a large overlap by default. Test different values and inspect duplicate results.
+
+## 13. Chunking strategies comparison
+
+| Strategy | Strength | Limitation |
+|---|---|---|
+| Fixed character | Simple and fast | Can split concepts |
+| Fixed token | Respects token budget | May ignore document structure |
+| Recursive | Uses preferred boundaries | Still rule-based |
+| Semantic | Attempts to follow topic changes | More processing and tuning |
+| Structure-aware | Preserves document hierarchy | Requires reliable parsing |
+
+A practical system may combine approaches: parse structure first, then recursively split oversized sections.
+
+## 14. Practical lab: compare chunking methods
+
+Select 20 pages of technical documentation containing paragraphs, code, headings and tables.
+
+Create three versions:
+
+1. Fixed-size chunks.
+2. Recursive character chunks.
+3. Structure-aware or semantic chunks.
+
+For each version, record:
+
+- Number of chunks.
+- Average and maximum token count.
+- Number of broken code blocks.
+- Number of broken tables.
+- Duplicate overlap.
+- Retrieval relevance for 20 test queries.
+
+Select a strategy based on measured retrieval quality and operational cost.
+
+## 15. Ingestion reliability
+
+A production ingestion pipeline should handle:
+
+- Duplicate files.
+- Changed files.
+- Deleted files.
+- Failed parsing.
+- OCR errors.
+- Unsupported formats.
+- Oversized documents.
+- Malformed metadata.
+- Partial embedding failures.
+- Interrupted indexing.
+
+Use content hashes, idempotent identifiers, retry queues and processing status records. Avoid exposing partially indexed documents as fully processed.
+
+## 16. Troubleshooting
+
+| Problem | Likely cause | Action |
+|---|---|---|
+| Empty extracted text | Scanned PDF or unsupported encoding | Inspect pages and use OCR |
+| Wrong reading order | Multi-column layout | Use layout-aware parsing |
+| Tables become unreadable | Flattened extraction | Use table-aware extraction |
+| Code is broken | Aggressive cleaning or splitting | Preserve code blocks |
+| Retrieval misses key details | Chunks too large or too small | Compare chunk strategies |
+| Too many duplicate results | Excessive overlap | Reduce overlap or deduplicate |
+| Ingestion consumes excessive RAM | Large files or parallelism | Limit workers and batch size |
+
+## 17. Knowledge check
+
+1. What is document ingestion?
+2. Why can PDF parsing be difficult?
+3. When is OCR required?
+4. What is the purpose of text cleaning?
+5. Why is chunking necessary?
+6. What is recursive character splitting?
+7. How does semantic chunking differ?
+8. What is the purpose of chunk overlap?
+9. Why should source page numbers be retained?
+10. Why should chunking be evaluated using retrieval queries?
+
+## 18. Lesson checklist
+
+- [ ] Explain document ingestion and parsing.
+- [ ] Identify PDF extraction challenges.
+- [ ] Test Unstructured and Docling.
+- [ ] Clean extracted text safely.
+- [ ] Implement recursive splitting.
+- [ ] Compare semantic and fixed-size chunking.
+- [ ] Preserve source and section metadata.
+- [ ] Design an idempotent ingestion pipeline.
+
+## 19. References
+
+- [Unstructured documentation](https://docs.unstructured.io/)
+- [Docling documentation](https://docling-project.github.io/docling/)
+- [LangChain text splitters](https://python.langchain.com/docs/concepts/text_splitters/)
+- [LlamaIndex ingestion](https://docs.llamaindex.ai/)

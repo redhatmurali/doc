@@ -1,0 +1,355 @@
+---
+title: Module 08.05 – Next-Token Prediction and Text Generation
+description: Understand language-model training objectives, autoregressive generation, logits, sampling, temperature, top-k and top-p.
+sidebar_position: 5
+---
+
+# Next-Token Prediction and Text Generation
+
+## Learning objectives
+
+- Explain next-token prediction.
+- Understand autoregressive generation.
+- Distinguish training and inference.
+- Explain logits, probabilities and decoding.
+- Compare greedy decoding, sampling, temperature, top-k and top-p.
+- Generate text with Hugging Face Transformers.
+
+## 1. What is next-token prediction?
+
+A causal language model learns to predict the next token from the tokens that came before it.
+
+Given:
+
+```text
+Input:  The database server
+Target: restarted
+```
+
+The model produces scores for every token in its vocabulary. Training compares these scores with the actual next token and updates model parameters to reduce prediction error.
+
+For a sequence:
+
+```text
+The database server restarted yesterday
+```
+
+the model learns multiple next-token predictions:
+
+```text
+The                  -> database
+The database         -> server
+The database server  -> restarted
+...
+```
+
+A causal mask ensures the prediction at a position cannot see future target tokens.
+
+## 2. Language-model training objective
+
+A common objective is to maximise the probability of the observed token sequence. Equivalently, training minimises negative log-likelihood or cross-entropy loss.
+
+Conceptually:
+
+```text
+Loss = - sum of log probability assigned to each correct next token
+```
+
+Padding and ignored labels must be excluded correctly. Implementations often shift logits and labels internally or expect the caller to provide aligned labels. Check the model class documentation before building a custom training loop.
+
+## 3. Logits and vocabulary probabilities
+
+At each generation step, the language-model head maps the final hidden state to a vector of vocabulary scores called logits.
+
+If vocabulary size is 50,000, the output logits for one position have 50,000 values.
+
+```text
+Final hidden state
+       |
+       v
+Language-model head
+       |
+       v
+50,000 logits
+       |
+       v
+Decoding strategy
+       |
+       v
+Selected next token
+```
+
+Softmax can convert logits to a probability distribution. The decoder chooses the next token according to a strategy.
+
+## 4. Autoregressive generation
+
+Autoregressive generation repeats the next-token prediction process:
+
+1. Tokenize the prompt.
+2. Run the model to obtain next-token logits.
+3. Select a token.
+4. Append the token to the sequence.
+5. Repeat until a stop condition or token limit is reached.
+
+```text
+Prompt
+  |
+  v
+Predict next token
+  |
+  v
+Append selected token
+  |
+  v
+Run next prediction
+  |
+  +------ repeat
+  |
+  v
+Stop condition
+```
+
+The generated token becomes part of the context for the next step. This is why an incorrect or unexpected token can influence all subsequent generation.
+
+## 5. Greedy decoding
+
+Greedy decoding selects the token with the highest probability at every step.
+
+```python
+next_token = logits.argmax(dim=-1)
+```
+
+Advantages:
+- Deterministic for fixed model and inputs.
+- Simple and fast to understand.
+- Useful for reproducible baselines.
+
+Limitations:
+- Can produce repetitive or generic output.
+- Does not explore alternative continuations.
+- Locally highest-probability choices do not always create the best complete sequence.
+
+## 6. Sampling
+
+Sampling selects a token randomly according to the probability distribution.
+
+Advantages:
+- Can produce diverse outputs.
+- Useful for creative generation and alternative responses.
+
+Limitations:
+- Outputs can vary across runs.
+- Poorly configured sampling can produce incoherent or repetitive text.
+- Reproducibility requires controlling random seeds and runtime conditions, and may still vary across hardware or kernels.
+
+## 7. Temperature
+
+Temperature adjusts the sharpness of the probability distribution by scaling logits before softmax:
+
+```text
+probabilities = softmax(logits / temperature)
+```
+
+- Lower temperature makes the distribution more concentrated around high-scoring tokens.
+- Higher temperature makes it flatter and increases the chance of lower-scoring tokens.
+- Temperature must be positive.
+- Temperature does not add knowledge or improve the underlying model.
+
+A very low temperature approaches greedy selection, though exact behaviour depends on implementation. Temperature is commonly used with sampling; some APIs ignore it when deterministic greedy decoding is selected.
+
+## 8. Top-K sampling
+
+Top-K sampling restricts candidate tokens to the K highest-scoring tokens, then samples among them after renormalization.
+
+Example:
+- `K = 1`: effectively selects the highest-scoring token.
+- `K = 10`: samples from at most ten candidates.
+- Larger K allows more alternatives.
+
+Top-K uses a fixed number of candidates regardless of how concentrated the probability distribution is.
+
+## 9. Top-P (nucleus) sampling
+
+Top-P sampling selects the smallest set of highest-probability tokens whose cumulative probability reaches or exceeds P, then samples from that set.
+
+Example:
+- If `top_p = 0.9`, retain the smallest high-probability candidate set with cumulative mass at least 0.9.
+- The number of retained tokens changes at each generation step.
+
+Top-P adapts the candidate set to the current probability distribution.
+
+## 10. Compare decoding strategies
+
+| Strategy | Selection rule | Typical behaviour |
+|---|---|---|
+| Greedy | Highest-probability token | Deterministic, limited diversity |
+| Sampling | Sample from distribution | Diverse, stochastic |
+| Temperature | Rescale logits before sampling | Controls distribution sharpness |
+| Top-K | Sample from K candidates | Fixed candidate count |
+| Top-P | Sample from cumulative probability set | Adaptive candidate count |
+
+Top-K and top-P can be combined in some generation systems. Repetition penalties, beam search, typical sampling and constrained decoding are additional techniques, but are outside this lesson's main scope.
+
+## 11. Hugging Face text generation
+
+Install packages:
+
+```bash
+pip install torch transformers
+```
+
+Example using a small model:
+
+```python
+from transformers import AutoTokenizer, AutoModelForCausalLM
+
+model_id = "sshleifer/tiny-gpt2"
+
+tokenizer = AutoTokenizer.from_pretrained(model_id)
+model = AutoModelForCausalLM.from_pretrained(model_id)
+
+prompt = "A PostgreSQL DBA should monitor"
+inputs = tokenizer(prompt, return_tensors="pt")
+
+output = model.generate(
+    **inputs,
+    max_new_tokens=50,
+    do_sample=False
+)
+
+print(tokenizer.decode(output[0], skip_special_tokens=True))
+```
+
+## 12. Compare greedy and sampled output
+
+```python
+greedy = model.generate(
+    **inputs,
+    max_new_tokens=40,
+    do_sample=False
+)
+
+sampled = model.generate(
+    **inputs,
+    max_new_tokens=40,
+    do_sample=True,
+    temperature=0.8,
+    top_k=50,
+    top_p=0.95,
+    num_return_sequences=2,
+)
+
+print("Greedy:")
+print(tokenizer.decode(greedy[0], skip_special_tokens=True))
+
+print("\\nSampled:")
+for sequence in sampled:
+    print(tokenizer.decode(sequence, skip_special_tokens=True))
+```
+
+Generation configuration options can interact. For example, `do_sample=False` means sampling controls are not used for ordinary greedy decoding.
+
+## 13. Reproducibility
+
+For a sampling experiment:
+
+```python
+import torch
+
+torch.manual_seed(42)
+```
+
+A seed improves repeatability but does not guarantee bit-for-bit identical output across all devices, library versions, kernels or distributed environments.
+
+Record:
+- Model repository and revision.
+- Tokenizer revision.
+- Transformers and PyTorch versions.
+- Generation parameters.
+- Device and dtype.
+- Random seed.
+
+## 14. Stop conditions and output control
+
+Generation can stop when:
+- A configured end-of-sequence token is generated.
+- A stop sequence is detected by the serving layer.
+- `max_new_tokens` is reached.
+- A time, request or runtime limit is reached.
+
+`max_new_tokens` controls the number of newly generated tokens. `max_length` generally refers to total sequence length including the prompt, subject to model API behaviour.
+
+## 15. Practical lab: generation experiment
+
+Use one prompt and compare these settings:
+
+| Run | Settings |
+|---|---|
+| A | Greedy |
+| B | Sampling, temperature 0.3 |
+| C | Sampling, temperature 0.8 |
+| D | Sampling, top-k 20 |
+| E | Sampling, top-p 0.9 |
+
+Record:
+- Output text.
+- Repetition.
+- Diversity.
+- Relevance to prompt.
+- Number of generated tokens.
+- Whether results are reproducible.
+
+Do not conclude that one setting is universally best. Appropriate decoding depends on the task and product requirements.
+
+## 16. Troubleshooting
+
+| Problem | Likely cause | Action |
+|---|---|---|
+| Output repeats | Model or decoding configuration | Test repetition controls and prompt |
+| Output stops too early | EOS or token limit | Inspect stop token and generation settings |
+| Sampling settings have no effect | `do_sample=False` | Enable sampling |
+| Different outputs each run | Sampling randomness | Set seed and record environment |
+| Prompt consumes too much context | Input too long | Count tokens and shorten or retrieve selectively |
+| Model generates poor text | Tiny or unsuitable model | Evaluate an appropriate model for the task |
+
+## 17. Knowledge check
+
+1. What does next-token prediction learn?
+2. What is autoregressive generation?
+3. What are logits?
+4. How does greedy decoding choose a token?
+5. What does sampling change?
+6. What does temperature control?
+7. What does top-K retain?
+8. What does top-P retain?
+9. Does a high temperature make a model more knowledgeable?
+10. What should be recorded for a reproducible generation experiment?
+
+### Suggested answers
+
+1. The probability of the next token given the preceding context.
+2. Repeatedly predicting and appending one or more next tokens.
+3. Unnormalised vocabulary scores.
+4. It selects the highest-scoring token.
+5. It randomly selects according to a probability distribution.
+6. The sharpness of the distribution after logit scaling.
+7. The K highest-scoring candidate tokens.
+8. The smallest high-probability set reaching the cumulative probability threshold.
+9. No; it changes sampling behaviour.
+10. Model/tokenizer revision, library versions, device, dtype, seed and generation parameters.
+
+## 18. Study checklist
+
+- [ ] Explain causal next-token prediction.
+- [ ] Describe autoregressive generation step by step.
+- [ ] Distinguish logits and probabilities.
+- [ ] Compare greedy decoding and sampling.
+- [ ] Explain temperature, top-K and top-P.
+- [ ] Run generation experiments.
+- [ ] Record settings for reproducibility.
+
+## 19. References
+
+- [Hugging Face text generation strategies](https://huggingface.co/docs/transformers/generation_strategies)
+- [GenerationConfig API](https://huggingface.co/docs/transformers/main_classes/text_generation)
+- [PyTorch documentation](https://pytorch.org/docs/stable/index.html)

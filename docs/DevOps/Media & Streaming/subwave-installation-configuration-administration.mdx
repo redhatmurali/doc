@@ -1,0 +1,1192 @@
+---
+title: SUB/WAVE - Installation, Configuration and Administration
+description: Practical Linux guide to self-hosting SUB/WAVE, connecting music libraries and AI models, operating the AI radio station, managing shows, updates, security, and troubleshooting.
+sidebar_position: 1
+---
+
+# SUB/WAVE - Installation, Configuration and Administration
+
+## 1. Introduction
+
+[SUB/WAVE](https://www.getsubwave.com/) is a self-hosted personal internet radio platform. It connects to your music library, uses an AI model to select tracks and generate DJ speech, and broadcasts one shared live radio stream to all listeners.
+
+It is designed as a radio station rather than a personal music playlist. Every listener hears the same broadcast at the same time. Listeners can request music, but a request joins the shared station queue; it does not create a separate playback session.
+
+### Main capabilities
+
+- AI DJ that selects music and speaks between tracks.
+- Shared live radio broadcast using Icecast.
+- Music sources including Navidrome, Jellyfin, Plex, Subsonic-compatible servers, and source plugins.
+- Local or hosted LLM providers.
+- Text-to-speech (TTS) voice engines.
+- DJ personas with different voices and writing styles.
+- Scheduled shows and programme slots.
+- Jingles, sound effects, and talk-over beds.
+- Mood-aware music rotation and track analysis.
+- Listener requests and a web player.
+- Optional stream formats and station privacy controls.
+- Admin console, statistics, logs, diagnostics, and operator CLI.
+
+Official project: [getsubwave.com](https://www.getsubwave.com/)  
+Source repository: [github.com/perminder-klair/subwave](https://github.com/perminder-klair/subwave)
+
+## 2. Architecture Overview
+
+SUB/WAVE is a collection of services rather than a single FFmpeg command. The production Compose deployment includes the broadcast engine, controller, web interface, and supporting services.
+
+```text
+                 MUSIC LIBRARY
+          Navidrome / Jellyfin / Plex
+                       |
+                       | API / source connector
+                       v
+              SUB/WAVE MUSIC SOURCE
+                       |
+                       v
+              AI DJ CONTROLLER
+             /        |         \
+            /         |          \
+           v          v           v
+        LLM API      TTS       Scheduler
+       Ollama /   Piper etc.   Shows / Queue
+       Hosted         |            |
+            \         |           /
+             \        v          /
+                 BROADCAST ENGINE
+                 Liquidsoap /
+                    Icecast
+                       |
+                       v
+                 AUDIO STREAM
+                       |
+          +------------+------------+
+          |            |            |
+          v            v            v
+       Browser       VLC / App   Internet Radio
+       Player         Player       Clients
+```
+
+### Main components
+
+| Component | Responsibility |
+| --- | --- |
+| Music source | Provides the music catalogue and track access. |
+| Controller | Coordinates the AI DJ, queue, schedules, requests, and station settings. |
+| LLM | Chooses tracks and generates DJ scripts and responses. |
+| TTS | Converts DJ text into spoken audio. |
+| Broadcast engine | Mixes music and speech and feeds the radio stream. |
+| Icecast | Serves the shared audio stream to listeners. |
+| Web interface | Provides the listener player and operator console. |
+| Analyzer | Extracts track information such as tempo, key, loudness, and ending characteristics. |
+
+**Important:** FFmpeg is useful for independent media preparation, inspection, and conversion, but the standard SUB/WAVE deployment manages its own broadcast stack. Do not assume that installing FFmpeg alone installs or operates SUB/WAVE.
+
+## 3. Prerequisites
+
+### 3.1 Host requirements
+
+The official Linux setup guide describes the following approximate requirements:
+
+| Deployment | Approximate memory guidance |
+| --- | ---: |
+| Core station services | Around 2 GB RAM |
+| Core services plus default lean analyzer | Around 3 GB RAM |
+| Heavy analysis or heavy TTS options | 8 GB+ recommended |
+
+These are project guidance figures, not a performance guarantee. Actual requirements depend on the number of listeners, music library, selected LLM, TTS engine, analysis options, and concurrent workloads.
+
+Recommended starting environment for a small Linux server:
+
+- Ubuntu Server or another supported Linux distribution.
+- x86-64 or arm64 host.
+- Docker Engine.
+- Docker Compose v2.
+- Reliable local storage for SUB/WAVE state.
+- A music library service reachable from the SUB/WAVE host.
+- An LLM endpoint or provider credentials.
+- A DNS name and HTTPS reverse proxy for public access.
+
+For a production server, allocate additional CPU, RAM, disk, and network capacity rather than deploying at the minimum.
+
+### 3.2 Software requirements
+
+Check Docker:
+
+```bash
+docker --version
+docker compose version
+```
+
+SUB/WAVE's Linux setup documentation specifies Docker 20.10+ and Compose v2. The command is `docker compose`, with a space, rather than the older standalone `docker-compose` command.
+
+Check that Docker starts automatically:
+
+```bash
+sudo systemctl enable --now docker
+sudo systemctl status docker
+```
+
+### 3.3 Music library options
+
+| Music source | Connection information |
+| --- | --- |
+| Navidrome | Server URL and Subsonic-compatible account |
+| Jellyfin | Server URL and API key |
+| Plex | Server URL and token |
+| Subsonic-compatible service | Compatible API endpoint and account |
+| Source plugin | Depends on the plugin |
+| Demo library | No external music server required |
+
+Navidrome is the recommended starting point in the project's setup documentation. Jellyfin and Plex can be selected during browser onboarding or in Admin → Music source.
+
+Use an account with only the access required by the station. Do not use a music server administrator account if a restricted account is sufficient.
+
+### 3.4 LLM and TTS choices
+
+The LLM generates DJ decisions and speech text. TTS turns that text into audio.
+
+LLM options include:
+
+- Ollama on your own host or another reachable machine.
+- Anthropic.
+- OpenAI.
+- Google.
+- OpenRouter.
+- Other supported or OpenAI-compatible providers.
+
+TTS options described by the project include local engines such as Piper and Kokoro, optional heavier voice engines, and supported cloud or remote TTS services. The available choices depend on the current release and configuration.
+
+## 4. Install SUB/WAVE on Ubuntu or Debian
+
+The recommended self-hosting route is the official standalone CLI installer. It installs the `subwave` command and can guide you through initialization and startup.
+
+### 4.1 Update the operating system
+
+```bash
+sudo apt update
+sudo apt upgrade -y
+sudo apt install -y curl ca-certificates
+```
+
+### 4.2 Install Docker Engine
+
+Use Docker's official installation instructions for your exact Ubuntu or Debian release. The project Linux guide also documents Docker's convenience installation route:
+
+```bash
+curl -fsSL https://get.docker.com | sh
+```
+
+Add your login user to the Docker group if you want to run Docker commands without `sudo`:
+
+```bash
+sudo usermod -aG docker "$USER"
+newgrp docker
+```
+
+The Docker group grants highly privileged access to the host. Treat membership as equivalent to administrative access. On a security-sensitive server, keep Docker administration restricted.
+
+Verify:
+
+```bash
+docker version
+docker compose version
+docker run --rm hello-world
+```
+
+### 4.3 Install the SUB/WAVE CLI
+
+```bash
+curl -fsSL https://cli.getsubwave.com | sh
+```
+
+The official installer detects supported Linux architecture and verifies the published SHA256 before installing. Review the official installation page and installer source if your operational policy requires manual review before executing a remote installer.
+
+Verify:
+
+```bash
+subwave --help
+```
+
+If you need a user-local installation:
+
+```bash
+curl -fsSL https://cli.getsubwave.com | sh -s -- --dir "$HOME/.local/bin"
+```
+
+Ensure `$HOME/.local/bin` is included in your `PATH`.
+
+### 4.4 Initialize the installation
+
+Run:
+
+```bash
+subwave init
+```
+
+The installer guides you through:
+
+1. Installation directory. The default is `~/subwave`.
+2. Deployment shape, such as the standard production stack or the bring-your-own-proxy deployment.
+3. Administrator credentials.
+4. Whether to bring the Docker Compose stack up.
+
+If the installer offers to run `init` and start the stack, follow the prompts. Do not assume the station is fully configured just because the containers have started.
+
+### 4.5 Configure the station
+
+Run:
+
+```bash
+subwave setup
+```
+
+The setup flow connects the station to its music source and LLM, configures voice and DJ settings, and can render station jingles.
+
+For a browser-based setup, open:
+
+```text
+http://SERVER-IP:7700/onboarding
+```
+
+Complete the wizard and save the configuration.
+
+### 4.6 Check the installation
+
+```bash
+subwave status
+subwave doctor
+```
+
+Check the Docker services too:
+
+```bash
+docker ps
+```
+
+The official quick-start path is documented at [SUB/WAVE Setup](https://www.getsubwave.com/setup) and [Linux Setup](https://www.getsubwave.com/setup/linux).
+
+## 5. Alternative Installation: Plain Docker Compose
+
+Use this method if you prefer not to install the SUB/WAVE CLI on the host.
+
+Create a directory:
+
+```bash
+mkdir -p ~/subwave
+cd ~/subwave
+```
+
+Download the official Compose file and environment template:
+
+```bash
+curl -O https://raw.githubusercontent.com/perminder-klair/subwave/main/docker-compose.yml
+curl -O https://raw.githubusercontent.com/perminder-klair/subwave/main/.env.example
+mv .env.example .env
+```
+
+Edit the environment file:
+
+```bash
+nano .env
+```
+
+Set the required values in the current project template:
+
+```dotenv
+ADMIN_USER=change-this-admin
+ADMIN_PASS=use-a-long-unique-password
+SITE_URL=https://radio.example.com
+```
+
+Use strong unique credentials. The example values above are placeholders, not credentials to reuse.
+
+Start the stack:
+
+```bash
+docker compose up -d
+```
+
+Check:
+
+```bash
+docker compose ps
+docker compose logs --tail=100
+```
+
+Open the onboarding page through the configured site:
+
+```text
+https://radio.example.com/onboarding
+```
+
+Complete the wizard to select the music source, LLM, TTS, and DJ persona.
+
+**Configuration warning:** The project's `.env.example` can change between releases. Review the current template and deployment documentation before adding optional environment variables. Do not copy old configuration snippets into a newer release without checking them.
+
+## 6. Configure the Music Library
+
+### 6.1 Navidrome
+
+In the setup wizard or Admin → Music source:
+
+1. Select Navidrome.
+2. Enter the Navidrome server URL reachable from the SUB/WAVE containers.
+3. Enter the dedicated music account credentials.
+4. Test the connection.
+5. Save the source and allow the catalogue to be read or scanned.
+
+Navidrome uses the Subsonic API. The music files remain in your library; SUB/WAVE requests tracks through the music service rather than requiring the whole collection to be copied into the station state directory.
+
+If Navidrome is on the same Docker host, remember that `localhost` inside a container means that container itself. Use a reachable service name, a suitable host-gateway address, or a routable host address according to your network design.
+
+### 6.2 Jellyfin
+
+1. Open Jellyfin Dashboard.
+2. Create an API key under Dashboard → API Keys.
+3. In SUB/WAVE, open Admin → Music source.
+4. Select Jellyfin.
+5. Enter the Jellyfin URL and API key.
+6. Test and confirm the connection.
+
+Keep the API key secret. Use a dedicated service identity where possible.
+
+### 6.3 Plex
+
+1. Confirm Plex is reachable from the SUB/WAVE host.
+2. Obtain a Plex token using a secure method.
+3. Open Admin → Music source.
+4. Select Plex.
+5. Enter the server URL and token.
+6. Test the connection and save.
+
+Never publish a Plex token in a public configuration file, screenshot, repository, or support log.
+
+### 6.4 Demo library
+
+Use the demo library to verify the DJ, jingles, and broadcast pipeline before connecting a real music source. It is useful for initial testing, not a substitute for your own catalogue.
+
+### 6.5 Switching sources
+
+The source documentation describes a connection test and confirmation before switching. A source change can change track identifiers. SUB/WAVE attempts to re-link metadata such as mood tags, analysis, likes, and blocklist entries by matching track metadata.
+
+Before switching a live station:
+
+- Confirm the new library is reachable.
+- Confirm its catalogue is populated.
+- Review the source mapping and duplicates.
+- Schedule the change during a quiet period.
+- Keep a backup of station state.
+
+Reference: [Music Sources](https://www.getsubwave.com/manual/music-sources).
+
+## 7. Configure the AI DJ
+
+### 7.1 Configure an LLM
+
+Open Admin → LLM.
+
+Typical configuration includes:
+
+- Provider.
+- Model identifier.
+- API endpoint, if required.
+- API key, for hosted providers.
+- Model-specific options supported by the current UI.
+- Optional usage or token budget controls.
+
+For local Ollama, make sure the SUB/WAVE controller can reach the Ollama endpoint. If Ollama runs on another host, test network connectivity from the server/container environment, not only from your desktop browser.
+
+A hosted provider may be easier for a first deployment. A local model can reduce external API use, but it requires sufficient compute and a model capable of following the station's prompts and tools.
+
+### 7.2 Choose a model carefully
+
+Evaluate the model on:
+
+- Reliable tool use and structured responses.
+- Track selection quality.
+- Natural and concise radio links.
+- Language and multilingual support.
+- Response latency.
+- Cost per request.
+- Daily or monthly usage limits.
+
+A very small model may be fast but can produce weaker DJ links or inconsistent tool use. Test it with actual requests before using it for a public station.
+
+### 7.3 Configure token budgets
+
+If the selected provider and release support a daily token budget, set a limit appropriate to your budget. The project documentation states that the station can continue playing music after a hosted-model budget is reached, while AI chatter may be curtailed.
+
+Monitor actual usage in the Admin statistics area rather than estimating from listener count alone.
+
+Reference: [Models & Tokens](https://www.getsubwave.com/manual/llm).
+
+## 8. Configure Text-to-Speech
+
+TTS converts the AI DJ's generated text into spoken audio.
+
+### Common choices
+
+| TTS type | Characteristics |
+| --- | --- |
+| Piper | Local CPU voice engine |
+| Kokoro | Local multilingual voice option |
+| Chatterbox | Optional heavier voice sidecar |
+| PocketTTS | Optional heavier voice sidecar |
+| Cloud TTS | External provider; usage may be billed |
+| Remote TTS | A separately hosted HTTP TTS endpoint |
+
+Start with the default local voice option. Confirm the station can speak reliably before enabling heavier models.
+
+### Optional heavy TTS sidecar
+
+The project documents Chatterbox and PocketTTS in an optional `tts-heavy` Compose profile. This is not started by default.
+
+```bash
+docker compose --profile tts-heavy up -d
+```
+
+To stop the optional sidecar:
+
+```bash
+docker compose --profile tts-heavy stop tts-heavy
+```
+
+The sidecar adds a substantial PyTorch footprint (the project README describes roughly 5–6 GB). Enable it only when the host has enough memory and you actually need those engines.
+
+Do not confuse the heavy TTS sidecar with the acoustic analyzer. They are separate functions and are enabled differently.
+
+## 9. Manage the Station from the Admin Console
+
+The exact menu names and available features can change with releases. The project manual describes the following operator areas.
+
+### 9.1 Dashboard
+
+Use the dashboard to review:
+
+- Current on-air track.
+- Live station status.
+- Queue and upcoming playback.
+- Listener and latency information where available.
+- Booth log and recent station events.
+- Manual voice controls.
+
+Use the dashboard as the first place to check whether the station is operating normally.
+
+### 9.2 DJ personas
+
+A persona defines the DJ's identity, voice, and writing style.
+
+You can manage:
+
+- Persona name and description.
+- Voice selection.
+- Speaking style and tone.
+- DJ instructions and behaviour.
+- Which persona is used for a show or schedule slot.
+
+Create separate personas for different programme styles, such as a calm overnight host, an energetic drive-time host, or a news-style presenter. Keep the instructions clear and test the speech before scheduling the persona.
+
+### 9.3 Queue and listener requests
+
+Listeners can request a track, artist, or mood using natural language.
+
+The request is handled by the AI DJ and may be added to the shared station queue. It is not a private playlist and does not interrupt every listener independently.
+
+As operator:
+
+- Review the queue.
+- Check whether requests fit the station's content policy.
+- Use the admin controls to adjust playback when necessary.
+- Keep a fallback music selection available.
+
+### 9.4 Shows and schedule
+
+The schedule provides a 24-hour programme grid. A slot can use its own persona, mood, skills, or a Navidrome playlist.
+
+A practical example:
+
+| Time | Programme | DJ style |
+| --- | --- | --- |
+| 06:00–09:00 | Morning Mix | Energetic |
+| 09:00–12:00 | Workday Radio | Light and focused |
+| 12:00–14:00 | Lunch Session | Relaxed |
+| 14:00–18:00 | Drive Time | Upbeat |
+| 18:00–22:00 | Evening Mix | Smooth |
+| 22:00–06:00 | Overnight | Calm |
+
+This is an example schedule, not a preset automatically installed by SUB/WAVE.
+
+Set the server/container timezone intentionally. The Linux setup guide notes that schedule slots use the container clock and that it is UTC by default unless `TZ` is set in `.env`.
+
+### 9.5 Playlists and moods
+
+Use the playlist builder and mood settings to influence the kind of music the DJ selects.
+
+Good library metadata improves selection quality:
+
+- Artist.
+- Album.
+- Genre.
+- Year.
+- Mood tags.
+- Playlist membership.
+- Track ratings or likes where supported.
+
+Do not expect the AI to infer accurate musical categories from poor or missing metadata.
+
+### 9.6 Imaging: jingles, SFX, and beds
+
+Station imaging adds radio identity and production quality.
+
+- **Jingles:** Station identification audio between tracks.
+- **SFX:** Short sound effects or stingers used during DJ breaks.
+- **Beds:** Instrumental audio under spoken segments.
+
+The project has an Imaging area for managing these assets. Depending on the release, jingles can be rendered using the DJ voice or uploaded as audio files. Check the project's current manual for supported formats and import behaviour.
+
+### 9.7 Skills
+
+Skills are between-track segments the DJ can run, such as weather, news, traffic, or custom station segments.
+
+The project documents custom skills under the station state directory:
+
+```text
+state/skills/
+```
+
+A custom skill can include a `SKILL.md` and optional data-fetching code. After adding a skill, use the admin interface to rescan and enable it.
+
+Only install code from sources you trust. A skill with executable code runs within the controller's trust boundary.
+
+### 9.8 Stats and Debug
+
+Use Stats to review LLM/TTS usage and available station metrics.
+
+Use Debug to inspect:
+
+- Recent LLM calls.
+- Service health.
+- Recent errors.
+- Controller activity.
+- Relevant logs.
+
+Avoid sharing debug output publicly without reviewing it for API keys, tokens, private URLs, and personal data.
+
+### 9.9 Listener access and privacy
+
+SUB/WAVE supports private station options, including controls for hiding the web player and requiring authentication for stream mounts. Configure these according to whether the station is private, shared with a small group, or public.
+
+Do not assume that hiding the web player also protects every stream endpoint. Test the listener URL and each enabled stream mount from an unauthenticated client.
+
+## 10. Operator CLI: Daily Management
+
+The SUB/WAVE CLI is intended to manage the station without changing into its installation directory.
+
+### Check station status
+
+```bash
+subwave status
+```
+
+Use this to review the Compose stack and current station state.
+
+### Run diagnostics
+
+```bash
+subwave doctor
+```
+
+Run diagnostics after installation, after changing a provider, and when the station behaves unexpectedly.
+
+### View logs
+
+```bash
+subwave logs
+```
+
+Tail a specific service:
+
+```bash
+subwave logs broadcast
+subwave logs controller
+```
+
+Service names and available CLI options can vary by release. Check:
+
+```bash
+subwave --help
+```
+
+### Restart a service
+
+```bash
+subwave restart controller
+```
+
+Restart only the service that needs attention where possible. Restarting the broadcast service can interrupt the live stream.
+
+### Update the station
+
+```bash
+subwave update
+```
+
+The CLI update command pulls newer images and recreates services whose images changed. Read release notes and back up state before important production upgrades.
+
+### Stop the station
+
+Use the CLI stop command if available in the installed version:
+
+```bash
+subwave stop
+```
+
+The command may ask for confirmation. A raw Compose alternative is:
+
+```bash
+docker compose down
+```
+
+Do not add `-v` unless you deliberately intend to remove Compose-managed volumes. Removing volumes can delete persistent data.
+
+### Start the station
+
+```bash
+subwave start
+```
+
+If the CLI reports an environment or install-directory issue, run the command from the correct installation context or inspect the CLI help for the installed version.
+
+## 11. Docker Compose Management
+
+For raw Compose installations, or when you need to inspect the stack directly:
+
+```bash
+cd ~/subwave
+```
+
+List containers:
+
+```bash
+docker compose ps
+```
+
+Follow all logs:
+
+```bash
+docker compose logs -f
+```
+
+Follow one service:
+
+```bash
+docker compose logs -f controller
+docker compose logs -f broadcast
+```
+
+Restart a service:
+
+```bash
+docker compose restart controller
+```
+
+Restart the full stack:
+
+```bash
+docker compose restart
+```
+
+Pull updated images:
+
+```bash
+docker compose pull
+```
+
+Apply the updated images:
+
+```bash
+docker compose up -d
+```
+
+Stop containers without deleting persistent data:
+
+```bash
+docker compose down
+```
+
+Check resource usage:
+
+```bash
+docker stats
+```
+
+Inspect a container:
+
+```bash
+docker inspect CONTAINER_NAME
+```
+
+Use the actual service/container names from `docker compose ps`; do not guess a name if the stack differs.
+
+## 12. Linux Firewall and Network Access
+
+### 12.1 Default deployment
+
+The official Linux setup guide describes the default bundled-Caddy deployment as exposing host TCP port `7700`.
+
+For UFW:
+
+```bash
+sudo ufw allow 7700/tcp
+sudo ufw status
+```
+
+For firewalld:
+
+```bash
+sudo firewall-cmd --add-port=7700/tcp --permanent
+sudo firewall-cmd --reload
+```
+
+Then test:
+
+```text
+http://SERVER-IP:7700
+```
+
+Use HTTPS for public production access. Do not leave an administrator console exposed to the internet without strong authentication and a secure deployment design.
+
+**Docker firewall warning:** Docker-published ports can bypass normal UFW expectations. The official Linux page warns that the default Caddy port is published on all interfaces and that simply omitting a UFW allow rule does not reliably close it. Verify actual listening sockets and firewall behaviour.
+
+### 12.2 Bring-your-own reverse proxy
+
+If you already operate Nginx, Caddy, Traefik, or another reverse proxy, select the project's `prod-byo` deployment shape during initialization.
+
+The documented BYO Compose deployment exposes separate services by default:
+
+| Service | Default host port |
+| --- | ---: |
+| Web UI | 7700 |
+| Controller API | 7701 |
+| Icecast stream | 7702 |
+
+These ports are configurable. Proxy the appropriate routes to the correct service; do not expose internal controller endpoints publicly unless the deployment documentation explicitly requires it.
+
+The project provides examples for Nginx, Nginx Proxy Manager, Traefik, and Cloudflare Tunnel in its reverse-proxy documentation.
+
+### 12.3 DNS and TLS
+
+For a public station:
+
+1. Create a DNS record such as `radio.example.com`.
+2. Configure your reverse proxy to reach the SUB/WAVE web service.
+3. Configure the required API and stream routes according to the project's reverse-proxy guide.
+4. Obtain and renew a valid TLS certificate.
+5. Test the listener player and direct stream URL from an external network.
+6. Restrict administrative routes where possible.
+
+Official reference: [SUB/WAVE Reverse Proxy Guide](https://github.com/perminder-klair/subwave/blob/develop/docs/reverse-proxy.md).
+
+## 13. Storage, State, and Backups
+
+### 13.1 Understand the state directory
+
+SUB/WAVE stores station state separately from the music library. Depending on the installation, the state directory is under the install directory or the configured `STATE_DIR`.
+
+It can contain station settings, local database files, tags, analysis data, skills, and other operational state.
+
+Do not delete or casually replace this directory.
+
+### 13.2 Keep SQLite state on local storage
+
+The Linux setup documentation identifies `state/library.db` as a SQLite database using WAL mode. WAL depends on filesystem locking semantics.
+
+Use local storage for the state directory. Avoid placing this SQLite state on NFS or SMB shares; the project warns this can cause database locking errors or corruption.
+
+The music library itself can live on another host because SUB/WAVE accesses it through the music service/API.
+
+### 13.3 Backup approach
+
+Before an upgrade or configuration change:
+
+1. Stop or quiesce writes using the documented maintenance approach.
+2. Back up the complete state directory.
+3. Back up the root `.env` file securely.
+4. Preserve any custom source plugins and skills.
+5. Record the deployed Compose files and version.
+6. Store backups outside the server.
+7. Test restoration on a separate instance.
+
+Example archive command after arranging a consistent backup window:
+
+```bash
+tar -czf subwave-state-backup-$(date +%F).tar.gz \
+  -C "$HOME/subwave" state .env
+```
+
+Adjust paths for your installation. Protect the archive because `.env` may contain credentials and tokens. For reliable SQLite backups, follow the project's current backup guidance and use a consistent database backup method; a live filesystem copy of a WAL database may not be a safe backup.
+
+### 13.4 Restore planning
+
+A restore should include:
+
+- Matching or compatible application version.
+- Correct environment file.
+- Correct state directory ownership and permissions.
+- Custom skills and plugins.
+- Reverse proxy and DNS configuration.
+- Music source and LLM connectivity.
+
+Test a restore before relying on the backup for disaster recovery.
+
+## 14. Performance and Capacity
+
+### 14.1 What consumes resources?
+
+| Workload | Main resources |
+| --- | --- |
+| Broadcast and web services | CPU, RAM, network |
+| LLM on local hardware | CPU or GPU, RAM/VRAM |
+| Hosted LLM | Network and provider usage |
+| Local TTS | CPU or GPU, RAM |
+| Heavy TTS | Significant RAM and model storage |
+| Lean analyzer | CPU and RAM |
+| Heavy analyzer | More CPU/RAM and model storage |
+| Listener traffic | Outbound network bandwidth |
+
+### 14.2 Monitor the Linux host
+
+```bash
+top
+htop
+free -h
+df -h
+iostat -xz 1
+docker stats
+```
+
+For NVIDIA hardware:
+
+```bash
+nvidia-smi
+```
+
+Monitor:
+
+- CPU usage and load average.
+- RAM and swap.
+- GPU utilisation and VRAM.
+- Disk space and I/O latency.
+- Container restarts.
+- Stream availability and listener errors.
+- LLM response latency and provider usage.
+
+### 14.3 Heavy analyzer
+
+The default lean analyzer handles common acoustic measurements such as BPM, key, loudness, and track ending characteristics.
+
+The optional heavy analyzer adds more expensive analysis capabilities such as CLAP and Demucs. The project documents enabling it through the root `.env`:
+
+```dotenv
+ANALYZER_HEAVY=1
+```
+
+Then recreate the analyzer:
+
+```bash
+docker compose up -d analyzer
+```
+
+The heavy analyzer image is documented as amd64-only. Check the current hardware and release instructions before enabling it on ARM systems.
+
+### 14.4 GPU analyzer overlay
+
+For supported NVIDIA systems, the project documents a Compose overlay:
+
+```bash
+docker compose \
+  -f docker-compose.yml \
+  -f docker-compose.analyzer-gpu.yml \
+  up -d
+```
+
+For persistent use of the overlay, configure the appropriate `COMPOSE_FILE` setting as documented by the project. Verify driver, CUDA, GPU architecture, and image compatibility before deployment.
+
+Do not enable heavy analysis or heavy TTS merely because a GPU is present. Start with the default services and add optional workloads only when needed.
+
+## 15. Troubleshooting
+
+### 15.1 CLI command not found
+
+```bash
+command -v subwave
+echo "$PATH"
+```
+
+If installed in `~/.local/bin`, add that directory to your shell's PATH and start a new login shell.
+
+### 15.2 Docker Compose unavailable
+
+```bash
+docker --version
+docker compose version
+```
+
+Install or update Docker Engine and the Compose v2 plugin using the official Docker instructions for your distribution.
+
+### 15.3 Containers are not running
+
+```bash
+docker compose ps
+docker compose logs --tail=200
+```
+
+Look for missing environment values, port conflicts, image pull failures, and permission problems.
+
+### 15.4 Music source cannot connect
+
+Check:
+
+- URL is reachable from the container, not only from your workstation.
+- Correct API key, token, username, and password.
+- DNS resolution inside the Docker network.
+- Firewall rules between the station and music server.
+- HTTPS certificate validity.
+- Correct API endpoint and server configuration.
+
+### 15.5 LLM does not respond
+
+Check:
+
+- Provider selection and model name.
+- API key and provider account status.
+- Network access from the controller.
+- Local Ollama endpoint and model availability.
+- Provider rate limits and usage budget.
+- Controller logs and Admin → Debug.
+
+### 15.6 DJ voice is missing
+
+Check:
+
+- Selected TTS engine.
+- Voice configuration for the active persona.
+- TTS service or provider connectivity.
+- TTS logs and recent controller errors.
+- Whether an optional heavy TTS profile is actually running.
+
+### 15.7 Station schedule runs at the wrong time
+
+Check the timezone configured in `.env`:
+
+```dotenv
+TZ=Asia/Kolkata
+```
+
+Then recreate the relevant services using the documented Compose workflow:
+
+```bash
+docker compose up -d
+```
+
+Confirm the container clock and the schedule UI agree. The project notes that the container clock is UTC unless `TZ` is set.
+
+### 15.8 SELinux blocks state writes
+
+On Fedora, RHEL, Rocky Linux, and similar systems with SELinux enforcing, the project Linux guide documents relabelling the state directory:
+
+```bash
+sudo chcon -Rt container_file_t ~/subwave/state
+```
+
+Adjust the path to your actual installation. Follow your organization's SELinux policy and use persistent file-context rules if required by your environment.
+
+### 15.9 SQLite database locked or corrupt
+
+- Confirm the state directory is on local storage.
+- Avoid NFS/SMB for SQLite WAL state.
+- Check free disk space.
+- Inspect controller and analyzer logs.
+- Stop repeated restarts that may worsen an active storage issue.
+- Restore from a known-good backup if corruption is confirmed.
+
+### 15.10 Stream does not open externally
+
+Check:
+
+- The broadcast and Icecast services are running.
+- The stream URL and mount are correct.
+- Reverse proxy stream routes are configured.
+- Firewall and provider security-group rules.
+- TLS and proxy timeout behaviour.
+- Listener authentication settings.
+- The stream works from the server itself before testing externally.
+
+## 16. Security Best Practices
+
+- Use a unique, strong administrator password.
+- Restrict Docker group membership.
+- Keep `.env`, provider keys, and music-service tokens private.
+- Do not commit secrets to Git.
+- Use HTTPS for public listener and admin access.
+- Restrict administrative access with network controls where practical.
+- Use least-privilege music-service accounts.
+- Keep the host, Docker Engine, and SUB/WAVE images updated.
+- Do not expose internal controller APIs unnecessarily.
+- Review custom skills and source plugins before installing them.
+- Apply resource limits and monitor disk consumption.
+- Back up state and test restoration.
+- Review logs before sharing them outside your team.
+- Confirm you have the rights to broadcast the music to your intended audience.
+
+Owning a local copy of a music file does not automatically grant public broadcasting or redistribution rights. Confirm the applicable music licensing and copyright requirements for your country and audience.
+
+## 17. Listener Operations
+
+### 17.1 Listen in a browser
+
+Open the station's listener page, normally:
+
+```text
+https://radio.example.com/listen
+```
+
+Use the actual hostname and path configured for your deployment.
+
+### 17.2 Listen with VLC
+
+Use the stream URL provided by your station's listener interface or admin settings:
+
+1. Open VLC.
+2. Select Media → Open Network Stream.
+3. Paste the station stream URL.
+4. Start playback.
+
+The project also supports native mobile/desktop players and standard internet-radio clients. Stream formats available depend on the station configuration.
+
+### 17.3 Listener requests
+
+A listener can ask for a track, artist, or mood in natural language. The request is handled by the station's AI DJ and affects the shared broadcast queue.
+
+Explain this shared-radio behaviour to listeners so they do not expect personal skip, pause, or shuffle controls.
+
+## 18. Practical Deployment Plan
+
+A sensible first deployment can be completed in stages.
+
+### Stage 1 - Basic installation
+
+- Install Docker Engine and Compose v2.
+- Install the SUB/WAVE CLI.
+- Initialize the production stack.
+- Configure admin credentials.
+- Confirm containers are healthy.
+
+### Stage 2 - Connect music
+
+- Configure Navidrome, Jellyfin, or Plex.
+- Test the connection.
+- Confirm the catalogue is visible.
+- Check that tracks can be selected and played.
+
+### Stage 3 - Configure AI
+
+- Select a local or hosted LLM.
+- Configure TTS.
+- Choose a DJ persona.
+- Test a few track selections and spoken links.
+- Set usage limits if available.
+
+### Stage 4 - Station programming
+
+- Configure moods and playlists.
+- Create or adjust DJ personas.
+- Configure jingles and station imaging.
+- Create a small schedule.
+- Test listener requests.
+
+### Stage 5 - Public access
+
+- Configure DNS and HTTPS.
+- Set up the reverse proxy if required.
+- Restrict admin access.
+- Test the listener stream from an external network.
+- Confirm authentication and privacy behaviour.
+
+### Stage 6 - Operations
+
+- Configure backups.
+- Document update and rollback steps.
+- Monitor resources and logs.
+- Test restart after a host reboot.
+- Perform a restore test.
+
+## 19. Useful Commands Reference
+
+| Task | Command |
+| --- | --- |
+| Install CLI | `curl -fsSL https://cli.getsubwave.com \| sh` |
+| Initialize | `subwave init` |
+| Setup wizard | `subwave setup` |
+| Status | `subwave status` |
+| Diagnostics | `subwave doctor` |
+| Logs | `subwave logs` |
+| Broadcast logs | `subwave logs broadcast` |
+| Controller logs | `subwave logs controller` |
+| Restart controller | `subwave restart controller` |
+| Update | `subwave update` |
+| Compose status | `docker compose ps` |
+| Compose logs | `docker compose logs -f` |
+| Container resources | `docker stats` |
+| Start optional heavy TTS | `docker compose --profile tts-heavy up -d` |
+| Stop optional heavy TTS | `docker compose --profile tts-heavy stop tts-heavy` |
+
+Always check `subwave --help` and the documentation for the installed release before relying on a command in an automated production script.
+
+## 20. Official Documentation
+
+- [SUB/WAVE Home](https://www.getsubwave.com/)
+- [Setup Guide](https://www.getsubwave.com/setup)
+- [Linux Installation](https://www.getsubwave.com/setup/linux)
+- [Operator Manual](https://www.getsubwave.com/manual)
+- [Music Sources](https://www.getsubwave.com/manual/music-sources)
+- [Models and Tokens](https://www.getsubwave.com/manual/llm)
+- [Custom Skills](https://www.getsubwave.com/manual/skills)
+- [GitHub Repository](https://github.com/perminder-klair/subwave)
+- [Deployment Guide](https://github.com/perminder-klair/subwave/blob/develop/DEPLOY.md)
+- [Reverse Proxy Guide](https://github.com/perminder-klair/subwave/blob/develop/docs/reverse-proxy.md)
+- [Docker Documentation](https://docs.docker.com/)
+
+---
+
+## Final Administration Checklist
+
+### Installation
+
+- [ ] Docker Engine installed and running.
+- [ ] Docker Compose v2 available.
+- [ ] SUB/WAVE CLI installed or Compose deployment prepared.
+- [ ] Admin credentials configured securely.
+- [ ] Containers healthy.
+- [ ] Station onboarding completed.
+
+### Configuration
+
+- [ ] Music source connected.
+- [ ] LLM configured and tested.
+- [ ] TTS configured and tested.
+- [ ] DJ persona selected.
+- [ ] Music catalogue available.
+- [ ] Schedule and timezone checked.
+- [ ] Jingles and station imaging configured.
+
+### Operations
+
+- [ ] Listener page works.
+- [ ] Stream works in an external player.
+- [ ] Logs and diagnostics understood.
+- [ ] Backups configured and restore tested.
+- [ ] Update procedure documented.
+- [ ] Firewall and reverse proxy reviewed.
+- [ ] Admin access restricted.
+- [ ] Music broadcasting rights confirmed.

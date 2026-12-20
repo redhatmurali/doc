@@ -1,0 +1,338 @@
+---
+title: Module 08.04 – Transformer Blocks and Internal Components
+description: Understand feed-forward networks, layer normalization, residual connections, softmax and model weights.
+sidebar_position: 4
+---
+
+# Transformer Blocks and Internal Components
+
+## Learning objectives
+
+- Explain the structure of a transformer block.
+- Understand position-wise feed-forward networks.
+- Explain residual connections and layer normalization.
+- Understand logits and softmax.
+- Distinguish parameters, weights, activations and gradients.
+- Inspect model parameters with PyTorch.
+
+## 1. Inside a transformer block
+
+A transformer block repeatedly transforms token representations. A typical block includes an attention sublayer and a feed-forward sublayer, with residual connections and normalization.
+
+```text
+Hidden states
+     |
+     v
+Attention sublayer
+     |
+Residual connection + normalization
+     |
+     v
+Feed-forward network
+     |
+Residual connection + normalization
+     |
+     v
+Output hidden states
+```
+
+The order of normalization and residual operations varies. Pre-norm and post-norm designs are both used. Gated feed-forward variants and specialised attention blocks are also common.
+
+## 2. Feed-forward networks
+
+A transformer feed-forward network (FFN) is usually applied independently to each token position using shared learned weights.
+
+A basic two-layer FFN can be written:
+
+```text
+FFN(x) = activation(x W1 + b1) W2 + b2
+```
+
+The first projection often expands the hidden dimension. The second projects it back to the model hidden dimension.
+
+Example:
+
+```text
+Hidden size: 768
+Intermediate size: 3072
+768 -> 3072 -> 768
+```
+
+The values are illustrative; real model dimensions differ. Modern LLMs may use gated FFNs such as SwiGLU rather than a simple activation between two linear layers.
+
+### 2.1 Why use an FFN after attention?
+
+Attention combines information across token positions. The FFN performs learned transformations within each position. Together, these operations allow information mixing across positions and richer nonlinear feature transformations.
+
+## 3. Residual connections
+
+A residual connection adds a sublayer's input to its output:
+
+```text
+y = x + Sublayer(x)
+```
+
+This creates a direct path through the network. Residual connections help information and gradients flow through deep networks and make it easier for a sublayer to learn a refinement of its input.
+
+The input and output dimensions must be compatible for direct addition. Implementations can use projections when dimensions differ.
+
+## 4. Layer normalization
+
+Layer normalization normalizes features within an individual example/token representation rather than calculating statistics across the batch.
+
+For a feature vector, it calculates a mean and variance across the normalized dimensions, then applies learned scale and bias parameters.
+
+Conceptually:
+
+```text
+normalized = (x - mean) / sqrt(variance + epsilon)
+output = normalized * gamma + beta
+```
+
+`gamma` and `beta` are learned parameters. `epsilon` helps numerical stability.
+
+Layer normalization is different from batch normalization:
+- BatchNorm uses batch-level statistics during training.
+- LayerNorm normalizes across selected feature dimensions for each example.
+- Transformer architectures commonly use LayerNorm or related variants.
+
+## 5. Pre-norm and post-norm
+
+**Post-norm** applies normalization after the residual addition:
+
+```text
+x = LayerNorm(x + Sublayer(x))
+```
+
+**Pre-norm** normalizes before the sublayer:
+
+```text
+x = x + Sublayer(LayerNorm(x))
+```
+
+Modern transformer stacks often use pre-norm or related designs because they can improve optimisation stability for deep models. The exact choice is architecture-specific.
+
+## 6. Softmax
+
+Softmax converts a vector of logits into a probability distribution:
+
+```text
+softmax(z_i) = exp(z_i) / sum_j exp(z_j)
+```
+
+Properties:
+- Each output is between 0 and 1.
+- Outputs sum to 1.
+- Larger logits receive larger probabilities.
+- Adding the same constant to every logit does not change the result.
+
+Softmax is used in attention and often at the language-model output head. During training, cross-entropy implementations often combine log-softmax and negative log likelihood for numerical stability.
+
+### 6.1 Logits are not probabilities
+
+A model's logits are unnormalised scores. They may be positive, negative or any finite real value. Softmax transforms them into probabilities for a selected vocabulary.
+
+Do not call logits “confidence” without specifying how they were transformed and calibrated.
+
+## 7. Model parameters and weights
+
+A model's parameters are learned numerical values. Weights are commonly used to refer to the learned matrices and tensors; biases and normalisation scales are also parameters.
+
+Examples include:
+- Token embedding matrix.
+- Query, key and value projection matrices.
+- Attention output projections.
+- Feed-forward matrices.
+- Layer-normalization scale and bias.
+- Output language-model head.
+
+A model with 7 billion parameters has roughly seven billion learned scalar parameter values. Parameter count alone does not determine capability, quality, memory use or speed.
+
+### 7.1 Parameters versus activations
+
+| Term | Meaning |
+|---|---|
+| Parameters | Learned values stored in the model |
+| Weights | Common name for learned connection/projection tensors |
+| Activations | Intermediate values computed during a forward pass |
+| Gradients | Derivatives used to update parameters |
+| Optimizer state | Extra values maintained by an optimizer |
+
+During inference, parameters are generally loaded and used for forward computation. During training, gradients and optimizer state add significant memory requirements.
+
+## 8. PyTorch: feed-forward network
+
+```python
+import torch
+import torch.nn as nn
+
+batch = 2
+sequence = 5
+hidden = 32
+intermediate = 128
+
+ffn = nn.Sequential(
+    nn.Linear(hidden, intermediate),
+    nn.GELU(),
+    nn.Linear(intermediate, hidden),
+)
+
+x = torch.randn(batch, sequence, hidden)
+y = ffn(x)
+
+print("Input:", x.shape)
+print("Output:", y.shape)
+```
+
+The linear layers operate on the final dimension while preserving batch and sequence dimensions.
+
+## 9. PyTorch: residual and layer normalization
+
+```python
+import torch
+import torch.nn as nn
+
+x = torch.randn(2, 5, 32)
+sublayer_output = torch.randn_like(x)
+
+residual = x + sublayer_output
+
+norm = nn.LayerNorm(32)
+result = norm(residual)
+
+print(result.shape)
+print("Feature means:", result.mean(dim=-1))
+```
+
+Small floating-point deviations from zero are expected.
+
+## 10. PyTorch: inspect parameter counts
+
+```python
+import torch.nn as nn
+
+model = nn.Sequential(
+    nn.Linear(10, 20),
+    nn.GELU(),
+    nn.Linear(20, 4),
+)
+
+total = sum(p.numel() for p in model.parameters())
+trainable = sum(
+    p.numel() for p in model.parameters()
+    if p.requires_grad
+)
+
+print("Total parameters:", total)
+print("Trainable parameters:", trainable)
+
+for name, parameter in model.named_parameters():
+    print(name, tuple(parameter.shape), parameter.numel())
+```
+
+## 11. Inspect a pretrained model
+
+```python
+from transformers import AutoModel
+
+model = AutoModel.from_pretrained(
+    "distilbert/distilbert-base-uncased"
+)
+
+for name, parameter in list(model.named_parameters())[:15]:
+    print(name, tuple(parameter.shape), parameter.numel())
+
+total = sum(p.numel() for p in model.parameters())
+print("Parameter count:", total)
+```
+
+The number of parameters may vary with model revision and configuration. Use the loaded model rather than relying on a remembered number.
+
+## 12. Parameter memory estimation
+
+A rough raw weight-memory estimate is:
+
+```text
+weight memory = parameter_count * bytes_per_parameter
+```
+
+Typical storage sizes:
+- FP32: 4 bytes per parameter.
+- FP16 or BF16: 2 bytes per parameter.
+- INT8: approximately 1 byte per parameter before metadata and runtime overhead.
+- 4-bit: approximately 0.5 byte per parameter before metadata and runtime overhead.
+
+For 7 billion parameters stored at 16 bits, the raw arithmetic estimate is about 14 billion bytes, or approximately 13.0 GiB using 1 GiB = 2^30 bytes. Actual runtime memory is higher due to scales, buffers, caches and implementation overhead.
+
+## 13. Practical lab: inspect logits and softmax
+
+```python
+import torch
+
+logits = torch.tensor([2.0, 1.0, 0.1])
+probabilities = torch.softmax(logits, dim=-1)
+
+print("Logits:", logits)
+print("Probabilities:", probabilities)
+print("Sum:", probabilities.sum())
+```
+
+Experiment with:
+- Equal logits.
+- One much larger logit.
+- Negative logits.
+- Temperature scaling (covered in the next lesson).
+
+## 14. Troubleshooting
+
+| Problem | Likely cause | Check |
+|---|---|---|
+| Residual addition fails | Tensor shape mismatch | Compare both tensor shapes |
+| LayerNorm dimension error | Wrong `normalized_shape` | Match the final feature dimension |
+| NaN values | Numerical instability or invalid input | Inspect values and dtype |
+| Memory estimate too low | Runtime overhead omitted | Include cache, buffers and metadata |
+| Parameter count differs | Model variant or tied weights | Inspect actual loaded model |
+| Softmax underflow/overflow | Unstable manual implementation | Use framework softmax/log-softmax |
+
+## 15. Knowledge check
+
+1. What does the FFN do?
+2. Why is the FFN called position-wise?
+3. What is a residual connection?
+4. What does LayerNorm normalise?
+5. How does pre-norm differ from post-norm?
+6. What are logits?
+7. What does softmax guarantee?
+8. What is a model parameter?
+9. How do activations differ from parameters?
+10. Why is raw parameter memory not the full runtime memory?
+
+### Suggested answers
+
+1. It transforms each token representation with learned nonlinear projections.
+2. The same FFN is applied independently at each token position.
+3. It adds a sublayer output to its input.
+4. Selected feature dimensions within each example/token.
+5. Pre-norm normalizes before the sublayer; post-norm after residual addition.
+6. Unnormalised output scores.
+7. Non-negative outputs that sum to one, for finite inputs.
+8. A learned numerical value in the model.
+9. Activations are computed during forward execution; parameters are stored learned values.
+10. Runtime also needs activations, caches, buffers, metadata and framework overhead.
+
+## 16. Study checklist
+
+- [ ] Draw a transformer block.
+- [ ] Explain the role of the FFN.
+- [ ] Implement a residual connection.
+- [ ] Use `nn.LayerNorm`.
+- [ ] Explain logits and softmax.
+- [ ] Count model parameters.
+- [ ] Estimate raw weight memory at FP32, FP16 and INT8.
+
+## 17. References
+
+- [PyTorch nn.Module](https://pytorch.org/docs/stable/generated/torch.nn.Module.html)
+- [PyTorch LayerNorm](https://pytorch.org/docs/stable/generated/torch.nn.LayerNorm.html)
+- [Attention Is All You Need](https://arxiv.org/abs/1706.03762)
+- [Hugging Face model documentation](https://huggingface.co/docs/transformers)

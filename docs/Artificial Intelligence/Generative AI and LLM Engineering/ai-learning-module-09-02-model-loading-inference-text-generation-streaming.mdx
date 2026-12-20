@@ -1,0 +1,342 @@
+---
+title: Module 09.02 – Model Loading, Inference and Streaming Generation
+description: Load hosted and local models, run inference, generate text and stream model responses.
+sidebar_position: 2
+---
+
+# Model Loading, Inference and Streaming Generation
+
+## Learning objectives
+
+- Distinguish training, inference and serving.
+- Load a model using Hugging Face.
+- Call a hosted model API safely.
+- Run a local model using Ollama.
+- Understand streaming responses.
+- Measure latency and token throughput.
+
+## 1. Training, inference and serving
+
+**Training** updates model parameters using data and an optimisation process.
+
+**Inference** uses an already-trained model to produce outputs for an input.
+
+**Serving** exposes inference through an interface such as an API, application server or local runtime.
+
+```text
+Training data -> Training process -> Model weights
+                                      |
+                                      v
+User request -> Inference runtime -> Generated result
+                      |
+                      v
+                 API / application
+```
+
+Application engineering often focuses on inference and serving rather than training a foundation model from scratch.
+
+## 2. Model loading
+
+Model loading can involve:
+- Configuration.
+- Tokenizer or processor.
+- Weight files.
+- Model architecture code.
+- Device placement.
+- Data type.
+- Generation configuration.
+
+A tokenizer must match the model. A wrong tokenizer can produce invalid or degraded results even if the model weights load correctly.
+
+## 3. Load a model with Hugging Face Transformers
+
+Install:
+
+```bash
+pip install torch transformers
+```
+
+Example with a small model:
+
+```python
+from transformers import AutoTokenizer, AutoModelForCausalLM
+
+model_id = "sshleifer/tiny-gpt2"
+
+tokenizer = AutoTokenizer.from_pretrained(model_id)
+model = AutoModelForCausalLM.from_pretrained(model_id)
+
+prompt = "Explain database indexing in simple terms."
+inputs = tokenizer(prompt, return_tensors="pt")
+
+output = model.generate(
+    **inputs,
+    max_new_tokens=60,
+    do_sample=False,
+)
+
+print(tokenizer.decode(output[0], skip_special_tokens=True))
+```
+
+The tiny GPT-2 model is for learning the interface, not for production-quality answers.
+
+## 4. Device placement
+
+For local inference, device placement affects speed and memory.
+
+```python
+import torch
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+model = model.to(device)
+inputs = {key: value.to(device) for key, value in inputs.items()}
+
+with torch.inference_mode():
+    output = model.generate(**inputs, max_new_tokens=40)
+
+print(tokenizer.decode(output[0], skip_special_tokens=True))
+```
+
+Do not move a model to CUDA unless the installed PyTorch build and hardware support it. Large models may require device maps, quantization or specialised runtimes.
+
+## 5. Inference with a hosted API
+
+Hosted APIs generally require:
+- Provider account and API credentials.
+- Model identifier.
+- Request payload.
+- Error and timeout handling.
+- Usage and cost monitoring.
+- Data-handling review.
+
+Never hardcode API keys in source code or commit them to Git.
+
+Set an environment variable:
+
+```bash
+export OPENAI_API_KEY="your-key"
+```
+
+Windows PowerShell:
+
+```powershell
+$env:OPENAI_API_KEY = "your-key"
+```
+
+Use a secret manager or deployment environment for production credentials.
+
+### 5.1 Example API request
+
+Install the official SDK:
+
+```bash
+pip install openai
+```
+
+```python
+import os
+from openai import OpenAI
+
+client = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
+
+response = client.responses.create(
+    model="gpt-4.1-mini",
+    input="Explain PostgreSQL WAL in five bullet points."
+)
+
+print(response.output_text)
+```
+
+Model identifiers and API availability may change. Use a currently available model ID from the provider's documentation and account.
+
+## 6. Inference controls
+
+Common request settings include:
+- Model identifier.
+- System/developer/user instructions.
+- Maximum output tokens.
+- Temperature or sampling controls where supported.
+- Structured output schema.
+- Tool definitions.
+- Timeout and retry policy.
+
+The exact parameters vary between APIs and model families. Do not assume an option supported by one provider is supported by another.
+
+## 7. Streaming responses
+
+Without streaming, an application may wait until the full response is ready. Streaming sends response events or chunks as generation progresses.
+
+```text
+User request
+    |
+    v
+Model inference
+    |
+    +--> chunk 1 --> client
+    +--> chunk 2 --> client
+    +--> chunk 3 --> client
+    |
+    v
+Completed response
+```
+
+Benefits:
+- Faster perceived response time.
+- Progressive user interface updates.
+- Useful for chat and interactive applications.
+
+Engineering considerations:
+- Handle partial chunks.
+- Detect completion and errors.
+- Do not assume each chunk is a complete word or sentence.
+- Handle client disconnects and cancellation.
+- Avoid logging sensitive streamed content unnecessarily.
+
+## 8. OpenAI streaming example
+
+The SDK streaming interface can be used to process events:
+
+```python
+from openai import OpenAI
+
+client = OpenAI()
+
+stream = client.responses.create(
+    model="gpt-4.1-mini",
+    input="Explain how a PostgreSQL index works.",
+    stream=True,
+)
+
+for event in stream:
+    if event.type == "response.output_text.delta":
+        print(event.delta, end="", flush=True)
+    elif event.type == "response.completed":
+        print()
+```
+
+Event types and SDK behaviour can evolve. Check the current Responses API streaming guide for the exact event contract.
+
+## 9. Local inference with Ollama
+
+Ollama can run supported models locally.
+
+```bash
+ollama pull llama3.2
+ollama run llama3.2
+```
+
+A local API example:
+
+```python
+import requests
+
+response = requests.post(
+    "http://localhost:11434/api/generate",
+    json={
+        "model": "llama3.2",
+        "prompt": "Explain PostgreSQL vacuum.",
+        "stream": False,
+    },
+    timeout=120,
+)
+
+response.raise_for_status()
+print(response.json()["response"])
+```
+
+For production, add connection management, request limits, authentication if exposed beyond localhost, structured logging and failure handling.
+
+## 10. Measure inference performance
+
+Measure at least:
+- Time to first token (TTFT).
+- Total response latency.
+- Prompt tokens per second.
+- Generated tokens per second.
+- Input and output token counts.
+- Error and timeout rate.
+- Peak RAM/VRAM.
+- Concurrent request throughput.
+
+A single average latency hides slow outliers. Capture percentiles such as p50, p95 and p99.
+
+## 11. Practical lab: compare local and hosted inference
+
+Choose one representative task and keep the prompt identical.
+
+Run:
+1. A hosted API model.
+2. A local Ollama model.
+3. A small Hugging Face model if hardware permits.
+
+Record:
+
+| Metric | Hosted | Local |
+|---|---|---|
+| Model identifier | | |
+| Input tokens | | |
+| Output tokens | | |
+| Time to first token | | |
+| Total latency | | |
+| Tokens/second | | |
+| Estimated cost | | |
+| Quality score | | |
+
+Do not compare results unless model settings, prompts and test cases are controlled.
+
+## 12. Troubleshooting
+
+| Problem | Likely cause | Action |
+|---|---|---|
+| Authentication failure | Missing or invalid key | Check environment variable and account |
+| Model not found | Invalid or unavailable model ID | Verify provider catalogue |
+| CUDA error | Unsupported runtime or insufficient VRAM | Check PyTorch/CUDA compatibility |
+| Slow first response | Model loading or cold start | Measure startup separately |
+| Streaming text looks fragmented | Chunks are partial | Append chunks before final rendering |
+| Request timeout | Long generation or network delay | Set sensible timeout and cancellation |
+| Local endpoint unavailable | Runtime is not running | Check Ollama service and port |
+
+## 13. Knowledge check
+
+1. How does inference differ from training?
+2. What is model serving?
+3. Why must tokenizer and model match?
+4. What does device placement control?
+5. Why should API keys be stored outside source code?
+6. What is streaming?
+7. What is TTFT?
+8. Why should p95 latency be measured?
+9. Why might a local model be slower than a hosted model?
+10. What should be logged during inference?
+
+### Suggested answers
+
+1. Inference uses trained parameters; training updates them.
+2. Exposing inference through an application or API.
+3. Token IDs must map to the vocabulary expected by the model.
+4. Which hardware executes model operations.
+5. To reduce accidental disclosure and credential misuse.
+6. Delivering partial response events while generation continues.
+7. Time to first token.
+8. It reveals slow-tail user experiences hidden by averages.
+9. Local hardware, quantization, runtime and optimisation may be weaker.
+10. Model ID, latency, token usage, status, errors and safe request metadata.
+
+## 14. Study checklist
+
+- [ ] Load a pretrained model and tokenizer.
+- [ ] Run inference on CPU.
+- [ ] Check GPU availability.
+- [ ] Make a hosted API request.
+- [ ] Run a local Ollama model.
+- [ ] Process streaming chunks.
+- [ ] Measure TTFT and throughput.
+- [ ] Store API keys securely.
+
+## 15. References
+
+- [Hugging Face Transformers](https://huggingface.co/docs/transformers)
+- [OpenAI API documentation](https://platform.openai.com/docs)
+- [OpenAI streaming guide](https://platform.openai.com/docs/guides/streaming-responses)
+- [Ollama API](https://docs.ollama.com/api)
+- [PyTorch inference mode](https://pytorch.org/docs/stable/generated/torch.autograd.grad_mode.inference_mode.html)

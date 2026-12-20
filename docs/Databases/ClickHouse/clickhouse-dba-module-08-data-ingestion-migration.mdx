@@ -1,0 +1,2057 @@
+---
+title: Module 08 – Data Ingestion and Migration
+description: Practical ClickHouse DBA guide to INSERT operations, bulk loading, CSV, JSON, Parquet, Native format, client and HTTP ingestion, Kafka, Redpanda, S3, PostgreSQL, MySQL, JDBC, ODBC, external tables, migration and high-volume tuning.
+sidebar_position: 8
+---
+
+# Module 08 – Data Ingestion and Migration
+
+## Module objectives
+
+After completing this module, you should be able to:
+
+- Explain ClickHouse ingestion architecture and common ingestion patterns.
+- Insert single rows, batches and large datasets safely.
+- Import and export CSV, JSON, Parquet and Native formats.
+- Load data through clickhouse-client and the HTTP interface.
+- Build ingestion pipelines using Kafka and Redpanda.
+- Read and write external data using S3 and supported database integrations.
+- Understand PostgreSQL, MySQL, JDBC and ODBC connectivity.
+- Use external tables and table functions.
+- Plan full and incremental migrations.
+- Tune ingestion throughput without overwhelming merges, memory or disks.
+- Design retries, validation, reconciliation and failure recovery.
+
+> **Version note:** Table functions, engine settings, authentication options, formats and integration capabilities change across ClickHouse versions. Validate syntax and behavior against the installed release and official documentation.
+
+> **Security note:** Do not place production passwords, access keys or tokens in shell history, source control, SQL examples, logs or shared screenshots. Use supported secret-management and access-control mechanisms.
+
+# 1. ClickHouse Data Ingestion Architecture
+
+Data ingestion is the process of moving data from applications, databases, files, message brokers or object storage into ClickHouse tables.
+
+## 1.1 Common ingestion sources
+
+- Application services.
+- Event and telemetry producers.
+- PostgreSQL and MySQL.
+- Kafka and Redpanda.
+- S3-compatible object storage.
+- CSV, JSON, Parquet and Native files.
+- ETL and ELT platforms.
+- JDBC and ODBC applications.
+
+## 1.2 Common ingestion patterns
+
+| Pattern | Typical interface | Example |
+|---|---|---|
+| Direct insert | Native or HTTP | Application writes batches |
+| Bulk file load | Client or table function | Import Parquet or CSV |
+| Streaming | Kafka engine | Consume event topics |
+| Object-storage load | S3 table function or engine | Load data lake files |
+| Database pull | PostgreSQL/MySQL integration | Read source tables |
+| ETL pipeline | External pipeline/tool | Transform and load data |
+| Migration | Bulk plus incremental CDC | Move an existing database |
+
+## 1.3 Typical architecture
+
+```text
+ Applications      Existing DBs      Files / Object Storage
+      |                 |                      |
+      v                 v                      v
+  Direct INSERT     CDC / Pull             File / S3
+      |                 |                      |
+      +-----------------+----------------------+
+                        |
+                        v
+                Ingestion Layer
+           Client / HTTP / Kafka / ETL
+                        |
+                        v
+                 ClickHouse Tables
+                        |
+            +-----------+-----------+
+            |                       |
+            v                       v
+      Raw / Staging             Materialized Views
+            |                       |
+            +-----------+-----------+
+                        |
+                        v
+                 Analytics Tables
+```
+
+## 1.4 Ingestion design questions
+
+Before implementing a pipeline, define:
+
+1. Source system and source of truth.
+2. Data volume and peak arrival rate.
+3. Batch size and frequency.
+4. Expected latency.
+5. Schema and type mapping.
+6. Ordering and event-time semantics.
+7. Duplicate and retry behavior.
+8. Failure recovery and replay.
+9. Security and network boundaries.
+10. Validation and reconciliation requirements.
+
+## 1.5 Raw and curated data
+
+A useful architecture separates ingestion from analytical modeling:
+
+- Raw layer: preserves source records where required.
+- Staging layer: validates, normalizes and transforms.
+- Curated layer: serves analytical queries and dashboards.
+- Aggregate layer: stores precomputed metrics where justified.
+
+Not every deployment needs all layers. Avoid unnecessary copies when storage, latency or operational simplicity is more important.
+
+# 2. INSERT Operations
+
+`INSERT` adds data to a ClickHouse table. The input can be provided as SQL values, a query result or an external data stream in a supported format.
+
+## 2.1 Basic INSERT
+
+```sql
+CREATE DATABASE IF NOT EXISTS ingest_lab;
+
+CREATE TABLE ingest_lab.events
+(
+    event_time DateTime,
+    service String,
+    status UInt16,
+    duration_ms UInt32
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (service, event_time);
+```
+
+Insert rows:
+
+```sql
+INSERT INTO ingest_lab.events
+    (event_time, service, status, duration_ms)
+VALUES
+    (now(), 'api', 200, 35),
+    (now(), 'web', 200, 50),
+    (now(), 'api', 500, 120);
+```
+
+## 2.2 INSERT SELECT
+
+```sql
+INSERT INTO ingest_lab.events
+SELECT
+    now(),
+    'batch-worker',
+    200,
+    number % 1000
+FROM numbers(10000);
+```
+
+`INSERT SELECT` is useful for:
+
+- Transforming data inside ClickHouse.
+- Copying data between tables.
+- Backfilling aggregates.
+- Rebuilding a table.
+- Moving selected data into a new schema.
+
+## 2.3 Explicit column lists
+
+Prefer explicit target columns:
+
+```sql
+INSERT INTO ingest_lab.events
+    (event_time, service, status, duration_ms)
+VALUES
+    (now(), 'api', 200, 40);
+```
+
+Explicit lists reduce risk when table schemas change.
+
+## 2.4 Type conversion
+
+Use explicit conversion when source and destination types differ:
+
+```sql
+INSERT INTO ingest_lab.events
+SELECT
+    parseDateTimeBestEffort(event_time_text),
+    service,
+    toUInt16(status_code),
+    toUInt32(duration)
+FROM ingest_lab.staging_text;
+```
+
+Validate input ranges and nullability before conversion. A conversion that silently substitutes a default value can hide data-quality problems.
+
+## 2.5 Insert behavior
+
+A successful insert does not necessarily mean:
+
+- Every replica has already received the data.
+- Every background merge is complete.
+- A materialized-view target has been independently validated.
+- A downstream application has observed the data.
+
+Understand the durability and acknowledgment semantics of the chosen engine and configuration.
+
+# 3. Bulk Data Insertion
+
+Bulk insertion is generally more efficient than issuing many tiny insert statements.
+
+## 3.1 Why batch inserts?
+
+Every insert can create one or more data parts. Excessively small inserts can generate many small parts, increase metadata overhead and place pressure on background merges.
+
+## 3.2 Bad pattern: one row per request
+
+```text
+Application
+   |
+   +--> INSERT one row
+   +--> INSERT one row
+   +--> INSERT one row
+   +--> INSERT one row
+```
+
+This can create unnecessary request and part overhead.
+
+## 3.3 Better pattern: batch inserts
+
+```text
+Application
+   |
+   v
+Batch / queue
+   |
+   v
+INSERT thousands of rows
+   |
+   v
+Fewer, larger data parts
+```
+
+The ideal batch size depends on row width, ingest rate, latency target, memory and server capacity. Benchmark rather than adopting a universal number.
+
+## 3.4 Bulk insert using INSERT SELECT
+
+```sql
+INSERT INTO ingest_lab.events
+SELECT
+    now() - toIntervalSecond(number),
+    if(number % 2 = 0, 'api', 'web'),
+    if(number % 20 = 0, 500, 200),
+    number % 1000
+FROM numbers(1000000);
+```
+
+## 3.5 Client-side batching
+
+A producer should:
+
+1. Collect records into a bounded batch.
+2. Validate schema and required fields.
+3. Send the batch.
+4. Record acknowledgment.
+5. Retry only according to a defined idempotency strategy.
+6. Flush remaining data on controlled shutdown.
+
+Avoid unbounded in-memory queues.
+
+## 3.6 Batch design considerations
+
+- Row count.
+- Total payload bytes.
+- Maximum acceptable ingestion delay.
+- Number of concurrent writers.
+- Partition distribution.
+- Network bandwidth.
+- Compression overhead.
+- Materialized-view processing cost.
+- Merge capacity.
+
+## 3.7 Monitor small parts
+
+```sql
+SELECT
+    database,
+    table,
+    partition,
+    count() AS active_parts,
+    round(avg(rows), 1) AS avg_rows_per_part,
+    formatReadableSize(avg(bytes_on_disk)) AS avg_part_size
+FROM system.parts
+WHERE active
+GROUP BY database, table, partition
+ORDER BY active_parts DESC
+LIMIT 30;
+```
+
+# 4. CSV Import and Export
+
+CSV is a widely supported interchange format. It is easy to generate but requires care with delimiters, quoting, headers, encoding and data types.
+
+## 4.1 CSV structure
+
+```csv
+event_time,service,status,duration_ms
+2026-12-20 10:00:00,api,200,45
+2026-12-20 10:00:01,web,200,61
+2026-12-20 10:00:02,api,500,140
+```
+
+## 4.2 Import CSV using clickhouse-client
+
+```bash
+clickhouse-client \
+  --query="INSERT INTO ingest_lab.events FORMAT CSVWithNames" \
+  < events.csv
+```
+
+The table schema must match the input columns and their order or use a compatible input structure.
+
+## 4.3 Import CSV using client query
+
+```sql
+INSERT INTO ingest_lab.events
+FORMAT CSVWithNames
+```
+
+Send the CSV payload through the client or HTTP request body after the query.
+
+## 4.4 Export CSV
+
+```bash
+clickhouse-client \
+  --query="SELECT event_time, service, status, duration_ms FROM ingest_lab.events FORMAT CSVWithNames" \
+  > events_export.csv
+```
+
+## 4.5 CSV variants
+
+Common formats include:
+
+- `CSV`
+- `CSVWithNames`
+- `CSVWithNamesAndTypes`
+
+Check exact format availability and parsing options in the installed version.
+
+## 4.6 Common CSV problems
+
+- Incorrect header names or column order.
+- Embedded commas and quotes.
+- Newline characters inside quoted values.
+- Incorrect timestamp formats.
+- Empty strings versus NULL.
+- Decimal separators and locale.
+- Invalid UTF-8.
+- Numeric overflow.
+
+## 4.7 Safer import workflow
+
+1. Inspect the source file.
+2. Confirm delimiter and encoding.
+3. Create a staging table.
+4. Load a small sample.
+5. Check rejected or malformed rows.
+6. Validate counts and key ranges.
+7. Transform into the final table.
+8. Record source file identity and load status.
+
+# 5. JSON Import and Export
+
+ClickHouse supports multiple JSON formats. Choose the format based on the data shape and whether one JSON document or one record per line is required.
+
+## 5.1 JSONEachRow
+
+Example:
+
+```json
+{"event_time":"2026-12-20 10:00:00","service":"api","status":200,"duration_ms":45}
+{"event_time":"2026-12-20 10:00:01","service":"web","status":200,"duration_ms":61}
+```
+
+## 5.2 Import JSONEachRow
+
+```bash
+clickhouse-client \
+  --query="INSERT INTO ingest_lab.events FORMAT JSONEachRow" \
+  < events.jsonl
+```
+
+## 5.3 Export JSONEachRow
+
+```bash
+clickhouse-client \
+  --query="SELECT * FROM ingest_lab.events FORMAT JSONEachRow" \
+  > events.jsonl
+```
+
+## 5.4 JSON formats
+
+Examples include:
+
+- `JSON`
+- `JSONEachRow`
+- `JSONCompactEachRow`
+- `JSONStringsEachRow`
+- `JSONObjectEachRow`
+
+Format behavior and output shape differ. Verify exact format semantics for the release.
+
+## 5.5 JSON schema considerations
+
+- Missing fields.
+- Extra fields.
+- Nullable values.
+- Numeric values encoded as strings.
+- Nested objects.
+- Arrays.
+- Timestamps and timezone handling.
+- Schema evolution.
+
+## 5.6 Nested JSON
+
+For flexible or semi-structured data, decide whether to:
+
+- Extract stable fields into typed columns.
+- Store selected raw JSON content.
+- Use supported JSON data types and functions.
+- Normalize nested arrays into separate rows or tables.
+
+Do not store every field as a string simply to avoid schema design. Typed columns improve validation and analytical usability.
+
+# 6. Parquet Data Import and Export
+
+Parquet is a columnar file format commonly used in data lakes and analytical systems. It can preserve column types and support efficient column-oriented data exchange.
+
+## 6.1 Import Parquet from a local file
+
+One common method is:
+
+```bash
+clickhouse-client \
+  --query="INSERT INTO ingest_lab.events FORMAT Parquet" \
+  < events.parquet
+```
+
+The Parquet schema must be compatible with the destination table or transformed through a suitable staging workflow.
+
+## 6.2 Export Parquet
+
+```bash
+clickhouse-client \
+  --query="SELECT * FROM ingest_lab.events FORMAT Parquet" \
+  > events_export.parquet
+```
+
+## 6.3 Inspect Parquet schema
+
+Use a Parquet inspection utility available in your environment, or query the file through ClickHouse's supported file or S3 table functions.
+
+## 6.4 Type mapping
+
+Check compatibility for:
+
+- Date and DateTime.
+- Decimal.
+- Nullable.
+- LowCardinality.
+- Arrays and nested structures.
+- FixedString and binary fields.
+- Unsigned integer types.
+- Timezone-aware timestamps.
+
+## 6.5 Parquet best practices
+
+- Use representative files for schema validation.
+- Avoid a huge number of tiny files.
+- Align file row groups with downstream read patterns where possible.
+- Compress files appropriately.
+- Validate row counts and aggregates after import.
+- Test schema evolution explicitly.
+
+# 7. Native Format
+
+ClickHouse Native is a binary format designed for efficient data exchange with ClickHouse. It is commonly used by ClickHouse clients and internal workflows.
+
+## 7.1 Characteristics
+
+- Binary, not human-readable.
+- Efficient for ClickHouse-to-ClickHouse transfer.
+- Preserves ClickHouse-oriented data representation.
+- Useful for backups, exports and controlled migration workflows.
+- Less suitable as a generic interchange format for unrelated systems.
+
+## 7.2 Export Native
+
+```bash
+clickhouse-client \
+  --query="SELECT * FROM ingest_lab.events FORMAT Native" \
+  > events.native
+```
+
+## 7.3 Import Native
+
+```bash
+clickhouse-client \
+  --query="INSERT INTO ingest_lab.events FORMAT Native" \
+  < events.native
+```
+
+## 7.4 When to use
+
+Use Native when both ends are compatible ClickHouse environments and efficient transfer is more important than human readability or broad ecosystem compatibility.
+
+## 7.5 Compatibility considerations
+
+- Verify source and destination ClickHouse versions.
+- Verify schema compatibility.
+- Test data types and codecs.
+- Preserve file integrity during transfer.
+- Do not assume Native files are a complete backup of table metadata or cluster configuration.
+
+# 8. ClickHouse Client Data Loading
+
+`clickhouse-client` is a command-line client for SQL execution, imports and exports.
+
+## 8.1 Connect to a server
+
+```bash
+clickhouse-client \
+  --host clickhouse01.example.net \
+  --port 9000 \
+  --user analyst
+```
+
+Port and protocol depend on server configuration.
+
+## 8.2 Execute a query
+
+```bash
+clickhouse-client \
+  --query="SELECT count() FROM ingest_lab.events"
+```
+
+## 8.3 Load CSV
+
+```bash
+clickhouse-client \
+  --query="INSERT INTO ingest_lab.events FORMAT CSVWithNames" \
+  < events.csv
+```
+
+## 8.4 Load JSONEachRow
+
+```bash
+clickhouse-client \
+  --query="INSERT INTO ingest_lab.events FORMAT JSONEachRow" \
+  < events.jsonl
+```
+
+## 8.5 Export to CSV
+
+```bash
+clickhouse-client \
+  --query="SELECT * FROM ingest_lab.events FORMAT CSVWithNames" \
+  > output.csv
+```
+
+## 8.6 Secure connection
+
+Use supported TLS options and secure credential handling. Avoid putting passwords directly in shell command arguments where they may be visible in process listings or shell history. Use a protected client configuration or secret manager.
+
+## 8.7 Operational recommendations
+
+- Use a dedicated ingestion account.
+- Grant only required table privileges.
+- Set suitable query and insert limits.
+- Capture exit status.
+- Log source file and batch identifiers.
+- Validate output file size and record counts.
+- Use retry logic that avoids accidental duplicate loads.
+
+# 9. ClickHouse HTTP Interface
+
+The HTTP interface allows SQL and data exchange through HTTP or HTTPS. It is commonly used by applications, scripts and systems that do not use the Native protocol.
+
+## 9.1 Basic HTTP query
+
+```bash
+curl --fail-with-body \
+  'http://clickhouse01.example.net:8123/?query=SELECT%201'
+```
+
+For production, use HTTPS and authentication as configured.
+
+## 9.2 Insert CSV through HTTP
+
+```bash
+curl --fail-with-body \
+  'https://clickhouse.example.net/?query=INSERT%20INTO%20ingest_lab.events%20FORMAT%20CSVWithNames' \
+  --data-binary @events.csv
+```
+
+Authentication is intentionally omitted from this example. Use a secure method supported by your environment.
+
+## 9.3 Query with POST
+
+```bash
+curl --fail-with-body \
+  --data-binary 'SELECT count() FROM ingest_lab.events' \
+  'https://clickhouse.example.net/'
+```
+
+## 9.4 HTTP query parameters
+
+Depending on version and configuration, HTTP requests can specify:
+
+- Query.
+- Database.
+- User and authentication.
+- Query settings.
+- Input format.
+- Output format.
+- Session behavior.
+- Compression options.
+
+Use official documentation for the supported parameter names and security behavior.
+
+## 9.5 HTTP ingestion considerations
+
+- Use HTTPS.
+- Set request and server timeouts appropriately.
+- Bound request size and concurrency.
+- Handle non-success HTTP responses.
+- Record query IDs where useful.
+- Avoid embedding sensitive data in URL query strings.
+- Use POST bodies for large payloads.
+- Test behavior on client disconnect and timeout.
+
+## 9.6 Query ID example
+
+A client can supply a query ID using supported HTTP parameters or headers. Query IDs help correlate client requests with ClickHouse logs and system query metadata. Exact parameter support depends on version.
+
+# 10. Kafka Integration
+
+Kafka is a distributed event-streaming platform. ClickHouse commonly consumes Kafka topics through the Kafka table engine and writes transformed data into MergeTree-family destination tables using materialized views.
+
+## 10.1 Architecture
+
+```text
+Application producers
+        |
+        v
+   Kafka topic
+        |
+        v
+ClickHouse Kafka table
+        |
+        v
+Incremental materialized view
+        |
+        v
+MergeTree destination
+        |
+        v
+Analytics queries
+```
+
+## 10.2 Create destination table
+
+```sql
+CREATE TABLE ingest_lab.kafka_events
+(
+    event_time DateTime,
+    service String,
+    status UInt16,
+    duration_ms UInt32
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (service, event_time);
+```
+
+## 10.3 Create Kafka table
+
+Illustrative configuration:
+
+```sql
+CREATE TABLE ingest_lab.kafka_source
+(
+    event_time DateTime,
+    service String,
+    status UInt16,
+    duration_ms UInt32
+)
+ENGINE = Kafka
+SETTINGS
+    kafka_broker_list = 'kafka01.example.net:9092',
+    kafka_topic_list = 'application-events',
+    kafka_group_name = 'clickhouse-ingest-lab',
+    kafka_format = 'JSONEachRow',
+    kafka_num_consumers = 1;
+```
+
+Configure authentication, TLS and security settings according to the Kafka environment.
+
+## 10.4 Create materialized view
+
+```sql
+CREATE MATERIALIZED VIEW ingest_lab.mv_kafka_events
+TO ingest_lab.kafka_events
+AS
+SELECT
+    event_time,
+    service,
+    status,
+    duration_ms
+FROM ingest_lab.kafka_source;
+```
+
+## 10.5 Kafka partition and consumer planning
+
+- A Kafka topic has partitions.
+- Consumer group members share partition assignments.
+- A consumer cannot actively consume more than its assigned partition work at once.
+- Increasing consumer count beyond useful partition parallelism may not improve throughput.
+- Destination table insert and merge capacity can become the bottleneck.
+
+## 10.6 Delivery and duplicate handling
+
+Do not assume exactly-once end-to-end processing. Analyze:
+
+- Consumer offset commits.
+- Block processing.
+- Retry behavior.
+- Server restarts.
+- Materialized-view errors.
+- Duplicate messages.
+- Destination deduplication.
+
+Use stable event IDs and a deliberate idempotency strategy.
+
+## 10.7 Monitor Kafka ingestion
+
+Inspect definitions:
+
+```sql
+SHOW CREATE TABLE ingest_lab.kafka_source;
+SHOW CREATE TABLE ingest_lab.mv_kafka_events;
+```
+
+Inspect relevant system tables available in the installed version:
+
+```sql
+SHOW TABLES FROM system;
+```
+
+Monitor broker-side consumer lag as well as ClickHouse server metrics and logs. Exact Kafka-related system tables and columns are version-dependent.
+
+# 11. Redpanda Integration
+
+Redpanda is a Kafka API-compatible streaming platform. ClickHouse Kafka integration can often consume Redpanda topics using Kafka-compatible client settings.
+
+## 11.1 Architecture
+
+```text
+Application
+    |
+    v
+Redpanda cluster
+    |
+    v
+Kafka-compatible protocol
+    |
+    v
+ClickHouse Kafka engine
+    |
+    v
+Materialized view
+    |
+    v
+MergeTree table
+```
+
+## 11.2 Configuration approach
+
+Use the Kafka engine with Redpanda broker endpoints and the authentication/TLS settings provided by the Redpanda deployment.
+
+Illustrative table:
+
+```sql
+CREATE TABLE ingest_lab.redpanda_source
+(
+    event_time DateTime,
+    service String,
+    status UInt16
+)
+ENGINE = Kafka
+SETTINGS
+    kafka_broker_list = 'redpanda01.example.net:9092',
+    kafka_topic_list = 'service-events',
+    kafka_group_name = 'clickhouse-redpanda-lab',
+    kafka_format = 'JSONEachRow',
+    kafka_num_consumers = 1;
+```
+
+The example assumes a compatible listener and does not include credentials.
+
+## 11.3 Verify compatibility
+
+Check:
+
+- Kafka API compatibility for required features.
+- Broker listener and port.
+- TLS and SASL mechanism.
+- Topic permissions.
+- Consumer group behavior.
+- Message format and schema.
+- Offset and replay semantics.
+
+## 11.4 Operational guidance
+
+Treat Redpanda as a streaming dependency. Monitor broker health, partition availability, consumer lag, message errors and destination table performance.
+
+# 12. S3 Data Integration
+
+ClickHouse can read from and write to S3-compatible object storage using supported table functions and table engines.
+
+## 12.1 Common use cases
+
+- Import Parquet files from a data lake.
+- Export query results.
+- Read historical archives.
+- Integrate with ETL pipelines.
+- Stage bulk migration data.
+- Query object-storage datasets.
+
+## 12.2 Read a Parquet file
+
+Illustrative table function:
+
+```sql
+SELECT *
+FROM s3(
+    'https://s3.example.net/bucket/events/*.parquet',
+    'Parquet'
+)
+LIMIT 10;
+```
+
+Authentication and endpoint configuration are omitted. Exact function parameters depend on the deployment and ClickHouse version.
+
+## 12.3 Insert from S3 into ClickHouse
+
+```sql
+INSERT INTO ingest_lab.events
+SELECT
+    event_time,
+    service,
+    status,
+    duration_ms
+FROM s3(
+    'https://s3.example.net/bucket/events/*.parquet',
+    'Parquet'
+);
+```
+
+The source schema must match or be transformed into the destination schema.
+
+## 12.4 Export to S3
+
+ClickHouse supports S3 writes using supported table functions or integration mechanisms. Validate write syntax, object naming, multipart upload behavior and permissions for the installed release.
+
+## 12.5 S3 security
+
+- Prefer role-based or workload identity where supported.
+- Use least-privilege bucket policies.
+- Enable TLS.
+- Protect access keys.
+- Restrict bucket and prefix access.
+- Avoid public buckets for sensitive datasets.
+- Audit object access.
+
+## 12.6 S3 performance considerations
+
+- Avoid huge numbers of tiny objects.
+- Prefer appropriately sized Parquet files.
+- Consider file and row-group sizes.
+- Check network throughput and request limits.
+- Use parallelism carefully.
+- Understand object-store consistency and retry behavior.
+- Monitor request failures and throttling.
+
+# 13. PostgreSQL Integration
+
+ClickHouse can integrate with PostgreSQL using supported table functions, database engines and external data pipelines.
+
+## 13.1 Common integration approaches
+
+- `postgresql()` table function.
+- PostgreSQL table engine where supported.
+- External ETL or CDC.
+- Export to files or object storage, then import.
+- Application-level data movement.
+
+## 13.2 Read from PostgreSQL
+
+Illustrative syntax:
+
+```sql
+SELECT *
+FROM postgresql(
+    'postgres01.example.net:5432',
+    'appdb',
+    'public.events',
+    'readonly_user',
+    'PASSWORD_FROM_SECURE_CONFIGURATION'
+)
+LIMIT 10;
+```
+
+Do not place real credentials in saved SQL files or source control. Use the supported secure configuration or credential mechanism for your release.
+
+## 13.3 Create a ClickHouse table from a PostgreSQL query
+
+A common migration workflow is:
+
+1. Define the destination ClickHouse schema.
+2. Read a bounded range from PostgreSQL.
+3. Transform types and timestamps.
+4. Insert into ClickHouse in batches.
+5. Validate row counts and aggregates.
+
+## 13.4 Type mapping concerns
+
+Review:
+
+- `BIGINT` to signed or unsigned integer.
+- `NUMERIC` to Decimal.
+- `TIMESTAMP` and `TIMESTAMPTZ`.
+- `UUID`.
+- `JSON` and `JSONB`.
+- Arrays.
+- `BYTEA`.
+- Nullable fields.
+- Enum and custom types.
+
+Do not assume all PostgreSQL types map identically.
+
+## 13.5 PostgreSQL integration cautions
+
+- A remote query can put load on the source database.
+- Network latency affects throughput.
+- Large scans can impact production.
+- Source schema changes can break ingestion.
+- Use read-only credentials where possible.
+- Use incremental keys or CDC for ongoing synchronization.
+- Avoid treating remote table reads as a substitute for a managed migration pipeline.
+
+# 14. MySQL Integration
+
+ClickHouse can integrate with MySQL through supported table functions, database engines or external pipelines.
+
+## 14.1 Common approaches
+
+- `mysql()` table function.
+- MySQL table engine where supported.
+- Batch export and import.
+- CDC or ETL platform.
+- Application-level data pipeline.
+
+## 14.2 Read from MySQL
+
+Illustrative example:
+
+```sql
+SELECT *
+FROM mysql(
+    'mysql01.example.net:3306',
+    'appdb',
+    'orders',
+    'readonly_user',
+    'PASSWORD_FROM_SECURE_CONFIGURATION'
+)
+LIMIT 10;
+```
+
+Use secure credential configuration rather than embedding real secrets.
+
+## 14.3 Type mapping
+
+Review:
+
+- `TINYINT`, `INT`, `BIGINT`.
+- `DECIMAL`.
+- `DATETIME` and `TIMESTAMP`.
+- `JSON`.
+- `TEXT` and `BLOB`.
+- `ENUM` and `SET`.
+- Unsigned integers.
+- Zero dates and invalid legacy values.
+
+## 14.4 Migration considerations
+
+- Define how updates and deletes are represented.
+- Identify a reliable incremental cursor.
+- Handle transactions and source consistency.
+- Avoid large unbounded scans on the production primary.
+- Validate timezone and decimal behavior.
+- Use CDC when low-latency change capture is required.
+
+# 15. JDBC and ODBC Connectivity
+
+JDBC and ODBC are connectivity standards used by applications, BI tools and data integration platforms.
+
+## 15.1 JDBC
+
+JDBC is a Java database connectivity API. Applications use a ClickHouse JDBC driver to connect to ClickHouse through supported protocols.
+
+Common uses:
+
+- Java applications.
+- BI tools.
+- ETL products.
+- Data integration services.
+
+## 15.2 ODBC
+
+ODBC is a standard database connectivity interface used by many reporting tools and applications.
+
+Common uses:
+
+- Windows reporting tools.
+- BI platforms.
+- Spreadsheet tools.
+- Generic SQL clients.
+
+## 15.3 Architecture
+
+```text
+Java application / BI tool
+            |
+            v
+        JDBC driver
+            |
+            v
+       ClickHouse
+
+ODBC application / BI tool
+            |
+            v
+        ODBC driver
+            |
+            v
+       ClickHouse
+```
+
+## 15.4 Connection design
+
+- Use TLS.
+- Use dedicated accounts.
+- Restrict database and table permissions.
+- Configure connection and query timeouts.
+- Set sensible pool limits.
+- Test driver/server compatibility.
+- Avoid unbounded connection creation.
+- Use the correct protocol and endpoint.
+
+## 15.5 Performance considerations
+
+- Use connection pooling.
+- Prefer column pruning and bounded queries.
+- Avoid fetching huge result sets into application memory.
+- Use pagination or streaming where supported.
+- Tune concurrency based on server capacity.
+- Monitor query execution and client-side fetch time separately.
+
+## 15.6 Connectivity is not migration
+
+JDBC and ODBC provide application connectivity. They do not automatically supply a safe full-load, CDC, reconciliation and cutover strategy.
+
+# 16. External Tables
+
+External tables allow data supplied by a client or query context to participate in a ClickHouse query without first creating a permanent MergeTree table.
+
+## 16.1 Example use case
+
+A client supplies a small list of customer IDs and joins it with a large ClickHouse fact table.
+
+Conceptual SQL:
+
+```sql
+SELECT
+    e.customer_id,
+    count() AS events
+FROM observability.events AS e
+INNER JOIN input_customers AS c
+    ON e.customer_id = c.customer_id
+GROUP BY e.customer_id;
+```
+
+`input_customers` must be supplied as an external table by a supported client or interface. It is not automatically created by the SQL shown above.
+
+## 16.2 When to use
+
+- Small lookup datasets.
+- Ad hoc joins.
+- Parameterized reporting.
+- Temporary query inputs.
+- One-time analysis.
+
+## 16.3 Alternatives
+
+- Temporary tables.
+- `VALUES` for small literal inputs where appropriate.
+- File and S3 table functions.
+- Persistent staging tables for larger reusable datasets.
+
+## 16.4 Operational cautions
+
+- External data consumes memory and processing resources.
+- Validate types and size.
+- Do not send unbounded lookup datasets with every request.
+- Apply access controls to source and destination data.
+- Use a persistent table when the data must be reused or audited.
+
+# 17. Data Migration Strategies
+
+Migration moves data from an existing system into ClickHouse. A migration must include schema conversion, historical loading, ongoing change capture, validation and cutover.
+
+## 17.1 Migration types
+
+| Strategy | Description | Suitable use |
+|---|---|---|
+| Full load | Copy all historical data | Initial migration |
+| Incremental load | Copy changes after a checkpoint | Ongoing sync |
+| CDC | Capture inserts, updates and deletes | Near-real-time migration |
+| File-based | Export and import files | Controlled batch migration |
+| Object-storage staging | Use S3 or compatible storage | Large data transfer |
+| Application dual-write | Write to both systems | Carefully controlled transitions |
+
+## 17.2 Migration lifecycle
+
+```text
+Source assessment
+       |
+       v
+Schema mapping
+       |
+       v
+Target table design
+       |
+       v
+Historical bulk load
+       |
+       v
+Incremental / CDC sync
+       |
+       v
+Reconciliation
+       |
+       v
+Application cutover
+       |
+       v
+Post-cutover validation
+```
+
+## 17.3 Source assessment
+
+Record:
+
+- Table and column inventory.
+- Row counts and data volume.
+- Primary keys and indexes.
+- Update and delete patterns.
+- Transaction rate.
+- Large objects and JSON columns.
+- Timezone behavior.
+- Data quality issues.
+- Foreign keys and dependencies.
+- Retention requirements.
+
+## 17.4 Schema mapping
+
+Do not mechanically copy relational schemas. ClickHouse is designed for analytical access patterns. Review:
+
+- Column types.
+- Nullable columns.
+- Sorting keys.
+- Partition keys.
+- Materialized columns.
+- Denormalization opportunities.
+- Aggregate tables.
+- Retention and TTL.
+- Query workload.
+
+## 17.5 Full-load strategy
+
+For a large migration:
+
+1. Create target tables.
+2. Choose a consistent source snapshot or export boundary.
+3. Export in bounded ranges or partitions.
+4. Transfer files or stream batches.
+5. Import with controlled concurrency.
+6. Record completed ranges.
+7. Reconcile counts and aggregates.
+8. Resume failed ranges safely.
+
+## 17.6 Migration checkpoint table
+
+A migration control table can track batch identity and completion:
+
+```sql
+CREATE TABLE ingest_lab.migration_batches
+(
+    source_name String,
+    batch_id String,
+    lower_bound String,
+    upper_bound String,
+    status LowCardinality(String),
+    started_at DateTime,
+    completed_at Nullable(DateTime),
+    rows_loaded UInt64
+)
+ENGINE = MergeTree
+ORDER BY (source_name, batch_id);
+```
+
+Use a separate orchestration process to update status and enforce idempotency. The example table does not itself provide transactional workflow control.
+
+## 17.7 Validation
+
+Compare:
+
+- Row counts by date or source range.
+- Minimum and maximum IDs.
+- Sum of important numeric columns.
+- Distinct business keys.
+- Null counts.
+- Duplicate counts.
+- Checksums or sampled record comparisons.
+- Late-arriving records.
+
+## 17.8 Cutover plan
+
+- Freeze or bound source changes if required.
+- Capture final change checkpoint.
+- Apply remaining changes.
+- Reconcile.
+- Switch application reads.
+- Monitor query results and performance.
+- Preserve rollback path.
+- Decommission source only after acceptance and policy approval.
+
+# 18. Incremental Data Loading
+
+Incremental loading transfers only new or changed records after a checkpoint.
+
+## 18.1 High-watermark method
+
+A source table may have a monotonic ID or update timestamp.
+
+Example:
+
+```sql
+SELECT *
+FROM source_events
+WHERE id > :last_processed_id
+ORDER BY id;
+```
+
+The next successful checkpoint is stored only after the corresponding target load is validated.
+
+## 18.2 Timestamp cursor
+
+```sql
+SELECT *
+FROM source_orders
+WHERE updated_at > :last_successful_timestamp
+ORDER BY updated_at, id;
+```
+
+Use a stable tie-breaker such as ID. Account for records updated at the same timestamp and timestamp precision.
+
+## 18.3 Overlap window
+
+A safer design may re-read a small recent time window to catch late updates:
+
+```sql
+WHERE updated_at >= :last_checkpoint_minus_overlap
+```
+
+This requires duplicate handling or merge logic at the destination.
+
+## 18.4 CDC
+
+Change Data Capture reads database change logs or another source change stream. It can capture:
+
+- Inserts.
+- Updates.
+- Deletes.
+- Transaction ordering or metadata, depending on the source and tool.
+
+A CDC pipeline must define how updates and deletes map to ClickHouse tables. ReplacingMergeTree is one possible pattern for latest-state data, but it is not a universal CDC solution.
+
+## 18.5 Incremental load checklist
+
+- [ ] Stable cursor exists.
+- [ ] Checkpoint is persisted.
+- [ ] Equal timestamp values are handled.
+- [ ] Late-arriving changes are handled.
+- [ ] Retries are idempotent or duplicates are controlled.
+- [ ] Deletes are represented.
+- [ ] Source schema changes are monitored.
+- [ ] Reconciliation is scheduled.
+
+# 19. High-Volume Data Ingestion
+
+High-volume ingestion requires coordination across producers, network, ClickHouse insert processing, storage, merges and replication.
+
+## 19.1 Ingestion bottlenecks
+
+- Too many tiny inserts.
+- Excessive concurrent writers.
+- Network throughput.
+- CPU spent parsing and compression.
+- Materialized-view transformations.
+- Disk write throughput.
+- Merge backlog.
+- Replication bandwidth.
+- Poor partition and sorting-key design.
+
+## 19.2 Recommended architecture
+
+```text
+Producers
+   |
+   v
+Bounded batch / durable queue
+   |
+   v
+Controlled parallel ingestion
+   |
+   v
+ClickHouse local tables
+   |
+   +--> Background merges
+   |
+   +--> Replication
+   |
+   +--> Materialized views
+   |
+   v
+Analytics tables
+```
+
+## 19.3 Batch and concurrency
+
+- Prefer batched inserts over row-at-a-time inserts.
+- Bound concurrent insert requests.
+- Use backpressure when ClickHouse slows down.
+- Keep batch memory bounded.
+- Test realistic row sizes.
+- Measure end-to-end latency as well as throughput.
+
+## 19.4 Partition distribution
+
+If one batch touches many partitions, it may create parts in many partitions. Avoid unnecessary partition cardinality and organize batches where practical.
+
+## 19.5 Materialized-view cost
+
+Every incremental materialized view can add work to inserts. Review:
+
+- Number of views.
+- Transform complexity.
+- Aggregation cardinality.
+- Target table part creation.
+- Error handling.
+- Backfill and retry behavior.
+
+## 19.6 Replicated ingestion
+
+Replicated tables add coordination and network work. Test insert acknowledgment behavior, replica lag and failure recovery. Do not assume all replicas are instantly synchronized.
+
+## 19.7 Backpressure
+
+When ClickHouse cannot keep up:
+
+1. Reduce producer concurrency or pause consumption.
+2. Allow the server to process merges and queues.
+3. Identify the bottleneck.
+4. Increase capacity or adjust workload.
+5. Resume gradually.
+6. Verify that lag and backlog decline.
+
+Avoid allowing producers to build an unbounded queue in application memory.
+
+# 20. Ingestion Performance Tuning
+
+Performance tuning should be based on measurements and a repeatable test plan.
+
+## 20.1 Baseline measurements
+
+Capture:
+
+- Rows per second.
+- Bytes per second.
+- Insert request latency.
+- Batch size.
+- Active part count.
+- Merge backlog.
+- CPU utilization.
+- Memory use.
+- Disk write latency and throughput.
+- Replication delay.
+- Materialized-view processing cost.
+
+## 20.2 Inspect recent queries
+
+```sql
+SELECT
+    event_time,
+    query_duration_ms,
+    read_rows,
+    written_rows,
+    memory_usage,
+    query
+FROM system.query_log
+WHERE type = 'QueryFinish'
+  AND query ILIKE 'INSERT%'
+ORDER BY event_time DESC
+LIMIT 50;
+```
+
+Query-log fields and retention depend on configuration and release. Ensure query logging is enabled and inspect the schema first.
+
+## 20.3 Inspect merges
+
+```sql
+SELECT *
+FROM system.merges
+ORDER BY elapsed DESC;
+```
+
+## 20.4 Inspect parts
+
+```sql
+SELECT
+    database,
+    table,
+    countIf(active) AS active_parts,
+    sumIf(rows, active) AS rows,
+    sumIf(bytes_on_disk, active) AS bytes
+FROM system.parts
+GROUP BY database, table
+ORDER BY active_parts DESC;
+```
+
+## 20.5 Inspect disk
+
+```sql
+SELECT
+    name,
+    path,
+    total_space,
+    free_space
+FROM system.disks;
+```
+
+## 20.6 Tuning sequence
+
+1. Fix one-row-at-a-time inserts.
+2. Tune batch size.
+3. Control concurrent writers.
+4. Validate schema and format parsing cost.
+5. Review sorting and partition keys.
+6. Measure materialized-view overhead.
+7. Review codecs and compression.
+8. Review disk throughput and latency.
+9. Review merge and replication backlog.
+10. Change one setting at a time and benchmark.
+
+## 20.7 Avoid blind tuning
+
+Do not increase every thread, queue or buffer setting at once. Higher concurrency can increase memory pressure, disk contention, merge backlog and tail latency.
+
+---
+
+# Practical DBA Labs
+
+Use a non-production ClickHouse server and disposable data.
+
+## Lab 1 – Create an ingestion database and table
+
+```sql
+CREATE DATABASE IF NOT EXISTS ingest_lab;
+
+CREATE TABLE ingest_lab.events
+(
+    event_time DateTime,
+    service String,
+    status UInt16,
+    duration_ms UInt32
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (service, event_time);
+```
+
+**Expected outcome:** A target table ready for batch and file ingestion.
+
+## Lab 2 – Test INSERT VALUES
+
+```sql
+INSERT INTO ingest_lab.events VALUES
+(now(), 'api', 200, 40),
+(now(), 'web', 200, 60),
+(now(), 'api', 500, 150);
+
+SELECT count() FROM ingest_lab.events;
+```
+
+**Expected outcome:** You can insert a small batch and validate the result.
+
+## Lab 3 – Test INSERT SELECT
+
+```sql
+INSERT INTO ingest_lab.events
+SELECT
+    now(),
+    if(number % 2 = 0, 'api', 'web'),
+    200,
+    number % 1000
+FROM numbers(100000);
+```
+
+**Expected outcome:** You can generate and insert a larger dataset inside ClickHouse.
+
+## Lab 4 – Import CSV
+
+Create a small `events.csv` file with a header. Load it:
+
+```bash
+clickhouse-client \
+  --query="INSERT INTO ingest_lab.events FORMAT CSVWithNames" \
+  < events.csv
+```
+
+**Expected outcome:** You can import a local CSV file and validate row count.
+
+## Lab 5 – Import JSONEachRow
+
+Create `events.jsonl`:
+
+```json
+{"event_time":"2026-12-20 10:00:00","service":"api","status":200,"duration_ms":45}
+{"event_time":"2026-12-20 10:00:01","service":"web","status":500,"duration_ms":140}
+```
+
+Load it:
+
+```bash
+clickhouse-client \
+  --query="INSERT INTO ingest_lab.events FORMAT JSONEachRow" \
+  < events.jsonl
+```
+
+**Expected outcome:** You can load newline-delimited JSON records.
+
+## Lab 6 – Export CSV and JSON
+
+```bash
+clickhouse-client \
+  --query="SELECT * FROM ingest_lab.events FORMAT CSVWithNames" \
+  > events_export.csv
+
+clickhouse-client \
+  --query="SELECT * FROM ingest_lab.events FORMAT JSONEachRow" \
+  > events_export.jsonl
+```
+
+**Expected outcome:** You can export query results to interchange formats.
+
+## Lab 7 – Export and import Native
+
+```bash
+clickhouse-client \
+  --query="SELECT * FROM ingest_lab.events FORMAT Native" \
+  > events.native
+```
+
+Import into a compatible target table:
+
+```bash
+clickhouse-client \
+  --query="INSERT INTO ingest_lab.events_copy FORMAT Native" \
+  < events.native
+```
+
+Create `events_copy` with a compatible schema before running the import.
+
+**Expected outcome:** You understand ClickHouse Native transfer.
+
+## Lab 8 – HTTP insert
+
+Using a protected test endpoint:
+
+```bash
+curl --fail-with-body \
+  'http://localhost:8123/?query=INSERT%20INTO%20ingest_lab.events%20FORMAT%20CSV' \
+  --data-binary $'2026-12-20 10:00:00,api,200,40\n'
+```
+
+**Expected outcome:** You can insert data through the HTTP interface. Use HTTPS and authentication in real deployments.
+
+## Lab 9 – Query an S3 Parquet file
+
+Use an approved test bucket and a Parquet file:
+
+```sql
+SELECT *
+FROM s3(
+    'https://s3.example.net/test-bucket/events.parquet',
+    'Parquet'
+)
+LIMIT 10;
+```
+
+Configure credentials securely using supported mechanisms.
+
+**Expected outcome:** You can read an object-storage file without first copying it to a local directory.
+
+## Lab 10 – PostgreSQL or MySQL source test
+
+On a lab source database, create a small table and read it using the appropriate ClickHouse table function. Compare source and destination column types.
+
+**Expected outcome:** You understand remote database reads and type mapping.
+
+## Lab 11 – Kafka or Redpanda pipeline
+
+1. Create a test topic.
+2. Create a Kafka engine table.
+3. Create a MergeTree destination.
+4. Create an incremental materialized view.
+5. Publish JSONEachRow messages.
+6. Validate destination data.
+7. Restart the consumer in a lab and observe replay behavior.
+
+**Expected outcome:** You understand streaming ingestion and duplicate handling.
+
+## Lab 12 – Ingestion performance baseline
+
+1. Insert a fixed number of rows in small batches.
+2. Record elapsed time and part count.
+3. Repeat with larger batches.
+4. Compare rows/sec, bytes/sec and active parts.
+5. Review `system.merges`.
+6. Repeat with controlled concurrency.
+
+**Expected outcome:** You can explain why batch size and concurrency affect part creation and merge load.
+
+## Lab 13 – Reconciliation
+
+```sql
+SELECT
+    count() AS rows,
+    min(event_time) AS min_time,
+    max(event_time) AS max_time,
+    sum(duration_ms) AS total_duration
+FROM ingest_lab.events;
+```
+
+Compare with the source system or source-file manifest.
+
+**Expected outcome:** You can validate more than a simple successful INSERT response.
+
+## Lab 14 – Cleanup
+
+```sql
+DROP DATABASE IF EXISTS ingest_lab;
+```
+
+Only run after confirming the database contains disposable lab objects.
+
+---
+
+# Production Troubleshooting Scenarios
+
+## Scenario 1 – INSERT requests are slow
+
+**Possible causes**
+
+- Small or inefficient batches.
+- Too many concurrent writers.
+- Expensive materialized views.
+- Disk saturation.
+- Compression CPU.
+- Replication coordination or network delay.
+
+**Actions**
+
+- Measure batch bytes and rows.
+- Review query logs.
+- Inspect merges and parts.
+- Check CPU, memory and disk I/O.
+- Benchmark fewer, larger batches.
+- Tune concurrency gradually.
+
+## Scenario 2 – Too many small parts
+
+**Possible causes**
+
+- Row-at-a-time inserts.
+- Excessive insert frequency.
+- High partition cardinality.
+- Too many independent writers.
+
+**Actions**
+
+- Batch inserts.
+- Reduce unnecessary concurrency.
+- Review partition design.
+- Monitor merge progress.
+- Do not use repeated forced `OPTIMIZE FINAL` as the normal solution.
+
+## Scenario 3 – CSV import fails
+
+**Possible causes**
+
+- Header mismatch.
+- Incorrect delimiter.
+- Quoting and escaping.
+- Timestamp or numeric conversion.
+- Encoding.
+- Nullable and empty-field mismatch.
+
+**Actions**
+
+- Test a small sample.
+- Confirm the exact input format.
+- Load into a staging table.
+- Inspect error messages and rejected rows.
+- Validate source schema and encoding.
+
+## Scenario 4 – JSON ingestion has missing or default values
+
+**Possible causes**
+
+- Missing JSON keys.
+- Incorrect field names.
+- Wrong input format.
+- Type conversion behavior.
+- Nullable/default column settings.
+
+**Actions**
+
+- Validate representative messages.
+- Inspect target DDL.
+- Use explicit schema and conversion.
+- Reject or quarantine malformed records.
+- Monitor data-quality metrics.
+
+## Scenario 5 – Kafka consumer lag increases
+
+**Possible causes**
+
+- Too few partitions or consumers.
+- Slow materialized-view transformation.
+- Target insert bottleneck.
+- Broker or network issue.
+- ClickHouse CPU, memory or disk pressure.
+
+**Actions**
+
+- Check broker consumer lag.
+- Review partition assignment.
+- Inspect ClickHouse insert and merge performance.
+- Reduce expensive transformations.
+- Add capacity only after identifying the bottleneck.
+- Apply backpressure when needed.
+
+## Scenario 6 – Migration has missing rows
+
+**Possible causes**
+
+- Inconsistent source snapshot.
+- Incorrect checkpoint.
+- Timestamp precision issue.
+- Late-arriving updates.
+- Failed batch not retried.
+- Cutover gap between full load and CDC.
+
+**Actions**
+
+- Compare by bounded source ranges.
+- Use stable keys and checkpoints.
+- Re-read an overlap window where needed.
+- Validate source and destination counts.
+- Replay only known missing ranges.
+- Document a consistent cutover boundary.
+
+## Scenario 7 – Duplicate records after retry
+
+**Possible causes**
+
+- Client retried an insert after timeout without knowing whether it committed.
+- Batch identity changed.
+- Deduplication window expired.
+- Downstream view processed replayed data.
+
+**Actions**
+
+- Assign stable batch or event IDs.
+- Track batch status.
+- Define idempotency and replay behavior.
+- Use engine-specific deduplication only for its supported scope.
+- Validate downstream aggregate correctness.
+
+## Scenario 8 – S3 import is slow
+
+**Possible causes**
+
+- Too many small objects.
+- Network bottleneck.
+- Request throttling.
+- Low parallelism.
+- Poor Parquet row-group layout.
+- Object access or TLS problems.
+
+**Actions**
+
+- Measure object count and sizes.
+- Review network and S3 request metrics.
+- Consolidate small files where appropriate.
+- Tune parallelism carefully.
+- Validate credentials and endpoint configuration.
+
+---
+
+# Production Ingestion Checklist
+
+## Before ingestion
+
+- [ ] Source and target schemas mapped.
+- [ ] Data types and timezones validated.
+- [ ] Destination engine and keys designed.
+- [ ] Batch size and concurrency benchmarked.
+- [ ] Security and credentials configured.
+- [ ] Retry and idempotency strategy defined.
+- [ ] Source checkpoint and batch identity defined.
+- [ ] Monitoring and reconciliation prepared.
+
+## During ingestion
+
+- [ ] Rows and bytes per second monitored.
+- [ ] Insert latency monitored.
+- [ ] Active parts monitored.
+- [ ] Merge backlog monitored.
+- [ ] CPU, memory and disk monitored.
+- [ ] Replication and consumer lag monitored.
+- [ ] Error and rejected-row rates monitored.
+- [ ] Backpressure available.
+
+## After ingestion
+
+- [ ] Source and destination counts reconciled.
+- [ ] Key aggregates compared.
+- [ ] Time ranges validated.
+- [ ] Duplicate behavior checked.
+- [ ] Missing ranges checked.
+- [ ] Materialized-view targets validated.
+- [ ] Migration checkpoint finalized.
+- [ ] Cutover approval recorded.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What are common ways to ingest data into ClickHouse?
+
+Direct INSERT, clickhouse-client, HTTP, file formats, Kafka, Redpanda, S3, database integrations and external ETL/CDC pipelines.
+
+## 2. Why are bulk inserts preferred?
+
+They reduce request overhead and the number of small parts created, improving merge efficiency.
+
+## 3. What is INSERT SELECT?
+
+It inserts the result of a SELECT query into a target table, enabling in-database transformations and copying.
+
+## 4. What is JSONEachRow?
+
+A format in which each line is a separate JSON object representing one row.
+
+## 5. What is Parquet?
+
+A columnar file format commonly used for analytical data exchange and data lakes.
+
+## 6. What is ClickHouse Native format?
+
+A ClickHouse-oriented binary data format designed for efficient transfer and processing.
+
+## 7. When should clickhouse-client be used?
+
+For administrative operations, scripts, imports, exports and direct SQL execution.
+
+## 8. What is the ClickHouse HTTP interface?
+
+An HTTP-based interface for executing queries and sending or receiving data.
+
+## 9. Why use Kafka with ClickHouse?
+
+Kafka provides durable event streaming and decouples producers from ClickHouse ingestion.
+
+## 10. What is the typical Kafka ingestion architecture?
+
+Kafka topic, ClickHouse Kafka table, incremental materialized view and persistent MergeTree destination.
+
+## 11. Is Kafka ingestion automatically exactly-once?
+
+No. End-to-end delivery and duplicate behavior depend on offsets, retries, failures, processing and destination design.
+
+## 12. What is Redpanda?
+
+A Kafka API-compatible streaming platform that can be integrated using compatible Kafka clients and ClickHouse Kafka settings.
+
+## 13. How can ClickHouse read S3 data?
+
+Using supported S3 table functions, engines or external data pipelines.
+
+## 14. What is PostgreSQL integration used for?
+
+Reading source data, staging migration data or integrating PostgreSQL data with ClickHouse analytical tables.
+
+## 15. Why is CDC useful?
+
+It captures ongoing source changes after the initial full load, reducing the need for repeated full-table scans.
+
+## 16. What is JDBC?
+
+A Java database connectivity API used by Java applications and compatible tools.
+
+## 17. What is ODBC?
+
+A standard database connectivity interface used by many BI and reporting applications.
+
+## 18. What is an external table?
+
+A temporary query input supplied by a client or interface, allowing it to participate in a query without being a permanent table.
+
+## 19. What are the main migration stages?
+
+Source assessment, schema mapping, target design, full load, incremental synchronization, reconciliation, cutover and post-cutover validation.
+
+## 20. What is incremental loading?
+
+Loading only records that are new or changed after a persisted checkpoint.
+
+## 21. What is a high-watermark?
+
+A cursor such as an ID or update timestamp used to identify the next source range to load.
+
+## 22. Why can timestamp-only incremental loads miss data?
+
+Timestamp precision, equal timestamps, late updates and clock behavior can create gaps unless tie-breakers and overlap logic are used.
+
+## 23. What is backpressure?
+
+A mechanism that slows or pauses producers when the downstream system cannot safely process data at the incoming rate.
+
+## 24. What causes too many ClickHouse parts?
+
+Frequent tiny inserts, excessive concurrent writers and high partition cardinality.
+
+## 25. How do you tune ingestion?
+
+Measure throughput and latency, batch inserts, control concurrency, review materialized views, optimize schema and keys, and check CPU, disk and merge capacity.
+
+## 26. How do you handle insert retries?
+
+Use stable batch or event identities, track outcomes, and design an idempotency or deduplication strategy appropriate to the engine and pipeline.
+
+## 27. Why is source-to-target reconciliation important?
+
+A successful load command does not prove that all source records and changes were transferred correctly.
+
+## 28. Why should migration use staging tables?
+
+Staging provides a place to validate, normalize, transform and isolate incoming data before publishing it to analytical tables.
+
+## 29. What is a migration cutover boundary?
+
+A defined source checkpoint or point in time that separates historical loading from incremental change capture and prevents gaps or overlaps.
+
+## 30. What should be monitored during high-volume ingestion?
+
+Rows and bytes per second, insert latency, active parts, merge backlog, CPU, memory, disk I/O, replication delay, Kafka lag and error rates.
+
+---
+
+# Knowledge Assessment
+
+You should be able to:
+
+- [ ] Explain ClickHouse ingestion architecture.
+- [ ] Use INSERT VALUES and INSERT SELECT.
+- [ ] Design batch inserts.
+- [ ] Import and export CSV.
+- [ ] Import and export JSONEachRow.
+- [ ] Import and export Parquet.
+- [ ] Use Native format for compatible transfers.
+- [ ] Load data with clickhouse-client.
+- [ ] Use the HTTP interface securely.
+- [ ] Build Kafka and Redpanda ingestion pipelines.
+- [ ] Read and load S3 data.
+- [ ] Integrate PostgreSQL and MySQL.
+- [ ] Explain JDBC and ODBC connectivity.
+- [ ] Use external tables.
+- [ ] Plan a full migration.
+- [ ] Design incremental loading and CDC.
+- [ ] Tune high-volume ingestion.
+- [ ] Implement validation, retries and reconciliation.
+
+# Recommended Learning Sequence
+
+1. Master INSERT and INSERT SELECT.
+2. Learn bulk loading and client-side batching.
+3. Practice CSV, JSONEachRow, Parquet and Native.
+4. Use clickhouse-client and HTTP.
+5. Build Kafka ingestion with materialized views.
+6. Repeat the pipeline with Redpanda.
+7. Load files from S3.
+8. Study PostgreSQL and MySQL integration and type mapping.
+9. Understand JDBC, ODBC and external tables.
+10. Build a full-load plus incremental migration with reconciliation.
+11. Benchmark ingestion and introduce backpressure.
+
+# Official Documentation
+
+Use the documentation matching your ClickHouse version:
+
+- [ClickHouse Documentation](https://clickhouse.com/docs)
+- [INSERT INTO](https://clickhouse.com/docs/sql-reference/statements/insert-into)
+- [Formats](https://clickhouse.com/docs/interfaces/formats)
+- [ClickHouse Client](https://clickhouse.com/docs/interfaces/cli)
+- [HTTP Interface](https://clickhouse.com/docs/interfaces/http)
+- [Kafka Table Engine](https://clickhouse.com/docs/engines/table-engines/integrations/kafka)
+- [S3 Table Function](https://clickhouse.com/docs/sql-reference/table-functions/s3)
+- [PostgreSQL Table Function](https://clickhouse.com/docs/sql-reference/table-functions/postgresql)
+- [MySQL Table Function](https://clickhouse.com/docs/sql-reference/table-functions/mysql)
+- [External Data for Query Processing](https://clickhouse.com/docs/engines/table-engines/special/external-data)
+- [Incremental Materialized Views](https://clickhouse.com/docs/materialized-view/incremental-materialized-view)
+- [System Tables](https://clickhouse.com/docs/operations/system-tables)
+
+---
+
+**Module 08 complete – Data Ingestion and Migration.**
+
+Next recommended module: **Module 09 – ClickHouse Replication and High Availability**, covering ClickHouse Keeper, replicated MergeTree tables, replica synchronization, cluster topology, failover, recovery, distributed DDL and HA monitoring.

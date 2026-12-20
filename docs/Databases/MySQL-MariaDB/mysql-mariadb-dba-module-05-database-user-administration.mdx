@@ -1,0 +1,1660 @@
+---
+title: Module 05 – Database and User Administration
+description: Practical MySQL and MariaDB DBA reference for database and table administration, users, roles, authentication, privileges, password policies, account controls, sessions, process management, metadata and database capacity.
+sidebar_position: 5
+---
+
+# Module 05 – Database and User Administration
+
+## Module objectives
+
+This module covers routine database and account administration in MySQL and MariaDB. It focuses on the SQL statements and operational checks used by DBAs to manage databases, tables, users, roles, privileges, sessions and metadata.
+
+After completing this module, you should be able to:
+
+- Create, inspect, modify and drop databases safely.
+- Administer tables and understand schema-level operations.
+- Create and manage database accounts.
+- Understand roles and role activation.
+- Configure and review authentication methods.
+- Apply least-privilege access using grants and revocations.
+- Understand password policies, account locking and expiration.
+- Monitor and manage active connections and sessions.
+- Inspect database size and metadata.
+- Use administrative SQL commands safely.
+
+> **Product/version note:** MySQL and MariaDB have differences in role behavior, authentication plugins, account-management syntax, password-policy plugins, system tables, metadata views and administrative statements. Examples are marked where support can vary. Confirm the syntax and behavior against the exact installed product and release.
+
+> **Security warning:** Never use real passwords in shared scripts, shell history, documentation or screenshots. Do not grant global administrative privileges by default. Use named accounts, least privilege and controlled change procedures.
+
+# 1. Database Creation and Management
+
+## 1.1 Database and schema concepts
+
+In MySQL and MariaDB, `DATABASE` and `SCHEMA` are generally synonyms in common SQL usage. A database groups tables, views, routines and other objects.
+
+A database is not necessarily a separate operating-system directory in a one-to-one way. Physical layout depends on storage engine, tablespace settings and server version.
+
+## 1.2 List databases
+
+```sql
+SHOW DATABASES;
+```
+
+The output is filtered by the current account's privileges. A DBA may not see every database when using a restricted account.
+
+## 1.3 Create a database
+
+```sql
+CREATE DATABASE application_db;
+```
+
+Specify a character set and collation deliberately:
+
+```sql
+CREATE DATABASE application_db
+  CHARACTER SET utf8mb4
+  COLLATE utf8mb4_unicode_ci;
+```
+
+Collation availability and preferred defaults vary by product/version. Check supported collations:
+
+```sql
+SHOW COLLATION;
+```
+
+## 1.4 Create if not exists
+
+```sql
+CREATE DATABASE IF NOT EXISTS reporting_db
+  CHARACTER SET utf8mb4;
+```
+
+This avoids an error if the database already exists, but it does not verify that the existing database has the desired character set or collation.
+
+## 1.5 Inspect database definitions
+
+```sql
+SHOW CREATE DATABASE application_db;
+```
+
+List database metadata:
+
+```sql
+SELECT SCHEMA_NAME,
+       DEFAULT_CHARACTER_SET_NAME,
+       DEFAULT_COLLATION_NAME
+FROM information_schema.SCHEMATA
+ORDER BY SCHEMA_NAME;
+```
+
+## 1.6 Select a database
+
+```sql
+USE application_db;
+SELECT DATABASE();
+```
+
+## 1.7 Database naming practices
+
+Use:
+- Clear and consistent names.
+- A documented naming convention.
+- Names that avoid reserved words.
+- Names that are portable across operating systems and deployment tools.
+
+Avoid embedding secrets or personal information in database names.
+
+# 2. Database Modification and Deletion
+
+## 2.1 Modify default character set and collation
+
+```sql
+ALTER DATABASE application_db
+  CHARACTER SET utf8mb4
+  COLLATE utf8mb4_unicode_ci;
+```
+
+This changes database defaults for future objects and relevant operations. It does not automatically convert every existing table and column.
+
+## 2.2 Inspect current defaults
+
+```sql
+SHOW CREATE DATABASE application_db;
+```
+
+Or:
+
+```sql
+SELECT DEFAULT_CHARACTER_SET_NAME,
+       DEFAULT_COLLATION_NAME
+FROM information_schema.SCHEMATA
+WHERE SCHEMA_NAME = 'application_db';
+```
+
+## 2.3 Rename database considerations
+
+There is no universally supported single `RENAME DATABASE` operation in current MySQL/MariaDB administration practice. Renaming a database normally requires a controlled migration of objects, data and dependent application references.
+
+Plan for:
+- Tables and views.
+- Stored procedures and functions.
+- Triggers and events.
+- Grants and account access.
+- Foreign-key dependencies.
+- Application configuration.
+- Replication and backup jobs.
+
+Use supported export/import or object migration procedures. Do not rename data-directory folders while the server is running.
+
+## 2.4 Drop a database
+
+```sql
+DROP DATABASE application_db;
+```
+
+Safer syntax for automation:
+
+```sql
+DROP DATABASE IF EXISTS application_db;
+```
+
+<badge color="danger">Destructive operation</badge>
+
+Dropping a database removes its objects and data. Before execution:
+1. Confirm the exact database name.
+2. Confirm environment and server identity.
+3. Verify backup and restore readiness.
+4. Check application and dependency ownership.
+5. Obtain change approval.
+6. Capture a final backup if required.
+7. Execute and validate.
+
+## 2.5 Database deletion checklist
+
+- [ ] Correct host and environment.
+- [ ] Correct database name.
+- [ ] Application dependency checked.
+- [ ] Replication and backup impact reviewed.
+- [ ] Backup verified.
+- [ ] Approval recorded.
+- [ ] Deletion validated.
+
+# 3. Table Administration
+
+## 3.1 List tables
+
+```sql
+USE application_db;
+SHOW TABLES;
+```
+
+Query metadata:
+
+```sql
+SELECT TABLE_NAME, ENGINE, TABLE_ROWS
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA = 'application_db'
+  AND TABLE_TYPE = 'BASE TABLE'
+ORDER BY TABLE_NAME;
+```
+
+`TABLE_ROWS` can be an estimate for InnoDB.
+
+## 3.2 Create a table
+
+```sql
+CREATE TABLE customers (
+    customer_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    customer_name VARCHAR(150) NOT NULL,
+    email VARCHAR(255),
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (customer_id),
+    UNIQUE KEY uq_customers_email (email)
+) ENGINE=InnoDB;
+```
+
+Review column types, nullability, key design, character set, collation and engine before production deployment.
+
+## 3.3 Inspect table definition
+
+```sql
+SHOW CREATE TABLE customers\G
+```
+
+## 3.4 Describe table
+
+```sql
+DESCRIBE customers;
+```
+
+Or:
+
+```sql
+SHOW COLUMNS FROM customers;
+```
+
+## 3.5 Modify a table
+
+Add a column:
+
+```sql
+ALTER TABLE customers
+ADD COLUMN status VARCHAR(20) NOT NULL DEFAULT 'active';
+```
+
+Add an index:
+
+```sql
+CREATE INDEX idx_customers_status
+ON customers (status);
+```
+
+Drop an index:
+
+```sql
+DROP INDEX idx_customers_status ON customers;
+```
+
+DDL behavior, locking and online algorithm support vary by engine and version. Test large-table changes.
+
+## 3.6 Truncate a table
+
+```sql
+TRUNCATE TABLE staging_import;
+```
+
+`TRUNCATE` removes all rows and is generally implemented as a DDL-like operation. Its transactional and foreign-key behavior differs from a normal `DELETE`; check the product/version manual.
+
+## 3.7 Drop a table
+
+```sql
+DROP TABLE staging_import;
+```
+
+This removes the table definition and its data. Confirm dependencies and backup requirements before execution.
+
+## 3.8 Table administration checklist
+
+- [ ] Correct schema and table.
+- [ ] Engine confirmed.
+- [ ] Dependencies checked.
+- [ ] DDL impact assessed.
+- [ ] Backup and rollback plan considered.
+- [ ] Locking and duration tested.
+- [ ] Post-change validation completed.
+
+# 4. User Creation and Management
+
+## 4.1 Database account identity
+
+A MySQL-family account is identified by a user name and host component, for example:
+
+```text
+'app_user'@'10.10.10.25'
+```
+
+The host component controls where the account can connect from. It is not simply a label for the database server.
+
+## 4.2 List accounts
+
+```sql
+SELECT User, Host
+FROM mysql.user
+ORDER BY User, Host;
+```
+
+Access to system tables depends on privileges. Prefer supported account-management statements for changes.
+
+## 4.3 Create a user
+
+```sql
+CREATE USER 'app_user'@'10.10.10.25'
+IDENTIFIED BY 'REPLACE_WITH_A_STRONG_SECRET';
+```
+
+Do not copy the placeholder as a real password.
+
+## 4.4 Create a local DBA account
+
+```sql
+CREATE USER 'dba_operator'@'localhost'
+IDENTIFIED BY 'REPLACE_WITH_A_STRONG_SECRET';
+```
+
+Grant only the permissions required for the person's responsibilities.
+
+## 4.5 Alter account
+
+```sql
+ALTER USER 'app_user'@'10.10.10.25'
+IDENTIFIED BY 'REPLACE_WITH_A_NEW_SECRET';
+```
+
+Authentication syntax and plugin options can vary. Use the product/version documentation.
+
+## 4.6 Rename account
+
+Where supported:
+
+```sql
+RENAME USER 'old_app'@'10.10.10.25'
+TO 'new_app'@'10.10.10.25';
+```
+
+Review grants, application configuration and dependent automation after a rename.
+
+## 4.7 Drop account
+
+```sql
+DROP USER 'app_user'@'10.10.10.25';
+```
+
+Dropping an account removes its account definition and privileges. It does not drop databases or necessarily terminate every existing session immediately. Check current sessions and product behavior.
+
+## 4.8 Account inventory
+
+Maintain:
+- Account name and host.
+- Account owner.
+- Application or service.
+- Authentication method.
+- Privilege scope.
+- Expiration and lock policy.
+- Last review date.
+- Credential rotation process.
+
+# 5. Role Management
+
+## 5.1 What is a role?
+
+A role is a named collection of privileges. Roles simplify permission administration by allowing a DBA to assign a permission set to multiple accounts.
+
+## 5.2 Create a role
+
+MySQL and MariaDB support role features, but syntax and role activation behavior should be checked for the installed version.
+
+Common syntax:
+
+```sql
+CREATE ROLE 'report_reader';
+```
+
+## 5.3 Grant privileges to a role
+
+```sql
+GRANT SELECT ON reporting_db.* TO 'report_reader';
+```
+
+## 5.4 Assign role to a user
+
+```sql
+GRANT 'report_reader' TO 'analyst_user'@'10.10.10.30';
+```
+
+## 5.5 Set a default role
+
+Common syntax:
+
+```sql
+SET DEFAULT ROLE 'report_reader'
+TO 'analyst_user'@'10.10.10.30';
+```
+
+Exact syntax and support can vary. Verify with the product manual.
+
+## 5.6 Activate a role in a session
+
+```sql
+SET ROLE 'report_reader';
+```
+
+Role activation and default-role behavior differ in details across versions and products.
+
+## 5.7 Show grants for a role
+
+```sql
+SHOW GRANTS FOR 'report_reader';
+```
+
+## 5.8 Revoke a role
+
+```sql
+REVOKE 'report_reader'
+FROM 'analyst_user'@'10.10.10.30';
+```
+
+## 5.9 Role design
+
+Example role model:
+
+| Role | Typical responsibility |
+|---|---|
+| `app_read` | Read application data |
+| `app_write` | Required application DML |
+| `report_reader` | Read reporting objects |
+| `backup_operator` | Approved backup operations |
+| `dba_readonly` | Monitoring and diagnostic access |
+| `schema_deployer` | Controlled DDL deployment |
+
+The exact privileges for each role must be tailored to the workload and supported statements.
+
+# 6. Authentication Management
+
+## 6.1 Authentication versus authorization
+
+- **Authentication** verifies the identity of a connecting account.
+- **Authorization** determines what the authenticated account is permitted to do.
+
+A successful login does not mean the account can read or modify every object.
+
+## 6.2 Authentication plugins
+
+MySQL and MariaDB support different authentication plugins and defaults depending on product/version.
+
+Examples historically include:
+- Password-based authentication plugins.
+- Socket-based local authentication.
+- PAM or LDAP integrations where supported and configured.
+- Other vendor or plugin-specific mechanisms.
+
+Do not assume a plugin available in MySQL exists in MariaDB with the same name or behavior.
+
+## 6.3 Inspect account authentication
+
+Where available:
+
+```sql
+SELECT User, Host, plugin
+FROM mysql.user
+ORDER BY User, Host;
+```
+
+Some versions expose account metadata differently or restrict direct system-table access. Use supported metadata interfaces.
+
+## 6.4 Inspect authentication-related variables
+
+```sql
+SHOW VARIABLES LIKE '%authentication%';
+SHOW PLUGINS;
+```
+
+## 6.5 Create an account with a specified plugin
+
+Plugin-specific account creation syntax is product/version-dependent. Use the vendor documentation and verify the plugin is installed and enabled before assigning it to accounts.
+
+## 6.6 Socket authentication
+
+Some Linux package installations configure local administrative access using an operating-system socket authentication plugin. This can allow a matching privileged OS user to authenticate locally without a database password prompt.
+
+Do not change the root authentication plugin without understanding package maintenance, emergency access and automation implications.
+
+## 6.7 Authentication troubleshooting
+
+Check:
+- Exact user and host match.
+- Authentication plugin availability.
+- Account lock and expiration state.
+- Password correctness and rotation.
+- TLS requirements.
+- Client compatibility.
+- Server error and audit logs.
+
+# 7. Privileges and Permissions
+
+## 7.1 Privilege levels
+
+MySQL-family privileges can be granted at different scopes, including:
+- Global.
+- Database/schema.
+- Table.
+- Column.
+- Routine or other object scopes, depending on privilege and product/version.
+
+## 7.2 Common privileges
+
+| Privilege | Purpose |
+|---|---|
+| `SELECT` | Read rows |
+| `INSERT` | Insert rows |
+| `UPDATE` | Modify rows |
+| `DELETE` | Delete rows |
+| `CREATE` | Create objects |
+| `ALTER` | Modify objects |
+| `DROP` | Drop objects |
+| `INDEX` | Create or drop indexes |
+| `EXECUTE` | Execute routines |
+| `REFERENCES` | Create foreign-key references, where applicable |
+| `CREATE VIEW` | Create views |
+| `SHOW VIEW` | Inspect view definitions |
+| `TRIGGER` | Create triggers |
+| `EVENT` | Manage events |
+
+Available privileges and scope can differ by release.
+
+## 7.3 Database-level grant
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE
+ON application_db.*
+TO 'app_user'@'10.10.10.25';
+```
+
+## 7.4 Table-level grant
+
+```sql
+GRANT SELECT
+ON application_db.customers
+TO 'report_user'@'10.10.10.30';
+```
+
+## 7.5 Column-level grant
+
+Where supported:
+
+```sql
+GRANT SELECT (customer_id, customer_name)
+ON application_db.customers
+TO 'limited_reader'@'10.10.10.30';
+```
+
+## 7.6 Global grant caution
+
+A global grant affects a much wider scope:
+
+```sql
+-- Illustrative only: do not grant broad privileges without an approved need.
+GRANT SELECT ON *.*
+TO 'audit_reader'@'10.10.10.30';
+```
+
+Avoid `ALL PRIVILEGES ON *.*` for ordinary applications.
+
+## 7.7 Inspect effective grants
+
+```sql
+SHOW GRANTS FOR 'app_user'@'10.10.10.25';
+```
+
+For the current account:
+
+```sql
+SHOW GRANTS;
+```
+
+## 7.8 Least privilege
+
+Grant the minimum permissions required:
+- Application runtime accounts should not normally have DDL privileges.
+- Read-only accounts should not have write privileges.
+- Backup accounts should have only the permissions required by the backup method.
+- Monitoring accounts should have narrowly scoped visibility.
+- Human DBA access should be attributable to named individuals.
+
+# 8. GRANT and REVOKE
+
+## 8.1 GRANT purpose
+
+`GRANT` assigns privileges or roles to an account.
+
+Example:
+
+```sql
+GRANT SELECT
+ON reporting_db.*
+TO 'report_user'@'10.10.10.30';
+```
+
+## 8.2 REVOKE purpose
+
+`REVOKE` removes privileges or roles.
+
+```sql
+REVOKE SELECT
+ON reporting_db.*
+FROM 'report_user'@'10.10.10.30';
+```
+
+## 8.3 Grant multiple privileges
+
+```sql
+GRANT SELECT, INSERT, UPDATE
+ON application_db.*
+TO 'app_user'@'10.10.10.25';
+```
+
+## 8.4 Grant with grant option
+
+`WITH GRANT OPTION` allows an account to pass on privileges it holds within the supported scope.
+
+```sql
+GRANT SELECT
+ON reporting_db.*
+TO 'report_lead'@'10.10.10.30'
+WITH GRANT OPTION;
+```
+
+Use this sparingly because it delegates access administration.
+
+## 8.5 Revoke grant option
+
+Syntax for revoking only grant option can vary. Use the product/version's `REVOKE GRANT OPTION` syntax and verify remaining privileges with `SHOW GRANTS`.
+
+## 8.6 Flush privileges
+
+When using supported `CREATE USER`, `GRANT`, `REVOKE`, `ALTER USER` and related statements, privilege changes are normally applied by the server without requiring a manual `FLUSH PRIVILEGES`.
+
+`FLUSH PRIVILEGES` is generally relevant after direct system-table changes, which DBAs should avoid. Do not edit grant tables directly.
+
+## 8.7 Privilege review workflow
+
+1. Identify the account and host.
+2. Inspect current grants.
+3. Confirm owner and business purpose.
+4. Compare privileges to required tasks.
+5. Apply a minimal grant or revoke.
+6. Verify with `SHOW GRANTS`.
+7. Test application or administrative access.
+8. Record the change.
+
+# 9. Password Policies
+
+## 9.1 Password policy objectives
+
+A password policy should address:
+- Length and complexity requirements.
+- Password reuse.
+- Expiration where appropriate.
+- Failed-login behavior.
+- Secure credential storage.
+- Rotation and revocation.
+- Secret distribution and recovery.
+
+Use organizational identity and security standards rather than assuming one universal password policy.
+
+## 9.2 MySQL password validation
+
+MySQL provides password-validation functionality through supported components/plugins depending on release and edition. A commonly encountered plugin is `validate_password`.
+
+Inspect:
+
+```sql
+SHOW PLUGINS;
+SHOW VARIABLES LIKE 'validate_password%';
+```
+
+Exact variables and component installation steps are version-dependent.
+
+## 9.3 MariaDB password validation
+
+MariaDB has its own password-validation plugin ecosystem and configuration. Do not copy MySQL component commands into MariaDB.
+
+Inspect:
+
+```sql
+SHOW PLUGINS;
+SHOW VARIABLES LIKE '%password%';
+```
+
+Check MariaDB documentation for the installed release and enabled plugin.
+
+## 9.4 Password expiration
+
+Account-level expiration syntax is covered in Section 11. Automatic password rotation should be designed with application secret distribution and service continuity in mind.
+
+## 9.5 Credential handling
+
+- Do not store plaintext passwords in Git.
+- Do not pass passwords in shell command arguments.
+- Use a secret manager or protected client option file.
+- Restrict option-file permissions.
+- Rotate compromised credentials promptly.
+- Avoid sharing service-account passwords.
+
+# 10. User Account Locking
+
+## 10.1 Why lock an account?
+
+Account locking can prevent new authentication for:
+- Departed users.
+- Suspended accounts.
+- Retired application services.
+- Suspected compromised accounts.
+- Temporary security containment.
+
+Existing sessions may remain connected. Locking an account is not always equivalent to terminating active sessions.
+
+## 10.2 Lock account
+
+Common MySQL/MariaDB syntax where supported:
+
+```sql
+ALTER USER 'app_user'@'10.10.10.25' ACCOUNT LOCK;
+```
+
+## 10.3 Unlock account
+
+```sql
+ALTER USER 'app_user'@'10.10.10.25' ACCOUNT UNLOCK;
+```
+
+Verify exact support and behavior for the installed release.
+
+## 10.4 Review account state
+
+Account metadata can be exposed through system tables or Information Schema views depending on product/version. Inspect supported account metadata and verify login behavior in a controlled test.
+
+## 10.5 Locking procedure
+
+1. Confirm the exact account and host.
+2. Identify application dependencies.
+3. Review active sessions.
+4. Lock the account.
+5. Terminate sessions if required and approved.
+6. Validate that new login is blocked.
+7. Record the reason and review date.
+
+# 11. User Account Expiration
+
+## 11.1 Purpose
+
+Account expiration can prevent an account from authenticating after a defined period or date, depending on the product's supported account-management feature.
+
+## 11.2 Set password expiration
+
+MySQL supports account password-expiration options in relevant releases, for example:
+
+```sql
+ALTER USER 'temporary_user'@'10.10.10.40'
+PASSWORD EXPIRE;
+```
+
+Other supported forms can include expiration intervals or default behavior. Verify exact syntax by release.
+
+## 11.3 Set password lifetime
+
+Where supported:
+
+```sql
+ALTER USER 'temporary_user'@'10.10.10.40'
+PASSWORD EXPIRE INTERVAL 90 DAY;
+```
+
+This is a password-expiration example, not necessarily full account expiration.
+
+## 11.4 Account expiration
+
+Some releases support account expiration options, such as:
+
+```sql
+ALTER USER 'temporary_user'@'10.10.10.40'
+ACCOUNT EXPIRE;
+```
+
+Support and syntax differ across MySQL and MariaDB versions. Confirm before use.
+
+## 11.5 Expiration planning
+
+Consider:
+- Application credential rotation.
+- Scheduled jobs.
+- Service availability.
+- Password reset process.
+- Account owner.
+- Emergency access.
+
+Never apply human-user expiration rules blindly to unattended service accounts.
+
+# 12. Connection Management
+
+## 12.1 What is a connection?
+
+A connection is a client-server communication channel associated with a database session and authentication context.
+
+## 12.2 Inspect connection limits
+
+```sql
+SHOW VARIABLES LIKE 'max_connections';
+SHOW GLOBAL STATUS LIKE 'Max_used_connections';
+```
+
+## 12.3 Inspect current connections
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Threads_connected';
+SHOW GLOBAL STATUS LIKE 'Threads_running';
+```
+
+## 12.4 Connection status
+
+```sql
+SHOW PROCESSLIST;
+```
+
+For more complete information, use the supported Performance Schema or process metadata views.
+
+## 12.5 Connection errors
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Aborted_connects';
+SHOW GLOBAL STATUS LIKE 'Connection_errors%';
+```
+
+Available counters vary by product/version.
+
+## 12.6 Connection saturation
+
+Symptoms:
+- Application reports too many connections.
+- New clients cannot connect.
+- Connection wait time increases.
+- High thread count and memory usage.
+
+Investigate:
+- Application pool size.
+- Connection leaks.
+- Idle sessions.
+- Query duration.
+- `max_connections`.
+- Memory per active session.
+
+Increasing `max_connections` without capacity analysis can make an overloaded server less stable.
+
+# 13. Process List Management
+
+## 13.1 What is the process list?
+
+The process list displays client sessions and server activity, including user, host, database, command, duration and current state.
+
+## 13.2 View process list
+
+```sql
+SHOW PROCESSLIST;
+```
+
+More detail:
+
+```sql
+SHOW FULL PROCESSLIST;
+```
+
+The `FULL` form can show complete SQL text, which may contain sensitive values. Restrict access to process information.
+
+## 13.3 Performance Schema process information
+
+Where supported:
+
+```sql
+SELECT *
+FROM performance_schema.threads;
+```
+
+The table may require Performance Schema to be enabled and suitable privileges.
+
+## 13.4 Identify long-running queries
+
+```sql
+SHOW FULL PROCESSLIST;
+```
+
+Review:
+- Time.
+- Command.
+- State.
+- User and host.
+- Database.
+- SQL text.
+
+A high `Time` value does not always mean a query is consuming CPU; it may be waiting for a lock or another resource.
+
+## 13.5 Kill a query
+
+```sql
+KILL QUERY 12345;
+```
+
+This requests cancellation of the statement while leaving the connection open, subject to statement and product behavior.
+
+## 13.6 Kill a connection
+
+```sql
+KILL CONNECTION 12345;
+```
+
+This terminates the session and may roll back its active transaction.
+
+## 13.7 Before killing a session
+
+1. Confirm the process ID.
+2. Identify user, host and application.
+3. Check transaction state.
+4. Determine whether it is blocking other work.
+5. Assess rollback impact.
+6. Obtain approval where required.
+7. Execute the least disruptive action.
+8. Validate application behavior.
+
+# 14. Session Management
+
+## 14.1 What is a session?
+
+A session is the server-side context associated with a client connection. It can include:
+- Current database.
+- Session variables.
+- Transaction state.
+- Temporary tables.
+- Prepared statements.
+- Locks.
+- User and privilege context.
+
+## 14.2 Inspect current session
+
+```sql
+SELECT CONNECTION_ID();
+SELECT DATABASE();
+SELECT USER(), CURRENT_USER();
+```
+
+`USER()` and `CURRENT_USER()` provide different identity information: the client-supplied connection identity and the account used for privilege checking.
+
+## 14.3 Session variables
+
+```sql
+SHOW SESSION VARIABLES;
+```
+
+Set a session variable where supported:
+
+```sql
+SET SESSION sql_mode = 'STRICT_TRANS_TABLES';
+```
+
+Use an appropriate full mode for the application. This example replaces the session value and may omit other desired modes.
+
+## 14.4 Global and session scope
+
+- Global settings affect server-wide defaults or behavior.
+- Session settings affect the current connection.
+- A session may inherit values when it connects.
+
+Not all variables support both scopes.
+
+## 14.5 Transaction inspection
+
+```sql
+SELECT *
+FROM information_schema.innodb_trx;
+```
+
+Use the supported metadata view for the installed release.
+
+## 14.6 Session cleanup
+
+Applications should:
+- Commit or roll back transactions.
+- Close cursors and connections.
+- Return pooled connections in a clean state.
+- Avoid idle transactions.
+- Avoid session state leaking between pooled requests.
+
+# 15. Database Ownership and Access
+
+## 15.1 Ownership concept
+
+MySQL and MariaDB do not use PostgreSQL-style database ownership as a general equivalent. Access is controlled through accounts, host identities, privileges and roles.
+
+The creator of a database does not automatically become a permanent owner with an implicit ownership privilege set.
+
+## 15.2 Determine access
+
+```sql
+SHOW GRANTS FOR 'app_user'@'10.10.10.25';
+```
+
+Review database-level and object-level grants.
+
+## 15.3 Database access inventory
+
+```sql
+SELECT SCHEMA_NAME
+FROM information_schema.SCHEMATA
+ORDER BY SCHEMA_NAME;
+```
+
+For access reviews, combine:
+- Account inventory.
+- Role assignments.
+- Grants.
+- Application ownership.
+- Authentication configuration.
+
+## 15.4 Grant database access
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE
+ON application_db.*
+TO 'app_user'@'10.10.10.25';
+```
+
+## 15.5 Revoke database access
+
+```sql
+REVOKE SELECT, INSERT, UPDATE, DELETE
+ON application_db.*
+FROM 'app_user'@'10.10.10.25';
+```
+
+## 15.6 Access review
+
+- [ ] Account owner identified.
+- [ ] Host restrictions reviewed.
+- [ ] Role memberships reviewed.
+- [ ] Direct grants reviewed.
+- [ ] Global privileges reviewed.
+- [ ] Unused accounts disabled or removed through approved process.
+- [ ] Application access tested after changes.
+
+# 16. Database Size Monitoring
+
+## 16.1 Why monitor database size?
+
+Capacity monitoring helps identify:
+- Data growth.
+- Index growth.
+- Unexpected table expansion.
+- Retention problems.
+- Backup capacity requirements.
+- Filesystem pressure.
+
+## 16.2 Database size query
+
+```sql
+SELECT
+    TABLE_SCHEMA AS database_name,
+    ROUND(SUM(DATA_LENGTH) / 1024 / 1024, 2) AS data_mb,
+    ROUND(SUM(INDEX_LENGTH) / 1024 / 1024, 2) AS index_mb,
+    ROUND(SUM(DATA_LENGTH + INDEX_LENGTH) / 1024 / 1024, 2) AS total_mb
+FROM information_schema.TABLES
+WHERE TABLE_TYPE = 'BASE TABLE'
+GROUP BY TABLE_SCHEMA
+ORDER BY SUM(DATA_LENGTH + INDEX_LENGTH) DESC;
+```
+
+These values are metadata estimates and may not exactly match filesystem allocation.
+
+## 16.3 Table size query
+
+```sql
+SELECT
+    TABLE_SCHEMA,
+    TABLE_NAME,
+    ENGINE,
+    ROUND(DATA_LENGTH / 1024 / 1024, 2) AS data_mb,
+    ROUND(INDEX_LENGTH / 1024 / 1024, 2) AS index_mb,
+    ROUND((DATA_LENGTH + INDEX_LENGTH) / 1024 / 1024, 2) AS total_mb
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA = 'application_db'
+  AND TABLE_TYPE = 'BASE TABLE'
+ORDER BY DATA_LENGTH + INDEX_LENGTH DESC;
+```
+
+## 16.4 Filesystem usage
+
+Linux:
+
+```bash
+df -hT
+df -i
+du -xhd1 /var/lib/mysql 2>/dev/null | sort -h
+```
+
+Use the actual data directory.
+
+## 16.5 Why SQL and filesystem sizes differ
+
+Differences can result from:
+- Tablespace allocation and free space.
+- Shared system tablespaces.
+- Undo and temporary files.
+- Redo and binary logs.
+- Metadata estimates.
+- Filesystem block allocation.
+- Deleted-but-open files.
+- Compression and sparse allocation.
+
+## 16.6 Growth monitoring
+
+Collect periodic snapshots and calculate growth over time. Use consistent units and capture both logical table size and filesystem consumption.
+
+# 17. Database Metadata Management
+
+## 17.1 Metadata sources
+
+Common metadata interfaces include:
+- `INFORMATION_SCHEMA`.
+- `SHOW` statements.
+- `performance_schema`.
+- Product-specific system tables and views.
+
+## 17.2 List schemas
+
+```sql
+SELECT SCHEMA_NAME
+FROM information_schema.SCHEMATA;
+```
+
+## 17.3 List tables and engines
+
+```sql
+SELECT TABLE_SCHEMA, TABLE_NAME, ENGINE
+FROM information_schema.TABLES
+WHERE TABLE_TYPE = 'BASE TABLE';
+```
+
+## 17.4 Inspect columns
+
+```sql
+SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME,
+       COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY
+FROM information_schema.COLUMNS
+WHERE TABLE_SCHEMA = 'application_db'
+ORDER BY TABLE_NAME, ORDINAL_POSITION;
+```
+
+## 17.5 Inspect indexes
+
+```sql
+SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME,
+       COLUMN_NAME, SEQ_IN_INDEX, NON_UNIQUE
+FROM information_schema.STATISTICS
+WHERE TABLE_SCHEMA = 'application_db'
+ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX;
+```
+
+## 17.6 Inspect constraints
+
+```sql
+SELECT CONSTRAINT_SCHEMA, TABLE_NAME, CONSTRAINT_NAME,
+       CONSTRAINT_TYPE
+FROM information_schema.TABLE_CONSTRAINTS
+WHERE CONSTRAINT_SCHEMA = 'application_db';
+```
+
+## 17.7 Metadata consistency and changes
+
+Use supported DDL and administration statements. Avoid direct modifications to internal system tables.
+
+DDL can acquire metadata locks. Long-running transactions may delay DDL even when the DDL operation itself appears unrelated to active query work.
+
+## 17.8 Metadata locking
+
+Investigate long-running transactions and metadata-lock instrumentation where available. Performance Schema metadata-lock views and columns vary by product/version.
+
+# 18. Administrative SQL Commands
+
+## 18.1 Server identity and version
+
+```sql
+SELECT VERSION();
+SELECT @@hostname;
+SELECT @@port;
+SELECT CURRENT_USER();
+```
+
+## 18.2 Database commands
+
+```sql
+SHOW DATABASES;
+CREATE DATABASE admin_lab;
+USE admin_lab;
+SHOW TABLES;
+DROP DATABASE admin_lab;
+```
+
+Run destructive commands only in a lab database.
+
+## 18.3 Account commands
+
+```sql
+CREATE USER 'lab_user'@'localhost'
+IDENTIFIED BY 'REPLACE_WITH_A_STRONG_SECRET';
+
+SHOW GRANTS FOR 'lab_user'@'localhost';
+
+DROP USER 'lab_user'@'localhost';
+```
+
+## 18.4 Server status
+
+```sql
+SHOW GLOBAL STATUS;
+SHOW GLOBAL VARIABLES;
+SHOW ENGINE INNODB STATUS\G
+```
+
+## 18.5 Process and connection commands
+
+```sql
+SHOW PROCESSLIST;
+SHOW FULL PROCESSLIST;
+SHOW STATUS LIKE 'Threads_connected';
+SHOW STATUS LIKE 'Threads_running';
+```
+
+## 18.6 Table maintenance commands
+
+```sql
+ANALYZE TABLE customers;
+CHECK TABLE customers;
+```
+
+Support, behavior and operational impact vary by engine and release. `CHECK TABLE` is not a substitute for backups or a complete corruption-recovery plan.
+
+## 18.7 Privilege commands
+
+```sql
+SHOW GRANTS;
+SHOW GRANTS FOR 'lab_user'@'localhost';
+```
+
+## 18.8 Administrative command safety
+
+Before executing administrative SQL:
+- Confirm server and environment.
+- Confirm account and host.
+- Understand object scope.
+- Check version support.
+- Review lock and transaction impact.
+- Use change control for destructive operations.
+- Capture results and validate.
+
+---
+
+# Practical DBA Labs
+
+Use a non-production MySQL or MariaDB environment. Keep separate test accounts and schemas for exercises.
+
+## Lab 1 – Database inventory
+
+Run `SHOW DATABASES` and query `INFORMATION_SCHEMA.SCHEMATA`.
+
+**Expected outcome:** Document visible schemas and defaults.
+
+## Lab 2 – Create a database
+
+Create a lab database with an explicit character set and collation.
+
+**Expected outcome:** Verify with `SHOW CREATE DATABASE`.
+
+## Lab 3 – Modify database defaults
+
+Change a lab schema's default character set/collation and verify it. Confirm that existing columns were not automatically converted.
+
+**Expected outcome:** Understand schema defaults versus existing object definitions.
+
+## Lab 4 – Create and inspect tables
+
+Create a table with a primary key and secondary index. Inspect using `SHOW CREATE TABLE` and `INFORMATION_SCHEMA`.
+
+**Expected outcome:** Understand table metadata.
+
+## Lab 5 – Practice table DDL
+
+Add a column and index to a lab table, then inspect the resulting definition.
+
+**Expected outcome:** Understand controlled schema changes.
+
+## Lab 6 – Create a database user
+
+Create a local or restricted-host account with a strong secret supplied securely.
+
+**Expected outcome:** Understand user/host account identity.
+
+## Lab 7 – Grant database privileges
+
+Grant only required DML permissions on a lab schema and verify using `SHOW GRANTS`.
+
+**Expected outcome:** Practice least privilege.
+
+## Lab 8 – Revoke privileges
+
+Revoke one privilege and test the account's access.
+
+**Expected outcome:** Understand privilege removal.
+
+## Lab 9 – Create and assign a role
+
+Create a read-only role, grant SELECT on a lab schema and assign it to a test user.
+
+**Expected outcome:** Understand role-based administration.
+
+## Lab 10 – Test role activation
+
+Set and inspect default role behavior using the installed product's supported syntax.
+
+**Expected outcome:** Understand active and default roles.
+
+## Lab 11 – Inspect authentication plugins
+
+Review installed plugins and account authentication metadata.
+
+**Expected outcome:** Understand product-specific authentication.
+
+## Lab 12 – Test account locking
+
+Lock a lab account, verify new login behavior, then unlock it.
+
+**Expected outcome:** Understand account lock lifecycle.
+
+## Lab 13 – Test password expiration
+
+Apply a supported password-expiration setting to a lab account and verify expected behavior.
+
+**Expected outcome:** Understand password lifecycle controls.
+
+## Lab 14 – Monitor active sessions
+
+Open two sessions and inspect process list, connection counters and session IDs.
+
+**Expected outcome:** Understand connection and session visibility.
+
+## Lab 15 – Kill a test query
+
+Run a safe long-running SELECT in a lab session and cancel the query by its process ID.
+
+**Expected outcome:** Distinguish KILL QUERY from KILL CONNECTION.
+
+## Lab 16 – Inspect database size
+
+Run the database and table size queries and compare them with filesystem usage.
+
+**Expected outcome:** Understand logical and physical capacity differences.
+
+## Lab 17 – Inspect metadata
+
+Query columns, indexes and constraints for a lab schema.
+
+**Expected outcome:** Build a metadata inventory.
+
+## Lab 18 – Perform an access review
+
+Create a report of users, hosts, grants and roles. Identify accounts with broader access than required.
+
+**Expected outcome:** Produce an access-review worksheet.
+
+## Lab 19 – Compare MySQL and MariaDB account behavior
+
+Perform the same safe account operation on both products and document syntax or behavior differences.
+
+**Expected outcome:** Avoid assuming full compatibility.
+
+## Lab 20 – Build a DBA administration runbook
+
+Document database creation, user onboarding, privilege changes, account locking, session termination and database retirement procedures.
+
+**Expected outcome:** A repeatable operational runbook.
+
+---
+
+# Production DBA Checklist
+
+## Database and table administration
+
+- [ ] Database naming convention documented.
+- [ ] Character set and collation standards defined.
+- [ ] Database creation and deletion controlled.
+- [ ] Table DDL reviewed and tested.
+- [ ] Large-table DDL impact assessed.
+- [ ] Database dependencies documented.
+
+## User and role management
+
+- [ ] Named accounts used.
+- [ ] Account host restrictions are narrow.
+- [ ] Roles used for repeatable access patterns.
+- [ ] Application privileges follow least privilege.
+- [ ] Global grants reviewed.
+- [ ] Authentication methods documented.
+- [ ] Password and credential policies defined.
+- [ ] Account expiration and locking reviewed.
+- [ ] Departed-user access removed.
+
+## Connections and sessions
+
+- [ ] Connection limits sized appropriately.
+- [ ] Pool sizes reviewed.
+- [ ] Connection failures monitored.
+- [ ] Long-running sessions monitored.
+- [ ] Idle transactions identified.
+- [ ] KILL operations controlled and audited.
+
+## Metadata and capacity
+
+- [ ] Database and table sizes monitored.
+- [ ] Filesystem capacity monitored.
+- [ ] Inode usage monitored.
+- [ ] Metadata inventory available.
+- [ ] DDL and metadata locks understood.
+- [ ] Growth trends reviewed.
+
+## Operational safety
+
+- [ ] Correct server and environment confirmed before changes.
+- [ ] Destructive operations require approval.
+- [ ] Grants verified after changes.
+- [ ] No direct edits to grant/system tables.
+- [ ] Changes logged and attributable.
+- [ ] Backups and restore procedures maintained.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What is a database in MySQL?
+
+A database, also called a schema in common MySQL terminology, is a namespace that groups tables and other database objects.
+
+## 2. Are DATABASE and SCHEMA different in MySQL?
+
+They are generally synonyms in MySQL and MariaDB SQL usage, unlike some other database products.
+
+## 3. How do you create a database?
+
+Use `CREATE DATABASE database_name`, optionally specifying a character set and collation.
+
+## 4. How do you inspect a database's default character set?
+
+Use `SHOW CREATE DATABASE` or query `INFORMATION_SCHEMA.SCHEMATA`.
+
+## 5. Does ALTER DATABASE convert all existing table columns?
+
+No. It changes database defaults; existing columns and tables may need separate conversion operations.
+
+## 6. How do you delete a database?
+
+Use `DROP DATABASE database_name`. It is destructive and must be protected by backup and change-control checks.
+
+## 7. Is there a simple RENAME DATABASE command?
+
+Do not assume one is supported. Plan a controlled migration of objects, data and dependencies.
+
+## 8. How do you list tables?
+
+Use `SHOW TABLES` after selecting a database, or query `INFORMATION_SCHEMA.TABLES`.
+
+## 9. What does SHOW CREATE TABLE provide?
+
+It displays the table definition, including columns, indexes, constraints and relevant table options.
+
+## 10. What is the difference between DELETE and TRUNCATE?
+
+DELETE is a DML statement that removes selected rows and can use a WHERE clause. TRUNCATE removes all rows using DDL-like behavior and has different transaction and foreign-key semantics.
+
+## 11. How is a MySQL account identified?
+
+By its user name and host component, such as `'app_user'@'10.10.10.25'`.
+
+## 12. Why is the host component important?
+
+It restricts which client hosts can match and authenticate as that account.
+
+## 13. How do you create a user?
+
+Use `CREATE USER` with a specific user and host and a secure authentication method.
+
+## 14. What is a role?
+
+A named collection of privileges that can be assigned to users to simplify access management.
+
+## 15. Why use roles?
+
+Roles make access more consistent, reusable and easier to audit than repeatedly assigning individual privileges to every account.
+
+## 16. What is authentication?
+
+Authentication verifies the identity of a connecting account.
+
+## 17. What is authorization?
+
+Authorization determines which database operations an authenticated account can perform.
+
+## 18. What is an authentication plugin?
+
+A server component that implements an account's authentication mechanism. Plugin availability and syntax vary by product/version.
+
+## 19. What does GRANT do?
+
+It assigns privileges or roles to an account.
+
+## 20. What does REVOKE do?
+
+It removes privileges or role assignments from an account.
+
+## 21. What is least privilege?
+
+Granting only the minimum permissions required to perform an account's intended tasks.
+
+## 22. Why avoid global privileges?
+
+A global privilege can affect every database and object in its scope, increasing the impact of account misuse or compromise.
+
+## 23. What is WITH GRANT OPTION?
+
+It allows an account to delegate privileges it holds, subject to supported scope and rules.
+
+## 24. Is FLUSH PRIVILEGES required after every GRANT?
+
+No. Supported account-management statements normally update privilege state directly. Manual flush is generally relevant after direct system-table changes, which should be avoided.
+
+## 25. What is a password validation policy?
+
+A set of rules that evaluates password quality, such as length and complexity, using supported plugins or components.
+
+## 26. What does ACCOUNT LOCK do?
+
+It prevents new authentication for the account where supported. Existing sessions may need to be handled separately.
+
+## 27. What is the difference between account locking and password expiration?
+
+Locking disables new login; password expiration requires password change or otherwise restricts use according to the product's policy behavior.
+
+## 28. What does max_connections control?
+
+It sets the server's limit for simultaneous client connections, subject to reserved administrative behavior.
+
+## 29. What is SHOW PROCESSLIST used for?
+
+It displays current sessions and their commands, states, duration and other connection information.
+
+## 30. What is the difference between KILL QUERY and KILL CONNECTION?
+
+KILL QUERY cancels the current statement while retaining the session where possible. KILL CONNECTION terminates the session and may roll back its active transaction.
+
+## 31. What is a database session?
+
+The server-side context associated with a client connection, including session settings and transaction state.
+
+## 32. What is the difference between USER() and CURRENT_USER()?
+
+USER() reports the client-supplied user and host identity; CURRENT_USER() reports the account identity used for privilege checking.
+
+## 33. Does MySQL have PostgreSQL-style database ownership?
+
+Not as a general equivalent. Access is controlled through accounts, host matching, privileges and roles.
+
+## 34. How do you calculate database size?
+
+Query `INFORMATION_SCHEMA.TABLES` and aggregate `DATA_LENGTH` and `INDEX_LENGTH`, recognizing that values may be estimates.
+
+## 35. Why can database size differ from filesystem size?
+
+Filesystem usage includes additional files and allocation effects such as undo, redo, logs, temporary tablespaces and shared tablespaces.
+
+## 36. What is INFORMATION_SCHEMA?
+
+A set of metadata views that expose information about database objects and server metadata.
+
+## 37. What is metadata locking?
+
+A mechanism that coordinates concurrent access to object definitions so DDL and other operations do not use inconsistent metadata.
+
+## 38. Why can ALTER TABLE wait for a long time?
+
+It may be waiting for metadata locks held by active sessions or transactions, or performing a resource-intensive table operation.
+
+## 39. Why should DBAs avoid editing mysql.user directly?
+
+System-table structures and privilege implementation can vary. Supported account statements maintain internal consistency and are safer.
+
+## 40. What should be checked before dropping a user?
+
+Confirm exact account and host, owner, application dependencies, active sessions, grants, scheduled jobs and approved decommissioning requirements.
+
+---
+
+# Recommended Learning Sequence
+
+1. Learn database and schema administration.
+2. Practice database creation and metadata inspection.
+3. Understand table DDL and operational impact.
+4. Learn account identity and host matching.
+5. Create and manage users.
+6. Understand role-based access.
+7. Compare authentication plugins.
+8. Practice database-, table- and column-level grants.
+9. Learn password and account lifecycle controls.
+10. Monitor connections and process lists.
+11. Practice session and query termination safely.
+12. Understand access reviews and database size monitoring.
+13. Query metadata through Information Schema.
+14. Build repeatable DBA administration runbooks.
+
+# Official Documentation and References
+
+## MySQL
+
+- [MySQL Reference Manual](https://dev.mysql.com/doc/refman/en/)
+- [CREATE DATABASE](https://dev.mysql.com/doc/refman/en/create-database.html)
+- [ALTER DATABASE](https://dev.mysql.com/doc/refman/en/alter-database.html)
+- [CREATE USER](https://dev.mysql.com/doc/refman/en/create-user.html)
+- [Roles](https://dev.mysql.com/doc/refman/en/roles.html)
+- [GRANT Statement](https://dev.mysql.com/doc/refman/en/grant.html)
+- [Account Management Statements](https://dev.mysql.com/doc/refman/en/account-management-statements.html)
+- [SHOW PROCESSLIST](https://dev.mysql.com/doc/refman/en/show-processlist.html)
+- [INFORMATION_SCHEMA](https://dev.mysql.com/doc/refman/en/information-schema.html)
+
+## MariaDB
+
+- [MariaDB Server Documentation](https://mariadb.com/docs/server/)
+- [CREATE DATABASE](https://mariadb.com/docs/server/reference/sql-statements/data-definition/create/create-database/)
+- [CREATE USER](https://mariadb.com/docs/server/reference/sql-statements/account-management-sql-statements/create-user/)
+- [Roles Overview](https://mariadb.com/docs/server/security/user-account-management/roles/)
+- [GRANT](https://mariadb.com/docs/server/reference/sql-statements/account-management-sql-statements/grant/)
+- [SHOW PROCESSLIST](https://mariadb.com/docs/server/reference/sql-statements/administrative-sql-statements/show/show-processlist/)
+- [Information Schema](https://mariadb.com/docs/server/reference/system-tables/information-schema/)
+
+---
+
+**Module 05 complete – Database and User Administration.**
+
+Next recommended module: **Module 06 – SQL and Query Management**, covering SQL fundamentals for DBAs, DDL, DML, DCL, TCL, joins, subqueries, views, stored routines, transactions, execution plans and query troubleshooting.

@@ -1,0 +1,1233 @@
+---
+title: Terraform
+description: Practical Terraform guide covering infrastructure as code, providers, resources, state, modules, remote backends, security, testing and production workflows.
+sidebar_position: 12
+---
+
+# Terraform
+
+Terraform is an Infrastructure as Code (IaC) tool used to define, provision and manage infrastructure through declarative configuration files. It can manage resources across cloud platforms, virtualization systems, networking services, Kubernetes-related platforms and many other providers.
+
+This guide focuses on the practical knowledge required to write, review, deploy and maintain Terraform configurations safely in real environments.
+
+## 1. Learning objectives
+
+By the end of this guide, you should be able to:
+
+- Explain Infrastructure as Code and Terraform architecture.
+- Install Terraform and manage versions.
+- Write Terraform configuration using HCL.
+- Understand providers, resources, data sources and outputs.
+- Use variables, locals and expressions.
+- Understand Terraform dependency graphs and execution plans.
+- Manage state safely.
+- Configure remote backends and state locking.
+- Create and reuse modules.
+- Provision real infrastructure.
+- Manage secrets and sensitive values.
+- Use workspaces and environment-specific configurations appropriately.
+- Validate, format, test and troubleshoot configurations.
+- Integrate Terraform into CI/CD workflows.
+- Follow production practices for change review, security and state recovery.
+
+## 2. Infrastructure as Code fundamentals
+
+### 2.1 What is Infrastructure as Code?
+
+Infrastructure as Code describes infrastructure in machine-readable configuration files rather than relying only on manual changes through web consoles or command-line commands.
+
+Typical resources managed through IaC include:
+
+- Virtual machines and cloud instances.
+- Networks, subnets and routing.
+- Firewalls and security groups.
+- Load balancers.
+- DNS records.
+- Storage and databases.
+- Kubernetes infrastructure.
+- IAM identities and permissions.
+- Monitoring and logging services.
+
+### 2.2 Benefits
+
+- Repeatable infrastructure deployment.
+- Version-controlled infrastructure changes.
+- Reviewable and auditable plans.
+- Reduced manual configuration errors.
+- Reusable modules and standards.
+- Easier disaster recovery and environment recreation.
+- Consistent infrastructure across environments.
+
+### 2.3 Declarative versus imperative automation
+
+Terraform is primarily declarative: you describe the desired infrastructure, and Terraform calculates actions needed to reach that state.
+
+An imperative script usually describes commands to execute. Terraform instead compares configuration, state and provider-reported infrastructure to build an execution plan.
+
+### 2.4 Terraform and configuration management
+
+Terraform is commonly used to provision infrastructure. Ansible is commonly used to configure operating systems and deploy software inside infrastructure.
+
+A typical division of responsibilities:
+
+- Terraform: networks, virtual machines, storage, cloud services and infrastructure dependencies.
+- Ansible: operating system configuration, packages, users, services and application configuration.
+
+These tools can complement one another; the boundary should be defined by the team's operational model.
+
+## 3. Terraform architecture and workflow
+
+### 3.1 Core components
+
+- **Terraform CLI:** command-line tool used to initialize, validate, plan and apply configuration.
+- **Configuration:** `.tf` files that describe the desired resources.
+- **Provider:** plugin that communicates with an infrastructure platform or API.
+- **Resource:** infrastructure object Terraform manages.
+- **Data source:** information Terraform reads from an existing system.
+- **State:** mapping between Terraform configuration and real infrastructure objects.
+- **Backend:** mechanism used to store state and, where supported, coordinate state operations.
+- **Module:** reusable collection of Terraform configuration.
+
+### 3.2 Standard workflow
+
+```text
+Write configuration
+       |
+       v
+terraform init
+       |
+       v
+terraform fmt and validate
+       |
+       v
+terraform plan
+       |
+       v
+Review proposed changes
+       |
+       v
+terraform apply
+       |
+       v
+Verify infrastructure
+```
+
+### 3.3 Important commands
+
+```bash
+terraform version
+terraform init
+terraform fmt -recursive
+terraform validate
+terraform plan
+terraform apply
+terraform output
+terraform show
+terraform destroy
+```
+
+`terraform destroy` can delete real infrastructure. Use it only when the target and consequences are understood.
+
+## 4. Install Terraform and manage versions
+
+### 4.1 Installation
+
+Install Terraform using the official HashiCorp installation instructions for your operating system.
+
+Verify:
+
+```bash
+terraform version
+terraform -help
+```
+
+### 4.2 Version constraints
+
+Declare a Terraform version requirement:
+
+```hcl
+terraform {
+  required_version = ">= 1.6.0, < 2.0.0"
+}
+```
+
+The version range is an example, not a recommendation for every project. Choose a tested version range that matches your team's compatibility and support policy.
+
+### 4.3 Provider requirements
+
+```hcl
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }
+  }
+}
+```
+
+Select provider versions based on tested compatibility. Commit `.terraform.lock.hcl` so the selected provider versions and checksums are controlled across team environments.
+
+### 4.4 Version management practices
+
+- Pin or constrain Terraform versions deliberately.
+- Use a consistent version locally and in CI.
+- Review provider release notes.
+- Update providers in a controlled change.
+- Commit the dependency lock file.
+- Test upgrades before applying them to production.
+
+## 5. Terraform project structure
+
+A small project may begin with:
+
+```text
+terraform-project/
+├── versions.tf
+├── providers.tf
+├── main.tf
+├── variables.tf
+├── outputs.tf
+├── terraform.tfvars.example
+└── README.md
+```
+
+A larger project may use:
+
+```text
+terraform-project/
+├── environments/
+│   ├── dev/
+│   ├── staging/
+│   └── production/
+├── modules/
+│   ├── network/
+│   ├── compute/
+│   └── database/
+├── versions.tf
+├── providers.tf
+└── README.md
+```
+
+Keep configuration readable and avoid splitting files into many tiny pieces without a clear benefit. Terraform loads all `.tf` files in a module directory together.
+
+## 6. HCL fundamentals
+
+Terraform configuration is commonly written in HashiCorp Configuration Language (HCL).
+
+### 6.1 Blocks and arguments
+
+```hcl
+resource "example_resource" "sample" {
+  name = "example"
+  size = "small"
+}
+```
+
+Understand:
+
+- Blocks.
+- Labels.
+- Arguments.
+- Attributes.
+- Expressions.
+- Comments.
+- Nested blocks.
+- Resource addresses.
+
+### 6.2 Data types
+
+Learn:
+
+- `string`
+- `number`
+- `bool`
+- `list`
+- `tuple`
+- `set`
+- `map`
+- `object`
+- `null`
+
+### 6.3 Variables
+
+```hcl
+variable "environment" {
+  description = "Deployment environment"
+  type        = string
+  default     = "dev"
+}
+```
+
+Reference a variable:
+
+```hcl
+name = "app-${var.environment}"
+```
+
+### 6.4 Local values
+
+```hcl
+locals {
+  project_name = "learning-platform"
+  common_tags = {
+    Project     = local.project_name
+    Environment = var.environment
+    ManagedBy   = "Terraform"
+  }
+}
+```
+
+Use locals for expressions and values that should be calculated or reused within a module.
+
+### 6.5 Outputs
+
+```hcl
+output "environment_name" {
+  description = "Selected deployment environment"
+  value       = var.environment
+}
+```
+
+Outputs expose selected values from a module. Avoid outputting secrets unless there is a clear, secure requirement.
+
+## 7. Providers
+
+Providers are plugins that allow Terraform to interact with external platforms and services.
+
+Examples include providers for:
+
+- AWS.
+- Microsoft Azure.
+- Google Cloud.
+- VMware vSphere.
+- Proxmox, through an appropriate provider.
+- Kubernetes.
+- DNS platforms.
+- Git hosting and monitoring systems.
+
+### 7.1 Provider configuration example
+
+```hcl
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }
+  }
+}
+
+provider "aws" {
+  region = var.aws_region
+}
+```
+
+### 7.2 Authentication
+
+Use the provider's supported credential chain, workload identity or environment-based authentication.
+
+Avoid embedding access keys, passwords or tokens in `.tf` files or committed variable files.
+
+### 7.3 Provider aliases
+
+Aliases allow multiple configurations of the same provider, such as separate regions or accounts.
+
+```hcl
+provider "aws" {
+  region = "us-east-1"
+}
+
+provider "aws" {
+  alias  = "secondary"
+  region = "eu-west-1"
+}
+```
+
+Learn how to pass provider configurations into child modules and avoid accidental resource creation in the wrong account or region.
+
+## 8. Resources and data sources
+
+### 8.1 Resources
+
+Resources describe objects Terraform should create, update or delete.
+
+Example using a generic resource pattern:
+
+```hcl
+resource "example_server" "web" {
+  name = "web-01"
+  size = "small"
+}
+```
+
+The exact resource type and arguments depend on the provider. Always check that provider's documentation.
+
+### 8.2 Data sources
+
+Data sources read information about existing infrastructure.
+
+```hcl
+data "example_image" "linux" {
+  most_recent = true
+
+  filter {
+    name   = "name"
+    values = ["approved-linux-image-*"]
+  }
+}
+```
+
+This is illustrative provider syntax. Verify actual data-source names and arguments against the provider documentation.
+
+### 8.3 Resource references
+
+Terraform infers dependencies when one resource references an attribute of another resource.
+
+Use `depends_on` only when the dependency is real but cannot be inferred from an expression.
+
+Avoid adding unnecessary explicit dependencies because they can reduce parallelism.
+
+## 9. Build a first practical configuration
+
+The following example uses the local provider to create a local file. It demonstrates Terraform language and workflow without creating cloud infrastructure.
+
+Create `main.tf`:
+
+```hcl
+terraform {
+  required_providers {
+    local = {
+      source  = "hashicorp/local"
+      version = "~> 2.5"
+    }
+  }
+}
+
+variable "environment" {
+  type    = string
+  default = "lab"
+}
+
+locals {
+  message = "Terraform environment: ${var.environment}"
+}
+
+resource "local_file" "example" {
+  filename = "${path.module}/output.txt"
+  content  = local.message
+}
+
+output "created_file" {
+  value = local_file.example.filename
+}
+```
+
+Run:
+
+```bash
+terraform init
+terraform fmt
+terraform validate
+terraform plan
+terraform apply
+terraform output
+```
+
+Inspect the generated file, then clean up the lab resource:
+
+```bash
+terraform destroy
+```
+
+This example creates a local file and is intended for learning. It does not demonstrate cloud authentication or remote state.
+
+## 10. Expressions and functions
+
+Learn how to construct values and conditionally select configuration.
+
+### 10.1 String interpolation
+
+```hcl
+name = "${var.project}-${var.environment}"
+```
+
+### 10.2 Conditional expressions
+
+```hcl
+locals {
+  instance_size = var.environment == "production" ? "large" : "small"
+}
+```
+
+### 10.3 Common functions
+
+Learn practical use of:
+
+- `length`
+- `join`
+- `split`
+- `concat`
+- `merge`
+- `lookup`
+- `try`
+- `can`
+- `coalesce`
+- `format`
+- `lower`
+- `upper`
+- `replace`
+- `file`
+- `templatefile`
+- `toset`
+- `tolist`
+- `tomap`
+
+Use functions to make configuration clearer, not to hide complicated logic.
+
+### 10.4 Dynamic blocks
+
+Dynamic blocks generate repeated nested configuration blocks when the provider schema requires them.
+
+Understand when they are useful and when a simple resource `for_each` is easier to maintain.
+
+## 11. Loops and resource creation
+
+### 11.1 `count`
+
+Use `count` when resources are mostly interchangeable and indexed instances are suitable.
+
+```hcl
+resource "example_server" "web" {
+  count = 2
+  name  = "web-${count.index + 1}"
+}
+```
+
+This is a generic illustration; the provider must define `example_server`.
+
+### 11.2 `for_each`
+
+Use `for_each` when each instance has a meaningful key.
+
+```hcl
+variable "servers" {
+  type = map(string)
+
+  default = {
+    web01 = "small"
+    web02 = "medium"
+  }
+}
+
+resource "example_server" "web" {
+  for_each = var.servers
+
+  name = each.key
+  size = each.value
+}
+```
+
+Understand how changing keys affects resource addresses and state. Prefer stable keys to reduce unnecessary replacement.
+
+## 12. Dependency graph and lifecycle
+
+Terraform builds a dependency graph to determine the order of operations and which resources can be processed concurrently.
+
+Learn:
+
+- Implicit dependencies.
+- Explicit `depends_on`.
+- Create, update and delete ordering.
+- Parallelism.
+- Resource replacement.
+- Lifecycle meta-arguments.
+- Provider and module dependencies.
+
+### 12.1 Lifecycle meta-arguments
+
+Understand:
+
+- `create_before_destroy`
+- `prevent_destroy`
+- `ignore_changes`
+- `replace_triggered_by`
+
+Example:
+
+```hcl
+lifecycle {
+  prevent_destroy = true
+}
+```
+
+`prevent_destroy` can protect a resource from planned deletion while the lifecycle rule remains in configuration. It is not a substitute for backups, permissions or state protection.
+
+Use lifecycle rules carefully; they can hide drift or make intended changes difficult.
+
+## 13. Terraform state
+
+State is one of the most important Terraform topics.
+
+### 13.1 What is state?
+
+Terraform state records the mapping between resource addresses in configuration and real infrastructure objects, along with metadata and resource attributes.
+
+Terraform uses state to determine what exists and what changes are required.
+
+### 13.2 Local state
+
+By default, Terraform can store state locally in `terraform.tfstate`.
+
+Important files:
+
+- `terraform.tfstate`
+- `terraform.tfstate.backup`
+- `.terraform/`
+- `.terraform.lock.hcl`
+
+Do not commit state files to Git. State may contain sensitive infrastructure data and sometimes secret values.
+
+### 13.3 State commands
+
+```bash
+terraform state list
+terraform state show ADDRESS
+terraform state mv SOURCE DESTINATION
+terraform state rm ADDRESS
+terraform state pull
+terraform state push
+```
+
+State modification commands can have significant consequences. Understand the exact resource addresses and take a secure backup before changing state.
+
+### 13.4 State refresh and drift
+
+Terraform compares configuration, state and provider information to identify differences.
+
+Learn:
+
+- Infrastructure drift.
+- Refresh behavior during planning.
+- Refresh-only plans and applies.
+- Importing existing infrastructure.
+- State reconciliation.
+
+Do not use state removal as a shortcut to fix a resource problem. It can cause Terraform to lose management of a real object.
+
+## 14. Remote backends and state locking
+
+For team and production usage, use an appropriate remote backend rather than relying on a developer's local state file.
+
+### 14.1 Why remote state?
+
+Remote state can provide:
+
+- Shared state access.
+- Centralized storage.
+- Access controls.
+- Encryption at rest and in transit.
+- State locking where supported.
+- Backup and recovery capabilities.
+- Better collaboration across CI/CD and engineering teams.
+
+### 14.2 Backend examples
+
+Common backend options include:
+
+- HCP Terraform or Terraform Enterprise.
+- Amazon S3 with an appropriate locking design.
+- Azure Blob Storage.
+- Google Cloud Storage.
+- Other supported remote backend systems.
+
+Backend capabilities differ. Verify locking, versioning, encryption and access-control behavior for the selected backend and Terraform version.
+
+### 14.3 Example S3 backend configuration
+
+```hcl
+terraform {
+  backend "s3" {
+    bucket       = "company-terraform-state"
+    key          = "production/network/terraform.tfstate"
+    region       = "eu-central-1"
+    encrypt      = true
+    use_lockfile = true
+  }
+}
+```
+
+This example uses S3 lockfile support available in recent Terraform versions. Confirm backend support and version requirements before use. Configure bucket versioning, restrictive IAM access and appropriate recovery controls. Do not put access keys in the backend block.
+
+### 14.4 State locking
+
+State locking prevents multiple supported Terraform operations from modifying the same state concurrently.
+
+Understand:
+
+- Which backends support locking.
+- How lock acquisition and release work.
+- Lock timeouts.
+- Stale lock investigation.
+- Safe recovery from interrupted operations.
+
+Never force-unlock a state unless you have confirmed the original operation is no longer running and understand the consequences.
+
+## 15. Modules
+
+Modules package related Terraform resources and configuration into reusable units.
+
+### 15.1 Root and child modules
+
+- Root module: the working directory where Terraform commands are run.
+- Child module: a module called from another module.
+
+### 15.2 Module structure
+
+```text
+modules/
+└── network/
+    ├── main.tf
+    ├── variables.tf
+    ├── outputs.tf
+    └── README.md
+```
+
+### 15.3 Calling a module
+
+```hcl
+module "network" {
+  source = "./modules/network"
+
+  environment = var.environment
+  cidr_block  = var.vpc_cidr
+}
+```
+
+The input names must match the child module's declared variables.
+
+### 15.4 Module design principles
+
+- Keep modules focused.
+- Define clear input variables and outputs.
+- Document defaults and constraints.
+- Avoid hard-coded account or environment values.
+- Use stable and meaningful resource names.
+- Avoid excessive abstraction.
+- Pin external module versions.
+- Test module changes.
+- Avoid embedding credentials.
+
+### 15.5 Module sources
+
+Modules can be sourced from:
+
+- Local paths.
+- Terraform Registry.
+- Git repositories.
+- Other supported remote sources.
+
+Pin a known release or Git reference for production use rather than tracking a moving branch.
+
+## 16. Workspaces and environment management
+
+### 16.1 Workspaces
+
+Terraform CLI workspaces provide multiple state instances for one configuration.
+
+```bash
+terraform workspace list
+terraform workspace new staging
+terraform workspace select staging
+terraform workspace show
+```
+
+Workspaces are useful for some parallel instances of the same configuration, but they are not a complete environment isolation or access-control strategy.
+
+### 16.2 Environment directory approach
+
+For environments with different access controls, infrastructure boundaries or release schedules, separate root configurations can be clearer.
+
+```text
+environments/
+├── dev/
+│   ├── main.tf
+│   └── terraform.tfvars
+├── staging/
+│   ├── main.tf
+│   └── terraform.tfvars
+└── production/
+    ├── main.tf
+    └── terraform.tfvars
+```
+
+Use separate state locations and permissions for production and non-production environments.
+
+### 16.3 Choosing an approach
+
+Choose workspaces or separate root configurations based on differences in lifecycle, permissions, infrastructure topology and deployment controls. Do not assume workspaces isolate credentials or access.
+
+## 17. Variables, tfvars and sensitive values
+
+### 17.1 Variable files
+
+Example `terraform.tfvars`:
+
+```hcl
+environment = "staging"
+aws_region  = "eu-central-1"
+```
+
+Example variable declarations:
+
+```hcl
+variable "environment" {
+  description = "Environment name"
+  type        = string
+}
+
+variable "aws_region" {
+  description = "Cloud region"
+  type        = string
+}
+```
+
+### 17.2 Sensitive variables
+
+```hcl
+variable "database_password" {
+  description = "Database administrator password"
+  type        = string
+  sensitive   = true
+}
+```
+
+The `sensitive` flag redacts supported display output; it does not automatically encrypt every copy of the value or prevent it from being stored in state.
+
+### 17.3 Secret management
+
+Use a secure secret manager or CI/CD secret injection mechanism. Avoid:
+
+- Committing credentials to Git.
+- Passing secrets in shell command arguments.
+- Printing secret values.
+- Storing plaintext secrets in `.tfvars`.
+- Assuming sensitive outputs are absent from state.
+
+Protect remote state with encryption and strict access controls.
+
+## 18. Provision real infrastructure
+
+After learning Terraform syntax and state, practice with a platform you can safely access.
+
+### 18.1 Cloud infrastructure
+
+Learn how to provision:
+
+- Virtual networks and subnets.
+- Routing and gateways.
+- Firewall and security group rules.
+- Virtual machines.
+- Load balancers.
+- Storage.
+- Managed databases.
+- DNS records.
+- IAM roles and policies.
+
+Use the provider documentation for exact resource names, required fields and behavior.
+
+### 18.2 Virtualization and private infrastructure
+
+For a private lab, investigate providers compatible with your platform, such as VMware vSphere or Proxmox. Confirm provider maturity, API compatibility, version support and state behavior before selecting one.
+
+### 18.3 Kubernetes infrastructure
+
+Terraform can provision Kubernetes clusters and manage some Kubernetes resources through providers. Avoid overlapping ownership with Helm or GitOps systems. Define clearly which tool owns each resource to prevent competing controllers.
+
+## 19. Import and manage existing infrastructure
+
+Existing infrastructure may need to be brought under Terraform management.
+
+Learn:
+
+- Resource import blocks.
+- `terraform import`.
+- Importing resources into modules.
+- Writing configuration to match imported objects.
+- State inspection.
+- Drift reconciliation.
+- Import validation.
+
+Example import block:
+
+```hcl
+import {
+  to = example_server.web
+  id = "existing-server-id"
+}
+```
+
+This is an illustrative resource type and identifier. Use the import format documented by the actual provider.
+
+Do not assume importing a resource automatically generates a complete, correct configuration. Review the resulting plan carefully.
+
+## 20. Terraform security
+
+### 20.1 Essential security practices
+
+- Use least-privilege cloud identities.
+- Prefer short-lived credentials and workload identity.
+- Protect state files and remote state storage.
+- Restrict who can run production applies.
+- Separate production and non-production permissions.
+- Review provider and module sources.
+- Pin tested versions.
+- Scan Terraform configuration for security issues.
+- Avoid exposing secrets in outputs and logs.
+- Enable cloud audit logging.
+- Review planned destructive changes.
+
+### 20.2 Static security analysis
+
+Learn tools such as:
+
+- Checkov.
+- Trivy configuration scanning.
+- tfsec, noting its maintenance and integration status.
+- Provider-native policy tools.
+- Terraform test and validation features.
+
+Select maintained tools and understand their rule sets. A clean scan does not prove that infrastructure is secure.
+
+### 20.3 Policy as Code
+
+Learn policy controls that can enforce organizational standards, such as:
+
+- Required tags.
+- Approved regions.
+- Encryption requirements.
+- Public exposure restrictions.
+- Allowed instance families.
+- Mandatory logging.
+- Resource naming standards.
+
+Understand Sentinel in HCP Terraform/Terraform Enterprise and Open Policy Agent-based approaches where used.
+
+## 21. Testing and code quality
+
+### 21.1 Formatting
+
+```bash
+terraform fmt -recursive
+```
+
+### 21.2 Validation
+
+```bash
+terraform init -backend=false
+terraform validate
+```
+
+For normal project use, initialize with the intended backend and providers according to the team's workflow.
+
+### 21.3 Plan review
+
+```bash
+terraform plan
+terraform plan -out=tfplan
+terraform show tfplan
+```
+
+A saved plan can be applied later:
+
+```bash
+terraform apply tfplan
+```
+
+Saved plans may contain sensitive information. Store them securely, restrict access and avoid treating old plans as permanently valid.
+
+### 21.4 Terraform test
+
+Learn the native `terraform test` framework supported by your Terraform version, including test files, run blocks and provider behavior. Use disposable test infrastructure when tests create real resources.
+
+### 21.5 Other testing approaches
+
+- `terraform fmt`.
+- `terraform validate`.
+- Plan-based review.
+- `terraform test`.
+- Terratest.
+- Checkov or Trivy configuration scanning.
+- Provider-specific integration tests.
+- Ephemeral accounts and disposable environments.
+
+## 22. CI/CD integration
+
+Terraform is commonly executed through GitLab CI/CD, Jenkins, GitHub Actions or HCP Terraform.
+
+A safe workflow:
+
+1. Developer creates a change in a feature branch.
+2. CI checks formatting and syntax.
+3. CI validates provider and module dependencies.
+4. Security and policy checks run.
+5. A plan is generated.
+6. The plan is reviewed.
+7. An authorized process applies the approved change.
+8. The deployment result is recorded.
+
+### 22.1 Example pipeline commands
+
+```bash
+terraform fmt -check -recursive
+terraform init -input=false
+terraform validate
+terraform plan -input=false
+```
+
+The actual pipeline should use a secure backend, controlled credentials, protected production environments and a consistent Terraform version.
+
+### 22.2 Production apply controls
+
+- Separate plan and apply permissions where appropriate.
+- Require review of destructive changes.
+- Protect state and plan files.
+- Use short-lived cloud credentials.
+- Avoid applying from untrusted pull requests.
+- Serialize operations against the same state.
+- Record commit, plan and apply metadata.
+- Keep a recovery procedure for failed changes.
+
+## 23. Troubleshooting
+
+| Problem | Areas to inspect |
+| --- | --- |
+| Provider installation fails | Network, provider source, version constraints and registry availability |
+| Initialization fails | Backend configuration, credentials and permissions |
+| Authentication fails | Identity, environment variables, token expiry and account/region |
+| Resource not found | Provider version, resource address and configuration |
+| Dependency cycle | Resource references and unnecessary dependencies |
+| State lock error | Active operations, backend status and lock ownership |
+| Unexpected resource replacement | Immutable arguments, provider changes and lifecycle |
+| Drift detected | Manual changes, provider refresh and configuration mismatch |
+| Module download fails | Source URL, version, credentials and network |
+| Plan is unexpectedly large | State, provider refresh, variable values and resource addresses |
+| Apply fails partway | Provider error, partial resource creation and current state |
+| Permission denied | IAM role, policy, API permissions and target scope |
+
+### 23.1 Troubleshooting workflow
+
+1. Read the complete error message.
+2. Confirm the working directory and selected workspace.
+3. Check Terraform and provider versions.
+4. Review backend and authentication configuration.
+5. Run `terraform validate`.
+6. Inspect the relevant resource and data-source documentation.
+7. Generate a fresh plan.
+8. Review state and provider-reported infrastructure.
+9. Make the smallest safe correction.
+10. Record the cause and preventive action.
+
+Never delete or manually edit state as a first troubleshooting step.
+
+## 24. State recovery and disaster recovery
+
+State is critical operational data.
+
+Learn:
+
+- Remote state versioning and backups.
+- State access control.
+- State locking and interrupted operations.
+- State file inspection.
+- State backup before manual changes.
+- Import and state reconciliation.
+- Recovery from an accidental state change.
+- Backend migration.
+- Disaster recovery testing.
+
+Useful commands:
+
+```bash
+terraform state list
+terraform state pull
+terraform state show ADDRESS
+```
+
+Treat pulled state as sensitive data. Store recovery copies in a protected location.
+
+## 25. Production operating practices
+
+For production Terraform, establish:
+
+- Version-controlled root modules.
+- Reviewed module and provider versions.
+- Remote state and locking.
+- State encryption and restricted access.
+- Separate environment state.
+- CI-based formatting, validation and security checks.
+- Plan review and controlled apply.
+- Production approval.
+- Infrastructure tagging and ownership.
+- Monitoring and audit logs.
+- Drift detection.
+- Backup and state recovery procedures.
+- Documented change and rollback plans.
+
+Terraform does not automatically reverse every infrastructure change safely. For some changes, recovery requires a new configuration and apply, a provider-specific recovery action or restoration from a backup.
+
+## 26. Practical projects and labs
+
+Complete these projects in sequence. Start with local or disposable infrastructure before using production cloud accounts.
+
+### Project 1 — Terraform local provider
+
+- Install Terraform.
+- Create a local file resource.
+- Use variables and outputs.
+- Run init, fmt, validate, plan and apply.
+- Inspect state.
+- Destroy the lab resource.
+
+### Project 2 — Provision a Linux VM
+
+- Configure a supported cloud or virtualization provider.
+- Create a VM.
+- Configure CPU, memory and image.
+- Add network connectivity and firewall rules.
+- Output the VM address.
+- Destroy and recreate the lab.
+
+### Project 3 — Build a network
+
+- Create a virtual network.
+- Create public and private subnets.
+- Configure routing.
+- Add firewall or security group rules.
+- Validate network reachability.
+- Use outputs to connect dependent resources.
+
+### Project 4 — Create reusable modules
+
+- Create network and compute modules.
+- Define variables and outputs.
+- Call modules from a root configuration.
+- Add documentation.
+- Test module changes.
+
+### Project 5 — Remote state
+
+- Configure a remote backend.
+- Enable state versioning where supported.
+- Configure state locking.
+- Restrict state access.
+- Test concurrent operation behavior.
+- Practice a recovery procedure.
+
+### Project 6 — Manage existing infrastructure
+
+- Select an existing non-production resource.
+- Write matching Terraform configuration.
+- Import the resource.
+- Review the plan.
+- Reconcile configuration with actual infrastructure.
+- Verify that no unexpected replacement is proposed.
+
+### Project 7 — Environment separation
+
+- Create development, staging and production root configurations.
+- Use separate state locations.
+- Use environment-specific variables.
+- Apply different permissions.
+- Verify that a staging operation cannot affect production state.
+
+### Project 8 — Security and policy checks
+
+- Add required resource tags.
+- Scan configuration with Checkov or Trivy.
+- Add encryption and network exposure controls.
+- Test policy violations.
+- Review and document exceptions.
+
+### Project 9 — CI/CD integration
+
+- Store Terraform configuration in Git.
+- Add formatting and validation checks.
+- Generate a plan for merge requests.
+- Secure provider credentials.
+- Require review before apply.
+- Protect production deployment.
+
+### Project 10 — Production-style infrastructure project
+
+- Build a network and compute environment.
+- Use reusable modules.
+- Configure remote state.
+- Add security and monitoring resources.
+- Apply through CI/CD.
+- Record resource ownership and outputs.
+- Test state recovery and infrastructure recreation.
+
+## 27. Recommended learning sequence
+
+| Order | Area | Priority |
+| ---: | --- | --- |
+| 1 | Infrastructure as Code and Terraform workflow | Must learn |
+| 2 | HCL syntax, blocks and data types | Must learn |
+| 3 | Providers, resources and data sources | Must learn |
+| 4 | Variables, locals and outputs | Must learn |
+| 5 | Expressions, functions and loops | Must learn |
+| 6 | Dependency graph and lifecycle | Must learn |
+| 7 | State and state commands | Must learn |
+| 8 | Remote backend and state locking | Must learn |
+| 9 | Modules and module design | Must learn |
+| 10 | Environment and version management | Must learn |
+| 11 | Import and drift management | Strongly recommended |
+| 12 | Security, secrets and policy | Strongly recommended |
+| 13 | Testing and code quality | Strongly recommended |
+| 14 | CI/CD integration | Strongly recommended |
+| 15 | Large-scale platform and state operations | Advanced |
+
+## 28. Quick reference checklist
+
+- [ ] Explain Infrastructure as Code and Terraform architecture.
+- [ ] Install Terraform and manage versions.
+- [ ] Write basic HCL configuration.
+- [ ] Configure providers securely.
+- [ ] Create resources and data sources.
+- [ ] Use variables, locals and outputs.
+- [ ] Understand expressions and `for_each`.
+- [ ] Understand dependency graphs and lifecycle.
+- [ ] Run init, fmt, validate, plan and apply.
+- [ ] Understand Terraform state.
+- [ ] Configure a remote backend and locking.
+- [ ] Create and reuse modules.
+- [ ] Manage environments and workspaces appropriately.
+- [ ] Import existing infrastructure.
+- [ ] Protect credentials and state.
+- [ ] Run security and policy checks.
+- [ ] Test and review plans.
+- [ ] Integrate Terraform into CI/CD.
+- [ ] Troubleshoot drift, state and provider failures.
+- [ ] Document production recovery procedures.
+
+## 29. Official documentation
+
+Use official documentation for current CLI behavior, provider support, backend features and version compatibility.
+
+- [Terraform documentation](https://developer.hashicorp.com/terraform/docs)
+- [Terraform CLI](https://developer.hashicorp.com/terraform/cli)
+- [Terraform language](https://developer.hashicorp.com/terraform/language)
+- [Terraform providers](https://developer.hashicorp.com/terraform/language/providers)
+- [Terraform modules](https://developer.hashicorp.com/terraform/language/modules)
+- [Terraform state](https://developer.hashicorp.com/terraform/language/state)
+- [Terraform backends](https://developer.hashicorp.com/terraform/language/backend)
+- [Terraform testing](https://developer.hashicorp.com/terraform/language/tests)
+- [Terraform Registry](https://registry.terraform.io/)
+- [HCP Terraform documentation](https://developer.hashicorp.com/terraform/cloud-docs)
+
+---
+
+## Final learning target
+
+You should be able to define infrastructure as code, create and reuse Terraform modules, manage remote state safely, provision real infrastructure, review plans before applying changes, and operate Terraform through secure and repeatable CI/CD workflows.

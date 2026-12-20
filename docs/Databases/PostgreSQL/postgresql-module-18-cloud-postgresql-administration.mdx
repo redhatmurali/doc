@@ -1,0 +1,1409 @@
+---
+title: Module 18 – Cloud PostgreSQL Administration
+description: Practical PostgreSQL DBA guide to AWS RDS, Amazon Aurora PostgreSQL, Azure Database for PostgreSQL, Google Cloud SQL, cloud backups, replication, high availability, monitoring, migration, managed versus self-hosted PostgreSQL and cloud cost and capacity planning.
+sidebar_position: 18
+---
+
+# Module 18 – Cloud PostgreSQL Administration
+
+## Module objectives
+
+This module explains how PostgreSQL is deployed and operated in public cloud environments. It focuses on the responsibilities of a PostgreSQL DBA when the underlying database infrastructure is fully or partially managed by a cloud provider.
+
+After completing this module, you should be able to:
+
+- Understand PostgreSQL deployment choices on AWS, Azure and Google Cloud.
+- Explain the architecture and operational model of Amazon RDS for PostgreSQL.
+- Understand Aurora PostgreSQL architecture and its differences from standard PostgreSQL.
+- Administer Azure Database for PostgreSQL Flexible Server.
+- Administer Google Cloud SQL for PostgreSQL.
+- Design and validate cloud backup and recovery strategies.
+- Understand cloud replication and high availability.
+- Monitor managed PostgreSQL services.
+- Plan migrations to cloud PostgreSQL.
+- Compare managed and self-hosted PostgreSQL.
+- Estimate cloud capacity and operating costs.
+- Prepare a cloud PostgreSQL production operations checklist.
+
+> **Provider and version note:** Cloud service features, supported PostgreSQL versions, regions, instance families, storage limits, extensions, pricing, maintenance behavior and recovery options change frequently. Verify the current provider documentation and regional availability before making a production design or purchase decision. A managed PostgreSQL service is not identical to a self-managed PostgreSQL server: provider restrictions and responsibilities must be understood.
+
+## 1. PostgreSQL on AWS
+
+### 1.1 AWS deployment options
+
+PostgreSQL can run on AWS in several ways:
+
+| Option | Description | DBA responsibility |
+|---|---|---|
+| PostgreSQL on EC2 | Self-managed PostgreSQL on virtual machines | OS, PostgreSQL, storage, backup, HA and patching |
+| Amazon RDS for PostgreSQL | Managed PostgreSQL database service | Database configuration, schema, users, workload and service settings |
+| Amazon Aurora PostgreSQL-Compatible | AWS-managed relational engine compatible with PostgreSQL | Database operations plus Aurora-specific architecture and limitations |
+| PostgreSQL on containers | PostgreSQL in ECS/EKS or other container environments | Container platform and database operations, including persistence and HA |
+
+Choose based on control requirements, operational capability, application compatibility, availability and cost.
+
+### 1.2 PostgreSQL on EC2
+
+A self-managed architecture may look like:
+
+```text
+Application tier
+      |
+      v
+Private subnet / security groups
+      |
+      v
+EC2 PostgreSQL primary
+      |
+      +------> Standby EC2 instance
+      |
+      +------> EBS data and WAL volumes
+      |
+      +------> S3 backup/archive integration
+      |
+      v
+Monitoring and operations
+```
+
+The DBA or platform team is responsible for:
+
+- Operating-system patching.
+- PostgreSQL installation and upgrades.
+- Filesystem and volume management.
+- `postgresql.conf` and `pg_hba.conf`.
+- Authentication and TLS.
+- Backup, WAL archiving and PITR.
+- Replication and failover.
+- Monitoring and incident response.
+- Security hardening and access control.
+
+### 1.3 EC2 storage planning
+
+Consider:
+
+- EBS volume type and provisioned performance.
+- Data and WAL placement.
+- Filesystem capacity and free-space reserve.
+- Snapshot behavior and application consistency.
+- Throughput and IOPS requirements.
+- Encryption using approved key-management controls.
+- Backup and recovery transfer time.
+
+A high sequential-throughput benchmark does not guarantee good database performance. Test representative random I/O, latency and concurrency.
+
+### 1.4 AWS networking
+
+Use private subnets for database instances unless a documented requirement dictates otherwise.
+
+Review:
+
+- VPC and subnet design.
+- Route tables.
+- Security groups.
+- Network ACLs.
+- DNS resolution.
+- Application-to-database latency.
+- VPN or private connectivity from administration networks.
+- TLS certificate validation.
+
+Do not expose PostgreSQL port 5432 to the public internet as a default design.
+
+### 1.5 AWS security
+
+Use:
+
+- IAM for AWS control-plane permissions.
+- Database roles for PostgreSQL authorization.
+- Secrets Manager or another approved secret store.
+- Encryption at rest and in transit.
+- Security groups with narrowly scoped access.
+- CloudTrail and service audit facilities where appropriate.
+- Least-privilege operational roles.
+- Centralized logging and monitoring.
+
+IAM permissions to administer AWS resources do not automatically grant SQL privileges inside PostgreSQL.
+
+## 2. Amazon RDS for PostgreSQL
+
+### 2.1 What is Amazon RDS?
+
+Amazon RDS for PostgreSQL is a managed relational database service. AWS manages much of the underlying infrastructure and service lifecycle, while the customer manages database schemas, roles, application behavior, configuration choices and operational policies within the service's supported capabilities.
+
+### 2.2 RDS architecture concepts
+
+Important components include:
+
+- DB instance.
+- DB instance class.
+- DB subnet group.
+- VPC security groups.
+- Storage allocation and storage type.
+- Parameter groups.
+- Option groups where applicable.
+- Automated backups.
+- Maintenance and backup windows.
+- Read replicas.
+- Multi-AZ deployment options.
+- Monitoring and events.
+
+The exact options depend on engine version, deployment mode, region and service evolution.
+
+### 2.3 Create an RDS deployment
+
+A typical provisioning workflow:
+
+1. Select a supported PostgreSQL engine version.
+2. Select the region and availability requirements.
+3. Choose a DB instance class.
+4. Configure storage and autoscaling where supported.
+5. Select VPC, subnet group and security groups.
+6. Configure credentials and secret storage.
+7. Enable encryption.
+8. Configure backup retention and maintenance windows.
+9. Configure monitoring and logs.
+10. Create the instance and validate connectivity.
+
+Use infrastructure as code and approved change control for repeatable deployments.
+
+### 2.4 Connect to RDS
+
+Example:
+
+```bash
+psql \
+  "host=mydb.example.region.rds.amazonaws.com \
+   port=5432 \
+   dbname=application_db \
+   user=dba_user \
+   sslmode=verify-full"
+```
+
+Use the provider's current trust bundle and a supported certificate validation process. Do not disable certificate verification to work around TLS errors.
+
+### 2.5 Parameter groups
+
+RDS uses parameter groups to manage supported PostgreSQL configuration parameters.
+
+DBA tasks include:
+
+- Review default parameter values.
+- Create a custom parameter group when required.
+- Check whether parameters are dynamic or require reboot.
+- Apply changes in a controlled window.
+- Verify effective values from PostgreSQL.
+- Review provider-specific parameter restrictions.
+
+Inspect active settings:
+
+```sql
+SELECT
+    name,
+    setting,
+    unit,
+    context,
+    pending_restart
+FROM pg_settings
+ORDER BY name;
+```
+
+Not every self-managed PostgreSQL parameter can be changed on RDS.
+
+### 2.6 RDS roles and privileges
+
+Use separate roles for:
+
+- Application access.
+- Read-only reporting.
+- Monitoring.
+- Deployment and migrations.
+- DBA administration.
+
+Managed services may not expose unrestricted operating-system or PostgreSQL superuser access. Use the provider's documented administrative role and supported privilege model.
+
+### 2.7 RDS maintenance
+
+Plan for:
+
+- Engine minor version updates.
+- Major version upgrades.
+- Parameter group changes.
+- Certificate rotation.
+- Instance class changes.
+- Storage changes.
+- Maintenance events.
+- Failover testing.
+
+Review the impact of each change. A provider-managed update still requires application validation and an operational plan.
+
+### 2.8 RDS limitations
+
+Before adopting RDS, confirm:
+
+- Supported PostgreSQL major versions.
+- Extension availability and versions.
+- Parameter restrictions.
+- Superuser limitations.
+- Replication and logical decoding support.
+- Maximum connections and storage.
+- Backup and restore behavior.
+- Maintenance and failover behavior.
+- Cross-region capabilities.
+- Required integrations and compliance controls.
+
+## 3. Amazon Aurora PostgreSQL
+
+### 3.1 What is Aurora PostgreSQL?
+
+Amazon Aurora PostgreSQL-Compatible Edition is an AWS relational database engine compatible with PostgreSQL. It uses an AWS-managed distributed storage architecture and has service-specific compute, storage, replication and failover behavior.
+
+Aurora is not simply standard PostgreSQL running on an EC2 instance. PostgreSQL compatibility does not imply identical architecture or complete feature parity.
+
+### 3.2 Aurora architecture
+
+Conceptually:
+
+```text
+Application
+    |
+    v
+Aurora cluster endpoint
+    |
+    +----------------------+
+    |                      |
+    v                      v
+Writer instance       Reader instances
+    |                      |
+    +----------+-----------+
+               |
+               v
+       Distributed cluster
+            storage
+```
+
+Aurora separates database compute from its distributed storage layer. The provider manages storage replication and service-level infrastructure.
+
+### 3.3 Aurora endpoints
+
+Common endpoint concepts include:
+
+- **Cluster/writer endpoint:** routes connections to the current writer.
+- **Reader endpoint:** distributes connections among reader instances according to service behavior.
+- **Instance endpoint:** connects to a specific DB instance.
+- **Custom endpoint:** targets a defined subset of instances when configured.
+
+Applications should use the appropriate endpoint. Existing connections may be interrupted during failover and should reconnect safely.
+
+### 3.4 Aurora read scaling
+
+Reader instances can support read workloads, subject to consistency and replica behavior.
+
+Consider:
+
+- Whether the query can tolerate replica lag.
+- Whether the application uses a reader endpoint.
+- Connection pool behavior.
+- Reader instance capacity.
+- Query distribution.
+- Failover and endpoint reconnection.
+
+Do not assume every read is safe to move to a replica.
+
+### 3.5 Aurora storage and capacity
+
+Understand:
+
+- Cluster storage growth behavior.
+- Instance compute capacity.
+- Storage-related service limits.
+- I/O charging model and configuration choices.
+- Backup retention and storage.
+- Cross-region replication and recovery costs.
+
+Aurora pricing and storage behavior differ from standard RDS PostgreSQL. Model the complete workload rather than comparing only instance prices.
+
+### 3.6 Aurora PostgreSQL compatibility
+
+Before migration, test:
+
+- Extensions.
+- SQL and planner behavior.
+- Logical replication requirements.
+- Administrative tools.
+- Parameter compatibility.
+- Monitoring integrations.
+- Connection management.
+- Backup and restore workflows.
+- Application drivers.
+
+### 3.7 Aurora failover
+
+Aurora provides managed failover capabilities, but applications still need resilient connection handling.
+
+Test:
+
+- Writer failover.
+- Application reconnection.
+- Connection pool recovery.
+- Transaction retry behavior.
+- Read endpoint behavior.
+- Monitoring and alert delivery.
+
+A transaction interrupted by failover may have an uncertain outcome from the application's perspective. Applications must use safe retry and idempotency patterns.
+
+## 4. Azure Database for PostgreSQL
+
+### 4.1 Azure service overview
+
+Azure Database for PostgreSQL Flexible Server is Microsoft's managed PostgreSQL service. It provides managed infrastructure and service features while allowing DBAs to manage supported PostgreSQL database operations.
+
+Check current product lifecycle and deployment options in Azure documentation before starting a new implementation.
+
+### 4.2 Architecture concepts
+
+Important design areas:
+
+- Flexible Server resource.
+- Compute tier and size.
+- Storage capacity and performance.
+- Availability zone configuration.
+- Networking mode.
+- Private access and DNS.
+- Server parameters.
+- Backup retention.
+- Maintenance configuration.
+- Monitoring and logs.
+
+### 4.3 Networking
+
+Evaluate:
+
+- Private networking.
+- Virtual network integration.
+- DNS configuration.
+- Firewall rules where applicable.
+- Application subnet access.
+- Administrative connectivity.
+- TLS requirements.
+
+Prefer private connectivity for production database workloads.
+
+### 4.4 Server parameters
+
+Azure exposes supported PostgreSQL parameters through its managed service configuration interface.
+
+Validate changes through:
+
+```sql
+SHOW server_version;
+
+SELECT
+    name,
+    setting,
+    context,
+    pending_restart
+FROM pg_settings
+ORDER BY name;
+```
+
+A parameter shown by PostgreSQL may still be provider-controlled or restricted.
+
+### 4.5 Extensions
+
+Review supported extensions and versions for the selected Azure service version and region.
+
+Example inventory:
+
+```sql
+SELECT extname, extversion
+FROM pg_extension
+ORDER BY extname;
+```
+
+Some extensions require provider configuration or an allow-list setting before they can be created. Follow Azure's current extension documentation.
+
+### 4.6 Backup and restore
+
+Review:
+
+- Automated backup retention.
+- Point-in-time restore window.
+- Geo-redundant backup availability.
+- Restore target and naming.
+- Recovery time.
+- Encryption and access controls.
+- Post-restore validation.
+
+A point-in-time restore commonly creates a new server rather than rewinding the existing server in place. Confirm current service behavior before planning a recovery runbook.
+
+### 4.7 High availability
+
+Review the supported zone-redundant or same-zone HA options for the selected region and service configuration.
+
+Test application reconnection and validate actual failover behavior. Managed HA does not remove the need for application resilience.
+
+## 5. Google Cloud SQL for PostgreSQL
+
+### 5.1 What is Cloud SQL?
+
+Cloud SQL for PostgreSQL is Google's managed relational database service. Google manages the underlying service infrastructure, while customers manage database schemas, application access, workload, supported settings and recovery policies.
+
+### 5.2 Architecture concepts
+
+Review:
+
+- Cloud SQL instance.
+- Machine type and memory.
+- Storage configuration.
+- Private IP or approved connectivity.
+- Authorized networks where applicable.
+- High availability configuration.
+- Read replicas.
+- Automated backups.
+- Point-in-time recovery.
+- Maintenance settings.
+- Cloud Monitoring and logging.
+
+### 5.3 Connectivity
+
+Use private connectivity where possible and follow current Google Cloud recommendations for secure access.
+
+Connection methods may include:
+
+- Private IP.
+- Cloud SQL connectors.
+- Auth proxy.
+- Approved network connectivity.
+- TLS-secured direct connections where supported.
+
+Do not expose a database publicly without a documented requirement and strict access controls.
+
+### 5.4 Database roles
+
+Use separate database identities for application, reporting, monitoring and administration. Google Cloud IAM controls access to cloud resources; PostgreSQL roles control SQL-level permissions.
+
+### 5.5 Configuration and extensions
+
+Review supported flags and extension availability for the selected PostgreSQL version.
+
+Inspect active database settings:
+
+```sql
+SELECT
+    name,
+    setting,
+    context,
+    pending_restart
+FROM pg_settings
+ORDER BY name;
+```
+
+Do not assume a self-managed PostgreSQL configuration can be applied unchanged to Cloud SQL.
+
+### 5.6 Backups and recovery
+
+Understand:
+
+- Automated backup schedule and retention.
+- On-demand backups.
+- Point-in-time recovery.
+- Backup location and access.
+- Restore target behavior.
+- Cross-region or export requirements.
+- Recovery time and validation.
+
+### 5.7 High availability and replicas
+
+Cloud SQL HA and read replica capabilities depend on configuration and service support. Understand the distinction between:
+
+- HA standby for availability.
+- Read replica for read scaling or separate recovery patterns.
+- Backup for recovery.
+- Cross-region replica or other DR arrangement.
+
+These mechanisms serve different purposes and are not interchangeable.
+
+## 6. Cloud Database Backups
+
+### 6.1 Backup categories
+
+Cloud PostgreSQL environments commonly use:
+
+- Provider-managed automated backups.
+- On-demand snapshots or backups.
+- Point-in-time recovery using retained transaction logs.
+- Logical exports using `pg_dump`.
+- Physical backups where the service supports them.
+- Cross-region backup copies or exports.
+- Application-level exports.
+
+Confirm which methods are available for the selected service.
+
+### 6.2 RPO and RTO
+
+- **RPO:** maximum acceptable amount of data loss measured in time.
+- **RTO:** target time to restore service after an incident.
+
+Example:
+
+| Service objective | Example target |
+|---|---|
+| RPO | 5 minutes |
+| RTO | 60 minutes |
+
+These are illustrative values. Obtain approved targets from the business and application owners.
+
+### 6.3 Backup design checklist
+
+1. Identify databases and critical data.
+2. Define RPO and RTO.
+3. Select backup and PITR features.
+4. Define retention.
+5. Enable encryption.
+6. Restrict backup access.
+7. Define cross-region or off-platform requirements.
+8. Monitor backup completion.
+9. Test restoration.
+10. Document recovery responsibilities.
+
+### 6.4 Logical export
+
+For a database where client-side logical export is appropriate:
+
+```bash
+pg_dump \
+  -h cloud-db.example.internal \
+  -p 5432 \
+  -U backup_user \
+  -d application_db \
+  -Fc \
+  -f application_db.dump
+```
+
+Use secure authentication and TLS. A client-side dump can add load to the database and consume network bandwidth.
+
+### 6.5 Restore validation
+
+```bash
+createdb -h restore-db.example.internal \
+  -U restore_admin restore_test
+
+pg_restore \
+  --exit-on-error \
+  -h restore-db.example.internal \
+  -U restore_admin \
+  -d restore_test \
+  application_db.dump
+```
+
+Validate schema, critical data, extensions, roles and application behavior.
+
+### 6.6 Cloud backup risks
+
+- Backup retention shorter than required.
+- Backup storage in the same failure domain.
+- Missing global objects or external dependencies.
+- Inadequate restore capacity.
+- Incorrect assumptions about PITR boundaries.
+- Backup encryption keys unavailable during recovery.
+- Lack of tested credentials or network access.
+- No restore test after provider or version changes.
+
+## 7. Cloud Replication
+
+### 7.1 Replication patterns
+
+Cloud PostgreSQL architectures may use:
+
+- Same-region read replicas.
+- Cross-region read replicas.
+- Physical streaming replication on self-managed instances.
+- Logical replication.
+- Provider-managed storage replication.
+- Aurora-specific replication mechanisms.
+
+Understand the exact replication implementation offered by the service.
+
+### 7.2 Replication use cases
+
+- Read scaling.
+- Disaster recovery.
+- Migration.
+- Reporting.
+- Geographic data access.
+- Workload isolation.
+
+### 7.3 Physical replication concepts
+
+For self-managed PostgreSQL on cloud VMs, standard PostgreSQL physical replication concepts still apply:
+
+- WAL sender and receiver.
+- Replication slots.
+- Streaming WAL.
+- Synchronous and asynchronous replication.
+- Standby replay.
+- Failover and promotion.
+
+The cloud network and storage architecture add latency, throughput and failure-domain considerations.
+
+### 7.4 Logical replication
+
+Logical replication can move selected table changes between PostgreSQL databases, subject to version and feature compatibility.
+
+Typical components:
+
+- Publication.
+- Subscription.
+- Initial table synchronization.
+- Logical replication slots.
+- Apply workers.
+- Monitoring and error handling.
+
+Example publication:
+
+```sql
+CREATE PUBLICATION cloud_migration_pub
+FOR TABLE public.customers, public.orders;
+```
+
+Example subscription:
+
+```sql
+CREATE SUBSCRIPTION cloud_migration_sub
+CONNECTION 'host=source-db.example.internal port=5432 dbname=application_db user=replication_user sslmode=verify-full'
+PUBLICATION cloud_migration_pub;
+```
+
+Use secure credential handling and validate source and target compatibility.
+
+### 7.5 Monitor replication
+
+On a primary:
+
+```sql
+SELECT
+    application_name,
+    client_addr,
+    state,
+    sync_state,
+    sent_lsn,
+    write_lsn,
+    flush_lsn,
+    replay_lsn,
+    write_lag,
+    flush_lag,
+    replay_lag
+FROM pg_stat_replication;
+```
+
+This view applies to PostgreSQL configurations that expose physical replication senders. Managed services may provide additional provider-specific metrics and may restrict direct access.
+
+### 7.6 Replication is not backup
+
+Replication can copy accidental deletes, bad updates or corruption. Maintain independent backups and recovery tests.
+
+## 8. Cloud High Availability
+
+### 8.1 HA objectives
+
+High availability aims to reduce service interruption when a component fails. It does not guarantee zero downtime or zero data loss under every failure condition.
+
+### 8.2 HA design components
+
+- Multiple availability zones where supported.
+- Redundant compute.
+- Storage resilience.
+- Health detection.
+- Automated or controlled failover.
+- Stable connection endpoints.
+- Application retry logic.
+- Monitoring and alerting.
+- Tested recovery procedures.
+
+### 8.3 HA versus disaster recovery
+
+| Capability | Primary objective |
+|---|---|
+| HA standby | Recover from local infrastructure or instance failure |
+| Read replica | Read scaling or a separate replication target |
+| Backup | Recover deleted, corrupted or lost data |
+| Cross-region DR | Recover from regional or broad service disruption |
+
+A read replica is not automatically a complete disaster recovery plan.
+
+### 8.4 Application connection resilience
+
+Applications should:
+
+- Use service endpoints rather than hard-coded instance IPs.
+- Detect broken connections.
+- Reconnect with bounded backoff.
+- Retry only safe transactions.
+- Use idempotency for retryable operations.
+- Handle uncertain transaction outcomes.
+- Avoid retry storms during failover.
+
+### 8.5 HA testing
+
+A controlled test should measure:
+
+1. Failure detection.
+2. Failover start and completion.
+3. DNS or endpoint behavior.
+4. Connection pool recovery.
+5. Application error rate.
+6. Transaction behavior.
+7. Data consistency.
+8. Monitoring and alert delivery.
+
+Obtain approval and use a non-production or dedicated test environment where possible.
+
+### 8.6 Multi-region architecture
+
+Cross-region designs introduce:
+
+- Network latency.
+- Replication lag.
+- Data transfer cost.
+- More complex failover.
+- DNS and endpoint changes.
+- Potential data-loss windows.
+- Operational and compliance requirements.
+
+Define the authoritative writer and the promotion process before an incident occurs.
+
+## 9. Cloud Monitoring
+
+### 9.1 Monitoring layers
+
+Monitor four layers:
+
+1. Cloud infrastructure.
+2. PostgreSQL engine.
+3. Application and connection pool.
+4. Backup, replication and recovery.
+
+### 9.2 PostgreSQL metrics
+
+Important database metrics include:
+
+- Active and idle connections.
+- Transaction rate.
+- Query latency.
+- Buffer cache and block I/O.
+- Deadlocks.
+- Lock waits.
+- Database and relation size.
+- WAL generation.
+- Checkpoints.
+- Replication lag.
+- Vacuum activity.
+- Transaction ID age.
+
+### 9.3 AWS monitoring
+
+Depending on the service and configuration, use:
+
+- CloudWatch metrics.
+- Enhanced monitoring.
+- Performance Insights or current successor capabilities.
+- Database logs.
+- RDS events.
+- CloudTrail for control-plane audit.
+- Prometheus exporters where permitted.
+
+Verify current service feature names, availability and pricing.
+
+### 9.4 Azure monitoring
+
+Depending on the Flexible Server configuration, use:
+
+- Azure Monitor metrics.
+- Diagnostic settings.
+- PostgreSQL server logs.
+- Log Analytics.
+- Alerts.
+- Activity logs.
+- Application monitoring integration.
+
+### 9.5 Google Cloud monitoring
+
+Depending on the Cloud SQL configuration, use:
+
+- Cloud Monitoring.
+- Cloud Logging.
+- Cloud SQL instance metrics.
+- Database Insights or current provider capabilities.
+- Audit logs.
+- Alerting policies.
+
+### 9.6 Monitoring with Prometheus
+
+For supported services, use a PostgreSQL exporter with a least-privilege database role. Cloud provider metrics and PostgreSQL exporter metrics are complementary.
+
+Do not assume exporter access is available or permitted for every managed service feature.
+
+### 9.7 Alert design
+
+Alert on actionable symptoms:
+
+- Database unavailable.
+- Storage capacity approaching exhaustion.
+- Connection saturation.
+- Sustained replication lag.
+- Backup failure or stale recovery point.
+- High query latency.
+- Abnormal deadlocks.
+- Transaction ID age.
+- CPU or I/O saturation.
+
+Use service objectives and measured baselines rather than generic thresholds.
+
+## 10. Cloud Migration
+
+### 10.1 Migration paths
+
+Common paths include:
+
+- Self-managed PostgreSQL to RDS.
+- Self-managed PostgreSQL to Aurora PostgreSQL.
+- Self-managed PostgreSQL to Azure Database for PostgreSQL.
+- Self-managed PostgreSQL to Cloud SQL.
+- One cloud provider to another.
+- On-premises PostgreSQL to cloud.
+- Managed service to self-managed PostgreSQL.
+
+### 10.2 Migration assessment
+
+Inventory:
+
+- Source PostgreSQL version.
+- Target service and version.
+- Database size and growth.
+- Extensions.
+- Roles and grants.
+- Tablespaces.
+- Large objects.
+- Sequences.
+- Foreign servers and external dependencies.
+- Replication slots.
+- Collation and locale.
+- Application drivers.
+- Jobs and integrations.
+- RPO and RTO.
+- Network throughput.
+
+### 10.3 Migration methods
+
+| Method | Strength | Consideration |
+|---|---|---|
+| `pg_dump` / `pg_restore` | Portable and selective | Can require longer downtime |
+| Physical migration | Efficient for compatible environments | Service and version restrictions |
+| Logical replication | Can reduce cutover downtime | DDL, sequences and other objects need separate handling |
+| Provider migration service | Integrated workflows | Feature and source/target restrictions |
+| Application-level ETL | Flexible transformation | Requires custom validation and orchestration |
+
+### 10.4 Migration phases
+
+1. Discovery and compatibility.
+2. Target architecture.
+3. Network and security preparation.
+4. Target provisioning.
+5. Extension and role preparation.
+6. Initial data migration.
+7. Change-data synchronization if used.
+8. Validation.
+9. Cutover rehearsal.
+10. Production cutover.
+11. Post-migration monitoring.
+12. Source decommissioning after acceptance.
+
+### 10.5 Pre-migration compatibility checks
+
+- Confirm target major version support.
+- Confirm every required extension.
+- Identify unsupported superuser operations.
+- Identify unsupported parameters.
+- Review collation differences.
+- Check database encoding.
+- Review replication requirements.
+- Test application SQL and drivers.
+- Validate backup and restore behavior.
+
+### 10.6 Cutover planning
+
+A controlled cutover commonly includes:
+
+1. Announce the change.
+2. Stop or drain application writes.
+3. Confirm final replication catch-up or export completion.
+4. Validate critical data.
+5. Update application endpoints or secrets.
+6. Reconnect applications.
+7. Run smoke tests.
+8. Monitor errors, latency and replication.
+9. Obtain service-owner acceptance.
+10. Keep the source safely fenced until the rollback decision is closed.
+
+Do not allow both source and target to accept writes for the same application dataset.
+
+### 10.7 Rollback considerations
+
+After the target accepts writes, returning to the source requires a plan for target-only transactions. A DNS change alone does not reverse data.
+
+Define:
+
+- Last safe rollback point.
+- Write freeze procedure.
+- Data reconciliation method.
+- Sequence synchronization.
+- External integration behavior.
+- Source fencing.
+- Decision deadline.
+
+## 11. Managed vs Self-Hosted PostgreSQL
+
+### 11.1 Comparison
+
+| Area | Managed PostgreSQL | Self-hosted PostgreSQL |
+|---|---|---|
+| OS management | Provider-managed | Customer-managed |
+| PostgreSQL installation | Provider-managed | Customer-managed |
+| Infrastructure patching | Provider-managed within service policy | Customer-managed |
+| Database schema and SQL | Customer-managed | Customer-managed |
+| Superuser access | Restricted or modified | Greater control |
+| Extensions | Supported subset | Broad control, subject to compatibility |
+| Backup infrastructure | Integrated provider features | Designed and operated by customer |
+| HA | Provider features and constraints | Customer designs and operates |
+| OS-level access | Usually unavailable | Available |
+| Configuration control | Supported parameter subset | Broad control |
+| Operational overhead | Usually lower | Usually higher |
+| Portability | Provider-specific dependencies may exist | More direct control over environment |
+| Cost model | Service, compute, storage and feature charges | Compute, storage, licenses where relevant and operations |
+
+### 11.2 When managed PostgreSQL may fit
+
+- The team wants less OS and infrastructure maintenance.
+- Provider HA and backup features meet requirements.
+- Required extensions and parameters are supported.
+- Service limits fit the workload.
+- Managed service costs are acceptable.
+- Provider integration and support are valuable.
+
+### 11.3 When self-hosted PostgreSQL may fit
+
+- The team needs OS-level control.
+- Required extensions or native integrations are unavailable in managed services.
+- Specialized storage or networking is required.
+- The team has strong DBA, Linux and SRE operations.
+- Workload economics justify infrastructure management.
+- Portability or deployment requirements favor self-management.
+
+### 11.4 Shared responsibilities
+
+Even on a managed service, the customer remains responsible for:
+
+- Data model and schema.
+- SQL and query performance.
+- Database roles and grants.
+- Application resilience.
+- Data retention.
+- Backup policy validation.
+- Restore testing.
+- Security of credentials and clients.
+- Capacity and cost governance.
+- Operational runbooks.
+
+## 12. Cloud Cost and Capacity Planning
+
+### 12.1 Cost components
+
+Cloud PostgreSQL cost can include:
+
+- Database compute.
+- Storage capacity.
+- Storage performance or I/O.
+- Backup storage.
+- Data transfer.
+- Cross-zone and cross-region traffic.
+- Read replicas.
+- Monitoring and log ingestion.
+- Support plans.
+- Encryption key operations or related services.
+- Network services.
+- Operational labor.
+
+The cost structure differs significantly across RDS, Aurora, Azure Database for PostgreSQL and Cloud SQL.
+
+### 12.2 Capacity inputs
+
+Collect:
+
+- Current database size.
+- Monthly growth.
+- Peak CPU.
+- Peak memory pressure.
+- Storage IOPS and latency.
+- Connection count.
+- Query throughput and latency.
+- WAL generation.
+- Replica lag.
+- Backup volume and duration.
+- Retention requirements.
+- Peak seasonal workload.
+
+### 12.3 Compute sizing
+
+Do not size only from average CPU. Consider:
+
+- Peak and sustained CPU.
+- Memory and cache working set.
+- Backend concurrency.
+- Parallel query activity.
+- Connection pooling.
+- Maintenance operations.
+- Failover capacity.
+- Reader workload.
+
+Benchmark using representative data and concurrency.
+
+### 12.4 Storage sizing
+
+Estimate:
+
+```text
+Required storage =
+Current data
++ projected data growth
++ index and TOAST growth
++ temporary/maintenance headroom
++ operational safety reserve
+```
+
+Also estimate WAL and backup storage separately. Managed services may combine or abstract some storage layers, so map the formula to the provider's billing and service model.
+
+### 12.5 Cost optimization
+
+Potential actions:
+
+- Right-size compute based on measured utilization.
+- Use connection pooling.
+- Remove unused read replicas.
+- Review storage tier and IOPS selection.
+- Tune inefficient queries.
+- Reduce unnecessary log ingestion.
+- Review backup retention without violating recovery policy.
+- Avoid cross-region data transfer where not needed.
+- Use schedules for non-production environments where appropriate.
+- Review reserved or committed-use pricing only after workload stability is understood.
+
+Do not reduce backup retention, HA or monitoring solely to lower cost without assessing business risk.
+
+### 12.6 Cost comparison worksheet
+
+| Cost area | AWS RDS | Aurora PostgreSQL | Azure Flexible Server | Google Cloud SQL |
+|---|---|---|---|---|
+| Compute | Instance class | DB instance capacity | Compute tier | Machine type |
+| Storage | Allocated storage and performance | Cluster storage and I/O model | Storage and performance | Storage and performance |
+| Backups | Retained backup storage | Backup storage | Backup retention and redundancy | Backup and PITR storage |
+| Replicas | Read replicas | Reader instances | Read replicas where supported | Read replicas |
+| Network | Data transfer and network services | Data transfer | Network services | Network egress and networking |
+| Monitoring | CloudWatch and related features | AWS monitoring features | Azure Monitor | Cloud Monitoring |
+
+Use provider calculators and current regional price sheets for actual estimates. The table is a cost checklist, not a price comparison.
+
+### 12.7 Capacity forecast
+
+Maintain 30-, 90- and 365-day forecasts for:
+
+- Compute.
+- Storage.
+- Connections.
+- IOPS and throughput.
+- Backup storage.
+- Replication bandwidth.
+- Cost.
+
+Use measured trends and include growth scenarios rather than relying on a single linear projection.
+
+## Practical DBA Labs
+
+Use non-production cloud accounts and small, controlled resources. Cloud resources can incur charges. Set budgets, tags and cleanup procedures before provisioning.
+
+### Lab 1 – Compare AWS PostgreSQL options
+
+1. Compare EC2 PostgreSQL, RDS PostgreSQL and Aurora PostgreSQL.
+2. Document administrative access differences.
+3. Compare backup and HA features.
+4. List extension and configuration requirements.
+5. Build a decision matrix for a sample workload.
+
+Deliverable: AWS deployment recommendation.
+
+### Lab 2 – Provision and connect to RDS
+
+1. Create a test RDS PostgreSQL instance.
+2. Use private networking where available.
+3. Configure a narrow security group.
+4. Enable encryption and backups.
+5. Connect with `psql` using TLS validation.
+6. Create a least-privilege test role.
+7. Record supported parameter settings.
+
+Deliverable: RDS deployment and connectivity runbook.
+
+### Lab 3 – RDS operational checks
+
+1. Inspect database version and settings.
+2. Review connection usage.
+3. Review database size.
+4. Review logs and events.
+5. Review backup configuration.
+6. Test a restore to a separate instance if permitted.
+
+Deliverable: RDS health report.
+
+### Lab 4 – Aurora architecture and failover
+
+1. Review writer and reader endpoints.
+2. Connect through the cluster endpoint.
+3. Run a read-only query through the reader endpoint.
+4. Observe instance and endpoint behavior.
+5. Conduct an approved test failover in a lab.
+6. Measure application reconnection.
+
+Deliverable: Aurora failover test report.
+
+### Lab 5 – Azure Flexible Server
+
+1. Create a test Flexible Server.
+2. Configure approved network access.
+3. Connect using TLS.
+4. Inspect parameters and extensions.
+5. Review backup and HA settings.
+6. Create a test restore target if available.
+
+Deliverable: Azure PostgreSQL administration checklist.
+
+### Lab 6 – Google Cloud SQL
+
+1. Create a test Cloud SQL PostgreSQL instance.
+2. Configure private connectivity or an approved connector.
+3. Connect using a secure method.
+4. Inspect database roles and parameters.
+5. Review backups and PITR settings.
+6. Test a restore in an isolated target.
+
+Deliverable: Cloud SQL operations report.
+
+### Lab 7 – Cloud backup and restore
+
+1. Define RPO and RTO for a test workload.
+2. Configure provider backups.
+3. Create an on-demand backup.
+4. Perform a point-in-time or backup restore test.
+5. Validate schema and data.
+6. Record actual recovery duration.
+
+Deliverable: cloud recovery test report.
+
+### Lab 8 – Cloud replication
+
+1. Review supported replica types.
+2. Create a lab read replica where available.
+3. Generate controlled source writes.
+4. Observe replication metrics.
+5. Test a read-only query on the replica.
+6. Document lag and consistency behavior.
+
+Deliverable: cloud replication monitoring report.
+
+### Lab 9 – Cloud HA test
+
+1. Review the provider's HA design.
+2. Confirm application retry behavior.
+3. Schedule an approved failover exercise.
+4. Record failure detection and recovery times.
+5. Validate application transactions.
+6. Review monitoring alerts.
+
+Deliverable: HA test and improvement plan.
+
+### Lab 10 – Cloud monitoring integration
+
+1. Enable provider metrics.
+2. Review PostgreSQL logs.
+3. Configure alerts for availability and storage.
+4. Integrate a supported Prometheus exporter if appropriate.
+5. Build a dashboard.
+6. Test alert delivery.
+
+Deliverable: cloud PostgreSQL monitoring dashboard.
+
+### Lab 11 – Migration rehearsal
+
+1. Inventory a source PostgreSQL cluster.
+2. Select a cloud target.
+3. Review version and extension compatibility.
+4. Estimate data transfer duration.
+5. Perform a test dump/restore or logical migration.
+6. Validate row counts and application queries.
+7. Rehearse cutover and rollback.
+
+Deliverable: migration runbook.
+
+### Lab 12 – Cost and capacity forecast
+
+1. Capture current database size and workload metrics.
+2. Estimate 90-day and one-year growth.
+3. Estimate compute, storage, backup and replica needs.
+4. Compare provider cost components.
+5. Identify optimization opportunities.
+6. Document assumptions and risks.
+
+Deliverable: cloud PostgreSQL capacity and cost plan.
+
+## Production Cloud PostgreSQL Checklists
+
+### Cloud architecture checklist
+
+- [ ] Service and deployment model selected.
+- [ ] PostgreSQL version supported.
+- [ ] Required extensions available.
+- [ ] Network access is private or tightly controlled.
+- [ ] TLS validation enabled.
+- [ ] Encryption at rest configured.
+- [ ] IAM and database roles separated.
+- [ ] Secrets stored securely.
+- [ ] HA and DR objectives documented.
+- [ ] Service limits reviewed.
+
+### Backup and recovery checklist
+
+- [ ] RPO and RTO approved.
+- [ ] Automated backups enabled.
+- [ ] Retention meets policy.
+- [ ] PITR availability confirmed.
+- [ ] Cross-region requirements assessed.
+- [ ] Encryption keys recoverable.
+- [ ] Restore access and permissions tested.
+- [ ] Restore duration measured.
+- [ ] Application validation included.
+- [ ] Recovery runbook maintained.
+
+### Monitoring checklist
+
+- [ ] Availability monitored.
+- [ ] CPU and memory monitored.
+- [ ] Storage capacity and I/O monitored.
+- [ ] Connection saturation monitored.
+- [ ] Query performance monitored.
+- [ ] Replication lag monitored.
+- [ ] Backup freshness monitored.
+- [ ] Logs collected securely.
+- [ ] Alerts route to the correct team.
+- [ ] Runbooks linked to alerts.
+
+### Migration checklist
+
+- [ ] Source inventory complete.
+- [ ] Target compatibility verified.
+- [ ] Extensions and privileges reviewed.
+- [ ] Data transfer method tested.
+- [ ] Cutover window approved.
+- [ ] Final synchronization condition defined.
+- [ ] Application endpoint change rehearsed.
+- [ ] Single-writer rule enforced.
+- [ ] Rollback data strategy documented.
+- [ ] Post-migration acceptance completed.
+
+### Cost and capacity checklist
+
+- [ ] Compute sizing based on measured workload.
+- [ ] Storage growth forecast prepared.
+- [ ] IOPS and throughput reviewed.
+- [ ] Backup and replica costs included.
+- [ ] Network transfer costs considered.
+- [ ] Non-production schedules reviewed.
+- [ ] Budgets and alerts configured.
+- [ ] Cost allocation tags applied.
+- [ ] Capacity forecast reviewed regularly.
+
+## Common cloud PostgreSQL mistakes
+
+| Mistake | Risk | Better practice |
+|---|---|---|
+| Assuming managed means no DBA work | Query, schema and access issues remain customer responsibilities | Define shared responsibility |
+| Treating Aurora as identical to standard PostgreSQL | Compatibility and operational differences are missed | Test extensions and application behavior |
+| Exposing database endpoints publicly by default | Increased attack surface | Prefer private connectivity |
+| Assuming a read replica is a backup | Deletes and corruption may replicate | Maintain independent backups |
+| Assuming HA equals DR | Regional incidents may exceed HA scope | Design cross-region recovery where required |
+| Ignoring connection limits | Application connection failures | Use pooling and capacity planning |
+| Skipping restore tests | Recovery may fail during an incident | Test restores regularly |
+| Moving to cloud without extension review | Required features may be unavailable | Complete compatibility assessment |
+| Assuming a DNS change is a rollback | Target-only writes may be lost | Define data reconciliation |
+| Comparing only instance prices | Storage, I/O, backup and network costs are missed | Model total cost of ownership |
+| Overprovisioning replicas | Unnecessary cost | Measure read demand and recovery needs |
+| Using generic alert thresholds | False alarms or missed incidents | Calibrate to workload objectives |
+
+## Suggested learning sequence
+
+1. Understand AWS PostgreSQL deployment options.
+2. Practice RDS provisioning, connection and administration.
+3. Learn Aurora endpoints, readers, storage and failover.
+4. Practice Azure Flexible Server administration.
+5. Practice Google Cloud SQL administration.
+6. Design cloud backup and restore procedures.
+7. Understand replication and HA differences.
+8. Build provider-native monitoring and alerts.
+9. Rehearse a cloud migration.
+10. Compare managed and self-hosted responsibility.
+11. Build a cost and capacity forecast.
+12. Complete a production architecture review.
+
+## Official documentation
+
+Cloud services change frequently. Use the provider's current documentation for the selected region, engine version and service tier.
+
+### AWS
+
+- Amazon RDS for PostgreSQL: https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_PostgreSQL.html
+- Amazon Aurora PostgreSQL: https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.AuroraPostgreSQL.html
+- RDS backup and restore: https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_WorkingWithAutomatedBackups.html
+- RDS monitoring: https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/MonitoringOverview.html
+
+### Microsoft Azure
+
+- Azure Database for PostgreSQL: https://learn.microsoft.com/azure/postgresql/
+- Flexible Server overview: https://learn.microsoft.com/azure/postgresql/flexible-server/overview
+- Backup and restore: https://learn.microsoft.com/azure/postgresql/flexible-server/concepts-backup-restore
+- Monitoring: https://learn.microsoft.com/azure/postgresql/flexible-server/concepts-monitoring
+
+### Google Cloud
+
+- Cloud SQL for PostgreSQL: https://cloud.google.com/sql/docs/postgres
+- Backups and recovery: https://cloud.google.com/sql/docs/postgres/backup-recovery/backups
+- High availability: https://cloud.google.com/sql/docs/postgres/high-availability
+- Monitoring: https://cloud.google.com/sql/docs/postgres/monitor-instance
+
+### PostgreSQL
+
+- PostgreSQL documentation: https://www.postgresql.org/docs/
+- Logical replication: https://www.postgresql.org/docs/current/logical-replication.html
+- Backup and restore: https://www.postgresql.org/docs/current/backup.html
+
+## Module completion criteria
+
+You have completed this module when you can:
+
+- Explain AWS EC2 PostgreSQL, RDS and Aurora deployment choices.
+- Provision and administer a test RDS PostgreSQL instance.
+- Explain Aurora writer, reader and cluster endpoint behavior.
+- Administer a test Azure Flexible Server.
+- Administer a test Google Cloud SQL instance.
+- Design and test cloud backup and recovery.
+- Explain cloud replication, HA and DR differences.
+- Configure cloud PostgreSQL monitoring and alerts.
+- Plan and rehearse a cloud migration.
+- Compare managed and self-hosted PostgreSQL responsibilities.
+- Produce a cloud capacity and cost forecast.
+- Present a production cloud PostgreSQL architecture and operations plan.

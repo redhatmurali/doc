@@ -1,0 +1,2048 @@
+---
+title: Module 17 – Automation and DevOps for MySQL/MariaDB
+description: Practical MySQL and MariaDB DBA reference for Bash automation, scripts, Ansible, Terraform, Infrastructure as Code, Git, database CI/CD, Prometheus, Grafana, Alertmanager and runbooks.
+sidebar_position: 17
+---
+
+# Module 17 – Automation and DevOps for MySQL/MariaDB
+
+## Module objectives
+
+This module explains how DBAs automate repeatable database operations and integrate MySQL and MariaDB administration with modern DevOps practices.
+
+After completing this module, you should be able to:
+
+- Write safe Bash automation for database administration.
+- Build reusable database scripts.
+- Automate backups and health checks.
+- Automate user-management tasks using controlled SQL.
+- Use Ansible to configure MySQL and MariaDB servers.
+- Understand Terraform and Infrastructure as Code.
+- Manage database configuration using Git.
+- Design CI/CD workflows for database changes.
+- Export database metrics to Prometheus.
+- Build Grafana dashboards and Alertmanager notifications.
+- Monitor database logs.
+- Detect operational incidents using measurable signals.
+- Maintain practical database operations runbooks.
+
+> **Security note:** Never place production passwords, private keys, tokens or other secrets directly in scripts, Git repositories, playbooks, Terraform files or CI logs. Use an approved secrets manager or protected runtime secret injection. Examples below use placeholders and should be adapted to your environment.
+
+> **Product and version note:** MySQL and MariaDB modules, variables, package names, authentication methods, exporter metrics and SQL syntax can differ. Test automation against the exact server and operating-system versions before production rollout.
+
+# 1. Bash Automation
+
+## 1.1 Why Bash automation?
+
+Bash is useful for repeatable Linux and database operations such as:
+
+- Database service checks.
+- Backup orchestration.
+- Log rotation and inspection.
+- Disk and filesystem monitoring.
+- Replication status collection.
+- Database maintenance scheduling.
+- Exporter and service checks.
+- Report generation.
+
+Bash is an orchestration tool. Complex database logic should usually remain in SQL, a tested application or a dedicated automation framework.
+
+## 1.2 Basic script structure
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SCRIPT_NAME="$(basename "$0")"
+LOG_FILE="/var/log/db-maintenance.log"
+
+log() {
+    printf '%s [%s] %s\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" \
+        "$SCRIPT_NAME" "$*" | tee -a "$LOG_FILE"
+}
+
+fail() {
+    log "ERROR: $*"
+    exit 1
+}
+
+log "Starting database maintenance task"
+```
+
+### Strict mode
+
+- `set -e`: exits on many unhandled command failures.
+- `set -u`: treats unset variables as errors.
+- `set -o pipefail`: propagates failures in pipelines.
+
+Strict mode has shell-specific edge cases. Test scripts carefully and handle expected non-zero return codes explicitly.
+
+## 1.3 Check command availability
+
+```bash
+for cmd in mysql mysqladmin timeout; do
+    command -v "$cmd" >/dev/null 2>&1 ||
+        { echo "Missing required command: $cmd" >&2; exit 1; }
+done
+```
+
+Use the client executable appropriate to the installed product. MariaDB distributions may provide `mariadb` and `mariadb-admin` names.
+
+## 1.4 Avoid embedding passwords
+
+Prefer a protected option file or secret injection mechanism.
+
+Example client option file:
+
+```ini
+[client]
+user=monitor_user
+password=REPLACE_WITH_SECRET
+host=127.0.0.1
+port=3306
+```
+
+Protect the file:
+
+```bash
+chmod 600 /root/.my.cnf
+chown root:root /root/.my.cnf
+```
+
+Ensure the file is not committed to Git, copied into build artifacts or exposed through backups with weak access controls.
+
+## 1.5 Execute SQL from Bash
+
+```bash
+mysql --defaults-extra-file=/root/.my.cnf \
+    --batch --skip-column-names \
+    -e "SELECT VERSION();"
+```
+
+For MariaDB, use the client available on the host and test its option compatibility.
+
+## 1.6 Use timeouts
+
+```bash
+timeout 10s mysqladmin \
+    --defaults-extra-file=/root/.my.cnf ping
+```
+
+A timeout prevents an automation job from waiting indefinitely.
+
+## 1.7 Script safety practices
+
+- Quote variable expansions.
+- Validate arguments.
+- Use absolute paths for critical files.
+- Check command return codes.
+- Use `umask 077` for sensitive output.
+- Prevent concurrent execution with a lock.
+- Log start, finish and failure.
+- Avoid destructive defaults.
+- Support a dry-run mode where practical.
+- Test on non-production systems.
+
+# 2. Database Administration Scripts
+
+## 2.1 Common DBA script categories
+
+| Category | Example |
+|---|---|
+| Availability | Check database responds |
+| Capacity | Report data and index sizes |
+| Replication | Capture replica status |
+| Backup | Run and verify scheduled backup |
+| Security | Review account and grant inventory |
+| Maintenance | Execute approved maintenance task |
+| Configuration | Compare settings with baseline |
+| Reporting | Generate daily DBA status report |
+
+## 2.2 Service status
+
+```bash
+systemctl is-active --quiet mysql ||
+    systemctl is-active --quiet mariadb ||
+    exit 1
+```
+
+Service names depend on the distribution and package.
+
+## 2.3 Database connectivity check
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+MYSQL=(mysql --defaults-extra-file=/root/.my.cnf)
+
+if timeout 10s "${MYSQL[@]}" -Nse "SELECT 1" >/dev/null; then
+    echo "Database connectivity: OK"
+else
+    echo "Database connectivity: FAILED" >&2
+    exit 1
+fi
+```
+
+## 2.4 Database size report
+
+```bash
+mysql --defaults-extra-file=/root/.my.cnf \
+  --batch --raw -e "
+SELECT
+    TABLE_SCHEMA,
+    ROUND(SUM(DATA_LENGTH + INDEX_LENGTH) / 1024 / 1024, 2) AS size_mb
+FROM information_schema.TABLES
+GROUP BY TABLE_SCHEMA
+ORDER BY SUM(DATA_LENGTH + INDEX_LENGTH) DESC;
+"
+```
+
+These figures are logical table/index estimates and may not equal actual filesystem allocation.
+
+## 2.5 Replication status capture
+
+For MySQL releases using current terminology:
+
+```bash
+mysql --defaults-extra-file=/root/.my.cnf \
+    -e "SHOW REPLICA STATUS\G"
+```
+
+Older MySQL and MariaDB versions may use different terminology or output fields. Keep product-specific scripts separate where required.
+
+## 2.6 Idempotency
+
+An idempotent script can be run repeatedly without creating unintended additional changes.
+
+Examples:
+- Ensure a directory exists.
+- Ensure a configuration setting has a desired value.
+- Ensure a monitoring account exists with approved grants.
+- Ensure a service is enabled and running.
+
+Database scripts should check current state before changing it.
+
+## 2.7 Concurrency protection
+
+Example using `flock`:
+
+```bash
+exec 9>/run/lock/db-health-check.lock
+flock -n 9 || {
+    echo "Another instance is running" >&2
+    exit 1
+}
+```
+
+The lock path and permissions must be suitable for the executing user.
+
+# 3. Automated Backup Scripts
+
+## 3.1 Backup automation objectives
+
+A backup automation workflow should:
+- Produce consistent backups.
+- Record source and tool versions.
+- Protect credentials.
+- Capture errors and exit status.
+- Store backup metadata.
+- Verify output.
+- Apply retention safely.
+- Support restore testing.
+- Alert on failures.
+
+## 3.2 Logical backup example
+
+A simplified MySQL logical backup:
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+
+BACKUP_DIR="/backup/mysql"
+STAMP="$(date '+%Y%m%d_%H%M%S')"
+OUT="${BACKUP_DIR}/appdb_${STAMP}.sql.gz"
+
+mkdir -p "$BACKUP_DIR"
+
+mysqldump \
+    --defaults-extra-file=/root/.my.cnf \
+    --single-transaction \
+    --routines \
+    --triggers \
+    --events \
+    --databases appdb |
+    gzip -c > "$OUT"
+
+gzip -t "$OUT"
+test -s "$OUT"
+
+sha256sum "$OUT" > "${OUT}.sha256"
+printf 'Backup created: %s\n' "$OUT"
+```
+
+This is a starting point, not a complete enterprise backup solution. Confirm dump options for the source version and workload. `--single-transaction` provides a consistent snapshot for transactional engines such as InnoDB, but does not make non-transactional table data consistent during concurrent writes.
+
+For MariaDB, use the supported `mariadb-dump` utility and verify its exact options.
+
+## 3.3 Backup metadata
+
+Record:
+- Host identifier.
+- Database product and version.
+- Backup start and end time.
+- Tool and tool version.
+- Backup type.
+- Included databases.
+- File size.
+- Checksum.
+- Exit status.
+- Encryption status.
+- Storage destination.
+
+## 3.4 Physical backup automation
+
+Physical backup tools such as MySQL Enterprise Backup, Percona XtraBackup and MariaDB Backup have product and version-specific compatibility requirements.
+
+Automate them using documented commands and validate:
+- Prepare/apply-log phase.
+- Backup consistency.
+- Encryption and key availability.
+- Restore procedure.
+- Target compatibility.
+
+## 3.5 Retention example
+
+A simple filesystem retention command:
+
+```bash
+find /backup/mysql \
+    -type f \
+    -name 'appdb_*.sql.gz' \
+    -mtime +14 \
+    -print
+```
+
+This is a review-only example. After verifying the list and retention policy, a separately approved cleanup task can delete eligible files. Never begin with an unreviewed destructive `find -delete`.
+
+## 3.6 Backup verification
+
+A successful backup command is not proof of recoverability.
+
+At minimum:
+- Check command exit status.
+- Check file exists and is non-empty.
+- Verify compressed file integrity.
+- Verify checksum.
+- Test restore in an isolated environment.
+- Run data and application checks after restore.
+
+## 3.7 Backup encryption
+
+Use approved encryption with protected keys. Do not store the only decryption key alongside the backup. Test key recovery as part of restore rehearsals.
+
+## 3.8 Backup alerts
+
+Alert on:
+- Missing backup.
+- Non-zero exit status.
+- Unexpectedly small output.
+- Checksum failure.
+- Storage capacity threshold.
+- Backup duration regression.
+- Restore-test failure.
+
+# 4. Automated Health Checks
+
+## 4.1 Health-check layers
+
+A complete health check should cover:
+
+1. Host and service.
+2. Database connectivity.
+3. Database process and version.
+4. Connection capacity.
+5. Storage capacity.
+6. Replication.
+7. Error logs.
+8. Backup freshness.
+9. Application-level checks.
+
+## 4.2 Basic SQL health query
+
+```sql
+SELECT
+    NOW() AS checked_at,
+    VERSION() AS database_version,
+    @@hostname AS database_host,
+    @@read_only AS read_only_mode;
+```
+
+`@@read_only` availability and semantics should be checked for the product and release.
+
+## 4.3 Connection usage
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Threads_connected';
+SHOW GLOBAL STATUS LIKE 'Max_used_connections';
+SHOW VARIABLES LIKE 'max_connections';
+```
+
+Calculate utilization as current connections divided by configured maximum, but account for reserved connections and operational headroom.
+
+## 4.4 Disk capacity
+
+```bash
+df -h
+df -i
+```
+
+Check the actual database data directory and relevant log, temporary and backup filesystems.
+
+## 4.5 Replication health
+
+Capture the product-appropriate replication status and evaluate:
+- Receiver/I/O thread.
+- Applier/SQL thread.
+- Last error.
+- Source connection.
+- Relay log progress.
+- Lag indicators.
+- GTID or position progress.
+
+A single lag field is not a complete measure of replication health.
+
+## 4.6 Health status model
+
+Use clear states:
+- OK: all required checks pass.
+- WARNING: threshold or non-critical check is outside normal range.
+- CRITICAL: service or important function is unavailable.
+- UNKNOWN: the check could not obtain reliable information.
+
+Do not report UNKNOWN as OK.
+
+## 4.7 Health-check script design
+
+- Set per-check timeouts.
+- Return meaningful exit codes.
+- Include host and timestamp.
+- Avoid printing secrets.
+- Separate warning and critical thresholds.
+- Prevent concurrent execution.
+- Keep output machine-readable where possible.
+
+# 5. Automated User Management
+
+## 5.1 User automation objectives
+
+Automated user management can:
+- Provision approved accounts.
+- Apply least-privilege grants.
+- Rotate credentials.
+- Lock or expire accounts.
+- Remove obsolete accounts.
+- Produce access inventory reports.
+
+## 5.2 Use explicit account identity
+
+MySQL/MariaDB accounts are identified by both user and host:
+
+```sql
+CREATE USER 'report_user'@'10.20.30.%'
+IDENTIFIED BY 'REPLACE_WITH_SECRET';
+```
+
+Do not use broad host patterns unless justified by network and security design.
+
+## 5.3 Least-privilege grants
+
+```sql
+GRANT SELECT
+ON reporting.*
+TO 'report_user'@'10.20.30.%';
+```
+
+Grant only the required permissions and scope.
+
+## 5.4 Review grants
+
+```sql
+SHOW GRANTS FOR 'report_user'@'10.20.30.%';
+```
+
+## 5.5 Lock an account
+
+```sql
+ALTER USER 'report_user'@'10.20.30.%' ACCOUNT LOCK;
+```
+
+Account-locking syntax and behavior depend on the product and version. Locking an account does not necessarily terminate existing sessions.
+
+## 5.6 Revoke permissions
+
+```sql
+REVOKE SELECT
+ON reporting.*
+FROM 'report_user'@'10.20.30.%';
+```
+
+## 5.7 User automation safeguards
+
+- Require an approved identity source.
+- Validate user and host values.
+- Do not accept arbitrary SQL fragments.
+- Never log passwords.
+- Use a dedicated provisioning identity.
+- Keep an audit trail.
+- Make provisioning idempotent.
+- Confirm account state after changes.
+- Avoid modifying grant tables directly.
+
+## 5.8 Secret rotation
+
+Use an approved secret manager and coordinated application rollout. Test connector compatibility and maintain a controlled transition to avoid unexpected application outages.
+
+# 6. Ansible for MySQL
+
+## 6.1 What is Ansible?
+
+Ansible is an automation and configuration-management tool that can configure operating systems, install database packages, manage services, deploy configuration and execute controlled database tasks.
+
+It commonly uses SSH and YAML playbooks.
+
+## 6.2 Inventory example
+
+```ini
+[mysql_servers]
+mysql01 ansible_host=10.20.30.10
+mysql02 ansible_host=10.20.30.11
+
+[mysql_servers:vars]
+ansible_user=automation
+```
+
+Do not place SSH passwords or database passwords directly in inventory.
+
+## 6.3 Simple playbook structure
+
+```yaml
+---
+- name: Configure MySQL hosts
+  hosts: mysql_servers
+  become: true
+  tasks:
+    - name: Ensure MySQL package is installed
+      ansible.builtin.package:
+        name: mysql-server
+        state: present
+
+    - name: Ensure MySQL service is enabled and running
+      ansible.builtin.service:
+        name: mysql
+        enabled: true
+        state: started
+```
+
+Package and service names depend on the operating system and repository.
+
+## 6.4 Manage configuration
+
+Use a template:
+
+```yaml
+- name: Deploy MySQL configuration
+  ansible.builtin.template:
+    src: mysqld.cnf.j2
+    dest: /etc/mysql/mysql.conf.d/mysqld.cnf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart MySQL
+```
+
+Use the correct path for the target distribution. Do not overwrite vendor-managed configuration without understanding include order.
+
+## 6.5 Handlers
+
+```yaml
+handlers:
+  - name: Restart MySQL
+    ansible.builtin.service:
+      name: mysql
+      state: restarted
+```
+
+A restart is disruptive. Use maintenance controls and only notify it when a validated configuration change requires it.
+
+## 6.6 Ansible database modules
+
+Ansible collections provide modules for database users, privileges and SQL-related tasks. Module names and collection versions can change.
+
+Pin tested collection versions and review module documentation.
+
+## 6.7 Ansible Vault
+
+Use Ansible Vault or an approved secrets integration to protect sensitive variables. Restrict access to vault credentials and CI execution contexts.
+
+## 6.8 Idempotency and check mode
+
+Prefer modules that describe desired state rather than shell commands that always make changes.
+
+Use:
+- `--check` for supported dry-run behavior.
+- `--diff` carefully, because diffs can expose sensitive configuration.
+- Controlled serial execution for clustered or replicated environments.
+
+# 7. Ansible for MariaDB
+
+## 7.1 MariaDB automation differences
+
+MariaDB automation must account for:
+- Distribution-specific package names.
+- MariaDB repositories.
+- Service names.
+- Configuration include directories.
+- Authentication defaults.
+- Client utility names.
+- Version-specific server variables.
+- Galera components, where deployed.
+
+## 7.2 Inventory
+
+```ini
+[mariadb_servers]
+maria01 ansible_host=10.30.40.10
+maria02 ansible_host=10.30.40.11
+```
+
+## 7.3 Package and service example
+
+```yaml
+---
+- name: Configure MariaDB servers
+  hosts: mariadb_servers
+  become: true
+  tasks:
+    - name: Install MariaDB server package
+      ansible.builtin.package:
+        name: mariadb-server
+        state: present
+
+    - name: Enable and start MariaDB
+      ansible.builtin.service:
+        name: mariadb
+        enabled: true
+        state: started
+```
+
+Verify package names and service unit names on the target operating system.
+
+## 7.4 Deploy MariaDB configuration
+
+Use a template targeted to the actual MariaDB configuration directory. Keep MySQL and MariaDB templates separate when directives or defaults differ.
+
+## 7.5 MariaDB cluster automation
+
+For Galera:
+- Verify cluster compatibility.
+- Check quorum before operations.
+- Use documented rolling maintenance.
+- Avoid restarting multiple nodes simultaneously.
+- Validate state transfer and cluster readiness.
+- Stop automation when the cluster is not healthy.
+
+## 7.6 MySQL and MariaDB role separation
+
+Avoid one generic playbook that assumes all variables and commands are identical. Use separate roles or explicit product-specific variables and task files.
+
+# 8. Terraform Fundamentals
+
+## 8.1 What is Terraform?
+
+Terraform is an Infrastructure as Code tool used to define and provision infrastructure through declarative configuration.
+
+It can manage supported resources such as:
+- Virtual machines.
+- Networks.
+- Firewalls.
+- Disks and volumes.
+- Cloud database services.
+- DNS and load balancer resources.
+
+## 8.2 Basic workflow
+
+```text
+Write Configuration
+        |
+        v
+terraform init
+        |
+        v
+terraform validate
+        |
+        v
+terraform plan
+        |
+        v
+Review and Approve
+        |
+        v
+terraform apply
+        |
+        v
+Verify Infrastructure
+```
+
+## 8.3 Example configuration
+
+```hcl
+terraform {
+  required_version = ">= 1.6.0"
+}
+
+variable "environment" {
+  type = string
+}
+
+output "environment_name" {
+  value = var.environment
+}
+```
+
+This is a small language example, not a database server deployment.
+
+## 8.4 Common commands
+
+```bash
+terraform init
+terraform fmt -check
+terraform validate
+terraform plan
+terraform apply
+terraform output
+```
+
+Review the plan before applying changes.
+
+## 8.5 Terraform state
+
+State maps declared resources to managed infrastructure.
+
+Protect state because it may contain sensitive values or infrastructure metadata. Use a secure remote backend, access controls, encryption and locking where supported.
+
+## 8.6 Terraform and database configuration
+
+Terraform is generally best suited to infrastructure lifecycle. Ansible or a dedicated database deployment tool is often better suited to detailed operating-system and database configuration.
+
+Avoid using Terraform provisioners as the default database configuration-management mechanism.
+
+# 9. Infrastructure as Code
+
+## 9.1 What is Infrastructure as Code?
+
+Infrastructure as Code (IaC) manages infrastructure definitions in version-controlled, repeatable configuration.
+
+Benefits:
+- Repeatability.
+- Reviewable changes.
+- Reduced configuration drift.
+- Reusable environments.
+- Auditability.
+- Automated provisioning.
+
+## 9.2 Database infrastructure layers
+
+```text
+IaC / Terraform
+       |
+       v
+Compute, Network, Storage, Firewall
+       |
+       v
+Configuration Management / Ansible
+       |
+       v
+MySQL or MariaDB Installation and Configuration
+       |
+       v
+Database Provisioning and Operations
+       |
+       v
+Monitoring, Backup and Alerting
+```
+
+## 9.3 Separate infrastructure and data lifecycle
+
+Infrastructure automation should not casually destroy or replace persistent database volumes.
+
+Define:
+- Data volume lifecycle.
+- Backup retention.
+- Snapshot policy.
+- Replacement strategy.
+- Recovery procedure.
+- Decommission approval.
+
+## 9.4 Environment separation
+
+Maintain separate configurations for:
+- Development.
+- Testing.
+- Staging.
+- Production.
+
+Use environment-specific values and shared, reviewed modules.
+
+## 9.5 Configuration drift
+
+Periodically compare actual infrastructure and database configuration against desired state. Investigate manual changes rather than automatically overwriting production without review.
+
+# 10. Database Deployment Automation
+
+## 10.1 What is database deployment automation?
+
+It automates repeatable database changes such as:
+- Schema creation.
+- Table and index changes.
+- Stored program deployment.
+- Grants and roles.
+- Configuration rollout.
+- Data migration scripts.
+
+## 10.2 Deployment principles
+
+- Version every migration.
+- Make deployment order explicit.
+- Test against production-like data.
+- Separate schema and application rollout when required.
+- Use backward-compatible changes where possible.
+- Define failure handling.
+- Record deployed migration versions.
+
+## 10.3 Migration tools
+
+Common tools include:
+- Flyway.
+- Liquibase.
+- Skeema.
+- Atlas, depending on supported workflows.
+- Custom migration frameworks.
+
+Evaluate product support, schema-diff behavior, rollback capabilities and team workflow.
+
+## 10.4 Expand-and-contract pattern
+
+For changes that need application compatibility:
+
+1. Add a new nullable or backward-compatible structure.
+2. Deploy application code that supports old and new forms.
+3. Backfill data in controlled batches.
+4. Switch application reads and writes.
+5. Validate.
+6. Remove obsolete structures in a later release.
+
+This reduces the need for a single high-risk change.
+
+## 10.5 DDL deployment controls
+
+Before deployment:
+- Check table size.
+- Check DDL algorithm and lock support.
+- Review metadata locks.
+- Estimate disk and runtime.
+- Assess replica impact.
+- Define timeout and abort conditions.
+- Prepare recovery.
+
+## 10.6 Avoid automatic destructive migrations
+
+A pipeline should not automatically drop production tables, databases or large volumes of data without explicit approval and safeguards.
+
+# 11. Git-Based Configuration Management
+
+## 11.1 Why Git?
+
+Git provides history, branching, review and collaboration for:
+- Database configuration templates.
+- Ansible roles and playbooks.
+- Terraform modules.
+- SQL migrations.
+- Monitoring rules.
+- Runbooks.
+- Operational scripts.
+
+## 11.2 Example repository structure
+
+```text
+database-ops/
+├── ansible/
+│   ├── inventories/
+│   ├── roles/
+│   │   ├── mysql/
+│   │   └── mariadb/
+│   └── playbooks/
+├── terraform/
+│   ├── modules/
+│   └── environments/
+├── sql/
+│   ├── migrations/
+│   └── checks/
+├── scripts/
+│   ├── backup/
+│   └── health/
+├── monitoring/
+│   ├── prometheus/
+│   ├── grafana/
+│   └── alertmanager/
+└── runbooks/
+```
+
+## 11.3 Branching and review
+
+Use:
+- Feature branches.
+- Pull or merge requests.
+- Required reviews.
+- Automated validation.
+- Protected production branches.
+- Tagged releases.
+
+## 11.4 Secrets in Git
+
+Never commit:
+- Database passwords.
+- Private keys.
+- TLS private key material.
+- API tokens.
+- Vault passwords.
+- Unredacted production dumps.
+
+If a secret is committed, revoke or rotate it. Deleting the visible file in a later commit does not remove it from repository history.
+
+## 11.5 Configuration validation
+
+Automate:
+- YAML linting.
+- Terraform formatting and validation.
+- ShellCheck.
+- SQL syntax tests where feasible.
+- Ansible syntax checks.
+- Secret scanning.
+- Policy checks.
+
+# 12. CI/CD for Database Changes
+
+## 12.1 CI/CD overview
+
+Continuous Integration and Continuous Delivery/Deployment automate testing and controlled release of database changes.
+
+A typical pipeline:
+
+```text
+Developer Commit
+       |
+       v
+Static Validation
+       |
+       v
+Build Test Database
+       |
+       v
+Apply Migrations
+       |
+       v
+Schema and Application Tests
+       |
+       v
+Review / Approval
+       |
+       v
+Staging Deployment
+       |
+       v
+Production Change Window
+       |
+       v
+Post-Deployment Validation
+```
+
+## 12.2 CI stages
+
+- SQL linting and static checks.
+- Migration naming and ordering.
+- Test database provisioning.
+- Migration execution.
+- Application integration tests.
+- Schema compatibility checks.
+- Security and secret scanning.
+- Deployment artifact creation.
+
+## 12.3 CD stages
+
+- Staging deployment.
+- Approval gate.
+- Production deployment.
+- Health checks.
+- Error and latency monitoring.
+- Deployment record.
+- Recovery or forward-fix decision.
+
+## 12.4 Database migration compatibility
+
+Application and schema versions may overlap during rolling deployments. Prefer additive and backward-compatible changes.
+
+## 12.5 Pipeline safeguards
+
+- Use a dedicated deployment identity.
+- Grant only required privileges.
+- Restrict production approvals.
+- Protect secrets.
+- Log migration identifiers, not credentials.
+- Use a lock to prevent concurrent migrations.
+- Define timeouts.
+- Stop on unexpected errors.
+- Require explicit approval for destructive changes.
+
+## 12.6 Rollback strategy
+
+Database rollback may be more complex than application rollback because data changes may not be reversible.
+
+Use:
+- Backward-compatible migrations.
+- Restore procedures.
+- Forward-fix scripts.
+- Data reconciliation.
+- Tested recovery points.
+
+Do not label a migration "rollbackable" unless the reverse operation has been tested with real data.
+
+# 13. Prometheus MySQL Exporter
+
+## 13.1 What is Prometheus?
+
+Prometheus is a monitoring and time-series database platform that scrapes metrics from configured targets.
+
+## 13.2 MySQL exporter
+
+The Prometheus MySQL Server Exporter collects database metrics and exposes them in Prometheus text format.
+
+It is commonly known as `mysqld_exporter`.
+
+## 13.3 Architecture
+
+```text
+MySQL / MariaDB
+       |
+       v
+mysqld_exporter
+       |
+       v
+Prometheus
+       |
+       v
+Grafana
+```
+
+## 13.4 Exporter user
+
+Create a dedicated monitoring account with only the privileges required by the exporter version and enabled collectors.
+
+Illustrative example:
+
+```sql
+CREATE USER 'exporter'@'127.0.0.1'
+IDENTIFIED BY 'REPLACE_WITH_SECRET';
+```
+
+Grant exact privileges according to the exporter documentation. Avoid copying a broad grant set without reviewing collector requirements and product version.
+
+## 13.5 Exporter configuration
+
+Use a protected option file or supported secret mechanism. Keep credentials outside command-line arguments and process listings.
+
+## 13.6 Prometheus scrape configuration
+
+Illustrative example:
+
+```yaml
+scrape_configs:
+  - job_name: mysql
+    static_configs:
+      - targets:
+          - "127.0.0.1:9104"
+```
+
+The target is the exporter endpoint, not normally the database listener itself.
+
+## 13.7 Useful metric groups
+
+Depending on exporter version and enabled collectors:
+- Global status.
+- Global variables.
+- InnoDB metrics.
+- Replication status.
+- Table and index statistics.
+- Process information.
+- Performance Schema metrics.
+
+Collector names and metric availability vary. Inspect the actual `/metrics` output.
+
+## 13.8 Exporter security
+
+- Bind to a restricted interface.
+- Restrict access with firewall rules.
+- Use a dedicated account.
+- Protect credential files.
+- Avoid exposing exporter metrics publicly.
+- Monitor exporter health.
+- Pin and test exporter releases.
+
+# 14. Grafana Monitoring
+
+## 14.1 What is Grafana?
+
+Grafana visualizes metrics from Prometheus and other supported data sources using dashboards and panels.
+
+## 14.2 Database dashboard categories
+
+Recommended panels:
+
+### Availability
+- Database up.
+- Exporter up.
+- Service availability.
+- Restart or uptime trend.
+
+### Connections
+- Current connections.
+- Maximum connection usage.
+- Running threads.
+- Connection errors.
+
+### Performance
+- Queries per second.
+- Slow query rate, where available.
+- Query latency from appropriate instrumentation.
+- Buffer pool behavior.
+- InnoDB row operations.
+
+### Storage
+- Database size.
+- Table growth.
+- Filesystem usage.
+- Inode usage.
+- Binary log growth.
+
+### Replication
+- Replica status.
+- Replication lag.
+- Receiver/applier state.
+- Replication errors.
+
+## 14.3 Example PromQL patterns
+
+Metric names depend on exporter version and configuration. Confirm names from Prometheus before using dashboard queries.
+
+Example database-up query:
+
+```promql
+mysql_up
+```
+
+Example connection status pattern:
+
+```promql
+mysql_global_status_threads_connected
+```
+
+Example connection utilization pattern, if both metrics are exposed:
+
+```promql
+100 *
+mysql_global_status_threads_connected
+/
+mysql_global_variables_max_connections
+```
+
+Use `clamp_max` or appropriate handling only after understanding metric labels and missing-data behavior.
+
+## 14.4 Dashboard design
+
+- Group panels by operational purpose.
+- Show current value and historical trend.
+- Use meaningful units.
+- Include instance and environment variables.
+- Avoid excessive high-cardinality labels.
+- Link panels to relevant runbooks.
+- Keep critical alerts separate from informational panels.
+
+## 14.5 Dashboard validation
+
+Verify that:
+- Data is fresh.
+- Units are correct.
+- Missing data is visible.
+- Replica and primary labels are correct.
+- Queries work across all intended versions.
+- Thresholds match operational objectives.
+
+# 15. Alertmanager
+
+## 15.1 What is Alertmanager?
+
+Alertmanager handles alerts generated by Prometheus. It can group, deduplicate, route, silence and inhibit notifications.
+
+## 15.2 Alert flow
+
+```text
+Database Metrics
+      |
+      v
+Exporter
+      |
+      v
+Prometheus Rules
+      |
+      v
+Alertmanager
+      |
+      +---- Email
+      +---- Chat / Webhook
+      +---- On-call Integration
+```
+
+## 15.3 Example alert rule
+
+```yaml
+groups:
+  - name: mysql-alerts
+    rules:
+      - alert: MySQLExporterDown
+        expr: up{job="mysql"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "MySQL exporter is unavailable"
+          description: "Exporter target {{ $labels.instance }} has been down for more than two minutes."
+```
+
+This detects exporter-target scrape failure, not necessarily database failure alone. Add separate database availability signals.
+
+## 15.4 Alert categories
+
+- Database unavailable.
+- Exporter unavailable.
+- High connection utilization.
+- Disk space low.
+- Replication unhealthy.
+- Replication lag high.
+- Backup overdue.
+- Error rate elevated.
+- Memory or CPU pressure.
+- Certificate expiry.
+
+## 15.5 Alert quality
+
+Good alerts should:
+- Represent actionable conditions.
+- Include instance and environment.
+- Include duration.
+- Avoid noisy transient conditions.
+- Link to a runbook.
+- Identify severity.
+- Avoid exposing sensitive data.
+
+## 15.6 Grouping and inhibition
+
+Group related alerts to reduce notification floods. Use inhibition to suppress lower-priority alerts when a known higher-level failure explains them.
+
+## 15.7 Alert testing
+
+Test:
+- Firing.
+- Resolution.
+- Routing.
+- Receiver availability.
+- Silence behavior.
+- Maintenance suppression.
+- Notification content.
+
+# 16. Log Monitoring
+
+## 16.1 Important database logs
+
+Common log sources:
+- MySQL/MariaDB error log.
+- Slow query log.
+- General query log.
+- Audit logs, if enabled.
+- Binary logs.
+- Operating-system journal.
+- Proxy logs.
+- Backup logs.
+- Automation logs.
+
+## 16.2 Error log monitoring
+
+Look for:
+- Startup failures.
+- Crash recovery.
+- InnoDB errors.
+- Authentication failures.
+- Storage problems.
+- Replication errors.
+- Configuration warnings.
+- Out-of-memory conditions.
+
+## 16.3 Slow query log
+
+The slow query log can identify statements exceeding configured thresholds. It may generate substantial volume.
+
+Use controlled settings and secure log access because query text can contain sensitive data.
+
+## 16.4 General query log
+
+The general query log records client statements and connections. It can be high-volume and expensive. Enable only when justified, with a defined duration and retention plan.
+
+## 16.5 Log rotation
+
+Use a supported rotation procedure. Database processes may need a documented signal, reopen operation or service-specific handling after rotation.
+
+Do not delete or truncate active database logs blindly.
+
+## 16.6 Centralized logging
+
+A typical architecture:
+
+```text
+Database / Proxy / Host Logs
+            |
+            v
+       Log Collector
+            |
+            v
+   Central Log Platform
+            |
+            v
+ Search / Dashboard / Alerts
+```
+
+Possible technologies include journald forwarding, Fluent Bit, Vector, OpenTelemetry collectors and centralized log platforms.
+
+## 16.7 Log security
+
+- Restrict read access.
+- Protect transport.
+- Define retention.
+- Redact sensitive values where possible.
+- Avoid storing credentials in logs.
+- Audit access to logs.
+- Protect audit records against unauthorized modification.
+
+# 17. Automated Incident Detection
+
+## 17.1 What is automated incident detection?
+
+Automated incident detection uses metrics, logs, health checks and defined rules to identify conditions that may require operator action.
+
+Automation should detect and communicate incidents reliably; it should not perform high-risk remediation without controls.
+
+## 17.2 Signals
+
+Use multiple signals:
+- Database availability.
+- Connection errors.
+- Query latency.
+- CPU and memory.
+- Disk I/O.
+- Filesystem capacity.
+- Replication health.
+- Backup freshness.
+- Error-log patterns.
+- Application health.
+
+## 17.3 Example: connection pressure
+
+A threshold alert can be based on connection usage:
+
+```promql
+(
+  mysql_global_status_threads_connected
+  /
+  mysql_global_variables_max_connections
+) > 0.85
+```
+
+Verify metric names and labels. A sustained threshold and supporting application symptoms are more useful than a single transient sample.
+
+## 17.4 Example: database availability
+
+Combine exporter scrape status with a database-specific probe. An exporter can fail while the database remains available, and an exporter may respond while some database functions are unhealthy.
+
+## 17.5 Incident severity
+
+A simple model:
+
+| Severity | Example |
+|---|---|
+| Critical | Production database unavailable |
+| High | Primary database degraded or replication broken with business impact |
+| Medium | Capacity threshold or sustained latency regression |
+| Low | Non-urgent warning or maintenance reminder |
+
+Define severity according to business service objectives.
+
+## 17.6 Automated remediation risks
+
+Potential actions such as restarting a database, killing sessions, promoting a replica or changing firewall rules can cause outages or data loss.
+
+Require:
+- Clear preconditions.
+- Idempotent execution.
+- Fencing and role verification.
+- Approval for destructive or failover actions.
+- Rate limits.
+- Audit logs.
+- Timeout and abort behavior.
+- Tested rollback or recovery.
+
+## 17.7 Incident workflow
+
+```text
+Detect
+  |
+  v
+Validate Signal
+  |
+  v
+Classify Severity
+  |
+  v
+Notify Owner
+  |
+  v
+Open Runbook
+  |
+  v
+Investigate
+  |
+  v
+Mitigate with Approval
+  |
+  v
+Validate Recovery
+  |
+  v
+Close and Review
+```
+
+## 17.8 Reduce false positives
+
+- Use `for` durations.
+- Combine related metrics.
+- Ignore known maintenance periods.
+- Distinguish missing data from zero.
+- Define thresholds from baselines.
+- Review alert history.
+- Tune after incidents.
+
+# 18. Database Operations Runbooks
+
+## 18.1 What is a runbook?
+
+A runbook is a documented, repeatable procedure for operating, troubleshooting or recovering a service.
+
+## 18.2 Runbook structure
+
+Every runbook should include:
+1. Title and purpose.
+2. Scope and affected systems.
+3. Preconditions.
+4. Required permissions.
+5. Safety warnings.
+6. Detection criteria.
+7. Investigation steps.
+8. Approved actions.
+9. Validation.
+10. Escalation.
+11. Recovery or rollback.
+12. Evidence and closure records.
+
+## 18.3 Example runbook: database unavailable
+
+### Detection
+
+- Database availability alert.
+- Application connection failures.
+- Exporter or probe failure.
+
+### Investigation
+
+```bash
+systemctl status mysql
+systemctl status mariadb
+journalctl -u mysql -n 100 --no-pager
+journalctl -u mariadb -n 100 --no-pager
+df -h
+free -h
+```
+
+Only one service name may apply. Review the actual unit name and error log path.
+
+### SQL check
+
+If the service is responding:
+
+```bash
+mysql --defaults-extra-file=/root/.my.cnf -e "SELECT 1;"
+```
+
+### Safety
+
+Do not repeatedly restart the database without understanding the failure. Check disk, memory, logs and recovery state first.
+
+### Validation
+
+- Service is active.
+- SQL probe succeeds.
+- Application transactions succeed.
+- Replication is healthy.
+- No new critical errors appear.
+
+## 18.4 Example runbook: high connection usage
+
+1. Confirm current and maximum connection metrics.
+2. Identify source users and client hosts.
+3. Inspect process list.
+4. Check application pool metrics.
+5. Identify connection leaks or long-running sessions.
+6. Coordinate any session termination.
+7. Validate connection recovery.
+8. Record the cause and prevention.
+
+## 18.5 Example runbook: replica lag
+
+1. Confirm lag and replication thread state.
+2. Inspect last error.
+3. Review source write volume.
+4. Check replica CPU, disk and network.
+5. Inspect long-running transactions and DDL.
+6. Confirm replica storage capacity.
+7. Follow the documented replication recovery process.
+8. Validate data and application routing.
+
+## 18.6 Example runbook: backup failure
+
+1. Confirm job exit code.
+2. Inspect backup logs.
+3. Check disk and object-storage capacity.
+4. Verify credentials and permissions.
+5. Confirm database connectivity.
+6. Retry only after understanding the cause.
+7. Run backup integrity checks.
+8. Escalate if recovery-point objectives are at risk.
+
+## 18.7 Runbook maintenance
+
+Review runbooks after:
+- Database upgrades.
+- Infrastructure changes.
+- Incidents.
+- Tool changes.
+- Authentication changes.
+- Replication topology changes.
+
+Practice important runbooks regularly.
+
+---
+
+# Reference Automation Architecture
+
+```text
+                  Git Repository
+                       |
+                       v
+                CI/CD Validation
+                       |
+                       v
+            Terraform / Infrastructure
+                       |
+                       v
+                 Ansible Config
+                       |
+                       v
+              MySQL / MariaDB Fleet
+                       |
+          +------------+-------------+
+          |            |             |
+          v            v             v
+       Backups     Exporter       Log Collector
+          |            |             |
+          v            v             v
+   Backup Storage  Prometheus   Central Logging
+                       |
+                       v
+                    Grafana
+                       |
+                       v
+                  Alertmanager
+                       |
+                       v
+                DBA / On-call Team
+                       |
+                       v
+                   Runbooks
+```
+
+## Separation of responsibilities
+
+| Layer | Primary responsibility |
+|---|---|
+| Git | Version history and review |
+| Terraform | Infrastructure provisioning |
+| Ansible | Host and database configuration |
+| SQL migration tool | Schema and database object deployment |
+| Bash | Small operational orchestration scripts |
+| Backup tooling | Database backup and restore |
+| Prometheus | Metrics collection and alert evaluation |
+| Grafana | Dashboards and visualization |
+| Alertmanager | Alert grouping and routing |
+| Log platform | Log collection and investigation |
+| Runbooks | Controlled operational response |
+
+---
+
+# Practical DBA Labs
+
+Use a non-production environment. Store secrets securely and do not run destructive automation against production during initial testing.
+
+## Lab 1 – Build a Bash database health script
+
+Check service state, database connectivity, version and disk usage.
+
+**Expected outcome:** A script with clear exit codes and timestamped output.
+
+## Lab 2 – Add logging and locking
+
+Add log rotation compatibility, a `flock` lock and a timeout to the health script.
+
+**Expected outcome:** Safe concurrent execution behavior.
+
+## Lab 3 – Create a database inventory script
+
+Collect database version, schemas, engines, table sizes and connection metrics.
+
+**Expected outcome:** A repeatable inventory report.
+
+## Lab 4 – Automate a logical backup
+
+Create a protected backup script with checksum and compression verification.
+
+**Expected outcome:** A verified backup artifact and log.
+
+## Lab 5 – Test backup restoration
+
+Restore the backup into an isolated test instance and validate row counts and application queries.
+
+**Expected outcome:** Restore evidence and measured recovery time.
+
+## Lab 6 – Build a backup retention review
+
+Generate a list of backup files eligible for expiration without deleting them.
+
+**Expected outcome:** A retention report for operator approval.
+
+## Lab 7 – Automate database health checks
+
+Check connection usage, uptime, disk capacity and replication status.
+
+**Expected outcome:** OK, WARNING, CRITICAL and UNKNOWN results.
+
+## Lab 8 – Automate user inventory
+
+Collect accounts and grants using approved read-only queries.
+
+**Expected outcome:** A reviewable access inventory.
+
+## Lab 9 – Automate least-privilege account provisioning
+
+Create a test account and apply only approved grants using protected credentials.
+
+**Expected outcome:** Idempotent user provisioning.
+
+## Lab 10 – Build an Ansible MySQL role
+
+Install a supported MySQL package and configure service state on a test host.
+
+**Expected outcome:** Repeatable MySQL configuration.
+
+## Lab 11 – Build an Ansible MariaDB role
+
+Install and configure MariaDB on a separate test host.
+
+**Expected outcome:** Product-specific MariaDB role.
+
+## Lab 12 – Use Ansible Vault
+
+Move a test credential into encrypted variables and run a controlled playbook.
+
+**Expected outcome:** No plaintext secret in the repository.
+
+## Lab 13 – Test Ansible idempotency
+
+Run the same playbook twice and compare the second run's change report.
+
+**Expected outcome:** No unnecessary changes on the second run.
+
+## Lab 14 – Create a Terraform validation project
+
+Create a small configuration, format and validate it, then inspect a plan.
+
+**Expected outcome:** A validated IaC project.
+
+## Lab 15 – Build an IaC repository
+
+Separate infrastructure, Ansible, SQL migrations and monitoring configuration into a Git repository.
+
+**Expected outcome:** A clean repository structure.
+
+## Lab 16 – Create a database migration pipeline
+
+Validate a test SQL migration and apply it to a disposable database.
+
+**Expected outcome:** A recorded migration version and test result.
+
+## Lab 17 – Deploy mysqld_exporter
+
+Create a restricted monitoring account, configure exporter credentials securely and expose metrics to a local Prometheus instance.
+
+**Expected outcome:** Database metrics visible in Prometheus.
+
+## Lab 18 – Build a Grafana dashboard
+
+Create panels for availability, connections, storage, query activity and replication.
+
+**Expected outcome:** A working database operations dashboard.
+
+## Lab 19 – Configure Alertmanager
+
+Create a test alert and verify firing, routing, notification and resolution.
+
+**Expected outcome:** A tested alert path.
+
+## Lab 20 – Monitor database logs
+
+Collect error logs and identify a controlled test warning or failure pattern.
+
+**Expected outcome:** Searchable log data and an alert rule.
+
+## Lab 21 – Simulate an incident
+
+Generate a controlled test condition such as connection pressure or exporter unavailability.
+
+**Expected outcome:** Detection, notification and runbook execution evidence.
+
+## Lab 22 – Write and rehearse a runbook
+
+Document and rehearse a database-unavailable or replica-lag procedure.
+
+**Expected outcome:** A reviewed runbook with measured response steps.
+
+---
+
+# Production DBA Checklist
+
+## Bash and scripts
+
+- [ ] Scripts use safe error handling and meaningful exit codes.
+- [ ] Inputs are validated and variables quoted.
+- [ ] Timeouts are configured.
+- [ ] Concurrent execution is controlled.
+- [ ] Logs contain timestamps and useful context.
+- [ ] Secrets are not embedded in source.
+- [ ] Destructive actions require explicit safeguards.
+- [ ] Scripts are tested against the target product/version.
+
+## Backup automation
+
+- [ ] Backup type and scope are documented.
+- [ ] Backup tool compatibility is verified.
+- [ ] Credentials and encryption keys are protected.
+- [ ] Exit status and output integrity are checked.
+- [ ] Retention is policy-driven.
+- [ ] Restore tests are performed.
+- [ ] Backup failures generate alerts.
+
+## Ansible and Terraform
+
+- [ ] Product-specific roles are separated.
+- [ ] Package sources and versions are pinned.
+- [ ] Configuration changes are reviewed.
+- [ ] Secrets are stored securely.
+- [ ] Idempotency is tested.
+- [ ] Cluster changes use safe sequencing.
+- [ ] Terraform state is protected.
+- [ ] Production plans require review.
+
+## Git and CI/CD
+
+- [ ] Configuration and migrations are version-controlled.
+- [ ] Secrets are scanned and excluded.
+- [ ] Changes require review.
+- [ ] Migration order is controlled.
+- [ ] CI validates syntax and compatibility.
+- [ ] Production approval gates are enabled.
+- [ ] Destructive changes require extra approval.
+- [ ] Recovery is tested rather than assumed.
+
+## Monitoring and incidents
+
+- [ ] Exporter is secured and monitored.
+- [ ] Prometheus targets are healthy.
+- [ ] Grafana panels use correct metric units.
+- [ ] Alerts are actionable and tested.
+- [ ] Logs are centralized where appropriate.
+- [ ] Sensitive log data is protected.
+- [ ] Incident severity is defined.
+- [ ] Runbooks are linked to alerts.
+- [ ] Automated remediation has strict safety controls.
+
+---
+
+# Interview Questions and Answers
+
+## 1. Why should a DBA learn Bash automation?
+
+Bash helps automate repeatable Linux and database tasks such as health checks, backup orchestration, log collection and operational reporting.
+
+## 2. What does `set -Eeuo pipefail` do?
+
+It enables stricter shell error handling, including failure propagation in pipelines and errors for unset variables, while `-E` helps propagate error traps in supported contexts.
+
+## 3. Why should scripts use timeouts?
+
+Timeouts prevent a stuck database command or network operation from blocking automation indefinitely.
+
+## 4. What is idempotency?
+
+An operation is idempotent when repeating it produces the same intended state without unintended additional changes.
+
+## 5. Why use `flock`?
+
+It can prevent multiple instances of the same automation job from running concurrently.
+
+## 6. Why should passwords not be passed directly on command lines?
+
+They can be exposed through process listings, shell history, logs or other diagnostic tools.
+
+## 7. What makes a backup script production-ready?
+
+It needs consistency, secure credentials, error handling, integrity checks, metadata, retention controls, alerts and tested restoration.
+
+## 8. Does a successful dump command prove recoverability?
+
+No. The backup must be verified and restored in a test environment.
+
+## 9. What is the purpose of automated health checks?
+
+They detect availability, capacity, replication, storage and operational problems before or as they affect services.
+
+## 10. Why should health checks have an UNKNOWN state?
+
+A failed or unavailable check is not evidence that the database is healthy or unhealthy; it means the status could not be determined reliably.
+
+## 11. How should user provisioning be automated?
+
+Use an approved identity source, a dedicated provisioning identity, validated account names, least-privilege grants, secure credentials and audit records.
+
+## 12. What is Ansible?
+
+Ansible is an automation and configuration-management tool commonly used to configure hosts, deploy files, manage services and perform controlled tasks.
+
+## 13. What is an Ansible playbook?
+
+A YAML document that defines automation tasks for selected hosts or groups.
+
+## 14. What is Ansible idempotency?
+
+Running a playbook repeatedly should leave the host in the declared desired state without unnecessary changes.
+
+## 15. What is Ansible Vault?
+
+A feature used to encrypt sensitive data in Ansible files.
+
+## 16. Why separate MySQL and MariaDB Ansible roles?
+
+Their package names, configuration paths, defaults, authentication and server features may differ.
+
+## 17. What is Terraform?
+
+Terraform is an Infrastructure as Code tool used to define and provision infrastructure through declarative configuration.
+
+## 18. What is Terraform state?
+
+State records the relationship between Terraform configuration and managed infrastructure resources. It must be protected because it may contain sensitive information.
+
+## 19. What is Infrastructure as Code?
+
+It is the practice of defining infrastructure in version-controlled, repeatable configuration rather than relying only on manual setup.
+
+## 20. What is configuration drift?
+
+It is the difference between the desired configuration and the actual deployed environment.
+
+## 21. What is database deployment automation?
+
+It automates controlled deployment of database schemas, indexes, routines, permissions and other database changes.
+
+## 22. What is the expand-and-contract migration pattern?
+
+It introduces backward-compatible structures, migrates application usage and data, then removes obsolete structures in a later step.
+
+## 23. Why is Git important for database operations?
+
+It provides version history, review, collaboration and traceability for SQL migrations, scripts, configuration and runbooks.
+
+## 24. What should never be committed to Git?
+
+Passwords, private keys, tokens, vault passwords and sensitive production data.
+
+## 25. What is CI/CD for databases?
+
+It is an automated workflow that validates, tests, approves and deploys database changes through controlled stages.
+
+## 26. Why is database rollback more difficult than application rollback?
+
+Schema and data changes may not be reversible, and new data may have been written using the new schema.
+
+## 27. What is Prometheus?
+
+Prometheus is a monitoring and time-series platform that scrapes and stores metrics and evaluates alert rules.
+
+## 28. What is mysqld_exporter?
+
+It is a Prometheus exporter that collects MySQL-compatible database metrics and exposes them for scraping.
+
+## 29. Why use a dedicated exporter account?
+
+It limits monitoring permissions and reduces the impact of a compromised exporter credential.
+
+## 30. What is Grafana used for?
+
+Grafana visualizes metrics and other data sources through dashboards, panels and alerts or alert integrations.
+
+## 31. What is Alertmanager?
+
+Alertmanager groups, deduplicates, routes, silences and inhibits alerts generated by Prometheus.
+
+## 32. What is the difference between an exporter failure and database failure?
+
+An exporter can fail while the database remains available. A database-specific probe is needed to distinguish the conditions.
+
+## 33. Why monitor database logs?
+
+Logs provide diagnostic evidence for startup errors, crashes, authentication failures, replication issues, storage problems and slow queries.
+
+## 34. Why should the general query log be used carefully?
+
+It can generate large volumes of data, add overhead and capture sensitive query content.
+
+## 35. What is automated incident detection?
+
+It uses metrics, logs and health signals to identify conditions that may require operational action.
+
+## 36. Should an incident detector automatically restart a database?
+
+Not by default. Restarting can worsen failures or disrupt recovery. Any automated remediation needs validated preconditions, safety controls and auditability.
+
+## 37. What is a database runbook?
+
+A documented procedure describing detection, investigation, approved action, validation, escalation and recovery.
+
+## 38. What should a replica-lag runbook check?
+
+Replication thread state, errors, source workload, replica CPU and disk, long transactions, network and storage capacity.
+
+## 39. Why should alert rules include a duration?
+
+A duration helps avoid alerts from short-lived spikes and focuses attention on sustained conditions.
+
+## 40. What is the key principle of database DevOps?
+
+Automate repeatable work, keep changes version-controlled and reviewable, protect secrets, validate every deployment and preserve a tested recovery path.
+
+---
+
+# Recommended Learning Sequence
+
+1. Build Bash scripts with safe logging and error handling.
+2. Automate database inventory and health checks.
+3. Automate and verify logical and physical backups.
+4. Automate user and privilege administration.
+5. Build separate Ansible roles for MySQL and MariaDB.
+6. Learn Terraform workflow and state protection.
+7. Organize database infrastructure as code.
+8. Manage SQL migrations and configuration through Git.
+9. Build a database CI/CD pipeline.
+10. Deploy Prometheus exporters and Grafana dashboards.
+11. Configure Alertmanager and centralized log monitoring.
+12. Create and rehearse incident runbooks.
+
+# Official Documentation and References
+
+## MySQL
+
+- [MySQL Reference Manual](https://dev.mysql.com/doc/refman/en/)
+- [MySQL Shell and Utilities](https://dev.mysql.com/doc/mysql-shell/en/)
+- [MySQL Backup and Recovery](https://dev.mysql.com/doc/refman/en/backup-and-recovery.html)
+- [MySQL Enterprise Backup](https://dev.mysql.com/doc/mysql-enterprise-backup/en/)
+
+## MariaDB
+
+- [MariaDB Server Documentation](https://mariadb.com/docs/server/)
+- [mariadb-dump](https://mariadb.com/docs/server/clients-and-utilities/backup-restore-and-import-clients/mariadb-dump/)
+- [MariaDB Backup](https://mariadb.com/docs/server/server-usage/backup-and-restore/mariadb-backup/)
+
+## Ansible
+
+- [Ansible Documentation](https://docs.ansible.com/)
+- [Ansible Playbooks](https://docs.ansible.com/ansible/latest/playbook_guide/playbooks_intro.html)
+- [Ansible Vault](https://docs.ansible.com/ansible/latest/vault_guide/index.html)
+- [Ansible Community MySQL Collection](https://docs.ansible.com/ansible/latest/collections/community/mysql/)
+
+## Terraform and Git
+
+- [Terraform Documentation](https://developer.hashicorp.com/terraform/docs)
+- [Terraform CLI](https://developer.hashicorp.com/terraform/cli)
+- [Git Documentation](https://git-scm.com/doc)
+
+## Database deployment tools
+
+- [Flyway Documentation](https://documentation.red-gate.com/flyway)
+- [Liquibase Documentation](https://docs.liquibase.com/)
+- [Skeema Documentation](https://www.skeema.io/docs/)
+
+## Monitoring
+
+- [Prometheus Documentation](https://prometheus.io/docs/)
+- [Prometheus MySQL Server Exporter](https://github.com/prometheus/mysqld_exporter)
+- [Grafana Documentation](https://grafana.com/docs/grafana/latest/)
+- [Alertmanager Documentation](https://prometheus.io/docs/alerting/latest/alertmanager/)
+
+## Logging and automation
+
+- [Fluent Bit Documentation](https://docs.fluentbit.io/)
+- [Vector Documentation](https://vector.dev/docs/)
+- [ShellCheck](https://www.shellcheck.net/)
+- [Bash Reference Manual](https://www.gnu.org/software/bash/manual/)
+
+---
+
+**Module 17 complete – Automation and DevOps for MySQL/MariaDB.**
+
+Next recommended module: **Module 18 – Cloud and Enterprise MySQL/MariaDB Administration**, covering managed database services, cloud architecture, enterprise security, availability, scaling and cost management.

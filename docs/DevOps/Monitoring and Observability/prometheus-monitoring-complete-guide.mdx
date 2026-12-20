@@ -1,0 +1,1452 @@
+---
+title: Prometheus Monitoring
+description: Practical Prometheus monitoring guide for Linux, infrastructure, applications, databases and production operations
+sidebar_position: 1
+---
+
+# Prometheus Monitoring
+
+Prometheus is an open-source monitoring and alerting toolkit. It collects time-series metrics from targets, stores them with labels, lets you query them using PromQL, and evaluates alerting and recording rules.
+
+This guide focuses on the Prometheus skills commonly required to monitor Linux servers, networks, applications, databases and production infrastructure.
+
+## 1. What you must understand
+
+By the end of this guide, you should be able to:
+
+- Explain Prometheus architecture and its pull-based monitoring model.
+- Install and configure a Prometheus server on Linux.
+- Configure scrape jobs, targets, labels and service discovery.
+- Install and configure exporters.
+- Query metrics using PromQL.
+- Create recording and alerting rules.
+- Integrate Alertmanager for routing and notifications.
+- Monitor Linux, applications, databases and Kubernetes.
+- Build Grafana dashboards.
+- Secure, maintain, troubleshoot and scale a Prometheus deployment.
+
+## 2. Prometheus architecture
+
+### Main components
+
+| Component | Responsibility |
+| --- | --- |
+| Prometheus server | Scrapes targets, stores time-series data and evaluates rules |
+| Exporter | Exposes metrics from a system or application |
+| Instrumented application | Exposes its own metrics, commonly at `/metrics` |
+| Alertmanager | Groups, routes, silences and deduplicates alerts |
+| PromQL | Query language for selecting and calculating metrics |
+| Service discovery | Finds monitoring targets dynamically |
+| Grafana | Visualizes Prometheus metrics in dashboards |
+| Pushgateway | Accepts metrics from short-lived batch jobs when pull scraping is unsuitable |
+
+### How metric collection works
+
+1. A target exposes metrics over HTTP, usually at `/metrics`.
+2. Prometheus scrapes the endpoint at the configured interval.
+3. Samples are stored as time-series data with metric names, labels and timestamps.
+4. PromQL queries the stored data.
+5. Recording rules can precompute frequently used expressions.
+6. Alerting rules generate alerts when expressions meet their conditions.
+7. Alertmanager groups and routes notifications to configured receivers.
+
+Prometheus normally uses a pull model. Do not use Pushgateway as a general replacement for exporters or normal scraping.
+
+### Important terminology
+
+- **Metric:** A named measurement, such as `node_cpu_seconds_total`.
+- **Label:** A key-value dimension attached to a time series.
+- **Time series:** One metric name and one unique label set over time.
+- **Sample:** A timestamp and numeric value.
+- **Target:** An endpoint Prometheus scrapes.
+- **Exporter:** A service that translates system or application information into Prometheus metrics.
+- **Scrape:** A collection request made by Prometheus.
+- **Cardinality:** The number of distinct time series created by metric and label combinations.
+
+## 3. Metric types
+
+| Type | Purpose | Example |
+| --- | --- | --- |
+| Counter | Monotonically increasing total; may reset on restart | HTTP requests total |
+| Gauge | Value that can increase or decrease | Memory currently used |
+| Histogram | Observations grouped into buckets, with count and sum | Request latency |
+| Summary | Client-side calculated quantiles and observation count/sum | Request duration summary |
+
+Use `rate()` or `increase()` for counters. Do not apply `rate()` to gauges.
+
+Histograms are generally more suitable than client-side summary quantiles when you need to aggregate latency across multiple instances.
+
+## 4. Linux installation
+
+Use the official Prometheus release for your operating system and architecture. Pin a tested version in production rather than downloading an unverified binary.
+
+### Create a service account and directories
+
+Example for Ubuntu or Debian:
+
+```bash
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin prometheus
+
+sudo mkdir -p /etc/prometheus
+sudo mkdir -p /var/lib/prometheus
+
+sudo chown -R prometheus:prometheus /etc/prometheus
+sudo chown -R prometheus:prometheus /var/lib/prometheus
+```
+
+Download and verify the release archive from the official Prometheus download page. Extract the binary and install it in a controlled location, for example:
+
+```bash
+sudo install -m 0755 prometheus /usr/local/bin/prometheus
+sudo install -m 0755 promtool /usr/local/bin/promtool
+
+prometheus --version
+promtool --version
+```
+
+Install the console assets if you intend to use the built-in consoles:
+
+```bash
+sudo cp -r consoles /etc/prometheus/
+sudo cp -r console_libraries /etc/prometheus/
+sudo chown -R prometheus:prometheus /etc/prometheus
+```
+
+### Initial configuration
+
+Create `/etc/prometheus/prometheus.yml`:
+
+```yaml
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  scrape_timeout: 10s
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets:
+          - 127.0.0.1:9090
+```
+
+Validate the configuration:
+
+```bash
+sudo promtool check config /etc/prometheus/prometheus.yml
+```
+
+### systemd service
+
+Create `/etc/systemd/system/prometheus.service`:
+
+```ini
+[Unit]
+Description=Prometheus Monitoring
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=prometheus
+Group=prometheus
+Type=simple
+ExecStart=/usr/local/bin/prometheus \
+  --config.file=/etc/prometheus/prometheus.yml \
+  --storage.tsdb.path=/var/lib/prometheus \
+  --storage.tsdb.retention.time=15d \
+  --web.listen-address=127.0.0.1:9090
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Start and verify:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now prometheus
+sudo systemctl status prometheus
+sudo journalctl -u prometheus -f
+```
+
+This example binds the web interface to localhost. Put it behind an appropriately secured reverse proxy or access it through a trusted management network. Do not expose an unauthenticated Prometheus endpoint directly to the public internet.
+
+## 5. Prometheus configuration
+
+### Global settings
+
+```yaml
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 15s
+  external_labels:
+    environment: production
+    region: india
+```
+
+- `scrape_interval`: How often targets are scraped by default.
+- `scrape_timeout`: Maximum time allowed for a scrape; it must not exceed the interval.
+- `evaluation_interval`: How often rules are evaluated.
+- `external_labels`: Labels added when communicating with external systems such as remote storage or federation.
+
+Choose scrape intervals based on the operational need and ingestion budget. A shorter interval increases resolution but also increases collection and storage load.
+
+### Static targets
+
+```yaml
+scrape_configs:
+  - job_name: linux-nodes
+    static_configs:
+      - targets:
+          - 10.10.10.11:9100
+          - 10.10.10.12:9100
+        labels:
+          environment: production
+          role: web
+```
+
+### Relabeling
+
+Relabeling changes target labels before scraping. Metric relabeling changes or drops samples after scraping. Use these controls carefully.
+
+```yaml
+scrape_configs:
+  - job_name: linux-nodes
+    static_configs:
+      - targets:
+          - 10.10.10.11:9100
+          - 10.10.10.12:9100
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: instance
+```
+
+Common uses:
+
+- Add environment, region, service and team labels.
+- Keep a consistent target naming convention.
+- Drop unwanted targets or metrics.
+- Normalize labels from service discovery.
+- Avoid labels that contain unbounded values such as request IDs or user IDs.
+
+### File-based service discovery
+
+For frequently changing targets, maintain a target file:
+
+```yaml
+scrape_configs:
+  - job_name: application-nodes
+    file_sd_configs:
+      - files:
+          - /etc/prometheus/file_sd/*.json
+        refresh_interval: 30s
+```
+
+Example `/etc/prometheus/file_sd/applications.json`:
+
+```json
+[
+  {
+    "targets": ["10.10.20.11:9100", "10.10.20.12:9100"],
+    "labels": {
+      "environment": "production",
+      "service": "applications"
+    }
+  }
+]
+```
+
+Validate JSON and ensure the Prometheus service account can read the files.
+
+## 6. Exporters you should know
+
+| Exporter / integration | What it monitors |
+| --- | --- |
+| Node Exporter | Linux host CPU, memory, disks, filesystems and network |
+| Blackbox Exporter | HTTP, HTTPS, DNS, TCP, ICMP and other probe-based checks |
+| SNMP Exporter | Network equipment and devices exposing SNMP |
+| Windows Exporter | Windows host metrics |
+| Process Exporter | Selected process-level metrics |
+| cAdvisor | Container resource metrics |
+| PostgreSQL exporter | PostgreSQL database metrics |
+| MySQL exporter | MySQL and compatible database metrics |
+| Redis exporter | Redis metrics |
+| HAProxy exporter / built-in endpoint | HAProxy metrics, depending on version and configuration |
+| Nginx exporter | Nginx metrics |
+| Application client libraries | Application-defined metrics |
+
+Prefer official project documentation for exporter installation, supported versions, permissions and metric names. Exporters may expose sensitive operational information; restrict access to their endpoints.
+
+## 7. Node Exporter: Linux monitoring
+
+Node Exporter is a standard starting point for Linux infrastructure monitoring.
+
+### Install and run
+
+Download the release matching your OS and architecture, verify it, then install the binary:
+
+```bash
+sudo install -m 0755 node_exporter /usr/local/bin/node_exporter
+node_exporter --version
+```
+
+Create a dedicated system user and service:
+
+```bash
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin node_exporter
+```
+
+Example `/etc/systemd/system/node_exporter.service`:
+
+```ini
+[Unit]
+Description=Prometheus Node Exporter
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=node_exporter
+Group=node_exporter
+Type=simple
+ExecStart=/usr/local/bin/node_exporter \
+  --web.listen-address=0.0.0.0:9100
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Start it:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now node_exporter
+sudo systemctl status node_exporter
+curl -s http://127.0.0.1:9100/metrics | head
+```
+
+Bind to a management interface or localhost where possible, and allow access only from Prometheus or an approved monitoring network.
+
+### Add Linux nodes to Prometheus
+
+```yaml
+scrape_configs:
+  - job_name: node
+    static_configs:
+      - targets:
+          - 10.10.10.11:9100
+          - 10.10.10.12:9100
+```
+
+Reload or restart Prometheus after validating the configuration. Confirm targets under **Status → Targets**.
+
+### Essential Linux metrics
+
+| Area | Useful metric |
+| --- | --- |
+| CPU | `node_cpu_seconds_total` |
+| Load | `node_load1`, `node_load5`, `node_load15` |
+| Memory | `node_memory_MemAvailable_bytes` |
+| Filesystem | `node_filesystem_avail_bytes` |
+| Filesystem size | `node_filesystem_size_bytes` |
+| Disk I/O | `node_disk_read_bytes_total`, `node_disk_written_bytes_total` |
+| Network | `node_network_receive_bytes_total`, `node_network_transmit_bytes_total` |
+| Boot time | `node_boot_time_seconds` |
+| File descriptors | `node_filefd_allocated`, `node_filefd_maximum` |
+| System time | `node_time_seconds` |
+
+Metric availability can depend on exporter version and enabled collectors. Check the `/metrics` output on the actual host.
+
+## 8. PromQL fundamentals
+
+PromQL is the main language used to query and calculate Prometheus metrics.
+
+### Select metrics
+
+```promql
+up
+node_memory_MemAvailable_bytes
+node_load1
+```
+
+### Filter using labels
+
+```promql
+up{job="node"}
+up{instance="10.10.10.11:9100"}
+node_filesystem_avail_bytes{fstype!="tmpfs"}
+```
+
+### Operators and matching
+
+```promql
+node_load1 > 2
+up == 0
+http_requests_total{status=~"5.."}
+```
+
+PromQL supports arithmetic, comparison, logical/set operators and vector matching. Learn label matching before writing complex joins.
+
+### Range selectors
+
+```promql
+node_cpu_seconds_total[5m]
+http_requests_total[15m]
+```
+
+A range selector selects samples over a time window. Functions such as `rate()` and `increase()` operate on range vectors.
+
+### Rate and increase
+
+Requests per second:
+
+```promql
+sum by (job) (rate(http_requests_total[5m]))
+```
+
+Total increase during a period:
+
+```promql
+sum by (job) (increase(http_requests_total[1h]))
+```
+
+For counters, apply `rate()` before aggregation so counter resets can be handled per series.
+
+### Aggregation
+
+```promql
+sum by (instance) (rate(node_network_receive_bytes_total[5m]))
+avg by (instance) (node_load1)
+max by (job) (up)
+count by (job) (up)
+```
+
+### Useful functions
+
+| Function | Purpose |
+| --- | --- |
+| `rate()` | Per-second average rate of increase for counters |
+| `irate()` | Instantaneous rate based on the latest samples |
+| `increase()` | Increase over a selected time range |
+| `avg_over_time()` | Average of samples over time |
+| `max_over_time()` | Maximum sample over time |
+| `min_over_time()` | Minimum sample over time |
+| `quantile_over_time()` | Quantile of samples over time |
+| `histogram_quantile()` | Estimate a quantile from classic histogram buckets |
+| `sum()` | Sum values |
+| `avg()` | Average values |
+| `min()` / `max()` | Minimum / maximum values |
+| `count()` | Count series or values |
+| `absent()` | Detect when a matching series is absent |
+| `predict_linear()` | Linear prediction from a range vector |
+
+### CPU utilization
+
+Approximate total CPU utilization per instance:
+
+```promql
+100 * (1 - avg by (instance) (
+  rate(node_cpu_seconds_total{mode="idle"}[5m])
+))
+```
+
+CPU utilization excluding idle time is useful for capacity and alerting, but interpret it alongside workload, CPU saturation and load.
+
+### Memory utilization
+
+```promql
+100 * (
+  1 -
+  node_memory_MemAvailable_bytes
+  /
+  node_memory_MemTotal_bytes
+)
+```
+
+Use `MemAvailable` rather than simply subtracting free memory; Linux uses memory for caches and buffers.
+
+### Filesystem usage percentage
+
+```promql
+100 * (
+  1 -
+  node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"}
+  /
+  node_filesystem_size_bytes{fstype!~"tmpfs|overlay"}
+)
+```
+
+Exclude pseudo filesystems and apply mount-point filters suitable for your environment.
+
+### Network throughput
+
+Receive bytes per second:
+
+```promql
+sum by (instance) (
+  rate(node_network_receive_bytes_total{device!="lo"}[5m])
+)
+```
+
+Transmit bytes per second:
+
+```promql
+sum by (instance) (
+  rate(node_network_transmit_bytes_total{device!="lo"}[5m])
+)
+```
+
+### Disk throughput
+
+Read bytes per second:
+
+```promql
+sum by (instance, device) (
+  rate(node_disk_read_bytes_total[5m])
+)
+```
+
+Write bytes per second:
+
+```promql
+sum by (instance, device) (
+  rate(node_disk_written_bytes_total[5m])
+)
+```
+
+Throughput alone does not show disk latency or saturation. Combine it with I/O time, queue depth where available, application latency and operating-system tools.
+
+## 9. Application monitoring
+
+### Instrument an application
+
+Use an official Prometheus client library for the application's language. Typical metrics include:
+
+- Request count.
+- Request duration histogram.
+- Requests currently in progress.
+- Application errors.
+- Queue depth.
+- Background job completion and failure.
+- Dependency health.
+
+Avoid putting high-cardinality or sensitive values in labels. Never use user IDs, email addresses, session IDs or raw URLs with arbitrary path values as labels.
+
+### Example application metrics
+
+Example metric names for an instrumented service:
+
+```text
+http_requests_total{method="GET",route="/health",status="200"}
+http_request_duration_seconds_bucket{method="GET",route="/api/items",le="0.5"}
+http_request_duration_seconds_sum{method="GET",route="/api/items"}
+http_request_duration_seconds_count{method="GET",route="/api/items"}
+```
+
+Add the application scrape job:
+
+```yaml
+scrape_configs:
+  - job_name: application
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - 10.10.30.11:8080
+          - 10.10.30.12:8080
+```
+
+### Request rate
+
+```promql
+sum by (service) (rate(http_requests_total[5m]))
+```
+
+### Error percentage
+
+```promql
+100 *
+sum by (service) (rate(http_requests_total{status=~"5.."}[5m]))
+/
+sum by (service) (rate(http_requests_total[5m]))
+```
+
+Protect the expression against a zero or missing denominator when turning it into a dashboard or alert.
+
+### 95th percentile latency from a classic histogram
+
+```promql
+histogram_quantile(
+  0.95,
+  sum by (le, service) (
+    rate(http_request_duration_seconds_bucket[5m])
+  )
+)
+```
+
+Check whether the application exports classic or native histograms and use the query form supported by your Prometheus version and instrumentation.
+
+## 10. Blackbox monitoring
+
+Blackbox Exporter probes services from the monitoring system's point of view. It is useful for checking external availability and response behavior.
+
+Common probe types:
+
+- HTTP and HTTPS.
+- DNS.
+- TCP.
+- ICMP, subject to host and network permissions.
+
+Example Prometheus configuration for HTTP probing:
+
+```yaml
+scrape_configs:
+  - job_name: blackbox-http
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      - targets:
+          - https://example.com
+          - https://status.example.com
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: 127.0.0.1:9115
+```
+
+Useful probe metrics include `probe_success`, `probe_duration_seconds` and protocol-specific details.
+
+Do not confuse a successful probe with complete application health. Add checks for the dependencies and user journeys that matter.
+
+## 11. Database monitoring
+
+Monitor database health with database-specific exporters and carefully scoped credentials.
+
+### PostgreSQL
+
+Monitor:
+
+- Instance availability and uptime.
+- Active, idle and waiting connections.
+- Transactions and transaction rates.
+- Commits and rollbacks.
+- Locks and deadlocks.
+- Cache hit ratio.
+- Database and table size.
+- Replication state and lag.
+- Long-running transactions.
+- Vacuum and autovacuum behavior.
+- WAL generation and archiving where exposed.
+- Query performance through suitable database observability tools.
+
+Example PromQL patterns depend on the exporter and its metric naming. Inspect actual metrics first:
+
+```promql
+{job="postgres"}
+up{job="postgres"}
+```
+
+Do not assume every PostgreSQL exporter exposes the same metric names or custom query metrics. Use a dedicated low-privilege monitoring role and review query permissions.
+
+### MySQL
+
+Monitor:
+
+- Server availability.
+- Connections and connection errors.
+- Queries and transaction activity.
+- InnoDB buffer pool behavior.
+- Locks and deadlocks.
+- Replication health and lag.
+- Table and database size.
+- Slow query indicators, using a suitable database performance tool.
+
+### Redis
+
+Monitor:
+
+- Availability and uptime.
+- Connected clients.
+- Memory usage and fragmentation.
+- Evictions and key expiration.
+- Commands per second.
+- Cache hit/miss ratio.
+- Persistence and replication.
+- Blocked clients and rejected connections.
+
+For all database exporters, secure credentials, restrict network access and avoid exposing sensitive query text or user data as metric labels.
+
+## 12. Network and infrastructure monitoring
+
+### Network equipment
+
+Use SNMP Exporter for supported routers, switches, firewalls, UPS devices and other SNMP-enabled equipment.
+
+Monitor:
+
+- Interface operational state.
+- Inbound and outbound traffic.
+- Interface errors and discards.
+- CPU and memory.
+- Device uptime.
+- Temperature and power, where available.
+- VPN and tunnel state, where exposed.
+
+Use SNMPv3 with authentication and privacy where supported. Restrict SNMP access to the monitoring network.
+
+### HAProxy and web servers
+
+Monitor:
+
+- Frontend and backend availability.
+- Active and queued sessions.
+- Request rates.
+- HTTP response codes.
+- Connection errors and retries.
+- Backend health.
+- Response time where exposed.
+
+Use the metrics endpoint or exporter appropriate to the deployed version. Keep administrative and statistics interfaces private.
+
+### Virtualization and storage
+
+Where supported, monitor:
+
+- Hypervisor and VM availability.
+- CPU and memory allocation/use.
+- Datastore and filesystem capacity.
+- Storage latency and throughput.
+- VM state and resource contention.
+- Hardware and disk health from suitable exporters or vendor integrations.
+
+Prometheus is not a substitute for detailed storage diagnostics. Correlate its metrics with native tools and hardware telemetry.
+
+## 13. Kubernetes monitoring
+
+Prometheus is commonly used to monitor Kubernetes clusters.
+
+Important sources include:
+
+| Source | Purpose |
+| --- | --- |
+| Kubernetes API server metrics | API request and control-plane behavior |
+| kube-state-metrics | Kubernetes object state |
+| kubelet / cAdvisor | Node and container resource metrics |
+| Node Exporter | Host-level node metrics |
+| Application endpoints | Workload-specific metrics |
+| Prometheus Operator | Declarative management of Prometheus resources |
+
+### Important Kubernetes monitoring areas
+
+- Node readiness and resource pressure.
+- Pod restarts and readiness.
+- Deployment desired versus available replicas.
+- Container CPU and memory.
+- Persistent volume capacity.
+- API server errors and latency.
+- Scheduler and controller health.
+- Ingress and service request metrics.
+- Certificate expiry and workload availability.
+
+Prometheus Operator commonly introduces resources such as:
+
+- `Prometheus`
+- `ServiceMonitor`
+- `PodMonitor`
+- `PrometheusRule`
+- `Alertmanager`
+
+Use labels and selectors consistently. A ServiceMonitor is only discovered when its labels and namespace selectors match the Prometheus configuration.
+
+## 14. Recording rules
+
+Recording rules precompute expressions and store the results as new time series. Use them for expensive or frequently reused queries.
+
+Create `/etc/prometheus/rules/linux-recording.yml`:
+
+```yaml
+groups:
+  - name: linux-recording
+    interval: 30s
+    rules:
+      - record: instance:node_cpu_utilisation:rate5m
+        expr: |
+          100 * (1 - avg by (instance) (
+            rate(node_cpu_seconds_total{mode="idle"}[5m])
+          ))
+
+      - record: instance:node_memory_utilisation:ratio
+        expr: |
+          1 - (
+            node_memory_MemAvailable_bytes
+            /
+            node_memory_MemTotal_bytes
+          )
+```
+
+Validate rules:
+
+```bash
+promtool check rules /etc/prometheus/rules/linux-recording.yml
+```
+
+Use clear and consistent recording-rule names. Document the labels and units of each recorded series.
+
+## 15. Alerting rules
+
+Alerting rules define conditions that should create alerts.
+
+Create `/etc/prometheus/rules/linux-alerts.yml`:
+
+```yaml
+groups:
+  - name: linux-alerts
+    rules:
+      - alert: InstanceDown
+        expr: up{job="node"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Node exporter is unavailable on {{ $labels.instance }}"
+          description: "Prometheus has failed to scrape this node for more than two minutes."
+
+      - alert: HighCPUUsage
+        expr: instance:node_cpu_utilisation:rate5m > 90
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High CPU usage on {{ $labels.instance }}"
+          description: "CPU utilization has remained above 90 percent for 10 minutes."
+
+      - alert: HighMemoryUsage
+        expr: instance:node_memory_utilisation:ratio > 0.90
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High memory utilization on {{ $labels.instance }}"
+          description: "Memory utilization has remained above 90 percent for 10 minutes."
+
+      - alert: FilesystemAlmostFull
+        expr: |
+          100 * (
+            1 -
+            node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"}
+            /
+            node_filesystem_size_bytes{fstype!~"tmpfs|overlay"}
+          ) > 90
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Filesystem usage is high on {{ $labels.instance }}"
+          description: "Filesystem {{ $labels.mountpoint }} is above 90 percent used."
+```
+
+The recording rules must be loaded for the CPU and memory examples above. Add rules to `rule_files`, validate them with `promtool`, and reload Prometheus.
+
+### Alert design principles
+
+- Use a meaningful `for` duration to reduce transient alerts.
+- Include service, environment and severity labels.
+- Make annotations actionable.
+- Alert on user impact and sustained symptoms, not every small metric fluctuation.
+- Avoid alerting on a metric without understanding its normal behavior.
+- Test rules and notification routes before relying on them.
+
+## 16. Alertmanager
+
+Alertmanager handles alerts sent by Prometheus. It supports grouping, deduplication, inhibition, silencing and routing.
+
+### Basic configuration
+
+Example `/etc/alertmanager/alertmanager.yml`:
+
+```yaml
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: default
+  group_by: ["alertname", "cluster", "service"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+
+receivers:
+  - name: default
+```
+
+Connect Prometheus to Alertmanager:
+
+```yaml
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - 127.0.0.1:9093
+```
+
+This is a minimal routing example, not a complete notification integration. Configure a real receiver such as email, a webhook or an approved incident-management platform, and protect its credentials.
+
+### Routing example
+
+```yaml
+route:
+  receiver: default
+  group_by: ["alertname", "environment"]
+  routes:
+    - matchers:
+        - severity="critical"
+      receiver: critical-team
+    - matchers:
+        - severity="warning"
+      receiver: operations-team
+```
+
+Define `critical-team` and `operations-team` under `receivers` before using this example.
+
+### Operational features
+
+- Group related alerts to reduce notification floods.
+- Use inhibition to suppress lower-priority alerts when a root-cause alert is active.
+- Use silences for approved maintenance windows.
+- Set repeat intervals based on severity and response expectations.
+- Monitor Alertmanager itself and test notification delivery.
+
+## 17. Grafana dashboards
+
+Grafana uses Prometheus as a data source for dashboards and visualization.
+
+### Basic setup sequence
+
+1. Install Grafana using the official installation instructions.
+2. Restrict access to the Grafana web interface.
+3. Add Prometheus as a data source.
+4. Enter the Prometheus URL reachable from Grafana.
+5. Test the connection.
+6. Import or build dashboards.
+7. Configure dashboard folders, permissions and provisioning.
+
+### Dashboards worth building
+
+| Dashboard | Key panels |
+| --- | --- |
+| Linux overview | CPU, memory, load, uptime and host availability |
+| Disk and filesystem | Capacity, free space, I/O throughput and latency indicators |
+| Network | Receive/transmit rates, errors, drops and interface state |
+| Application | Request rate, errors, latency and saturation |
+| PostgreSQL | Connections, transactions, locks, cache, replication and storage |
+| MySQL | Connections, queries, InnoDB, replication and errors |
+| Redis | Memory, clients, commands, hit ratio and evictions |
+| HAProxy | Frontends, backends, sessions, queues and errors |
+| Kubernetes | Cluster, node, namespace, pod and workload health |
+| Prometheus | Scrape health, ingestion, TSDB and rule evaluation |
+
+### Dashboard design
+
+- Put service health and user-impacting indicators near the top.
+- Show units correctly: bytes, bytes per second, seconds, percentages and counts.
+- Use consistent time ranges and variables.
+- Include environment, cluster, service and instance filters where appropriate.
+- Link panels to runbooks.
+- Avoid dashboards with hundreds of unnecessary panels.
+- Use recording rules for expensive queries that are repeatedly used.
+
+## 18. Prometheus self-monitoring
+
+Prometheus must monitor itself.
+
+Useful metrics include:
+
+```promql
+up{job="prometheus"}
+prometheus_tsdb_head_series
+prometheus_tsdb_head_samples_appended_total
+prometheus_rule_evaluation_failures_total
+prometheus_target_interval_length_seconds
+prometheus_engine_query_duration_seconds
+prometheus_notifications_errors_total
+```
+
+Metric names can change or vary by release. Confirm the metrics exposed by your running version.
+
+Monitor:
+
+- Prometheus process availability.
+- Scrape success and scrape duration.
+- Target count and target failures.
+- Rule evaluation failures and duration.
+- Query latency.
+- Active time series and ingestion rate.
+- TSDB disk usage and compaction behavior.
+- Notification errors and Alertmanager availability.
+- Memory and CPU usage.
+
+Useful target-health query:
+
+```promql
+up == 0
+```
+
+Scrape duration:
+
+```promql
+scrape_duration_seconds
+```
+
+Scrape sample count:
+
+```promql
+scrape_samples_scraped
+```
+
+## 19. Storage, retention and capacity planning
+
+Prometheus stores time-series data in its local TSDB by default.
+
+### Important storage concepts
+
+- Scrape interval.
+- Number of targets.
+- Number of active series.
+- Samples ingested per second.
+- Label cardinality.
+- Retention duration.
+- Block creation and compaction.
+- WAL size and replay.
+- Disk capacity and I/O performance.
+
+### Retention configuration
+
+Example:
+
+```bash
+--storage.tsdb.retention.time=30d
+```
+
+You can also set a size limit:
+
+```bash
+--storage.tsdb.retention.size=100GB
+```
+
+When both are configured, retention limits interact; plan sufficient disk headroom for WAL, temporary compaction needs and operational growth. Do not size storage only from the retention flag.
+
+### Capacity planning
+
+Estimate ingestion:
+
+```text
+samples per day = active time series × (86400 / scrape interval in seconds)
+```
+
+This is a rough estimate. Actual storage depends on sample values, label churn, compression, block behavior and other overhead.
+
+Control cardinality by:
+
+- Avoiding unbounded label values.
+- Dropping unused or excessively detailed metrics.
+- Reviewing exporter collectors.
+- Limiting labels created by instrumentation.
+- Monitoring active series and churn.
+- Keeping scrape targets and intervals purposeful.
+
+Do not use Prometheus as a general-purpose event log or high-cardinality analytics database.
+
+## 20. Backup and recovery
+
+For a local Prometheus TSDB, use a supported snapshot or backup procedure. Do not assume copying a live data directory without coordination produces a consistent backup.
+
+### Snapshot API
+
+The admin API must be enabled to create snapshots. Enable it only on a trusted management interface and protect it appropriately.
+
+Example request when the admin API is enabled:
+
+```bash
+curl -X POST http://127.0.0.1:9090/api/v1/admin/tsdb/snapshot
+```
+
+The response includes the snapshot name. Back up the resulting snapshot directory using your normal backup process.
+
+### Backup configuration
+
+Back up:
+
+- `prometheus.yml`.
+- Rule files.
+- File-based service discovery files.
+- Alertmanager configuration.
+- TLS certificates and referenced secrets, stored securely.
+- Prometheus TSDB snapshots when historical data recovery is required.
+- Grafana dashboards and provisioning configuration.
+
+### Recovery checklist
+
+1. Install a compatible Prometheus version.
+2. Restore configuration and rule files.
+3. Restore the TSDB snapshot using a controlled procedure.
+4. Verify file ownership and permissions.
+5. Start Prometheus.
+6. Check logs, targets, rules and query behavior.
+7. Confirm alert delivery.
+8. Document any missing historical interval.
+
+## 21. Security and access control
+
+Prometheus and exporters often reveal infrastructure details. Treat monitoring endpoints as sensitive operational interfaces.
+
+### Minimum security requirements
+
+- Do not expose Prometheus, exporters or Alertmanager publicly without appropriate controls.
+- Restrict access with firewalls and private management networks.
+- Use TLS and authentication at a trusted reverse proxy or supported endpoint configuration.
+- Restrict exporter ports to Prometheus scrape sources.
+- Use least-privilege database monitoring accounts.
+- Store credentials outside source control.
+- Protect configuration files and secret files with restrictive permissions.
+- Keep Prometheus, exporters and dependencies patched.
+- Review external labels and metric content for sensitive data.
+- Restrict administrative APIs.
+- Apply role-based access control in Grafana.
+- Audit changes to alerting and monitoring configuration.
+
+Prometheus server authentication and authorization capabilities depend on the deployment and version. A reverse proxy is commonly used to enforce access controls for the web UI and API.
+
+## 22. High availability and scaling
+
+A single Prometheus server is straightforward but can become a single point of failure.
+
+### Common patterns
+
+- Run independent Prometheus replicas scraping the same targets.
+- Use separate Prometheus servers for different environments or teams.
+- Use federation to aggregate selected metrics from lower-level Prometheus servers.
+- Use remote write to send samples to a compatible long-term metrics system.
+- Use a supported long-term storage/query architecture when retention or scale exceeds local TSDB requirements.
+
+### Federation
+
+Federation lets a higher-level Prometheus server scrape selected time series from another Prometheus server.
+
+Use it for selected aggregate metrics rather than copying every series indiscriminately.
+
+### Remote write
+
+Remote write sends samples to a compatible remote endpoint. Consider:
+
+- Network reliability and backpressure.
+- Queue capacity and retry behavior.
+- Authentication and TLS.
+- Remote endpoint limits.
+- Data retention and cost.
+- Failure monitoring.
+
+### Scaling checklist
+
+- Track active series and series churn.
+- Reduce unnecessary labels and metrics.
+- Use recording rules for expensive recurring queries.
+- Review scrape intervals.
+- Separate workloads when operationally useful.
+- Monitor query concurrency and latency.
+- Test failure and recovery behavior.
+- Document which system is authoritative for long-term metrics.
+
+## 23. Troubleshooting
+
+### Target is DOWN
+
+Check:
+
+```bash
+curl -v http://TARGET_IP:9100/metrics
+nc -vz TARGET_IP 9100
+sudo systemctl status node_exporter
+sudo journalctl -u node_exporter -n 100 --no-pager
+```
+
+Then check:
+
+- Target address and port.
+- Firewall rules and routing.
+- Exporter bind address.
+- DNS resolution.
+- TLS or authentication settings.
+- Prometheus target labels and configuration.
+- Exporter logs and resource usage.
+
+### Prometheus configuration error
+
+```bash
+promtool check config /etc/prometheus/prometheus.yml
+sudo journalctl -u prometheus -n 100 --no-pager
+```
+
+### Rule error
+
+```bash
+promtool check rules /etc/prometheus/rules/*.yml
+```
+
+Confirm that rule files are included under `rule_files` and that metric names and labels exist.
+
+### Missing metric
+
+- Confirm the target is up.
+- Open the exporter's `/metrics` endpoint.
+- Check exporter version and enabled collectors.
+- Confirm metric relabeling is not dropping the series.
+- Check whether the metric only appears after activity.
+- Verify label filters in the PromQL query.
+
+### High memory usage
+
+- Inspect active series and cardinality.
+- Look for unbounded labels and churn.
+- Review scrape targets and intervals.
+- Check query concurrency and expensive queries.
+- Review retention and TSDB behavior.
+- Scale or partition monitoring workloads when justified.
+
+### Disk usage growing quickly
+
+- Check active series and ingestion rate.
+- Review retention settings and actual TSDB size.
+- Identify high-cardinality metrics.
+- Check WAL and compaction behavior.
+- Ensure the filesystem has sufficient free space.
+- Do not delete live TSDB files manually.
+
+### Alert not firing
+
+- Run the expression in the Prometheus expression browser.
+- Check the alert state under **Alerts**.
+- Confirm the rule file loaded successfully.
+- Check the `for` duration.
+- Verify label matchers.
+- Check whether the series is absent or has a different label set.
+- Inspect Prometheus and Alertmanager logs.
+
+## 24. Practical production monitoring design
+
+A useful baseline for a small production environment might include:
+
+```text
+Prometheus
+  ├── Linux Node Exporter
+  ├── Blackbox Exporter
+  ├── PostgreSQL Exporter
+  ├── Redis Exporter
+  ├── HAProxy metrics
+  ├── Application /metrics endpoints
+  └── Alertmanager
+         └── Email / Webhook / Incident platform
+
+Grafana
+  └── Prometheus data source
+```
+
+### Example monitoring inventory
+
+| Layer | What to monitor | Primary signal |
+| --- | --- | --- |
+| Linux | CPU, memory, filesystem, disk, network | Saturation and availability |
+| DNS | Query rate, response codes, latency, service availability | DNS health |
+| HAProxy | Backend state, sessions, errors, queues | Traffic and backend health |
+| LiteSpeed / Nginx | Requests, status codes, worker and connection health | Web service health |
+| PostgreSQL | Connections, transactions, locks, replication | Database health |
+| Redis | Memory, clients, commands, evictions | Cache health |
+| Applications | Request rate, errors, latency, queue depth | User-facing service health |
+| Network | Interface state, bandwidth, errors, device health | Connectivity |
+| Prometheus | Scrapes, rules, TSDB, queries | Monitoring-system health |
+
+Prometheus metrics should complement logs, traces, synthetic tests and native system diagnostics. Metrics are excellent for trends and alerting, but they do not replace detailed incident investigation.
+
+## 25. Essential PromQL reference
+
+| Requirement | Query |
+| --- | --- |
+| Target availability | `up` |
+| Failed targets | `up == 0` |
+| CPU utilization | `100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])))` |
+| Memory available | `node_memory_MemAvailable_bytes` |
+| Memory utilization | `100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)` |
+| Load average | `node_load1` |
+| Filesystem free bytes | `node_filesystem_avail_bytes` |
+| Network receive rate | `rate(node_network_receive_bytes_total[5m])` |
+| Network transmit rate | `rate(node_network_transmit_bytes_total[5m])` |
+| Disk read rate | `rate(node_disk_read_bytes_total[5m])` |
+| Disk write rate | `rate(node_disk_written_bytes_total[5m])` |
+| HTTP request rate | `sum(rate(http_requests_total[5m]))` |
+| HTTP 5xx rate | `sum(rate(http_requests_total{status=~"5.."}[5m]))` |
+| Missing series | `absent(metric_name)` |
+
+Adjust labels and metric names to match the exporters and applications in your environment.
+
+## 26. Hands-on labs
+
+Complete these labs in order. Use a non-production environment first.
+
+### Lab 1 — Install Prometheus
+
+- Install Prometheus on an Ubuntu server.
+- Create a dedicated service account.
+- Configure systemd.
+- Validate the configuration with `promtool`.
+- Confirm the Prometheus target is UP.
+
+### Lab 2 — Monitor Linux servers
+
+- Install Node Exporter on two Linux machines.
+- Configure static targets.
+- Check CPU, memory, disk and network metrics.
+- Build a simple Linux overview dashboard.
+
+### Lab 3 — Learn PromQL
+
+- Query CPU and memory metrics.
+- Calculate CPU utilization.
+- Calculate network throughput.
+- Compare `rate()` and `increase()`.
+- Group results by instance and job.
+
+### Lab 4 — Monitor website availability
+
+- Install Blackbox Exporter.
+- Configure HTTP and HTTPS probes.
+- Monitor a test website and an internal endpoint.
+- Create an alert for failed probes.
+
+### Lab 5 — Monitor PostgreSQL
+
+- Deploy a PostgreSQL exporter.
+- Create a least-privilege monitoring account.
+- Collect connection, transaction and replication metrics.
+- Build a PostgreSQL dashboard.
+
+### Lab 6 — Monitor Redis and HAProxy
+
+- Configure Redis and HAProxy metrics.
+- Create dashboards for clients, memory, sessions and backend health.
+- Generate test traffic and observe metric changes.
+
+### Lab 7 — Create alerting rules
+
+- Create CPU, memory, disk and target-down alerts.
+- Validate the rules.
+- Trigger a controlled test condition.
+- Confirm the alert reaches Alertmanager.
+
+### Lab 8 — Configure Alertmanager
+
+- Configure a test email or webhook receiver.
+- Group related alerts.
+- Add severity-based routing.
+- Test silencing and inhibition.
+
+### Lab 9 — Build a production dashboard
+
+- Create a dashboard for Linux, web, database and network layers.
+- Add environment and instance variables.
+- Use consistent units.
+- Add runbook links and useful descriptions.
+
+### Lab 10 — Operate and troubleshoot Prometheus
+
+- Simulate a target outage.
+- Introduce an invalid rule in a test environment.
+- Inspect scrape and rule evaluation failures.
+- Review TSDB growth and active series.
+- Create and restore a test snapshot.
+
+### Lab 11 — Monitor Kubernetes
+
+- Deploy a test cluster.
+- Install Prometheus using a supported deployment method or Prometheus Operator.
+- Collect node, workload and Kubernetes state metrics.
+- Create alerts for unavailable replicas and node readiness.
+
+### Lab 12 — Design a resilient monitoring platform
+
+- Deploy two independent Prometheus replicas.
+- Configure a suitable remote-write or federation design in a lab.
+- Monitor Prometheus and Alertmanager themselves.
+- Document backup, restore and failure procedures.
+
+## 27. What to learn first
+
+For practical infrastructure monitoring, prioritize these skills:
+
+1. Prometheus architecture and pull-based scraping.
+2. Linux installation and systemd administration.
+3. `prometheus.yml`, scrape jobs and target discovery.
+4. Node Exporter and Linux metrics.
+5. PromQL: selectors, labels, range vectors, `rate()` and aggregation.
+6. Grafana data sources and dashboards.
+7. Alerting rules and Alertmanager.
+8. Blackbox Exporter and service availability.
+9. PostgreSQL, Redis and web-server monitoring.
+10. Prometheus self-monitoring, retention and cardinality.
+11. Security, backup and troubleshooting.
+12. Kubernetes monitoring and scaling patterns.
+
+Do not start with federation, remote storage or complex service discovery before you can confidently operate a single Prometheus server and write useful PromQL queries.
+
+## 28. Production readiness checklist
+
+- [ ] Prometheus runs under a dedicated unprivileged account.
+- [ ] Prometheus and exporter versions are recorded and maintained.
+- [ ] Configuration and rule files pass `promtool` validation.
+- [ ] Scrape targets have meaningful job and environment labels.
+- [ ] Exporter endpoints are restricted to approved sources.
+- [ ] Prometheus UI and APIs are not publicly exposed without access controls.
+- [ ] High-cardinality labels have been reviewed.
+- [ ] Retention and disk capacity are planned.
+- [ ] Prometheus self-monitoring is enabled.
+- [ ] Alert rules have been tested.
+- [ ] Alertmanager notification delivery has been tested.
+- [ ] Dashboards show units and meaningful service context.
+- [ ] Configuration, rules and dashboards are backed up.
+- [ ] TSDB snapshot and restore procedures are tested.
+- [ ] Monitoring failure and recovery procedures are documented.
+- [ ] Critical alerts have owners and runbooks.
+
+## 29. Official documentation
+
+Use official documentation for installation, version-specific configuration and exporter details.
+
+- [Prometheus documentation](https://prometheus.io/docs/)
+- [Prometheus getting started](https://prometheus.io/docs/prometheus/latest/getting_started/)
+- [Prometheus configuration](https://prometheus.io/docs/prometheus/latest/configuration/configuration/)
+- [PromQL querying basics](https://prometheus.io/docs/prometheus/latest/querying/basics/)
+- [PromQL functions](https://prometheus.io/docs/prometheus/latest/querying/functions/)
+- [Recording rules](https://prometheus.io/docs/prometheus/latest/configuration/recording_rules/)
+- [Alerting rules](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/)
+- [Alertmanager](https://prometheus.io/docs/alerting/latest/alertmanager/)
+- [Node Exporter](https://github.com/prometheus/node_exporter)
+- [Blackbox Exporter](https://github.com/prometheus/blackbox_exporter)
+- [SNMP Exporter](https://github.com/prometheus/snmp_exporter)
+- [Grafana documentation](https://grafana.com/docs/)
+
+---
+
+## Final learning outcome
+
+You should be able to deploy and operate Prometheus on Linux, monitor servers and core infrastructure, write PromQL queries, build Grafana dashboards, configure actionable alerts, and troubleshoot a production monitoring stack. Build confidence with the single-server labs first, then move to Kubernetes and larger-scale monitoring architecture.

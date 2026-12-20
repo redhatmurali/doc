@@ -1,0 +1,371 @@
+---
+title: Module 15.5 – Multimodal Applications, Performance and Security
+description: Build multimodal application flows and apply rate limiting, caching, asynchronous processing and application security.
+sidebar_position: 5
+---
+
+# Multimodal Applications, Performance and Security
+
+## 1. Learning objectives
+
+- Understand multimodal application architecture.
+- Handle image, audio and document inputs.
+- Apply rate limiting and caching.
+- Design asynchronous processing.
+- Identify AI application security risks.
+- Protect user data and external integrations.
+
+## 2. What is a multimodal application?
+
+A multimodal application handles more than one kind of input or output, such as text, images, audio or video.
+
+Examples:
+
+- Ask questions about an image.
+- Transcribe an audio recording.
+- Summarise a document with diagrams.
+- Generate speech from text.
+- Extract information from scanned documents.
+
+The selected model and provider determine supported formats, limits and capabilities.
+
+## 3. Multimodal architecture
+
+```text
+Client
+  |
+  v
+Upload / input API
+  |
+  v
+Validation and authorization
+  |
+  v
+Media storage
+  |
+  v
+Preprocessing
+  |
+  v
+Model adapter
+  |
+  v
+Result validation
+  |
+  v
+Application response
+```
+
+Keep original media separate from derived text, thumbnails, transcripts or embeddings.
+
+## 4. Image input
+
+Image workflows may include:
+
+- File validation.
+- Image decoding.
+- Size and dimension limits.
+- Orientation handling.
+- Optional resizing.
+- Metadata removal where appropriate.
+- Vision model request.
+- Structured result validation.
+
+Do not assume every model supports the same image formats, resolutions or input limits.
+
+## 5. Audio input and output
+
+Audio workflows may include:
+
+- Upload.
+- Format validation.
+- Duration checks.
+- Transcription.
+- Speech recognition.
+- Text analysis.
+- Text-to-speech.
+- Audio delivery.
+
+Set file size, duration and processing limits. Treat transcripts as untrusted user content.
+
+## 6. Video and combined inputs
+
+A video workflow may extract frames, audio or timestamps and pass selected representations to suitable models.
+
+Video processing can be expensive. Define sampling, duration, resolution and retention policies.
+
+## 7. Rate limiting
+
+Rate limiting controls how frequently a client or identity can use an endpoint.
+
+Possible dimensions:
+
+- Requests per minute.
+- Tokens per minute.
+- Concurrent model requests.
+- Upload bytes per day.
+- Requests per tenant.
+- Cost budget per account.
+
+Use different limits for expensive model operations and ordinary read APIs.
+
+## 8. Rate limiting strategies
+
+### Fixed window
+
+Counts requests during a fixed interval. It is simple but may allow bursts around window boundaries.
+
+### Sliding window
+
+Tracks usage over a moving time range and provides smoother enforcement.
+
+### Token bucket
+
+Allows controlled bursts while enforcing an average rate.
+
+### Concurrency limit
+
+Restricts the number of operations in progress at once.
+
+Use a shared store such as Redis when limits must apply across multiple application workers.
+
+## 9. Rate limit response
+
+A common response is HTTP `429 Too Many Requests`.
+
+Where appropriate, include a `Retry-After` header. Do not reveal internal quota implementation details.
+
+## 10. Caching
+
+Caching stores reusable results to reduce latency and downstream work.
+
+Possible cache targets:
+
+- Static application data.
+- User-independent configuration.
+- Retrieval results.
+- Document metadata.
+- Repeated read-only API results.
+- Carefully selected model outputs.
+
+Do not cache private results under a key that can be reused across users or tenants.
+
+## 11. Cache key design
+
+A cache key may need to include:
+
+- Tenant or user scope.
+- Resource identifier.
+- Model identifier.
+- Prompt or template version.
+- Retrieval index version.
+- Relevant parameters.
+- Permission scope.
+
+If any input that changes the result is missing from the key, the application may return incorrect or unauthorized data.
+
+## 12. Cache invalidation
+
+Plan:
+
+- Time-to-live.
+- Update invalidation.
+- Version-based keys.
+- Explicit deletion.
+- Stale data policy.
+- Negative caching where appropriate.
+
+Model output caching requires care because responses may depend on user context, permissions, time and external data.
+
+## 13. Asynchronous processing
+
+Use background processing for tasks that are too long for a normal request.
+
+Examples:
+
+- Large PDF extraction.
+- OCR.
+- Batch embedding.
+- Long audio transcription.
+- Bulk summarisation.
+- Dataset processing.
+
+Typical flow:
+
+```text
+Client submits job
+       |
+       v
+API validates request
+       |
+       v
+Queue stores job
+       |
+       v
+Worker processes job
+       |
+       v
+Status stored
+       |
+       v
+Client polls or receives event
+```
+
+## 14. Job design
+
+A job record should include:
+
+```text
+job_id
+tenant_id
+job_type
+status
+created_at
+started_at
+completed_at
+attempt
+progress
+result_reference
+error_code
+```
+
+Use explicit states such as queued, running, succeeded, failed and cancelled.
+
+## 15. Background workers
+
+A worker should:
+
+- Load a job.
+- Validate ownership and scope.
+- Acquire required resources.
+- Execute a bounded task.
+- Persist progress.
+- Handle retries.
+- Release resources.
+- Record completion or failure.
+
+Make jobs idempotent where possible. Use dead-letter handling for repeated failures.
+
+## 16. Application security
+
+Important risks include:
+
+- Broken authentication.
+- Broken object-level authorization.
+- SQL injection.
+- Cross-site scripting.
+- Cross-site request forgery where applicable.
+- Server-side request forgery.
+- Unsafe file uploads.
+- Secret leakage.
+- Prompt injection.
+- Insecure tool access.
+- Denial of service.
+- Cross-tenant data exposure.
+
+Use secure application design, not prompt-only protections.
+
+## 17. AI-specific security
+
+Treat all of the following as potentially untrusted:
+
+- User prompts.
+- Uploaded documents.
+- Retrieved web content.
+- Tool outputs.
+- Memory records.
+- External API responses.
+
+Controls include:
+
+- Tool allowlists.
+- Server-side authorization.
+- Input and output validation.
+- Restricted network access.
+- Sandboxed execution where necessary.
+- Human approval for high-impact actions.
+- Data minimisation.
+- Security logging.
+
+## 18. Database security
+
+- Use parameterized queries.
+- Apply least-privilege roles.
+- Restrict network access.
+- Encrypt traffic.
+- Protect backups.
+- Separate tenants.
+- Keep credentials in a secret store.
+- Audit administrative access.
+- Apply migrations through controlled processes.
+
+## 19. API and browser security
+
+- Enforce HTTPS.
+- Validate origins and CORS policy.
+- Use secure cookie settings where cookie sessions are used.
+- Protect state-changing endpoints against CSRF where applicable.
+- Validate request sizes.
+- Apply authentication to private endpoints.
+- Avoid exposing internal errors.
+- Set security headers through the application or gateway.
+
+## 20. Practical lab
+
+Build a controlled multimodal upload service:
+
+1. Accept an image or audio file.
+2. Authenticate the caller.
+3. Enforce size and duration limits.
+4. Validate content type and file signature.
+5. Store media under a generated key.
+6. Queue processing.
+7. Expose job status.
+8. Add per-user rate limits.
+9. Cache only safe metadata.
+10. Test cross-tenant access and malicious file cases.
+
+## 21. Troubleshooting
+
+| Problem | Possible cause | Action |
+|---|---|---|
+| 429 responses | Rate limit reached | Inspect quota and retry policy |
+| Cache returns wrong data | Cache key misses a scope input | Include tenant and relevant versions |
+| Stale answer | Cache invalidation missing | Add TTL and version strategy |
+| Worker backlog grows | Insufficient capacity or slow tasks | Inspect queue age and worker throughput |
+| Duplicate processing | Job retry is not idempotent | Add job and operation keys |
+| Large uploads exhaust memory | Entire file buffered | Stream to bounded storage |
+| Prompt injection triggers a tool | Tool policy trusts model output | Enforce server-side policy |
+
+## 22. Knowledge check
+
+1. What makes an application multimodal?
+2. Why validate image and audio inputs?
+3. What is a token bucket?
+4. Why use distributed rate limiting?
+5. What should a cache key include?
+6. Why is caching private model output risky?
+7. When should work be asynchronous?
+8. What is a dead-letter queue?
+9. Why are tool outputs untrusted?
+10. What is broken object-level authorization?
+
+## 23. Lesson checklist
+
+- [ ] Understand image and audio workflows.
+- [ ] Design multimodal input validation.
+- [ ] Implement rate limiting.
+- [ ] Understand cache strategies.
+- [ ] Design safe cache keys.
+- [ ] Build background job flows.
+- [ ] Apply AI-specific security controls.
+- [ ] Test tenant isolation.
+- [ ] Protect database and API access.
+
+## 24. References
+
+- [OWASP Top 10](https://owasp.org/www-project-top-ten/)
+- [OWASP API Security](https://owasp.org/www-project-api-security/)
+- [OWASP File Upload Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/File_Upload_Cheat_Sheet.html)
+- [Redis documentation](https://redis.io/docs/latest/)
+- [FastAPI background tasks](https://fastapi.tiangolo.com/tutorial/background-tasks/)

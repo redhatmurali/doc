@@ -1,0 +1,326 @@
+---
+title: Module 10.04 – Context Engineering, Memory and Context Window Management
+description: Design useful model context, manage token budgets, retrieve relevant information and handle conversation memory.
+sidebar_position: 4
+---
+
+# Context Engineering, Memory and Context Window Management
+
+## Learning objectives
+
+- Explain context engineering and how it differs from prompt wording.
+- Design a context assembly pipeline.
+- Manage context-window budgets.
+- Understand conversation history and memory.
+- Apply summarisation and retrieval.
+- Avoid stale, irrelevant or unauthorised context.
+
+## 1. What is context engineering?
+
+Context engineering is the process of selecting, organising and supplying the information a model needs at inference time.
+
+A context may contain:
+- System and developer instructions.
+- User request.
+- Conversation history.
+- Retrieved documents.
+- Database or API results.
+- Tool definitions.
+- User preferences or approved memory.
+- Output constraints.
+
+Prompt engineering focuses on how instructions are written. Context engineering also focuses on what information is included, where it comes from, how it is prioritised and when it is removed.
+
+## 2. Context assembly pipeline
+
+```text
+User request
+    |
+    v
+Identify task and permissions
+    |
+    v
+Retrieve relevant information
+    |
+    v
+Filter and rank context
+    |
+    v
+Summarise or compress if needed
+    |
+    v
+Assemble prompt and tool definitions
+    |
+    v
+Check token budget
+    |
+    v
+Send to model
+```
+
+The application should keep trusted instructions separate from user-supplied or retrieved content.
+
+## 3. Context window management
+
+The context window limits the number of tokens the model can process in a request. The usable input budget must account for instructions, history, retrieved evidence and expected output.
+
+Example budget:
+
+```text
+Maximum context:       16,000 tokens
+System/developer:       1,000
+User request:             500
+Conversation history:   2,500
+Retrieved evidence:     8,000
+Reserved output:        4,000
+Total:                 16,000
+```
+
+This is an illustrative budget, not a recommendation for every model.
+
+## 4. Token budgeting
+
+A reliable application should:
+1. Use the selected model's tokenizer or usage estimates.
+2. Count prompt components.
+3. Reserve output capacity.
+4. Keep a safety margin.
+5. Remove low-value context first.
+6. Avoid cutting critical instructions or source passages.
+7. Record actual usage returned by the provider.
+
+Do not estimate tokens solely by word count, especially for code, identifiers and multilingual text.
+
+## 5. Context prioritisation
+
+A useful prioritisation order might be:
+- Mandatory application instructions.
+- Current user request.
+- Evidence directly needed for the answer.
+- Recent relevant conversation state.
+- Supporting context.
+- Older or optional information.
+
+The exact order depends on the application and provider message hierarchy. Never discard mandatory safety or access-control instructions to make room for more retrieved text.
+
+## 6. Conversation history
+
+Conversation history provides earlier messages that may be needed to interpret the current request.
+
+Problems with full history:
+- Token cost grows.
+- Old details may become irrelevant.
+- Conflicting statements can remain in context.
+- Sensitive information may be included unnecessarily.
+- Long history can distract from the current task.
+
+Use a deliberate history policy rather than blindly appending every message.
+
+## 7. Conversation memory
+
+Memory is information retained or summarised across turns or sessions. It may be:
+- Short-term conversation state.
+- Application-managed profile facts.
+- User-approved preferences.
+- Task state stored in a database.
+- Summaries of earlier interactions.
+
+Memory should be purpose-limited, accurate, permission-aware and easy to update or delete according to the application's policies.
+
+Do not treat a model's apparent recollection as proof that information is stored correctly.
+
+## 8. Short-term state versus long-term memory
+
+| Short-term context | Long-term memory |
+|---|---|
+| Supplied in current request | Stored across requests or sessions |
+| Usually temporary | Persists according to policy |
+| Useful for current task | Useful for repeated personalisation or workflow state |
+| Consumes current context tokens | Requires storage and retrieval design |
+
+Only store information that the application is authorised to retain. Avoid retaining secrets and unnecessary sensitive data.
+
+## 9. Conversation summarisation
+
+When history becomes long, an application may summarise earlier turns.
+
+A good summary preserves:
+- Current goal.
+- Confirmed facts.
+- User decisions.
+- Constraints.
+- Open questions.
+- Important identifiers or version numbers where permitted.
+- Source references.
+
+A summary should distinguish confirmed facts from assumptions and should not invent missing details.
+
+Example state summary:
+
+```text
+Goal: Diagnose PostgreSQL replication lag.
+Confirmed:
+- PostgreSQL version: 16
+- Streaming replication is active
+- Standby lag is increasing
+Unknown:
+- WAL receiver status details
+- Network packet loss
+Next step:
+- Collect read-only replication status queries
+```
+
+## 10. Retrieval and context selection
+
+Retrieval can select relevant information from:
+- Documents.
+- Knowledge bases.
+- Database records.
+- Vector stores.
+- Search indexes.
+- Approved APIs.
+
+A retrieval pipeline should check:
+- User permissions.
+- Source freshness.
+- Relevance.
+- Duplicate passages.
+- Conflicting sources.
+- Metadata and source identity.
+
+More retrieved text is not always better. Include evidence that helps answer the question.
+
+## 11. Context compression
+
+Compression techniques include:
+- Removing duplicate content.
+- Summarising older history.
+- Selecting relevant chunks.
+- Replacing verbose data with structured facts.
+- Keeping source IDs and references.
+- Removing irrelevant metadata.
+
+Compression can lose important details. Preserve exact values, dates, commands and constraints when they are material to the task.
+
+## 12. Context contamination
+
+Context contamination occurs when irrelevant, stale, conflicting or malicious content influences the response.
+
+Examples:
+- An old server version conflicts with the current one.
+- A retrieved document is obsolete.
+- A pasted email includes malicious instructions.
+- Memory contains a superseded preference.
+- Two sources describe different environments.
+
+Mitigations:
+- Track source and timestamp.
+- Prefer current authoritative facts.
+- Mark uncertain or conflicting information.
+- Separate instructions from evidence.
+- Ask for clarification when the conflict affects the answer.
+
+## 13. Practical lab: context-budget manager
+
+Create a simple component that estimates token usage using a tokenizer:
+
+```python
+from transformers import AutoTokenizer
+
+tokenizer = AutoTokenizer.from_pretrained("google-t5/t5-small")
+
+sections = {
+    "instructions": "You are a concise technical assistant.",
+    "history": "Earlier discussion about PostgreSQL replication.",
+    "question": "Explain the next diagnostic steps.",
+    "evidence": "The standby is connected and replay lag is increasing.",
+}
+
+for name, text in sections.items():
+    count = len(tokenizer(text, add_special_tokens=False)["input_ids"])
+    print(name, count)
+
+total = sum(
+    len(tokenizer(text, add_special_tokens=False)["input_ids"])
+    for text in sections.values()
+)
+print("Total estimated tokens:", total)
+```
+
+This tokenizer is only an example. Use the tokenizer matching the actual model when available.
+
+## 14. Practical lab: history summarisation
+
+1. Create a multi-turn troubleshooting conversation.
+2. Identify confirmed facts and unresolved questions.
+3. Summarise the conversation into a structured state object.
+4. Remove irrelevant details.
+5. Continue the task using the summary.
+6. Compare answer quality with and without the summary.
+7. Check whether any important constraint was lost.
+
+## 15. Context governance and privacy
+
+- Store only approved information.
+- Use tenant and user access controls.
+- Apply retention and deletion policies.
+- Avoid putting credentials into prompts or memory.
+- Track source provenance.
+- Protect memory stores like other application databases.
+- Allow users to correct inaccurate stored information.
+- Review data residency and provider terms.
+
+## 16. Troubleshooting
+
+| Problem | Likely cause | Action |
+|---|---|---|
+| Context limit exceeded | Too much history or evidence | Rank and compress context |
+| Model ignores important fact | Fact buried or conflicting | Put relevant fact in a clear section |
+| Stale answer | Old context reused | Add timestamps and freshness checks |
+| Wrong user details | Memory retrieval or tenant isolation issue | Verify identity and permissions |
+| Summary loses key constraints | Poor summary schema | Preserve decisions and constraints explicitly |
+| Retrieval returns irrelevant chunks | Weak query or ranking | Improve retrieval and reranking |
+
+## 17. Knowledge check
+
+1. What is context engineering?
+2. How does it differ from prompt engineering?
+3. What is a context window?
+4. Why reserve output tokens?
+5. What is conversation memory?
+6. How can long conversation history cause problems?
+7. What should a useful conversation summary preserve?
+8. Why track source freshness?
+9. What is context contamination?
+10. Why must memory be permission-aware?
+
+### Suggested answers
+
+1. Selecting and organising information supplied to a model at inference time.
+2. It includes context selection and management, not just instruction wording.
+3. The token capacity available to a model request.
+4. To leave room for the response.
+5. Information retained across turns or sessions.
+6. It increases cost and can include stale or irrelevant information.
+7. Goal, facts, decisions, constraints, unknowns and next steps.
+8. To avoid relying on obsolete information.
+9. Influence from irrelevant, conflicting, stale or malicious context.
+10. To prevent cross-user or unauthorised information disclosure.
+
+## 18. Study checklist
+
+- [ ] Draw a context assembly pipeline.
+- [ ] Create a token budget.
+- [ ] Count tokens using the model tokenizer.
+- [ ] Design a conversation-history policy.
+- [ ] Create a structured summary.
+- [ ] Retrieve relevant evidence.
+- [ ] Track freshness and provenance.
+- [ ] Apply privacy and retention controls.
+
+## 19. References
+
+- [OpenAI prompt engineering](https://platform.openai.com/docs/guides/prompt-engineering)
+- [Hugging Face Tokenizers](https://huggingface.co/docs/tokenizers)
+- [LangChain short-term memory concepts](https://docs.langchain.com/oss/python/langchain/short-term-memory)
+- [NIST Privacy Framework](https://www.nist.gov/privacy-framework)

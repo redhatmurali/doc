@@ -1,0 +1,387 @@
+---
+title: Module 16.3 – Model Serving and Inference Engineering
+description: Understand model serving architectures, inference engines, batching, KV cache, quantization, multi-GPU serving and autoscaling.
+sidebar_position: 3
+---
+
+# Model Serving and Inference Engineering
+
+## 1. Learning objectives
+
+- Explain model-serving architecture.
+- Compare inference engines.
+- Understand continuous and dynamic batching.
+- Explain KV cache and memory constraints.
+- Understand quantized inference.
+- Plan GPU and multi-GPU serving.
+- Apply inference optimisation and autoscaling concepts.
+
+## 2. What is model serving?
+
+Model serving makes a trained model available to applications through an API, batch job or event-processing system.
+
+A serving system typically includes:
+
+- Model artifact storage.
+- Model loader.
+- Runtime and dependencies.
+- Request validation.
+- Scheduler.
+- Inference engine.
+- Response handling.
+- Metrics and logs.
+- Health and readiness checks.
+
+Serving performance depends on model architecture, hardware, input length, output length, concurrency and runtime configuration.
+
+## 3. Serving architecture
+
+```text
+Application clients
+       |
+       v
+Gateway / authentication
+       |
+       v
+Inference API
+       |
+       v
+Request scheduler
+       |
+       v
+Inference engine
+       |
+       v
+GPU / CPU
+       |
+       v
+Generated result
+```
+
+A production design also needs admission control, timeouts, cancellation, model rollout and monitoring.
+
+## 4. Serving patterns
+
+### Dedicated model endpoint
+
+A service hosts one model or model family. It can simplify capacity and version management.
+
+### Shared inference platform
+
+Multiple models share infrastructure. This improves resource utilisation but requires scheduling, isolation and fair resource allocation.
+
+### Batch inference service
+
+Processes large datasets asynchronously.
+
+### On-demand model loading
+
+Loads models when requested. This can save idle resources but introduces cold-start latency.
+
+## 5. Inference engines
+
+Common tools include:
+
+- vLLM.
+- NVIDIA Triton Inference Server.
+- Hugging Face Text Generation Inference.
+- TensorRT-LLM.
+- llama.cpp.
+- ONNX Runtime.
+- TorchServe.
+
+They target different model types, hardware and deployment requirements. Benchmark with the actual model and workload rather than assuming one engine is universally fastest.
+
+## 6. vLLM
+
+vLLM is an inference and serving engine for large language models. It includes memory and scheduling techniques designed for high-throughput generation.
+
+Study:
+
+- Model compatibility.
+- OpenAI-compatible API options.
+- GPU memory configuration.
+- Tensor parallel settings.
+- Request scheduling.
+- Metrics.
+- Model loading.
+- Quantisation support.
+
+Check the official documentation for current model and hardware compatibility.
+
+## 7. NVIDIA Triton
+
+Triton supports serving multiple models and model formats with configurable backends.
+
+Study:
+
+- Model repository structure.
+- Model configuration.
+- Dynamic batching.
+- Concurrent model execution.
+- Metrics.
+- Health endpoints.
+- Instance groups.
+- Backend compatibility.
+
+Triton is useful beyond LLM text generation, including computer vision and other inference workloads.
+
+## 8. Continuous batching
+
+Traditional static batching groups requests and processes a batch as a unit.
+
+Continuous batching allows new requests to enter as other sequences finish. This can improve GPU utilisation for variable-length generation workloads.
+
+The scheduler must manage sequence state, fairness, memory and latency.
+
+## 9. Dynamic batching
+
+Dynamic batching groups compatible requests that arrive within a short scheduling window.
+
+Benefits:
+
+- Better hardware utilisation.
+- Higher throughput.
+- Fewer execution launches in some workloads.
+
+Trade-offs:
+
+- Additional queue delay.
+- Batch-size constraints.
+- Different latency under low and high traffic.
+
+Tune batching against latency objectives, not throughput alone.
+
+## 10. Prefill and decode
+
+LLM generation commonly has two conceptual phases:
+
+### Prefill
+
+The model processes the input prompt and builds attention state.
+
+### Decode
+
+The model generates output tokens incrementally.
+
+Prefill is influenced by input length and compute. Decode is often strongly influenced by memory bandwidth, cache and generation settings.
+
+Measure these phases separately when the serving engine exposes suitable metrics.
+
+## 11. KV cache
+
+Transformer attention uses key and value tensors from prior tokens. During autoregressive generation, the KV cache avoids recomputing all previous token states at each step.
+
+KV cache memory grows with:
+
+- Number of active sequences.
+- Context length.
+- Number of layers.
+- Attention head configuration.
+- Data type.
+- Model architecture.
+
+Long contexts and high concurrency can consume substantial VRAM.
+
+## 12. KV cache optimisation
+
+Techniques include:
+
+- Paged or block-based KV allocation.
+- Cache quantisation where supported.
+- Prefix caching.
+- Context-length limits.
+- Admission control.
+- Efficient memory allocation.
+- Request scheduling.
+
+Prefix caching can help when requests share an identical prefix. It does not make arbitrary different prompts reusable.
+
+## 13. Quantized inference
+
+Quantization represents weights or activations with lower-precision formats.
+
+Potential benefits:
+
+- Lower memory consumption.
+- Higher model density.
+- Faster inference on compatible hardware.
+
+Trade-offs:
+
+- Accuracy changes.
+- Kernel compatibility.
+- Hardware dependence.
+- Quantisation overhead.
+- Quality degradation for sensitive tasks.
+
+Evaluate quantized output against a full-precision baseline using task-specific metrics.
+
+## 14. Common numerical formats
+
+Examples include:
+
+- FP32.
+- FP16.
+- BF16.
+- INT8.
+- INT4.
+
+The format used for model weights, activations and KV cache may differ. Hardware and engine support vary.
+
+## 15. GPU resource management
+
+Plan for:
+
+- Model weights.
+- KV cache.
+- Activations and temporary buffers.
+- CUDA context and runtime allocations.
+- Communication buffers.
+- Other processes.
+- Safety margin.
+
+Do not allocate all reported VRAM to model weights. Leave room for runtime and request-dependent memory.
+
+## 16. Multi-GPU inference
+
+Large models may require more than one GPU.
+
+Approaches include:
+
+- Tensor parallelism.
+- Pipeline parallelism.
+- Expert parallelism for supported architectures.
+- Replicated model instances across GPUs.
+
+The best approach depends on model architecture, interconnect bandwidth, memory and serving engine.
+
+## 17. Tensor parallelism
+
+Tensor parallelism splits operations or model tensors across GPUs. Devices communicate during computation.
+
+It can allow a model to fit across devices, but communication overhead can reduce performance when GPU interconnect is weak.
+
+## 18. Pipeline parallelism
+
+Pipeline parallelism places different model layers or stages on different devices.
+
+It can distribute model memory, but pipeline scheduling and microbatching affect utilisation and latency.
+
+## 19. Model replicas
+
+A replica is another serving instance of a model.
+
+Replicas can increase throughput and availability. They require load balancing and sufficient memory on each device.
+
+Do not confuse adding replicas with splitting one model across multiple GPUs.
+
+## 20. Autoscaling
+
+Autoscaling adjusts serving capacity based on demand.
+
+Possible signals:
+
+- Queue depth.
+- Pending requests.
+- Active sequences.
+- GPU utilisation.
+- Memory pressure.
+- Request latency.
+- Throughput.
+
+GPU model loading can take time. Scaling policies should account for cold starts and capacity availability.
+
+## 21. Inference optimisation workflow
+
+1. Define workload and service objectives.
+2. Establish a baseline.
+3. Measure model load time.
+4. Measure prefill and decode.
+5. Measure throughput and latency percentiles.
+6. Inspect GPU memory.
+7. Tune batching.
+8. Test quantization.
+9. Test parallelism.
+10. Repeat with representative concurrency.
+11. Compare cost per successful request.
+
+Change one major variable at a time so results can be interpreted.
+
+## 22. Benchmark metrics
+
+| Metric | Meaning |
+|---|---|
+| Time to first token | Delay before initial generated token |
+| Inter-token latency | Time between generated tokens |
+| End-to-end latency | Total request duration |
+| Throughput | Requests or tokens completed per time |
+| Concurrency | Simultaneous active requests |
+| GPU memory | Memory consumed on device |
+| Queue time | Waiting before execution |
+| Error rate | Failed requests |
+
+Report input and output token lengths alongside benchmark results.
+
+## 23. Practical lab
+
+Benchmark a model-serving engine:
+
+1. Select a model supported by your GPU.
+2. Record model size and runtime version.
+3. Start a serving endpoint.
+4. Send a short prompt.
+5. Send a long prompt.
+6. Run concurrent requests.
+7. Record time to first token and total latency.
+8. Observe GPU memory and utilisation.
+9. Compare two batching configurations.
+10. Test a supported quantized variant.
+11. Record quality and throughput differences.
+12. Document the best configuration for the workload.
+
+## 24. Troubleshooting
+
+| Problem | Possible cause | Action |
+|---|---|---|
+| Model does not fit | Weights plus runtime exceed VRAM | Use suitable quantization or parallelism |
+| OOM during generation | KV cache growth | Reduce concurrency or context limit |
+| Low GPU utilisation | Queue starvation or CPU bottleneck | Inspect request scheduling and preprocessing |
+| High time to first token | Large prompt or queue delay | Separate prefill and queue metrics |
+| Poor throughput | Inefficient batch or parallelism | Benchmark controlled alternatives |
+| Multi-GPU slower | Communication overhead | Inspect interconnect and parallel strategy |
+| Autoscaling reacts too late | Cold-start time | Use queue-based signals and warm capacity |
+
+## 25. Knowledge check
+
+1. What does a model-serving system do?
+2. What is an inference engine?
+3. How does continuous batching differ from a fixed batch?
+4. What is the prefill phase?
+5. What is the decode phase?
+6. Why does KV cache consume VRAM?
+7. What is quantized inference?
+8. How does tensor parallelism work?
+9. Why can multi-GPU inference be slower?
+10. Which metrics are useful for autoscaling?
+
+## 26. Lesson checklist
+
+- [ ] Explain serving architecture.
+- [ ] Compare inference engines.
+- [ ] Understand batching.
+- [ ] Explain prefill and decode.
+- [ ] Understand KV cache.
+- [ ] Evaluate quantization.
+- [ ] Plan GPU memory.
+- [ ] Understand multi-GPU parallelism.
+- [ ] Configure autoscaling signals.
+- [ ] Benchmark real workloads.
+
+## 27. References
+
+- [vLLM documentation](https://docs.vllm.ai/)
+- [NVIDIA Triton documentation](https://docs.nvidia.com/deeplearning/triton-inference-server/)
+- [TensorRT-LLM documentation](https://nvidia.github.io/TensorRT-LLM/)
+- [Hugging Face Text Generation Inference](https://huggingface.co/docs/text-generation-inference/)
+- [ONNX Runtime](https://onnxruntime.ai/docs/)

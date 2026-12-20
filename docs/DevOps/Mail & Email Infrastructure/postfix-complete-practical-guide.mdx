@@ -1,0 +1,1144 @@
+---
+title: Postfix Mail Server
+description: Practical Linux guide to installing, configuring, securing, operating and troubleshooting Postfix for real-world email delivery.
+sidebar_position: 1
+---
+
+# Postfix Mail Server
+
+## 1. What Is Postfix?
+
+Postfix is an open-source Mail Transfer Agent (MTA). It receives, routes, queues and delivers email using SMTP. It can accept mail from applications and users, relay messages to other mail servers, and deliver inbound messages to local mailboxes or downstream delivery services.
+
+Postfix is commonly used for:
+
+- Sending application and website notifications.
+- Receiving inbound email for hosted domains.
+- Relaying outbound email through an SMTP provider.
+- Handling mail for multiple domains.
+- Operating as an internal SMTP relay.
+- Integrating with spam filtering, antivirus and mailbox delivery services.
+
+Postfix is an MTA, not a complete email platform by itself. A complete mail system may also need IMAP/POP3 access (for example, Dovecot), mailbox storage, authentication, spam filtering, antivirus, DNS, TLS certificates and monitoring.
+
+## 2. Email System Architecture
+
+### Basic outbound mail flow
+
+```text
+Website / Application / User
+             |
+             | SMTP submission
+             v
+        Postfix Server
+             |
+       Queue and Routing
+             |
+       DNS MX / Smart Host
+             |
+             v
+     Recipient Mail Server
+             |
+             v
+        Recipient Inbox
+```
+
+### Basic inbound mail flow
+
+```text
+Sender Mail Server
+        |
+        | SMTP TCP/25
+        v
+    Postfix Server
+        |
+   Recipient Validation
+        |
+  Filtering / Policy Checks
+        |
+        v
+ Local Delivery / Dovecot / Mail Store
+```
+
+### Main Postfix components
+
+| Component | Responsibility |
+| --- | --- |
+| `smtpd` | Accepts inbound SMTP connections |
+| `smtp` | Sends outbound SMTP connections |
+| `qmgr` | Manages the mail queue |
+| `pickup` | Picks up locally submitted messages |
+| `cleanup` | Normalizes messages and applies cleanup processing |
+| `trivial-rewrite` | Rewrites and resolves addresses |
+| `bounce` | Generates delivery status notifications |
+| `local` | Delivers to local UNIX accounts |
+| `virtual` | Delivers to virtual mailbox destinations |
+| `master` | Controls Postfix services and processes |
+
+Postfix service names and process behavior can vary by configuration and release. Inspect the active `master.cf` rather than assuming every service is enabled.
+
+## 3. SMTP Ports
+
+| Port | Common purpose |
+| ---: | --- |
+| 25 | SMTP server-to-server transport |
+| 587 | Message submission, usually with STARTTLS and authentication |
+| 465 | Message submission over implicit TLS |
+| 2525 | Optional provider-specific alternate submission port; not a universal standard |
+
+Port 25 is normally used for MTA-to-MTA delivery. End-user clients and applications should generally submit through authenticated submission on port 587 or 465, or through a controlled internal relay.
+
+Do not expose an unauthenticated relay to the public internet.
+
+## 4. DNS Requirements
+
+Reliable email delivery depends on correct DNS.
+
+For a domain such as `example.com`, plan the following:
+
+- **A/AAAA:** Mail hostname resolves to the correct public IP address.
+- **MX:** Domain points to the inbound mail host.
+- **PTR:** The public sending IP reverse-resolves to a suitable mail hostname.
+- **SPF:** Authorizes the systems permitted to send for the domain.
+- **DKIM:** Publishes the public key used to verify message signatures.
+- **DMARC:** Defines policy and reporting for SPF/DKIM alignment.
+- **TLSA/DANE:** Optional DNS-based TLS authentication when DNSSEC and operational support are in place.
+- **MTA-STS:** Optional policy mechanism for enforcing TLS to supporting senders.
+
+Example DNS layout (replace all example values):
+
+```dns
+mail.example.com.  3600 IN A   203.0.113.25
+example.com.       3600 IN MX  10 mail.example.com.
+example.com.       3600 IN TXT "v=spf1 ip4:203.0.113.25 -all"
+_dmarc.example.com. 3600 IN TXT "v=DMARC1; p=none; rua=mailto:dmarc@example.com"
+```
+
+The IP address above is from a documentation-only range. Replace it with the real public address.
+
+SPF must be designed as one valid SPF record per domain. Do not publish multiple independent `v=spf1` TXT records. Add DKIM records from the actual signing system; do not invent selectors or public keys.
+
+### Verify DNS
+
+```bash
+dig A mail.example.com
+dig MX example.com
+dig TXT example.com
+dig TXT _dmarc.example.com
+dig -x 203.0.113.25
+```
+
+Confirm the PTR record with the IP provider. Reverse DNS is usually controlled by the hosting provider, not by the normal domain DNS zone.
+
+## 5. Install Postfix on Ubuntu or Debian
+
+Update package metadata:
+
+```bash
+sudo apt update
+```
+
+Install Postfix and common diagnostic tools:
+
+```bash
+sudo apt install postfix mailutils
+```
+
+During installation, choose the correct system type. For a typical internet-facing mail server, select **Internet Site** and enter the mail domain when prompted. For a relay-only host, choose a suitable relay configuration and review `relayhost` afterwards.
+
+Check version and service:
+
+```bash
+postconf mail_version
+sudo systemctl status postfix
+```
+
+Enable and start:
+
+```bash
+sudo systemctl enable postfix
+sudo systemctl start postfix
+```
+
+Restart after configuration changes:
+
+```bash
+sudo systemctl restart postfix
+```
+
+Check listening ports:
+
+```bash
+sudo ss -lntp | grep -E ':(25|465|587)\b'
+```
+
+Package defaults and service unit names may differ by distribution.
+
+## 6. Important Configuration Files
+
+On Debian and Ubuntu, the common configuration directory is:
+
+```text
+/etc/postfix/
+```
+
+Important files:
+
+| File | Purpose |
+| --- | --- |
+| `main.cf` | Main Postfix configuration |
+| `master.cf` | Service and daemon definitions |
+| `aliases` | Local alias database source |
+| `virtual` | Optional virtual alias mapping source |
+| `transport` | Optional transport routing map source |
+| `canonical` | Optional address rewriting map source |
+| `sender_access` | Optional sender access policy map |
+| `header_checks` | Optional header filtering rules |
+
+Back up the configuration before editing:
+
+```bash
+sudo cp -a /etc/postfix /etc/postfix.backup.$(date +%F)
+```
+
+Edit the main configuration:
+
+```bash
+sudo nano /etc/postfix/main.cf
+```
+
+Inspect active values:
+
+```bash
+sudo postconf -n
+```
+
+Show a particular setting:
+
+```bash
+sudo postconf myhostname
+```
+
+## 7. Basic Server Configuration
+
+A simplified starting point for a host named `mail.example.com`:
+
+```ini
+myhostname = mail.example.com
+mydomain = example.com
+myorigin = $mydomain
+
+inet_interfaces = all
+inet_protocols = all
+
+mydestination = $myhostname, localhost.$mydomain, localhost
+
+mynetworks = 127.0.0.0/8 [::1]/128
+
+smtpd_banner = $myhostname ESMTP
+append_dot_mydomain = no
+
+biff = no
+readme_directory = no
+compatibility_level = 3.6
+```
+
+Important:
+
+- This is an illustrative baseline, not a complete secure production configuration.
+- `mydestination` defines domains Postfix treats as local destinations.
+- `mynetworks` defines trusted client networks. Keep it narrow.
+- Do not add an entire public subnet or `0.0.0.0/0` to `mynetworks`.
+- Confirm IPv6 is actually configured and reachable before enabling it.
+- Do not add a domain to `mydestination` if it is intended to be handled as a virtual mailbox domain.
+
+Validate and reload:
+
+```bash
+sudo postfix check
+sudo systemctl reload postfix
+```
+
+## 8. Understand Postfix Address Classes
+
+Postfix supports several address and delivery models.
+
+### Local domains
+
+Domains listed in `mydestination` are treated as local destinations and normally delivered to local system accounts or configured local delivery agents.
+
+### Virtual alias domains
+
+Virtual alias domains rewrite recipient addresses to other addresses. They do not themselves provide mailbox storage.
+
+### Virtual mailbox domains
+
+Virtual mailbox domains support mailbox delivery outside the normal UNIX account namespace, often with Dovecot or another mailbox delivery agent.
+
+### Relay domains
+
+Relay domains are domains for which the server accepts and forwards mail to another destination. Configure them carefully to avoid becoming an open relay.
+
+Choose one clear delivery model per domain. Avoid overlapping `mydestination`, `virtual_alias_domains`, `virtual_mailbox_domains` and `relay_domains` entries.
+
+## 9. Configure a Virtual Alias Domain
+
+Example mapping source:
+
+```text
+# /etc/postfix/virtual
+info@example.com       support@example.com
+sales@example.com      sales-team@example.net
+postmaster@example.com admin@example.com
+```
+
+Configure the domain and map in `main.cf`:
+
+```ini
+virtual_alias_domains = example.com
+virtual_alias_maps = hash:/etc/postfix/virtual
+```
+
+Build the map and reload:
+
+```bash
+sudo postmap /etc/postfix/virtual
+sudo postfix check
+sudo systemctl reload postfix
+```
+
+Test a mapping:
+
+```bash
+postmap -q info@example.com hash:/etc/postfix/virtual
+```
+
+Virtual aliases forward or rewrite addresses; they do not create mailboxes.
+
+## 10. Configure Virtual Mailboxes
+
+For hosted mailboxes, Postfix is often paired with Dovecot and a dedicated virtual mailbox user.
+
+A conceptual configuration:
+
+```ini
+virtual_mailbox_domains = example.com
+virtual_mailbox_base = /var/vmail
+virtual_mailbox_maps = hash:/etc/postfix/vmailbox
+virtual_minimum_uid = 100
+virtual_uid_maps = static:5000
+virtual_gid_maps = static:5000
+virtual_transport = lmtp:unix:private/dovecot-lmtp
+```
+
+Example mailbox map:
+
+```text
+user1@example.com    example.com/user1/
+user2@example.com    example.com/user2/
+```
+
+Create the map:
+
+```bash
+sudo postmap /etc/postfix/vmailbox
+```
+
+The numeric UID/GID and LMTP socket must match the actual Dovecot and filesystem configuration. Do not copy these example IDs without checking the target system.
+
+### Delivery architecture
+
+```text
+Internet SMTP
+     |
+  Postfix
+     |
+ Recipient / Policy Checks
+     |
+ Dovecot LMTP
+     |
+ Virtual Mailbox Storage
+     |
+ IMAP / POP3 Client
+```
+
+Postfix handles SMTP transport; Dovecot commonly provides mailbox access and can provide LMTP delivery and SASL authentication.
+
+## 11. Configure a Smart Host / SMTP Relay
+
+A server may route all outbound email through an upstream provider.
+
+Example:
+
+```ini
+relayhost = [smtp.provider.example]:587
+smtp_sasl_auth_enable = yes
+smtp_sasl_password_maps = hash:/etc/postfix/sasl_passwd
+smtp_sasl_security_options = noanonymous
+smtp_tls_security_level = encrypt
+smtp_tls_CApath = /etc/ssl/certs
+```
+
+Create the credential map:
+
+```text
+# /etc/postfix/sasl_passwd
+[smtp.provider.example]:587 SMTP_USERNAME:SMTP_PASSWORD
+```
+
+Build the map and protect the files:
+
+```bash
+sudo postmap /etc/postfix/sasl_passwd
+sudo chown root:root /etc/postfix/sasl_passwd*
+sudo chmod 600 /etc/postfix/sasl_passwd*
+```
+
+Reload:
+
+```bash
+sudo postfix check
+sudo systemctl reload postfix
+```
+
+The provider may require a specific hostname, port, TLS policy or authentication mechanism. Use its current instructions. Avoid storing credentials in source control or world-readable files.
+
+## 12. SMTP Authentication for Submission
+
+For authenticated user submission, Postfix commonly integrates with Dovecot SASL.
+
+Example Postfix settings (adjust socket path to match Dovecot):
+
+```ini
+smtpd_sasl_type = dovecot
+smtpd_sasl_path = private/auth
+smtpd_sasl_auth_enable = yes
+smtpd_tls_auth_only = yes
+smtpd_relay_restrictions = permit_mynetworks, permit_sasl_authenticated, defer_unauth_destination
+```
+
+A typical Dovecot authentication socket is exposed to Postfix through a private service directory. Confirm that the socket exists and that Postfix can access it.
+
+### Enable submission service
+
+In `/etc/postfix/master.cf`, enable or configure the submission service. A commonly used pattern is:
+
+```text
+submission inet n       -       y       -       -       smtpd
+  -o syslog_name=postfix/submission
+  -o smtpd_tls_security_level=encrypt
+  -o smtpd_sasl_auth_enable=yes
+  -o smtpd_relay_restrictions=permit_sasl_authenticated,reject
+  -o smtpd_recipient_restrictions=permit_sasl_authenticated,reject
+```
+
+Review the distribution's existing `master.cf` and avoid adding duplicate service definitions. Configure port 465 separately if implicit TLS submission is required.
+
+## 13. Configure TLS
+
+TLS protects SMTP connections in transit. It does not by itself guarantee message confidentiality end-to-end.
+
+Example server TLS configuration:
+
+```ini
+smtpd_tls_cert_file = /etc/letsencrypt/live/mail.example.com/fullchain.pem
+smtpd_tls_key_file = /etc/letsencrypt/live/mail.example.com/privkey.pem
+
+smtpd_tls_security_level = may
+smtpd_tls_loglevel = 1
+
+smtp_tls_security_level = may
+smtp_tls_loglevel = 1
+```
+
+For authenticated submission, require TLS on the submission service. For server-to-server SMTP, opportunistic TLS is commonly used unless a domain-specific policy such as DANE or MTA-STS is deployed.
+
+Check certificate and key permissions. The Postfix processes must be able to read the private key through the configured privilege model, without making it world-readable.
+
+Test STARTTLS:
+
+```bash
+openssl s_client -starttls smtp \
+  -connect mail.example.com:25 \
+  -servername mail.example.com
+```
+
+Test submission:
+
+```bash
+openssl s_client -starttls smtp \
+  -connect mail.example.com:587 \
+  -servername mail.example.com
+```
+
+Port 465 uses implicit TLS, so do not use `-starttls smtp` for that port.
+
+## 14. SPF, DKIM and DMARC
+
+These technologies solve related but different problems.
+
+### SPF
+
+SPF authorizes sending IP addresses or mechanisms for a domain's envelope sender identity. It is not a message signature.
+
+Example only:
+
+```dns
+example.com. IN TXT "v=spf1 ip4:203.0.113.25 -all"
+```
+
+Include every legitimate sender, such as your Postfix host and approved third-party services. Avoid exceeding SPF DNS lookup limits.
+
+### DKIM
+
+DKIM signs selected message headers and body content using a private key. Receivers verify the signature using a public key published in DNS.
+
+Postfix commonly integrates with a separate signing service such as OpenDKIM or Rspamd. Postfix itself does not automatically provide a complete DKIM signing deployment merely because it is installed.
+
+Typical signing flow:
+
+```text
+Application / Postfix
+        |
+        v
+ DKIM Signing Milter
+        |
+        v
+   Signed Message
+        |
+        v
+ Recipient Server
+```
+
+### DMARC
+
+DMARC evaluates SPF and DKIM alignment with the visible From domain and publishes a domain policy.
+
+A cautious initial monitoring record:
+
+```dns
+_dmarc.example.com. IN TXT "v=DMARC1; p=none; rua=mailto:dmarc@example.com"
+```
+
+Review aggregate reports, identify all legitimate senders, then consider moving to `quarantine` or `reject`. Ensure the reporting mailbox or reporting service is operational.
+
+## 15. Integrate OpenDKIM (Conceptual Overview)
+
+OpenDKIM is a common DKIM milter used with Postfix.
+
+Typical tasks:
+
+1. Install OpenDKIM using the distribution package.
+2. Configure the signing domain and selector.
+3. Generate a private/public key pair.
+4. Protect the private key.
+5. Publish the public key as a DNS TXT record.
+6. Configure trusted hosts and signing tables.
+7. Configure Postfix to connect to the milter socket.
+8. Send a test message and inspect `DKIM-Signature`.
+9. Verify the message with an external receiver or header analyzer.
+
+Example Postfix milter settings (socket path is installation-specific):
+
+```ini
+milter_default_action = accept
+milter_protocol = 6
+smtpd_milters = inet:127.0.0.1:8891
+non_smtpd_milters = $smtpd_milters
+```
+
+The `milter_default_action` policy is a deliberate reliability/security decision. `accept` allows mail to continue if the milter is unavailable; a stricter policy may defer or reject messages. Choose based on your mail integrity requirements and test failure behavior.
+
+## 16. Configure Basic Relay Protection
+
+A mail server must not become an open relay.
+
+A common baseline:
+
+```ini
+smtpd_relay_restrictions = permit_mynetworks, permit_sasl_authenticated, defer_unauth_destination
+```
+
+Also review recipient restrictions and access controls appropriate to your server's role.
+
+Test relay behavior from an untrusted external network. A safe server should not accept arbitrary mail from an unauthenticated remote sender for arbitrary third-party recipients.
+
+Do not rely on a local-only test. Test the public SMTP endpoint from a separate host or use an established mail-server testing service.
+
+## 17. Access Control and Restrictions
+
+Postfix offers several restriction stages, including:
+
+- Client restrictions.
+- HELO restrictions.
+- Sender restrictions.
+- Relay restrictions.
+- Recipient restrictions.
+- Data restrictions.
+- End-of-data restrictions.
+
+Use restrictions carefully. A configuration copied from an old tutorial may reject legitimate mail or permit abuse.
+
+Examples of useful controls include:
+
+- Reject unauthenticated relay attempts.
+- Require valid recipients for hosted domains.
+- Limit submission to authenticated clients.
+- Restrict administrative or internal relay access by network.
+- Apply rate limits and policy services where appropriate.
+- Use DNS-based reputation checks only with an understood operational and privacy impact.
+
+Keep the configuration readable and test each change with legitimate and negative cases.
+
+## 18. Mail Queue Management
+
+Postfix stores deferred and active messages in its queue.
+
+Show queue:
+
+```bash
+mailq
+```
+
+or:
+
+```bash
+postqueue -p
+```
+
+Show queue summary:
+
+```bash
+postqueue -p | tail -n 1
+```
+
+Attempt delivery of queued messages:
+
+```bash
+sudo postqueue -f
+```
+
+Requeue deferred messages:
+
+```bash
+sudo postqueue -i QUEUE_ID
+```
+
+Delete one queued message:
+
+```bash
+sudo postsuper -d QUEUE_ID
+```
+
+Delete all deferred messages:
+
+```bash
+sudo postsuper -d ALL deferred
+```
+
+Use destructive queue commands carefully. Deleting mail is irreversible unless another copy exists.
+
+### Queue directories
+
+Postfix queue data is commonly stored under:
+
+```text
+/var/spool/postfix
+```
+
+Do not manually edit or delete queue files. Use Postfix queue-management commands.
+
+## 19. Mail Logs and Diagnostics
+
+On Debian/Ubuntu, mail logs are commonly written to:
+
+```text
+/var/log/mail.log
+```
+
+Follow logs:
+
+```bash
+sudo tail -f /var/log/mail.log
+```
+
+Search for a queue ID:
+
+```bash
+sudo grep 'QUEUE_ID' /var/log/mail.log
+```
+
+On systems using systemd journal:
+
+```bash
+sudo journalctl -u postfix -f
+```
+
+Useful log fields:
+
+- Queue ID.
+- Client hostname and IP.
+- Sender and recipient.
+- Delivery status.
+- Remote mail server response.
+- Deferred reason.
+- TLS and SASL events.
+
+A queue ID allows you to trace a message across multiple Postfix log entries.
+
+## 20. Test SMTP Delivery
+
+### Send a local test message
+
+```bash
+echo "Postfix test message" | mail -s "Postfix test" admin@example.com
+```
+
+This tests local submission and routing, not necessarily authenticated client submission or external deliverability.
+
+### Test SMTP banner
+
+```bash
+nc -v mail.example.com 25
+```
+
+### Test SMTP with swaks
+
+Install:
+
+```bash
+sudo apt install swaks
+```
+
+Example unauthenticated SMTP connectivity test:
+
+```bash
+swaks --server mail.example.com --port 25 \
+  --from test-sender@example.net \
+  --to admin@example.com
+```
+
+Example authenticated submission test (avoid placing a real password directly in shell history):
+
+```bash
+swaks --server mail.example.com --port 587 \
+  --tls --auth LOGIN \
+  --auth-user 'user@example.com' \
+  --from user@example.com \
+  --to recipient@example.net
+```
+
+Use an interactive or protected credential method supported by your swaks version for the password. Do not send tests to recipients without permission.
+
+## 21. Common Delivery Status and Troubleshooting
+
+### `Connection timed out`
+
+Possible causes:
+
+- Firewall blocks outbound or inbound SMTP.
+- Provider blocks outbound TCP/25.
+- Destination host is unreachable.
+- DNS or routing problem.
+
+Check:
+
+```bash
+nc -vz mx.example.net 25
+```
+
+Some cloud and VPS providers restrict outbound port 25. Request an approved exception or use a reputable SMTP relay.
+
+### `Connection refused`
+
+Possible causes:
+
+- Postfix is not listening.
+- Wrong IP or port.
+- Firewall actively rejects the connection.
+- Service is bound only to localhost.
+
+Check:
+
+```bash
+sudo ss -lntp
+sudo systemctl status postfix
+```
+
+### `Relay access denied`
+
+Possible causes:
+
+- Destination domain is not configured as local or relay domain.
+- Client is not authenticated.
+- Client IP is not in the trusted network list.
+- Relay restrictions are working as intended.
+
+Do not fix this by permitting all clients to relay.
+
+### `User unknown`
+
+Possible causes:
+
+- Recipient mailbox or alias does not exist.
+- Virtual map has not been built.
+- Wrong delivery domain configuration.
+
+Check the relevant map:
+
+```bash
+postmap -q user@example.com hash:/etc/postfix/virtual
+```
+
+### `Host or domain not found`
+
+Check MX and address records:
+
+```bash
+dig MX example.net
+dig A mail.example.net
+dig AAAA mail.example.net
+```
+
+### `TLS certificate verification failed`
+
+Check certificate validity, chain, hostname, CA trust and system time. Ensure the certificate covers the hostname used by the SMTP client.
+
+### Messages remain deferred
+
+Inspect the queue and the detailed log response:
+
+```bash
+postqueue -p
+sudo grep 'QUEUE_ID' /var/log/mail.log
+```
+
+Common reasons include DNS failure, remote rate limiting, connection problems, greylisting, policy rejection or destination server unavailability.
+
+## 22. Rate Limits and Abuse Prevention
+
+A production server needs controls to reduce account compromise and outbound abuse.
+
+Review and configure:
+
+- Authentication failure monitoring.
+- Per-user and per-client submission limits.
+- Connection and message rate controls.
+- Message size limits.
+- Recipient count limits.
+- Queue growth alerts.
+- Compromised account detection.
+- Outbound destination and volume anomalies.
+- Application-specific credentials and access restrictions.
+
+Postfix has built-in restriction and rate-control features, but complex per-account policies may require a policy service or an upstream mail gateway.
+
+Do not use arbitrary limits without measuring legitimate sending patterns. Test burst behavior and queue handling before applying limits to production.
+
+## 23. Message Size and Timeouts
+
+Example settings:
+
+```ini
+message_size_limit = 26214400
+mailbox_size_limit = 0
+
+smtpd_timeout = 300s
+smtp_connect_timeout = 30s
+smtp_helo_timeout = 60s
+smtp_mail_timeout = 60s
+smtp_rcpt_timeout = 60s
+```
+
+These are examples, not universal recommendations. Align message size with mailbox storage, application requirements, provider limits and filtering infrastructure.
+
+A zero mailbox size limit has a specific Postfix meaning and does not configure unlimited storage for every downstream mailbox system. Check the delivery agent's limits separately.
+
+## 24. Postfix as an Internal Application Relay
+
+A common enterprise pattern is to accept mail only from known application servers and relay it through an approved provider.
+
+```text
+Web Applications / Monitoring / ERP
+               |
+       Trusted Internal Network
+               |
+               v
+       Internal Postfix Relay
+               |
+        Authenticated Smart Host
+               |
+               v
+       External SMTP Provider
+```
+
+Recommended controls:
+
+- Bind or firewall the relay to internal interfaces.
+- Allow only explicitly defined application subnets.
+- Restrict sender domains and recipients as appropriate.
+- Authenticate to the upstream provider.
+- Use TLS to the upstream relay.
+- Monitor queue depth and delivery failures.
+- Keep credentials in protected configuration.
+- Separate application relay from public inbound mail where practical.
+
+Example trusted networks:
+
+```ini
+mynetworks = 127.0.0.0/8, 10.20.30.0/24
+```
+
+Only include a subnet if every host in it is trusted to submit mail under the configured policy. A narrower host list is preferable where feasible.
+
+## 25. Postfix and Dovecot Roles
+
+| Capability | Postfix | Dovecot |
+| --- | --- | --- |
+| SMTP receiving | Yes | No, not its primary role |
+| SMTP outbound delivery | Yes | No |
+| SMTP queue | Yes | No |
+| IMAP access | No | Yes |
+| POP3 access | No | Yes |
+| Mailbox storage/access | Via delivery integration | Yes |
+| SASL authentication | Integrates with SASL providers | Can provide SASL service |
+| LMTP mailbox delivery | Sends via LMTP client | Can receive LMTP |
+
+A typical hosted email system uses Postfix for SMTP and Dovecot for mailbox access, authentication and often LMTP delivery.
+
+## 26. Postfix with HestiaCP or Other Control Panels
+
+When Postfix is managed by a hosting control panel, the panel may generate configuration files, maps, aliases and service settings.
+
+Operational rules:
+
+- Identify which files are generated by the panel.
+- Prefer panel-supported settings for domains and mailboxes.
+- Do not overwrite generated configuration without understanding regeneration behavior.
+- Back up both panel data and mail configuration.
+- Test changes after panel upgrades.
+- Confirm whether the panel uses Dovecot, Rspamd, SpamAssassin, ClamAV or other components.
+- Check the panel's service management and firewall integration.
+
+Avoid making manual edits that the control panel will silently replace.
+
+## 27. Security Hardening Checklist
+
+- Use a supported Postfix release and patched operating system.
+- Disable services that are not needed.
+- Prevent open relay behavior.
+- Require authentication for user submission.
+- Require TLS for authenticated submission.
+- Use valid certificates and monitor expiry.
+- Restrict `mynetworks`.
+- Validate local and virtual recipients.
+- Protect SASL and relay credentials.
+- Enable DKIM signing and publish SPF/DMARC correctly.
+- Restrict admin and management access.
+- Monitor authentication failures and queue growth.
+- Apply rate controls to reduce abuse.
+- Protect logs and mail queue data.
+- Maintain tested backups and recovery procedures.
+
+## 28. Backup and Recovery
+
+Back up the configuration and supporting data required by the chosen architecture:
+
+- `/etc/postfix/`
+- `/etc/aliases` and its generated database, where applicable.
+- Virtual alias and mailbox map source files.
+- DKIM signer configuration and private keys.
+- Dovecot configuration and mailbox data, if used.
+- TLS certificate configuration and required key material.
+- Firewall and DNS configuration records.
+- Control-panel configuration, if applicable.
+
+Example configuration backup:
+
+```bash
+sudo tar -czf postfix-config-$(date +%F).tar.gz \
+  /etc/postfix /etc/aliases
+```
+
+Protect the backup because it may contain credentials and private key references.
+
+Recovery outline:
+
+1. Provision a compatible OS.
+2. Install the compatible Postfix release.
+3. Restore and review configuration.
+4. Restore aliases and map source files.
+5. Rebuild generated maps using `postmap` or `newaliases`.
+6. Restore DKIM and TLS integrations.
+7. Confirm ownership and permissions.
+8. Run `postfix check`.
+9. Start Postfix and verify SMTP listeners.
+10. Test inbound, outbound and authenticated submission.
+11. Verify DNS authentication and external deliverability.
+12. Confirm monitoring and queue alerts.
+
+Do not copy a live queue directory onto a running server as a casual backup method. Use a planned, version-compatible recovery procedure.
+
+## 29. Monitoring and Operations
+
+Monitor the following:
+
+| Area | What to monitor |
+| --- | --- |
+| Service | Postfix process and SMTP listeners |
+| Queue | Active, deferred and held message counts |
+| Delivery | Success, delay and bounce rates |
+| Network | SMTP connectivity and outbound bandwidth |
+| Authentication | Failed and unusual SASL logins |
+| DNS | MX, PTR, SPF, DKIM and DMARC health |
+| TLS | Certificate validity and handshake failures |
+| Storage | Queue filesystem space and inode use |
+| Reputation | Blocklist status and provider feedback |
+| Security | Unusual sending volume and compromised accounts |
+
+Useful commands:
+
+```bash
+postqueue -p
+postconf -n
+sudo postfix check
+sudo systemctl status postfix
+df -h
+df -i
+```
+
+For larger environments, collect logs centrally and build dashboards for queue depth, deferred reasons, delivery rates and authentication anomalies.
+
+## 30. Practical Labs
+
+### Lab 1 — Install Postfix
+
+- Install Postfix on a test Linux VM.
+- Select an appropriate system type.
+- Enable the service.
+- Inspect `main.cf` and `master.cf`.
+
+### Lab 2 — Configure hostname and local delivery
+
+- Set `myhostname`, `mydomain` and `myorigin`.
+- Configure a local destination domain.
+- Send a test message to a local account.
+- Inspect the mail log.
+
+### Lab 3 — Configure a virtual alias
+
+- Add aliases to a virtual map.
+- Build the map with `postmap`.
+- Query the map.
+- Test forwarding.
+
+### Lab 4 — Configure a smart host
+
+- Use a test SMTP provider.
+- Configure relay host and SASL credentials.
+- Require TLS.
+- Send a test message and inspect logs.
+
+### Lab 5 — Enable authenticated submission
+
+- Integrate Dovecot SASL in a lab.
+- Enable port 587.
+- Require TLS and authentication.
+- Test using an SMTP client.
+
+### Lab 6 — Configure TLS
+
+- Install a valid test certificate.
+- Configure Postfix TLS.
+- Inspect the certificate with OpenSSL.
+- Verify submission encryption.
+
+### Lab 7 — Configure DKIM and DMARC
+
+- Deploy a DKIM milter.
+- Publish a test DKIM key.
+- Send a message and inspect headers.
+- Publish a monitoring-only DMARC record and review reports.
+
+### Lab 8 — Queue troubleshooting
+
+- Cause a controlled temporary delivery failure in a lab.
+- Inspect the deferred queue.
+- Identify the failure from logs.
+- Restore connectivity and retry delivery.
+
+### Lab 9 — Test relay protection
+
+- Test submission from a trusted host.
+- Test unauthenticated relay from an untrusted host.
+- Verify arbitrary external relay is denied.
+
+### Lab 10 — Build an application relay
+
+- Allow only a test application subnet.
+- Route outbound mail through a smart host.
+- Add queue and delivery monitoring.
+- Document credential rotation and recovery.
+
+## 31. Operational Runbook
+
+### Before changing configuration
+
+1. Identify whether the host is an inbound MTA, outbound relay, submission server or combined system.
+2. Back up `/etc/postfix`.
+3. Record current `postconf -n` output.
+4. Identify panel-generated files and external dependencies.
+5. Define a rollback plan.
+
+### After changing configuration
+
+```bash
+sudo postfix check
+sudo systemctl reload postfix
+sudo systemctl status postfix
+sudo postqueue -p
+```
+
+Then test the exact mail flow affected by the change. A successful reload does not prove that external delivery, authentication, TLS or recipient routing works.
+
+### During an incident
+
+1. Check service health and SMTP listeners.
+2. Inspect queue size and oldest deferred messages.
+3. Trace representative queue IDs in logs.
+4. Check DNS and network reachability.
+5. Check provider blocks, rate limits and reputation signals.
+6. Stop abusive submission sources if compromise is suspected.
+7. Preserve relevant logs for investigation.
+8. Restore service and verify delivery with controlled test messages.
+
+## 32. Recommended Learning Sequence
+
+1. SMTP fundamentals and email delivery flow.
+2. Linux package installation and Postfix architecture.
+3. `main.cf`, `master.cf` and `postconf`.
+4. Local domains, aliases and virtual domains.
+5. Mail queue and delivery diagnostics.
+6. Smart-host routing and SMTP authentication.
+7. TLS and secure submission.
+8. SPF, DKIM and DMARC.
+9. Postfix with Dovecot and mailbox delivery.
+10. Rate controls, monitoring, security and recovery.
+
+## 33. Official Documentation
+
+- Postfix official site: https://www.postfix.org/
+- Postfix documentation index: https://www.postfix.org/documentation.html
+- Postfix BASIC_CONFIGURATION_README: https://www.postfix.org/BASIC_CONFIGURATION_README.html
+- Postfix SMTPD_ACCESS_README: https://www.postfix.org/SMTPD_ACCESS_README.html
+- Postfix SASL_README: https://www.postfix.org/SASL_README.html
+- Postfix TLS_README: https://www.postfix.org/TLS_README.html
+- Postfix VIRTUAL_README: https://www.postfix.org/VIRTUAL_README.html
+- Dovecot documentation: https://doc.dovecot.org/
+- OpenDKIM: http://www.opendkim.org/
+- RFC 5321 — SMTP: https://www.rfc-editor.org/rfc/rfc5321
+- RFC 6409 — Message Submission: https://www.rfc-editor.org/rfc/rfc6409
+- RFC 6376 — DKIM: https://www.rfc-editor.org/rfc/rfc6376
+- RFC 7489 — DMARC: https://www.rfc-editor.org/rfc/rfc7489
+
+Always check the documentation for the installed Postfix release and Linux distribution before applying configuration directives in production.

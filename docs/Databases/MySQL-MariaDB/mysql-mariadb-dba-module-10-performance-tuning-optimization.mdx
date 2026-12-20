@@ -1,0 +1,1980 @@
+---
+title: Module 10 – Performance Tuning and Optimization
+description: Practical MySQL and MariaDB DBA reference for query plans, optimizer behavior, indexes, InnoDB tuning, connection management, slow-query analysis, Performance Schema and benchmarking.
+sidebar_position: 10
+---
+
+# Module 10 – Performance Tuning and Optimization
+
+## Module objectives
+
+This module provides a systematic approach to diagnosing and improving MySQL and MariaDB performance.
+
+After completing this module, you should be able to:
+
+- Understand database performance fundamentals and common bottlenecks.
+- Follow the query execution path from SQL to storage.
+- Read and interpret `EXPLAIN` and `EXPLAIN ANALYZE`.
+- Understand optimizer decisions and execution plans.
+- Design and evaluate B-tree, composite, covering, full-text and spatial indexes.
+- Interpret index cardinality and selectivity.
+- Tune InnoDB buffer pool and redo-log capacity.
+- Diagnose connection, thread and temporary-table pressure.
+- Optimize sorting, joins and expensive SQL.
+- Analyze slow queries and use Performance Schema.
+- Establish repeatable database benchmarks and performance baselines.
+
+> **Important:** Performance tuning is measurement-driven. Do not change multiple variables or add indexes based on guesswork. Capture a baseline, identify the bottleneck, change one thing at a time and measure the result.
+
+> **Version note:** MySQL and MariaDB have different optimizer features, `EXPLAIN ANALYZE` syntax, Performance Schema coverage, variables and defaults. Confirm examples against the exact server release.
+
+> **Production safety:** `EXPLAIN ANALYZE` executes the statement in supported versions. Do not run it against expensive or destructive statements on production without assessing impact. Test tuning changes on representative data and workloads.
+
+# 1. Database Performance Fundamentals
+
+## 1.1 What is database performance?
+
+Database performance describes how efficiently a database processes workload while meeting application requirements.
+
+Common dimensions include:
+- Query response time.
+- Transaction throughput.
+- Concurrent user capacity.
+- CPU utilization.
+- Memory utilization.
+- Disk I/O latency and throughput.
+- Lock and contention time.
+- Replication delay.
+- Availability and stability.
+
+A database with high throughput may still have poor user experience if latency is unpredictable.
+
+## 1.2 Latency and throughput
+
+- **Latency:** Time taken to complete an operation.
+- **Throughput:** Number of operations completed per unit of time.
+- **Concurrency:** Number of operations active at the same time.
+
+A tuning change can improve throughput while increasing individual query latency, or improve latency while reducing maximum throughput. Measure the metric that matters to the application.
+
+## 1.3 Common performance bottlenecks
+
+| Bottleneck | Typical symptom | First investigation |
+|---|---|---|
+| CPU | High CPU, slow queries | Query plans, workload and CPU profile |
+| Memory | Swapping, cache misses | Buffer pool and process memory |
+| Disk I/O | High latency, queueing | Storage latency and IOPS |
+| Locks | Queries waiting | InnoDB status and lock tables |
+| Connections | Connection errors or high thread count | Connection metrics and pooling |
+| Poor SQL | High rows examined | EXPLAIN and slow log |
+| Missing indexes | Full scans on selective predicates | Index and access-path review |
+| Replication | Replica delay | Receiver/applier and resource metrics |
+
+## 1.4 Performance baseline
+
+Before tuning, capture:
+- Server version and configuration.
+- CPU and memory.
+- Storage type and latency.
+- Active and peak connections.
+- Queries per second and transactions per second.
+- Slow-query rate.
+- Buffer-pool hit and read activity.
+- Temporary-table activity.
+- Lock waits and deadlocks.
+- Replication lag.
+- Disk utilization and free space.
+
+## 1.5 Linux-level checks
+
+```bash
+uptime
+free -h
+vmstat 1 10
+iostat -xz 1 10
+pidstat -p "$(pidof mysqld)" 1 10
+df -hT
+```
+
+Install the appropriate system monitoring utilities for the distribution. MariaDB processes may be named `mariadbd`.
+
+## 1.6 Establish a performance baseline
+
+Capture the same workload at:
+- Normal business load.
+- Peak load.
+- Batch or reporting period.
+- Maintenance period.
+
+Record p50, p95 and p99 latency where the application or load-testing tool provides them. Average latency alone can hide severe outliers.
+
+# 2. Query Execution Architecture
+
+## 2.1 Query processing overview
+
+A simplified query lifecycle is:
+
+```text
+Client sends SQL
+      |
+      v
+Connection / Session
+      |
+      v
+Parser and Validation
+      |
+      v
+Optimizer
+      |
+      v
+Execution Plan
+      |
+      v
+Executor
+      |
+      +---- Storage Engine
+      |        |
+      |        +---- Buffer Pool
+      |        +---- Indexes
+      |        +---- Data Pages
+      |
+      v
+Result returned to client
+```
+
+Actual MySQL and MariaDB internal implementations differ by version.
+
+## 2.2 Connection and session processing
+
+A client connection establishes a session. The session carries settings such as:
+- SQL mode.
+- Transaction isolation.
+- Character set and collation.
+- Time zone.
+- Session variables.
+- Transaction state.
+
+Connection setup, authentication and excessive session counts can affect performance.
+
+## 2.3 Parsing and validation
+
+The server parses SQL, resolves identifiers and validates syntax and object references.
+
+## 2.4 Optimization
+
+The optimizer evaluates candidate access paths and operations, such as:
+- Table scans.
+- Index lookups.
+- Join order.
+- Join algorithm.
+- Sorting.
+- Temporary-table operations.
+- Predicate evaluation.
+
+## 2.5 Execution
+
+The execution engine runs the selected plan and requests records from the storage engine.
+
+## 2.6 Storage-engine interaction
+
+InnoDB accesses pages through its buffer pool and storage structures. A query may be served from memory or require disk reads.
+
+## 2.7 Why architecture matters
+
+A slow query can be caused by:
+- Poor SQL structure.
+- An unsuitable plan.
+- Missing or ineffective indexes.
+- Stale or insufficient statistics.
+- Lock contention.
+- Memory pressure.
+- Storage latency.
+- Network transfer of excessive result sets.
+
+Do not assume every slow query is an index problem.
+
+# 3. EXPLAIN
+
+## 3.1 What is EXPLAIN?
+
+`EXPLAIN` displays the execution plan the optimizer expects to use for a statement.
+
+It helps identify:
+- Table access order.
+- Access type.
+- Candidate and selected indexes.
+- Estimated rows.
+- Filtering.
+- Join relationships.
+- Extra operations.
+
+## 3.2 Basic syntax
+
+```sql
+EXPLAIN
+SELECT customer_id, email
+FROM customers
+WHERE email = 'user@example.com';
+```
+
+## 3.3 Common EXPLAIN columns
+
+| Column | Meaning |
+|---|---|
+| `id` | Query block identifier |
+| `select_type` | Query block type |
+| `table` | Table or derived object |
+| `type` | Access method |
+| `possible_keys` | Candidate indexes |
+| `key` | Selected index |
+| `key_len` | Used index key length |
+| `ref` | Value or columns compared to the index |
+| `rows` | Estimated rows examined |
+| `filtered` | Estimated percentage passing condition |
+| `Extra` | Additional plan information |
+
+Column names and output vary by product and version.
+
+## 3.4 Access types
+
+Common access types include:
+- `system`
+- `const`
+- `eq_ref`
+- `ref`
+- `range`
+- `index`
+- `ALL`
+
+The ideal access type depends on the query and data. `ALL` indicates a full table scan, but a scan can be the correct choice for small tables or queries returning much of a table.
+
+## 3.5 Important Extra values
+
+Examples:
+- `Using index`
+- `Using where`
+- `Using temporary`
+- `Using filesort`
+- `Using index condition`
+
+`Using filesort` does not necessarily mean disk sorting. It describes a sorting operation not satisfied directly by index order.
+
+## 3.6 EXPLAIN FORMAT=JSON
+
+```sql
+EXPLAIN FORMAT=JSON
+SELECT *
+FROM orders
+WHERE customer_id = 1001;
+```
+
+JSON output can expose more optimizer estimates and nested plan detail.
+
+## 3.7 EXPLAIN for joins
+
+```sql
+EXPLAIN
+SELECT c.customer_id, o.order_id
+FROM customers AS c
+JOIN orders AS o
+  ON o.customer_id = c.customer_id
+WHERE c.customer_id = 1001;
+```
+
+Review join order, access method and estimated rows for each table.
+
+## 3.8 Practical interpretation
+
+When reviewing a plan:
+1. Identify the driving table.
+2. Check access type.
+3. Check selected index.
+4. Compare estimated rows with expected table size.
+5. Review join order.
+6. Inspect filtering and sorting.
+7. Check temporary-table use.
+8. Compare estimates with runtime evidence.
+
+# 4. EXPLAIN ANALYZE
+
+## 4.1 What is EXPLAIN ANALYZE?
+
+`EXPLAIN ANALYZE` executes a query and reports actual runtime information alongside plan details in supported releases.
+
+It can show:
+- Actual rows.
+- Actual time.
+- Loop counts.
+- Estimated versus actual row differences.
+- Runtime behavior of plan operators.
+
+## 4.2 MySQL example
+
+In supported MySQL versions:
+
+```sql
+EXPLAIN ANALYZE
+SELECT *
+FROM orders
+WHERE customer_id = 1001;
+```
+
+MySQL commonly returns a tree-format execution analysis.
+
+## 4.3 MariaDB example
+
+MariaDB supports `ANALYZE` statement forms for actual execution statistics, but syntax and output differ from MySQL. Check the exact MariaDB version documentation before using `EXPLAIN ANALYZE`.
+
+## 4.4 Safety warning
+
+`EXPLAIN ANALYZE` executes the statement. For a `SELECT`, it can still consume substantial CPU, memory and I/O. Do not use it casually on a huge production query.
+
+For DML, use a safe test environment and understand whether the command form executes changes in the target version.
+
+## 4.5 Estimated versus actual rows
+
+Large differences can indicate:
+- Stale statistics.
+- Skewed data distribution.
+- Correlated predicates.
+- Inaccurate cardinality estimates.
+- Parameter or workload differences.
+
+## 4.6 Runtime interpretation
+
+A plan node's actual time and loops should be interpreted together. Repeated nested-loop operations can multiply work even if each individual lookup is fast.
+
+# 5. Query Optimizer
+
+## 5.1 What does the optimizer do?
+
+The query optimizer selects an execution strategy from available alternatives.
+
+It considers:
+- Table and index statistics.
+- Predicate selectivity.
+- Join relationships.
+- Available indexes.
+- Estimated I/O and CPU cost.
+- Sorting and grouping.
+- Query transformations.
+- Memory and execution constraints.
+
+## 5.2 Cost-based optimization
+
+The optimizer estimates the cost of candidate plans. The chosen plan is based on estimates, not necessarily the true runtime cost for every data distribution.
+
+## 5.3 Statistics
+
+Statistics help estimate row counts and value distribution.
+
+InnoDB statistics may be persistent or transient depending on configuration and version. MariaDB has its own optimizer statistics behavior.
+
+## 5.4 Refresh table statistics
+
+A common command is:
+
+```sql
+ANALYZE TABLE orders;
+```
+
+Use it when statistics may be stale or after major data changes, but understand the workload and locking implications for the release.
+
+## 5.5 Histograms
+
+Some MySQL and MariaDB releases support column histograms or related statistics features. They can help the optimizer estimate skewed value distributions.
+
+Check support and syntax for the exact version before creating or refreshing histograms.
+
+## 5.6 Optimizer trace
+
+MySQL provides optimizer trace facilities in supported versions. It can help explain why the optimizer selected a plan.
+
+Example:
+
+```sql
+SET optimizer_trace = 'enabled=on';
+
+EXPLAIN
+SELECT *
+FROM orders
+WHERE customer_id = 1001;
+
+SELECT *
+FROM information_schema.optimizer_trace;
+
+SET optimizer_trace = 'enabled=off';
+```
+
+Trace output can be large and may expose query details. Use it selectively.
+
+## 5.7 Hints
+
+Optimizer hints can influence plan choices in supported versions. They should be a last resort after verifying statistics, indexes and query structure.
+
+Hints can become harmful as data distributions and server versions change.
+
+# 6. Query Execution Plans
+
+## 6.1 What is an execution plan?
+
+An execution plan is the sequence of operations the server uses to produce query results.
+
+## 6.2 Common operations
+
+- Table scan.
+- Index lookup.
+- Range scan.
+- Nested-loop join.
+- Hash join where supported.
+- Sort.
+- Grouping.
+- Materialization.
+- Temporary-table processing.
+- Subquery execution.
+
+Available operations differ by product and version.
+
+## 6.3 Table scan
+
+A table scan reads rows from a table. It can be efficient for small tables or low-selectivity conditions.
+
+## 6.4 Index lookup
+
+An index lookup uses an index to find qualifying records. It can reduce rows examined when the predicate is selective.
+
+## 6.5 Nested-loop join
+
+A nested-loop join repeatedly probes one table using rows from another. Indexes on join columns can be important.
+
+## 6.6 Hash join
+
+Some MySQL/MariaDB versions and query conditions support hash joins. Availability and optimizer behavior differ. Confirm the plan rather than assuming a hash join is used.
+
+## 6.7 Sorting and materialization
+
+A query may require an explicit sort or materialize intermediate results. Large intermediate sets can consume memory and spill to disk.
+
+## 6.8 Plan regression
+
+A plan may change after:
+- Data growth.
+- Statistics refresh.
+- Index changes.
+- Server upgrade.
+- Configuration changes.
+- Query rewrite.
+
+Capture plans for critical queries and monitor regressions.
+
+# 7. Index Architecture
+
+## 7.1 What is an index?
+
+An index is a data structure that helps the database locate rows without scanning every row in a table.
+
+Indexes can improve reads but add:
+- Storage consumption.
+- Insert and update overhead.
+- Delete maintenance.
+- Buffer-pool pressure.
+- Optimizer complexity.
+
+## 7.2 InnoDB clustered index
+
+InnoDB stores table rows organized by the clustered index, normally the primary key.
+
+Secondary index records contain the secondary key and the primary-key value used to locate the clustered row.
+
+## 7.3 Primary key design
+
+Good primary keys are generally:
+- Stable.
+- Compact.
+- Unique.
+- Non-null.
+- Suitable for the application's access pattern.
+
+Large primary keys increase the size of secondary indexes because the primary-key value is included in secondary index entries.
+
+## 7.4 Secondary indexes
+
+Secondary indexes provide alternate access paths. Each index should support a real query or integrity requirement.
+
+## 7.5 Index maintenance cost
+
+Before adding an index, evaluate:
+- Query benefit.
+- Write frequency.
+- Index size.
+- Buffer-pool impact.
+- Redundant indexes.
+- Maintenance and migration cost.
+
+# 8. B-Tree Indexes
+
+## 8.1 Overview
+
+B-tree-family indexes support efficient ordered lookup and range access. InnoDB commonly uses B-tree indexes for primary and secondary indexes.
+
+## 8.2 Example
+
+```sql
+CREATE INDEX idx_orders_created_at
+ON orders (created_at);
+```
+
+Query:
+
+```sql
+SELECT order_id, created_at
+FROM orders
+WHERE created_at >= '2026-01-01'
+  AND created_at <  '2026-02-01';
+```
+
+## 8.3 Equality and range conditions
+
+B-tree indexes can support:
+- Equality lookups.
+- Range scans.
+- Ordered retrieval.
+- Prefix conditions for suitable string indexes.
+
+## 8.4 Index prefix behavior
+
+A condition such as `LIKE 'abc%'` can use an appropriate index in many cases. A leading wildcard such as `LIKE '%abc'` generally prevents a normal B-tree range lookup.
+
+Collation, expression and data type can affect index use.
+
+## 8.5 Avoid unnecessary indexes
+
+Every additional index costs storage and write work. Review actual query workload before adding one.
+
+# 9. Composite Indexes
+
+## 9.1 What is a composite index?
+
+A composite index contains multiple columns in a defined order.
+
+Example:
+
+```sql
+CREATE INDEX idx_orders_customer_status_date
+ON orders (customer_id, status, created_at);
+```
+
+## 9.2 Leftmost-prefix principle
+
+For an index on `(customer_id, status, created_at)`, common usable leading prefixes include:
+- `customer_id`
+- `customer_id, status`
+- `customer_id, status, created_at`
+
+A query filtering only on `status` may not efficiently use the index as a normal leading-key lookup.
+
+## 9.3 Column order
+
+Consider:
+- Equality predicates.
+- Range predicates.
+- Join conditions.
+- Sorting requirements.
+- Grouping.
+- Selectivity.
+- Query frequency.
+
+Do not use a simplistic rule that the most selective column must always be first. The best order depends on the complete workload and access pattern.
+
+## 9.4 Example query
+
+```sql
+SELECT order_id, created_at
+FROM orders
+WHERE customer_id = 1001
+  AND status = 'PAID'
+ORDER BY created_at DESC;
+```
+
+A composite index may support filtering and ordering, depending on the optimizer and index definition.
+
+## 9.5 Test the index
+
+Use `EXPLAIN` and runtime measurements before and after the index. Check write performance and index size too.
+
+# 10. Covering Indexes
+
+## 10.1 What is a covering index?
+
+An index is covering for a query when it contains all columns needed to satisfy the query, so the engine can avoid fetching the full clustered row for that access.
+
+## 10.2 Example
+
+```sql
+CREATE INDEX idx_orders_customer_status_amount
+ON orders (customer_id, status, total_amount);
+```
+
+Query:
+
+```sql
+SELECT customer_id, status, total_amount
+FROM orders
+WHERE customer_id = 1001
+  AND status = 'PAID';
+```
+
+The index may cover the query.
+
+## 10.3 Benefits
+
+- Fewer clustered-row lookups.
+- Less I/O for suitable workloads.
+- Potentially faster read paths.
+
+## 10.4 Costs
+
+- Larger index.
+- More write amplification.
+- More buffer-pool usage.
+- Increased maintenance.
+
+Do not create wide covering indexes for every query.
+
+## 10.5 Verify
+
+Look for `Using index` or the equivalent plan indication, then validate actual performance.
+
+# 11. Full-Text Indexes
+
+## 11.1 Purpose
+
+Full-text indexes support text search over words and terms rather than ordinary exact-match or range lookup.
+
+## 11.2 Example
+
+```sql
+CREATE TABLE articles (
+    article_id BIGINT PRIMARY KEY,
+    title VARCHAR(300),
+    body TEXT,
+    FULLTEXT KEY ft_title_body (title, body)
+) ENGINE=InnoDB;
+```
+
+Search:
+
+```sql
+SELECT article_id, title
+FROM articles
+WHERE MATCH(title, body)
+      AGAINST ('database performance' IN NATURAL LANGUAGE MODE);
+```
+
+## 11.3 Search modes
+
+Depending on engine and release, full-text search can support natural-language and Boolean modes, with product-specific behavior.
+
+## 11.4 Operational considerations
+
+- Token length.
+- Stopwords.
+- Character sets and collations.
+- Parser behavior.
+- Index build cost.
+- Write workload.
+- Language-specific requirements.
+
+## 11.5 Full-text is not a general replacement for a search engine
+
+Large-scale relevance ranking, fuzzy search, distributed indexing and advanced text analysis may require a dedicated search platform.
+
+# 12. Spatial Indexes
+
+## 12.1 Purpose
+
+Spatial indexes support geographic and geometric data queries.
+
+## 12.2 Example table
+
+```sql
+CREATE TABLE locations (
+    location_id BIGINT PRIMARY KEY,
+    name VARCHAR(200),
+    position POINT NOT NULL,
+    SPATIAL INDEX idx_position (position)
+) ENGINE=InnoDB;
+```
+
+Spatial index support and requirements depend on product and release. In MySQL, spatial indexes have specific SRID and column constraints in supported versions.
+
+## 12.3 Spatial query concepts
+
+Typical use cases:
+- Nearby locations.
+- Geographic bounding boxes.
+- Geometry intersection.
+- Spatial containment.
+
+## 12.4 Considerations
+
+- Coordinate reference systems.
+- SRID consistency.
+- Geometry validity.
+- Spatial predicate support.
+- Index selectivity.
+- Version-specific optimizer behavior.
+
+Use the exact spatial functions and index requirements documented for the server release.
+
+# 13. Index Cardinality
+
+## 13.1 What is cardinality?
+
+Index cardinality is an estimate of the number of distinct values in an index or index prefix.
+
+High cardinality often indicates many distinct values, but it does not automatically mean an index is useful for a particular query.
+
+## 13.2 Inspect indexes
+
+```sql
+SHOW INDEX FROM orders;
+```
+
+Review:
+- `Cardinality`
+- `Seq_in_index`
+- `Column_name`
+- `Non_unique`
+- `Index_type`
+
+## 13.3 Cardinality is an estimate
+
+Statistics may be sampled and can be stale. Do not treat cardinality as an exact distinct-value count.
+
+## 13.4 Refresh statistics
+
+```sql
+ANALYZE TABLE orders;
+```
+
+Use when justified and after checking release behavior and operational impact.
+
+# 14. Index Selectivity
+
+## 14.1 What is selectivity?
+
+Selectivity describes how effectively a predicate narrows the candidate rows.
+
+A common conceptual calculation is:
+
+```text
+Selectivity = Distinct values / Total rows
+```
+
+A more selective predicate returns a smaller fraction of the table.
+
+## 14.2 Example
+
+If a table has 1,000,000 rows and a predicate matches 1,000 rows:
+
+```text
+Matching fraction = 1,000 / 1,000,000 = 0.001
+```
+
+That is 0.1% of rows.
+
+## 14.3 Measure data distribution
+
+```sql
+SELECT status, COUNT(*) AS row_count
+FROM orders
+GROUP BY status
+ORDER BY row_count DESC;
+```
+
+A status column with only a few values may be low-selectivity, but it can still be useful as part of a composite index.
+
+## 14.4 Selectivity and plan choice
+
+The optimizer compares estimated costs. A full scan may be cheaper when a predicate returns a large portion of the table.
+
+# 15. Index Optimization
+
+## 15.1 Index optimization workflow
+
+1. Identify slow queries from workload evidence.
+2. Review the execution plan.
+3. Identify predicates, joins, sorting and grouping.
+4. Inspect existing indexes.
+5. Check cardinality and data distribution.
+6. Design the smallest useful index.
+7. Test with representative data.
+8. Measure read and write impact.
+9. Review redundant indexes.
+10. Monitor after deployment.
+
+## 15.2 Find indexes
+
+```sql
+SHOW INDEX FROM orders;
+```
+
+## 15.3 Identify duplicate or overlapping indexes
+
+Compare index column sequences and query usage. Do not drop an index merely because its first columns overlap with another index; uniqueness, ordering, coverage and workload may differ.
+
+## 15.4 Avoid indexing every column
+
+Too many indexes can slow writes and increase memory and disk requirements.
+
+## 15.5 Sargable predicates
+
+A sargable predicate allows the optimizer to use an index efficiently.
+
+Less index-friendly:
+
+```sql
+SELECT *
+FROM orders
+WHERE YEAR(created_at) = 2026;
+```
+
+Often more index-friendly:
+
+```sql
+SELECT *
+FROM orders
+WHERE created_at >= '2026-01-01'
+  AND created_at <  '2027-01-01';
+```
+
+The exact plan still depends on indexes and optimizer estimates.
+
+## 15.6 Avoid implicit conversions
+
+Keep compared columns and parameters compatible in data type, character set and collation where possible.
+
+## 15.7 Index usage evidence
+
+Use execution plans, Performance Schema, slow query data and workload analysis. No single counter gives a complete picture of index usefulness.
+
+# 16. Buffer Pool Tuning
+
+## 16.1 What is the InnoDB buffer pool?
+
+The buffer pool is the main memory cache for InnoDB data and index pages. It reduces physical disk reads by keeping frequently accessed pages in memory.
+
+## 16.2 Inspect buffer-pool settings
+
+```sql
+SHOW VARIABLES LIKE 'innodb_buffer_pool_size';
+SHOW VARIABLES LIKE 'innodb_buffer_pool_instances';
+```
+
+Some variables have changed or been deprecated in newer MySQL releases. Check the exact version.
+
+## 16.3 Initial sizing
+
+Buffer-pool sizing depends on:
+- Total system RAM.
+- Other processes on the host.
+- Connection memory.
+- Temporary operations.
+- Operating-system cache and services.
+- Workload working set.
+- Container or cgroup limits.
+
+Do not allocate nearly all host memory to the buffer pool on a shared server.
+
+## 16.4 Inspect buffer-pool status
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool%';
+```
+
+Useful metrics may include:
+- Read requests.
+- Reads.
+- Pages free.
+- Pages dirty.
+- Pages flushed.
+- Wait-free events.
+
+Status names and counters vary by release.
+
+## 16.5 Buffer-pool hit ratio
+
+A commonly used estimate is:
+
+```text
+Hit ratio = 1 - (Innodb_buffer_pool_reads /
+                 Innodb_buffer_pool_read_requests)
+```
+
+Calculate over a measured interval using counter deltas, not only lifetime totals.
+
+A high hit ratio does not prove that the system is optimally tuned. Sequential scans, storage latency and workload behavior still matter.
+
+## 16.6 Buffer-pool resizing
+
+Some versions support dynamic resizing. Check:
+
+```sql
+SHOW VARIABLES LIKE 'innodb_buffer_pool_size';
+```
+
+If dynamic resizing is supported, use documented runtime controls and monitor memory and latency. Other versions require configuration changes and restart.
+
+## 16.7 Avoid common mistakes
+
+- Allocating too much RAM.
+- Ignoring connection memory.
+- Using one hit-ratio number as the only tuning metric.
+- Increasing buffer pool when the workload is CPU-bound.
+- Ignoring dirty-page flushing and storage latency.
+
+# 17. InnoDB Redo Log Tuning
+
+## 17.1 Purpose of redo logs
+
+InnoDB redo logs record changes required for crash recovery. Redo capacity affects checkpoint behavior and the amount of redo that can be retained.
+
+## 17.2 Inspect redo variables
+
+```sql
+SHOW VARIABLES LIKE 'innodb%log%';
+```
+
+Depending on version, relevant variables may include:
+- `innodb_redo_log_capacity`
+- `innodb_log_file_size`
+- `innodb_log_files_in_group`
+
+These are not universally available or equivalent across MySQL and MariaDB.
+
+## 17.3 Redo capacity considerations
+
+Too little redo capacity for a write-intensive workload can increase checkpoint pressure. Increasing capacity can provide more room for bursts but does not fix slow storage or excessive writes.
+
+## 17.4 Monitor InnoDB
+
+```sql
+SHOW ENGINE INNODB STATUS\G
+```
+
+Review log sequence and checkpoint information where available, along with dirty pages and I/O activity.
+
+## 17.5 Safe tuning process
+
+1. Record current settings.
+2. Capture write workload and storage metrics.
+3. Review version-specific redo controls.
+4. Estimate workload requirements.
+5. Change using supported procedures.
+6. Monitor checkpoint pressure and recovery behavior.
+7. Keep a rollback plan.
+
+Never delete or rename active redo files.
+
+# 18. Connection Tuning
+
+## 18.1 Why connections matter
+
+Each connection consumes resources. Excessive connections can increase memory usage, scheduling overhead and contention.
+
+## 18.2 Inspect connection variables
+
+```sql
+SHOW VARIABLES LIKE 'max_connections';
+SHOW VARIABLES LIKE 'max_user_connections';
+SHOW VARIABLES LIKE 'wait_timeout';
+SHOW VARIABLES LIKE 'interactive_timeout';
+```
+
+## 18.3 Inspect connection status
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Threads_connected';
+SHOW GLOBAL STATUS LIKE 'Threads_running';
+SHOW GLOBAL STATUS LIKE 'Max_used_connections';
+SHOW GLOBAL STATUS LIKE 'Connections';
+SHOW GLOBAL STATUS LIKE 'Aborted_connects';
+```
+
+## 18.4 Connection pooling
+
+Connection pools reduce repeated connection setup and can limit concurrent database sessions.
+
+Configure:
+- Pool minimum and maximum.
+- Connection lifetime.
+- Idle timeout.
+- Acquisition timeout.
+- Retry behavior.
+- Per-application pool limits.
+
+Avoid setting pool sizes without considering total application instances.
+
+## 18.5 max_connections
+
+Increasing `max_connections` does not necessarily increase throughput. It can allow more concurrent work to overwhelm CPU, memory or storage.
+
+Set a limit based on tested capacity and reserve operational headroom.
+
+## 18.6 Connection errors
+
+Investigate:
+- Connection saturation.
+- Authentication failures.
+- Network interruptions.
+- Too many connections.
+- Application pool leaks.
+- Long-lived idle sessions.
+
+# 19. Thread Management
+
+## 19.1 Thread model
+
+MySQL and MariaDB use server threads to process client sessions and background tasks. Exact thread architecture and thread-pool features differ.
+
+## 19.2 Inspect thread status
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Threads%';
+```
+
+Common counters include:
+- `Threads_connected`
+- `Threads_running`
+- `Threads_created`
+- `Threads_cached`
+
+## 19.3 Thread cache
+
+A thread cache can reduce the cost of creating new connection threads in supported configurations.
+
+Inspect:
+
+```sql
+SHOW VARIABLES LIKE 'thread_cache_size';
+```
+
+Tune based on connection churn and observed thread creation, not arbitrary rules.
+
+## 19.4 Thread pool
+
+Some MySQL editions and MariaDB releases support thread-pool implementations. Availability, licensing and variables differ.
+
+A thread pool can limit active execution threads and reduce context-switching under high connection counts, but it is not automatically faster for every workload.
+
+## 19.5 CPU scheduling
+
+Review:
+- CPU saturation.
+- Run queue.
+- Context switching.
+- Active query count.
+- Lock contention.
+- Thread pool queueing.
+
+Use operating-system tools with database metrics.
+
+# 20. Temporary Table Optimization
+
+## 20.1 Why temporary tables are created
+
+The server may use internal temporary tables for:
+- GROUP BY.
+- DISTINCT.
+- ORDER BY.
+- Derived tables.
+- CTE processing.
+- Materialization.
+- Certain UNION operations.
+
+## 20.2 Inspect temporary-table counters
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Created_tmp%';
+```
+
+Counters commonly include:
+- `Created_tmp_tables`
+- `Created_tmp_disk_tables`
+
+Interpret deltas over time.
+
+## 20.3 Memory and disk temporary tables
+
+Temporary-table engine and spill behavior differ by MySQL/MariaDB version. Large intermediate results may use disk-backed temporary storage.
+
+## 20.4 Inspect temporary-table variables
+
+```sql
+SHOW VARIABLES LIKE 'tmp_table_size';
+SHOW VARIABLES LIKE 'max_heap_table_size';
+SHOW VARIABLES LIKE 'temptable%';
+```
+
+Not all variables apply to every release.
+
+## 20.5 Reduce temporary-table work
+
+- Return fewer columns.
+- Filter earlier where logically valid.
+- Avoid unnecessary DISTINCT.
+- Review GROUP BY and ORDER BY.
+- Add suitable indexes.
+- Reduce intermediate row counts.
+- Rewrite unnecessary derived-table materialization.
+
+Do not simply increase temporary-table limits without calculating per-session memory exposure.
+
+# 21. Sort and Join Optimization
+
+## 21.1 Sorting
+
+Sorting may occur when an index cannot satisfy the requested order.
+
+Example:
+
+```sql
+SELECT order_id, created_at
+FROM orders
+WHERE customer_id = 1001
+ORDER BY created_at DESC
+LIMIT 50;
+```
+
+A suitable composite index may support the filter and order.
+
+## 21.2 Filesort
+
+`Using filesort` indicates a sorting operation. It does not necessarily mean the sort is performed on disk.
+
+## 21.3 Sort inspection
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Sort%';
+SHOW VARIABLES LIKE 'sort_buffer_size';
+```
+
+Sort-buffer behavior is per operation or session in relevant contexts. Increasing it globally can create high memory exposure under concurrency.
+
+## 21.4 Join optimization
+
+Use indexes on join columns where they support the access path.
+
+Example:
+
+```sql
+SELECT c.customer_id, c.name, o.order_id
+FROM customers AS c
+JOIN orders AS o
+  ON o.customer_id = c.customer_id
+WHERE c.status = 'ACTIVE';
+```
+
+Potential indexes:
+
+```sql
+CREATE INDEX idx_customers_status_id
+ON customers (status, customer_id);
+
+CREATE INDEX idx_orders_customer
+ON orders (customer_id);
+```
+
+Validate the actual plan and workload before creating them.
+
+## 21.5 Avoid accidental Cartesian products
+
+Always review join conditions. Missing join predicates can multiply rows dramatically.
+
+## 21.6 Join order
+
+The optimizer chooses join order based on cost estimates. If estimates are wrong, review statistics and data distribution before forcing join order.
+
+## 21.7 Join buffer
+
+Some joins may use join buffers when suitable indexes are unavailable. Increasing join-buffer memory is not a substitute for fixing a poor join design.
+
+Inspect the plan and relevant version-specific variables before tuning.
+
+# 22. Slow Query Analysis
+
+## 22.1 What is the slow query log?
+
+The slow query log records statements that meet configured logging conditions.
+
+It is a primary source for identifying expensive SQL.
+
+## 22.2 Inspect configuration
+
+```sql
+SHOW VARIABLES LIKE 'slow_query_log';
+SHOW VARIABLES LIKE 'slow_query_log_file';
+SHOW VARIABLES LIKE 'long_query_time';
+SHOW VARIABLES LIKE 'log_queries_not_using_indexes';
+```
+
+## 22.3 Enable in configuration
+
+Illustrative configuration:
+
+```ini
+[mysqld]
+slow_query_log = ON
+long_query_time = 1
+```
+
+The threshold is workload-specific. Logging every query that does not use an index can produce substantial noise and volume.
+
+## 22.4 Inspect the log
+
+```bash
+sudo tail -f /var/log/mysql/mysql-slow.log
+```
+
+Use the actual configured log path.
+
+## 22.5 Summarize slow queries
+
+Percona Toolkit's `pt-query-digest` is commonly used to aggregate slow-query logs. Confirm compatibility and install from a trusted package source.
+
+Example:
+
+```bash
+pt-query-digest /var/log/mysql/mysql-slow.log
+```
+
+## 22.6 What to analyze
+
+- Query frequency.
+- Total execution time.
+- Average and percentile latency.
+- Rows examined.
+- Rows sent.
+- Lock time.
+- Query patterns.
+- Parameter distribution.
+- Temporary-table and sort behavior.
+
+## 22.7 Query normalization
+
+Group similar statements by normalized query pattern to identify high-impact query families rather than investigating only individual SQL strings.
+
+## 22.8 Slow query tuning workflow
+
+1. Identify high total-time or high-latency patterns.
+2. Capture representative SQL and parameters.
+3. Review EXPLAIN.
+4. Check actual execution behavior.
+5. Inspect indexes and data distribution.
+6. Rewrite SQL where justified.
+7. Test under realistic concurrency.
+8. Deploy safely.
+9. Compare before/after metrics.
+
+# 23. Performance Schema
+
+## 23.1 What is Performance Schema?
+
+Performance Schema is a MySQL instrumentation framework that collects runtime information about server activity. MariaDB provides Performance Schema support with differences in coverage and implementation by release.
+
+It can help analyze:
+- Statement execution.
+- Wait events.
+- Stages.
+- Locks.
+- Sessions.
+- File I/O.
+- Table I/O.
+- Memory instrumentation where available.
+
+## 23.2 Check availability
+
+```sql
+SHOW VARIABLES LIKE 'performance_schema';
+```
+
+## 23.3 Statement summary
+
+MySQL commonly exposes statement summaries through:
+
+```sql
+SELECT
+    DIGEST_TEXT,
+    COUNT_STAR,
+    ROUND(SUM_TIMER_WAIT / 1000000000000, 3) AS total_seconds,
+    ROUND(AVG_TIMER_WAIT / 1000000000000, 6) AS avg_seconds,
+    SUM_ROWS_EXAMINED,
+    SUM_ROWS_SENT
+FROM performance_schema.events_statements_summary_by_digest
+ORDER BY SUM_TIMER_WAIT DESC
+LIMIT 20;
+```
+
+Timer units and table availability should be confirmed for the server version.
+
+## 23.4 Current sessions
+
+```sql
+SELECT *
+FROM performance_schema.threads;
+```
+
+Use selected columns and filters in production to avoid unnecessary output.
+
+## 23.5 Table I/O summaries
+
+MySQL commonly provides:
+
+```sql
+SELECT *
+FROM performance_schema.table_io_waits_summary_by_table
+ORDER BY SUM_TIMER_WAIT DESC
+LIMIT 20;
+```
+
+## 23.6 Wait-event analysis
+
+Wait summaries can reveal time spent waiting for:
+- File I/O.
+- Locks.
+- Synchronization.
+- Metadata locks.
+- Other instrumented events.
+
+## 23.7 Metadata locks
+
+Where supported:
+
+```sql
+SELECT *
+FROM performance_schema.metadata_locks;
+```
+
+A long-running transaction or DDL operation may block other statements through metadata locks.
+
+## 23.8 Performance Schema overhead
+
+Instrumentation has overhead and consumes memory. Enable only what is needed, and monitor impact in high-throughput environments.
+
+## 23.9 MySQL sys schema
+
+MySQL's sys schema provides human-readable views over Performance Schema and Information Schema data in supported installations.
+
+Examples:
+
+```sql
+SELECT * FROM sys.statement_analysis
+ORDER BY total_latency DESC
+LIMIT 10;
+```
+
+```sql
+SELECT * FROM sys.schema_index_statistics
+ORDER BY rows_selected DESC;
+```
+
+View availability and column names vary by release.
+
+# 24. Query Optimization
+
+## 24.1 Start with the workload
+
+Optimize the queries that consume the most total resources or violate application latency objectives.
+
+A query that takes 2 seconds once per day may matter less than one that takes 20 milliseconds and executes thousands of times per minute.
+
+## 24.2 Select only required columns
+
+Avoid:
+
+```sql
+SELECT *
+FROM customers
+WHERE customer_id = 1001;
+```
+
+Prefer:
+
+```sql
+SELECT customer_id, name, email
+FROM customers
+WHERE customer_id = 1001;
+```
+
+This can reduce network transfer, row materialization and memory use.
+
+## 24.3 Filter early
+
+Use selective predicates where logically valid to reduce rows processed by later operations.
+
+## 24.4 Use suitable indexes
+
+Align indexes with:
+- Equality predicates.
+- Range predicates.
+- Join columns.
+- Ordering.
+- Grouping.
+- Common query patterns.
+
+## 24.5 Avoid functions on indexed columns where possible
+
+Less index-friendly:
+
+```sql
+SELECT *
+FROM users
+WHERE LOWER(email) = 'user@example.com';
+```
+
+Alternatives may include normalized stored values, suitable collations or functional indexes where supported. Choose based on case-sensitivity requirements and release support.
+
+## 24.6 Avoid unnecessary subqueries and materialization
+
+A subquery is not inherently slow. Inspect the actual plan and compare a rewrite only when it preserves semantics.
+
+## 24.7 Use LIMIT carefully
+
+`LIMIT` can reduce result transfer, but without a suitable order and access path the server may still scan or sort many rows.
+
+## 24.8 Pagination
+
+Large `OFFSET` values can require the server to walk past many rows.
+
+Keyset pagination can be more efficient:
+
+```sql
+SELECT order_id, created_at
+FROM orders
+WHERE order_id > 500000
+ORDER BY order_id
+LIMIT 100;
+```
+
+Use a stable, unique ordering key and ensure the predicate matches the intended pagination semantics.
+
+## 24.9 Avoid N+1 query patterns
+
+An application that executes one query per returned row can generate excessive round trips. Consider joins or batched retrieval where appropriate.
+
+## 24.10 Query rewrite checklist
+
+- Is the result set larger than necessary?
+- Are predicates sargable?
+- Are types compatible?
+- Are join conditions complete?
+- Is sorting avoidable through index order?
+- Is grouping necessary?
+- Are duplicate rows being generated?
+- Are repeated queries being cached or batched appropriately?
+- Does the plan match the expected data distribution?
+
+# 25. Database Benchmarking
+
+## 25.1 Why benchmark?
+
+Benchmarking measures performance under a controlled workload and helps compare configurations or versions.
+
+## 25.2 Common tools
+
+- `sysbench`
+- MySQL Shell utilities where suitable.
+- Application-specific load testing.
+- Custom SQL workload runners.
+- `mysqlslap` for selected simple tests.
+
+Use a trusted package source and verify tool compatibility.
+
+## 25.3 sysbench example
+
+Prepare a disposable test database and table using the sysbench version's documented workflow.
+
+Example command shape:
+
+```bash
+sysbench oltp_read_write \
+  --mysql-host=127.0.0.1 \
+  --mysql-port=3306 \
+  --mysql-user=bench_user \
+  --mysql-password='REPLACE_WITH_SECRET' \
+  --mysql-db=sbtest \
+  --tables=8 \
+  --table-size=100000 \
+  prepare
+```
+
+Run:
+
+```bash
+sysbench oltp_read_write \
+  --mysql-host=127.0.0.1 \
+  --mysql-port=3306 \
+  --mysql-user=bench_user \
+  --mysql-password='REPLACE_WITH_SECRET' \
+  --mysql-db=sbtest \
+  --tables=8 \
+  --table-size=100000 \
+  --threads=16 \
+  --time=60 \
+  --report-interval=10 \
+  run
+```
+
+Cleanup only the disposable benchmark schema:
+
+```bash
+sysbench oltp_read_write \
+  --mysql-host=127.0.0.1 \
+  --mysql-port=3306 \
+  --mysql-user=bench_user \
+  --mysql-password='REPLACE_WITH_SECRET' \
+  --mysql-db=sbtest \
+  --tables=8 \
+  cleanup
+```
+
+Check the syntax for the installed sysbench release. Never run benchmark cleanup against application data.
+
+## 25.4 Benchmark metrics
+
+Record:
+- Transactions per second.
+- Queries per second.
+- Average latency.
+- p95 and p99 latency if available.
+- Errors.
+- CPU.
+- Memory.
+- Disk IOPS and latency.
+- Buffer-pool behavior.
+- Lock waits.
+- Replication lag.
+
+## 25.5 Benchmark design
+
+Keep constant:
+- Dataset.
+- Data distribution.
+- Server version.
+- Hardware.
+- Client location.
+- Concurrency.
+- Test duration.
+- Warm-up period.
+- Query mix.
+
+Change one parameter at a time.
+
+## 25.6 Avoid misleading benchmarks
+
+- Do not compare a cold cache with a warm cache.
+- Do not benchmark only on an idle server if production is concurrent.
+- Do not ignore p95/p99 latency.
+- Do not run destructive tests on production.
+- Do not compare different datasets or query mixes.
+- Do not use one synthetic workload as proof of application performance.
+
+---
+
+# Practical DBA Labs
+
+Use a disposable environment with representative data. Record baseline results before making changes.
+
+## Lab 1 – Capture a performance baseline
+
+Collect CPU, memory, disk, connection and database status metrics.
+
+**Expected outcome:** A baseline report with workload and hardware context.
+
+## Lab 2 – Read a basic EXPLAIN plan
+
+Create a test table and compare a query using a primary key with a query using a non-indexed column.
+
+**Expected outcome:** Recognize access types and estimated rows.
+
+## Lab 3 – Compare EXPLAIN and runtime analysis
+
+Run a safe SELECT with EXPLAIN and the supported actual-execution analysis command.
+
+**Expected outcome:** Compare estimated and actual rows and time.
+
+## Lab 4 – Inspect optimizer statistics
+
+Run `SHOW INDEX`, inspect cardinality and refresh statistics with `ANALYZE TABLE` in the lab.
+
+**Expected outcome:** Understand estimates and statistics refresh.
+
+## Lab 5 – Create a B-tree index
+
+Add an index to a selective test predicate and compare plans and timings.
+
+**Expected outcome:** Measure the effect of an index.
+
+## Lab 6 – Test composite-index order
+
+Create two candidate composite indexes in a lab and test several query patterns.
+
+**Expected outcome:** Understand leftmost-prefix behavior and column-order trade-offs.
+
+## Lab 7 – Test a covering index
+
+Compare a query that needs clustered-row lookups with one that can be covered by an index.
+
+**Expected outcome:** Observe plan changes and measure index size.
+
+## Lab 8 – Test full-text search
+
+Create a full-text index on a test content table and compare full-text search with a leading-wildcard LIKE query.
+
+**Expected outcome:** Understand the intended use of full-text indexing.
+
+## Lab 9 – Test a spatial index
+
+Create a test spatial table and execute supported spatial predicates.
+
+**Expected outcome:** Understand spatial data and index prerequisites.
+
+## Lab 10 – Measure cardinality and selectivity
+
+Compare a high-cardinality and low-cardinality column using grouped counts and index statistics.
+
+**Expected outcome:** Relate data distribution to access-path choices.
+
+## Lab 11 – Review buffer-pool metrics
+
+Capture buffer-pool counters at two time points and calculate interval deltas.
+
+**Expected outcome:** Interpret reads, requests, dirty pages and cache behavior.
+
+## Lab 12 – Evaluate redo settings
+
+Record redo-related variables and InnoDB status under a controlled write workload.
+
+**Expected outcome:** Understand redo capacity and checkpoint observations.
+
+## Lab 13 – Observe connection pressure
+
+Generate controlled concurrent sessions and inspect connection and thread counters.
+
+**Expected outcome:** Identify connection saturation and thread growth.
+
+## Lab 14 – Review temporary-table activity
+
+Run representative GROUP BY, DISTINCT and ORDER BY queries and inspect `Created_tmp%` counters.
+
+**Expected outcome:** Identify temporary-table-heavy patterns.
+
+## Lab 15 – Optimize a join
+
+Create test tables with suitable and unsuitable indexes, compare plans and measure execution.
+
+**Expected outcome:** Understand join order and index support.
+
+## Lab 16 – Analyze a slow-query log
+
+Enable slow logging in the lab, generate slow queries and summarize them with a supported tool.
+
+**Expected outcome:** Identify high-impact query patterns.
+
+## Lab 17 – Use Performance Schema
+
+Query statement digest summaries and table I/O summaries.
+
+**Expected outcome:** Find statements consuming significant database time.
+
+## Lab 18 – Benchmark concurrency
+
+Run controlled sysbench tests at several thread counts and record throughput and latency.
+
+**Expected outcome:** Identify the workload's concurrency response.
+
+## Lab 19 – Test a query rewrite
+
+Select one expensive query, record the original plan and timing, rewrite it without changing semantics, then compare.
+
+**Expected outcome:** A measured query optimization case study.
+
+## Lab 20 – Build a performance runbook
+
+Document steps for CPU saturation, I/O latency, slow queries, connection exhaustion, lock waits and replication lag.
+
+**Expected outcome:** A practical DBA troubleshooting runbook.
+
+---
+
+# Production DBA Performance Checklist
+
+## Measurement
+
+- [ ] Baseline recorded before tuning.
+- [ ] p50, p95 and p99 latency tracked where available.
+- [ ] Throughput and concurrency measured.
+- [ ] CPU, memory and storage monitored.
+- [ ] Peak and batch workload behavior documented.
+
+## Query analysis
+
+- [ ] High-impact queries identified.
+- [ ] EXPLAIN reviewed.
+- [ ] Actual execution analysis used safely.
+- [ ] Estimated and actual rows compared.
+- [ ] Slow-query log configured.
+- [ ] Query digest summaries reviewed.
+- [ ] Plan regressions monitored.
+
+## Indexes
+
+- [ ] Primary keys are appropriate and compact.
+- [ ] Composite indexes match workload patterns.
+- [ ] Covering indexes justified by measured benefit.
+- [ ] Redundant indexes reviewed.
+- [ ] Index write overhead considered.
+- [ ] Cardinality and selectivity interpreted correctly.
+- [ ] Full-text and spatial indexes used only for suitable workloads.
+
+## InnoDB and resources
+
+- [ ] Buffer pool sized for total host memory.
+- [ ] Buffer-pool metrics monitored.
+- [ ] Redo capacity reviewed for write workload.
+- [ ] No manual redo-file manipulation.
+- [ ] Connection limits based on tested capacity.
+- [ ] Connection pooling configured.
+- [ ] Thread behavior and contention monitored.
+- [ ] Temporary-table memory exposure considered.
+
+## Operational tuning
+
+- [ ] Sort and join operations reviewed.
+- [ ] Storage latency monitored.
+- [ ] Statistics refreshed when justified.
+- [ ] One change tested at a time.
+- [ ] Rollback plan documented.
+- [ ] Benchmark environment is representative.
+- [ ] Application behavior verified after changes.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What is database performance tuning?
+
+It is the process of measuring and improving database latency, throughput and resource efficiency while maintaining correctness and reliability.
+
+## 2. What is the difference between latency and throughput?
+
+Latency is the time taken by an operation. Throughput is the number of operations completed per unit of time.
+
+## 3. What is EXPLAIN?
+
+It displays the optimizer's expected execution plan for a SQL statement.
+
+## 4. What is EXPLAIN ANALYZE?
+
+In supported versions, it executes a query and reports actual runtime information alongside plan details.
+
+## 5. Is EXPLAIN ANALYZE safe on production?
+
+It can execute the query and consume substantial resources. Use it only after assessing the statement and workload impact.
+
+## 6. What is a query optimizer?
+
+The component that evaluates candidate execution strategies and chooses a plan based on cost estimates and available statistics.
+
+## 7. What does a full table scan mean?
+
+The engine scans table rows rather than using a selective index access path. It can be appropriate for small tables or queries returning many rows.
+
+## 8. What is a B-tree index?
+
+An ordered index structure that supports equality, range and ordered retrieval operations.
+
+## 9. What is a composite index?
+
+An index containing more than one column in a defined order.
+
+## 10. What is the leftmost-prefix principle?
+
+A composite index can generally support lookups using leading columns or leading column combinations, subject to query and optimizer conditions.
+
+## 11. What is a covering index?
+
+An index that contains all columns required by a query access path, potentially avoiding a separate clustered-row lookup.
+
+## 12. What is index cardinality?
+
+An estimate of the number of distinct values in an index or index prefix.
+
+## 13. What is index selectivity?
+
+A measure of how effectively a predicate narrows the candidate rows.
+
+## 14. Does a high-cardinality column always need an index?
+
+No. Index usefulness depends on query patterns, selectivity, write cost, storage and the optimizer's access path.
+
+## 15. Why can too many indexes hurt performance?
+
+They consume storage and memory and add work to inserts, updates and deletes.
+
+## 16. What is an InnoDB clustered index?
+
+The index structure around which InnoDB stores table rows, normally the primary key.
+
+## 17. What is a full-text index?
+
+An index designed for text search over words and terms rather than ordinary exact or range matching.
+
+## 18. What is a spatial index?
+
+An index used to accelerate supported spatial and geographic operations.
+
+## 19. What is the InnoDB buffer pool?
+
+The main memory cache for InnoDB data and index pages.
+
+## 20. How do you estimate buffer-pool hit ratio?
+
+A common estimate uses one minus physical buffer-pool reads divided by logical read requests, calculated over interval deltas.
+
+## 21. Should the buffer pool use all system RAM?
+
+No. Memory must be reserved for the operating system, connections, temporary work, other services and server overhead.
+
+## 22. What is the purpose of InnoDB redo logs?
+
+They support crash recovery by recording changes needed to recover data pages.
+
+## 23. Does increasing redo capacity always improve performance?
+
+No. It may reduce checkpoint pressure for some workloads but does not fix slow storage or excessive write volume.
+
+## 24. Why can too many connections hurt performance?
+
+They increase memory usage, scheduling overhead and contention, potentially overwhelming CPU and storage.
+
+## 25. What is connection pooling?
+
+A technique that reuses database connections and limits the number of concurrent sessions created by applications.
+
+## 26. What is a thread cache?
+
+A mechanism that reuses server threads to reduce thread-creation overhead in supported configurations.
+
+## 27. What is a thread pool?
+
+A mechanism that manages active database execution threads to control concurrency and reduce overhead in suitable workloads.
+
+## 28. Why are internal temporary tables created?
+
+They support operations such as grouping, sorting, DISTINCT, materialization and some subquery processing.
+
+## 29. Does `Using filesort` always mean disk sorting?
+
+No. It indicates a sorting operation not satisfied directly by index order. The sort may remain in memory.
+
+## 30. How do you optimize joins?
+
+Review join conditions and order, use suitable indexes, reduce unnecessary rows and validate the execution plan.
+
+## 31. What is a slow query log?
+
+A server log that records statements meeting configured slow-query conditions.
+
+## 32. What is Performance Schema?
+
+A server instrumentation framework that provides runtime data about statements, waits, sessions, locks and I/O.
+
+## 33. What is a query digest?
+
+A normalized representation used to group similar SQL statements for workload analysis.
+
+## 34. Why should statistics be refreshed?
+
+Stale or inaccurate statistics can cause the optimizer to estimate row counts incorrectly and select poor plans.
+
+## 35. What is a sargable predicate?
+
+A predicate structured so the optimizer can use an index efficiently where a suitable index exists.
+
+## 36. Why can `SELECT *` be inefficient?
+
+It may retrieve unnecessary columns, increase I/O and network transfer, and prevent a narrow covering-index access path.
+
+## 37. What is keyset pagination?
+
+A pagination approach that uses a stable ordered key as the continuation condition rather than skipping a large OFFSET.
+
+## 38. What is database benchmarking?
+
+Measuring database behavior under a controlled workload to compare configurations, versions or hardware.
+
+## 39. Which metrics should a DBA record during benchmarking?
+
+Throughput, latency percentiles, errors, CPU, memory, disk latency, I/O, lock waits and replication behavior.
+
+## 40. What is the safest tuning methodology?
+
+Measure a baseline, identify the bottleneck, change one thing at a time, test representative workloads, compare results and retain a rollback plan.
+
+---
+
+# Recommended Learning Sequence
+
+1. Understand performance metrics and baseline collection.
+2. Study query execution architecture.
+3. Learn EXPLAIN and actual execution analysis.
+4. Understand optimizer statistics and plan selection.
+5. Study B-tree and composite indexes.
+6. Practice covering, full-text and spatial indexes.
+7. Learn cardinality, selectivity and index optimization.
+8. Tune buffer pool and understand redo capacity.
+9. Analyze connections and thread behavior.
+10. Optimize temporary tables, sorting and joins.
+11. Analyze slow-query logs.
+12. Use Performance Schema and sys schema.
+13. Rewrite and validate expensive SQL.
+14. Benchmark with representative workloads.
+15. Build repeatable production tuning runbooks.
+
+# Official Documentation and References
+
+## MySQL
+
+- [MySQL Reference Manual](https://dev.mysql.com/doc/refman/en/)
+- [EXPLAIN](https://dev.mysql.com/doc/refman/en/explain.html)
+- [EXPLAIN ANALYZE](https://dev.mysql.com/doc/refman/en/explain.html#explain-analyze)
+- [Optimizer Overview](https://dev.mysql.com/doc/refman/en/optimizer-overview.html)
+- [InnoDB Index Types](https://dev.mysql.com/doc/refman/en/innodb-index-types.html)
+- [InnoDB Buffer Pool](https://dev.mysql.com/doc/refman/en/innodb-buffer-pool.html)
+- [InnoDB Redo Log](https://dev.mysql.com/doc/refman/en/innodb-redo-log.html)
+- [Slow Query Log](https://dev.mysql.com/doc/refman/en/slow-query-log.html)
+- [Performance Schema](https://dev.mysql.com/doc/refman/en/performance-schema.html)
+- [sys Schema](https://dev.mysql.com/doc/refman/en/sys-schema.html)
+
+## MariaDB
+
+- [MariaDB Server Documentation](https://mariadb.com/docs/server/)
+- [EXPLAIN](https://mariadb.com/docs/server/reference/sql-statements/administrative-sql-statements/analyze-and-explain-statements/explain/)
+- [ANALYZE Statement](https://mariadb.com/docs/server/reference/sql-statements/administrative-sql-statements/analyze-and-explain-statements/analyze-statement/)
+- [Query Optimizer](https://mariadb.com/docs/server/ha-and-performance/optimization-and-tuning/query-optimizations/)
+- [InnoDB Buffer Pool](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-buffer-pool/)
+- [Slow Query Log](https://mariadb.com/docs/server/server-management/server-monitoring-logs/slow-query-log/)
+- [Performance Schema](https://mariadb.com/docs/server/reference/system-tables/performance-schema/)
+
+## Benchmarking
+
+- [sysbench project](https://github.com/akopytov/sysbench)
+- [Percona Toolkit](https://docs.percona.com/percona-toolkit/)
+
+---
+
+**Module 10 complete – Performance Tuning and Optimization.**
+
+Next recommended module: **Module 11 – Monitoring and Troubleshooting**, covering server health, status variables, logs, Performance Schema monitoring, resource metrics, alerting, incident diagnosis and production runbooks.

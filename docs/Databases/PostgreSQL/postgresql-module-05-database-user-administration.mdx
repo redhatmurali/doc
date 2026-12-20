@@ -1,0 +1,2376 @@
+---
+title: Module 05 – Database and User Administration
+description: Practical PostgreSQL DBA guide to database, schema, tablespace, role and user administration, privileges, ownership, connections, capacity checks and migration fundamentals.
+sidebar_position: 5
+---
+
+# Module 05 – Database and User Administration
+
+## Module objective
+
+This module covers the everyday administrative work required to manage PostgreSQL databases, schemas, tablespaces, roles, users, privileges, ownership, connections and database capacity. It also introduces safe migration practices.
+
+The focus is on production DBA operations: create objects with a clear ownership model, grant only the access required, avoid privilege surprises, manage connections responsibly and plan database changes with a rollback strategy.
+
+**Lab environment:** A disposable PostgreSQL instance on Linux with access to a database administrator role. Use a separate lab database and roles; do not practise destructive commands on production data.
+
+**Version note:** Commands and catalog columns can vary between PostgreSQL major releases. Check the documentation for the server version. Examples use modern PostgreSQL syntax.
+
+## Learning outcomes
+
+After completing this module, you should be able to:
+
+- Create, inspect, alter and safely drop databases.
+- Manage schemas and tablespaces.
+- Create login and group roles.
+- Understand role membership and inheritance.
+- Grant and revoke database and object privileges.
+- Configure default privileges for future objects.
+- Manage ownership and transfer objects safely.
+- Inspect and manage active connections.
+- Measure database, schema, table and index sizes.
+- Understand the foundations of PostgreSQL database migration.
+
+---
+
+# 1. Database Creation and Management
+
+## 1.1 What is a database?
+
+A PostgreSQL database is a logical container within a PostgreSQL cluster. It contains schemas, tables, views, indexes, sequences, functions, types and other database objects.
+
+A PostgreSQL cluster can host multiple databases. Roles and tablespaces are cluster-wide objects, while schemas and most application objects belong to an individual database.
+
+## 1.2 List databases
+
+Using `psql`:
+
+```sql
+\l
+```
+
+Detailed listing:
+
+```sql
+\l+
+```
+
+Using SQL:
+
+```sql
+SELECT oid,
+       datname,
+       pg_get_userbyid(datdba) AS owner,
+       pg_encoding_to_char(encoding) AS encoding,
+       datcollate,
+       datctype,
+       datallowconn,
+       datistemplate
+FROM pg_database
+ORDER BY datname;
+```
+
+## 1.3 Create a database
+
+Basic syntax:
+
+```sql
+CREATE DATABASE appdb;
+```
+
+With explicit owner, encoding and connection limit:
+
+```sql
+CREATE DATABASE appdb
+    WITH
+    OWNER = app_owner
+    ENCODING = 'UTF8'
+    CONNECTION LIMIT = 100;
+```
+
+The owner role must exist and the executing role must have the required privilege, normally superuser or `CREATEDB` subject to ownership and version-specific rules.
+
+## 1.4 Create from a template
+
+PostgreSQL normally creates a database by copying a template database.
+
+```sql
+CREATE DATABASE reporting
+    TEMPLATE template0
+    OWNER report_owner
+    ENCODING 'UTF8';
+```
+
+`template0` is useful when you need a clean template unaffected by local modifications to `template1`, especially when selecting locale or encoding options that differ from the standard template.
+
+The source template must not have active connections when it is copied.
+
+## 1.5 Database naming practices
+
+Use consistent, meaningful names:
+
+- `app_production`
+- `app_staging`
+- `app_development`
+- `reporting`
+- `analytics_lab`
+
+Avoid names that are ambiguous, environment-neutral or likely to collide with reserved identifiers. Unquoted identifiers are folded to lowercase.
+
+## 1.6 Inspect database properties
+
+```sql
+SELECT d.datname,
+       pg_get_userbyid(d.datdba) AS owner,
+       d.datallowconn,
+       d.datconnlimit,
+       d.datistemplate,
+       pg_encoding_to_char(d.encoding) AS encoding
+FROM pg_database AS d
+ORDER BY d.datname;
+```
+
+## 1.7 Connect to a database
+
+From `psql`:
+
+```sql
+\c appdb
+```
+
+From Linux:
+
+```bash
+psql -h db01.example.internal -p 5432 -U app_user -d appdb
+```
+
+Do not place passwords directly in command-line arguments. Use an approved password prompt, `.pgpass` with restrictive permissions, a secret manager or an approved authentication mechanism.
+
+## 1.8 Database owner versus database privileges
+
+The database owner has broad control over the database object itself, but ownership of the database does not automatically mean ownership of every object inside it. Tables, schemas, functions and other objects can have different owners.
+
+Plan ownership at database creation time and use a dedicated non-login owner role where appropriate.
+
+---
+
+# 2. Database Modification
+
+## 2.1 ALTER DATABASE
+
+Use `ALTER DATABASE` to modify supported database-level properties.
+
+Change owner:
+
+```sql
+ALTER DATABASE appdb OWNER TO app_owner;
+```
+
+Rename:
+
+```sql
+ALTER DATABASE appdb RENAME TO appdb_new;
+```
+
+Set connection limit:
+
+```sql
+ALTER DATABASE appdb CONNECTION LIMIT 150;
+```
+
+Allow or prevent new connections:
+
+```sql
+ALTER DATABASE appdb ALLOW_CONNECTIONS true;
+ALTER DATABASE appdb ALLOW_CONNECTIONS false;
+```
+
+Preventing connections does not automatically disconnect existing sessions.
+
+## 2.2 Set database-level parameters
+
+A database-level setting applies to new sessions connecting to that database, unless overridden by a higher-precedence session or role setting.
+
+```sql
+ALTER DATABASE appdb
+SET statement_timeout = '60s';
+```
+
+Remove a database-level setting:
+
+```sql
+ALTER DATABASE appdb
+RESET statement_timeout;
+```
+
+Inspect database-specific settings:
+
+```sql
+SELECT
+    d.datname,
+    unnest(d.datconfig) AS setting
+FROM pg_database AS d
+WHERE d.datname = 'appdb';
+```
+
+## 2.3 Database-level settings and precedence
+
+Settings can come from server configuration, role settings, database settings, client startup options and session-level commands. Inspect the active value in the connected session:
+
+```sql
+SHOW statement_timeout;
+```
+
+Use `pg_settings` to inspect the effective value and source:
+
+```sql
+SELECT name, setting, source, context
+FROM pg_settings
+WHERE name = 'statement_timeout';
+```
+
+## 2.4 Rename limitations
+
+A database cannot normally be renamed while connected sessions are using it. Connect to a different database, terminate or drain existing connections according to an approved procedure, and then rename.
+
+## 2.5 Connection limit considerations
+
+A database connection limit is not a substitute for role-level limits, server `max_connections`, connection pooling or application-side controls. Reserve capacity for administrative access and critical services.
+
+---
+
+# 3. Database Deletion
+
+## 3.1 DROP DATABASE
+
+`DROP DATABASE` permanently removes a database and its contents.
+
+```sql
+DROP DATABASE appdb;
+```
+
+This is destructive and cannot be undone by PostgreSQL after completion. Confirm backups and approvals before execution.
+
+## 3.2 Use IF EXISTS
+
+```sql
+DROP DATABASE IF EXISTS appdb_old;
+```
+
+This avoids an error if the named database does not exist. It does not make the operation safe.
+
+## 3.3 Drop database with active connections
+
+PostgreSQL does not allow a database to be dropped while active sessions are connected to it.
+
+A modern PostgreSQL release supports:
+
+```sql
+DROP DATABASE appdb WITH (FORCE);
+```
+
+This attempts to terminate connections and drop the database, subject to restrictions such as prepared transactions, active logical replication slots or subscriptions. Verify support and behavior for the exact release.
+
+A controlled manual approach:
+
+1. Notify application owners.
+2. Stop or drain application traffic.
+3. Connect to a different database.
+4. Prevent new connections if appropriate.
+5. Inspect active sessions.
+6. Terminate eligible sessions.
+7. Drop the database.
+8. Verify that it is gone.
+
+## 3.4 Inspect active sessions
+
+```sql
+SELECT pid,
+       usename,
+       application_name,
+       client_addr,
+       state,
+       backend_start,
+       xact_start,
+       query
+FROM pg_stat_activity
+WHERE datname = 'appdb'
+ORDER BY backend_start;
+```
+
+## 3.5 Terminate sessions
+
+```sql
+SELECT pg_terminate_backend(pid)
+FROM pg_stat_activity
+WHERE datname = 'appdb'
+  AND pid <> pg_backend_pid();
+```
+
+Run this only after approval and after checking application impact. Termination rolls back active transactions and disconnects clients. It is not a harmless cleanup command.
+
+## 3.6 Pre-drop checklist
+
+- [ ] Correct environment and database name confirmed.
+- [ ] Application owner approval obtained.
+- [ ] Backup and retention requirements checked.
+- [ ] Required data exported or migrated.
+- [ ] Application traffic drained.
+- [ ] Active sessions reviewed.
+- [ ] Dependencies and subscriptions reviewed.
+- [ ] Drop command reviewed by another operator for production.
+- [ ] Post-drop inventory updated.
+
+---
+
+# 4. Schema Management
+
+## 4.1 What is a schema?
+
+A schema is a namespace inside a database. It organizes database objects and can be used to separate application components, teams or access boundaries.
+
+Examples:
+
+- `public`
+- `sales`
+- `finance`
+- `reporting`
+- `staging`
+
+Schemas are database-local. A schema in one database is not directly available in another database.
+
+## 4.2 List schemas
+
+In `psql`:
+
+```sql
+\dn
+\dn+
+```
+
+Using SQL:
+
+```sql
+SELECT nspname AS schema_name,
+       pg_get_userbyid(nspowner) AS owner
+FROM pg_namespace
+ORDER BY nspname;
+```
+
+## 4.3 Create a schema
+
+```sql
+CREATE SCHEMA sales;
+```
+
+With explicit owner:
+
+```sql
+CREATE SCHEMA sales AUTHORIZATION app_owner;
+```
+
+Create a schema only after confirming the owner role and access model.
+
+## 4.4 Create a schema for a role
+
+```sql
+CREATE SCHEMA app AUTHORIZATION app_owner;
+```
+
+This gives the specified role ownership of the schema. It does not automatically make every application role a member of `app_owner`.
+
+## 4.5 Rename a schema
+
+```sql
+ALTER SCHEMA sales RENAME TO sales_archive;
+```
+
+Check dependent application SQL, search paths, views, functions and migration scripts before renaming.
+
+## 4.6 Change schema owner
+
+```sql
+ALTER SCHEMA sales OWNER TO app_owner;
+```
+
+Changing schema ownership does not automatically change ownership of all objects inside the schema.
+
+## 4.7 Drop schema
+
+Drop an empty schema:
+
+```sql
+DROP SCHEMA sales;
+```
+
+Drop a schema and its contained objects:
+
+```sql
+DROP SCHEMA sales CASCADE;
+```
+
+`CASCADE` can remove dependent objects beyond the immediate schema contents. Review dependencies before use.
+
+## 4.8 Schema search path
+
+```sql
+SHOW search_path;
+```
+
+Set for a session:
+
+```sql
+SET search_path TO sales, public;
+```
+
+Set for a role and database:
+
+```sql
+ALTER ROLE app_user IN DATABASE appdb
+SET search_path = sales, public;
+```
+
+Schema search paths are security-sensitive. A role with `CREATE` permission on a schema in another role's search path may be able to influence object resolution. Restrict schema creation privileges and use schema-qualified names in sensitive code.
+
+## 4.9 Schema privileges
+
+```sql
+GRANT USAGE ON SCHEMA sales TO app_user;
+GRANT CREATE ON SCHEMA sales TO app_developer;
+```
+
+`USAGE` permits object-name lookup within the schema, subject to privileges on the objects themselves. `CREATE` permits creation of objects in the schema.
+
+---
+
+# 5. Tablespace Management
+
+## 5.1 What is a tablespace?
+
+A tablespace is a named storage location for PostgreSQL database objects. It allows relation storage to be placed in a filesystem location other than the cluster's default data area.
+
+Tablespaces are cluster-wide objects, but objects in a database can be assigned to them.
+
+Tablespaces are not a substitute for backup, replication or high availability.
+
+## 5.2 List tablespaces
+
+In `psql`:
+
+```sql
+\db+
+```
+
+Using SQL:
+
+```sql
+SELECT oid,
+       spcname,
+       pg_get_userbyid(spcowner) AS owner,
+       pg_tablespace_location(oid) AS location
+FROM pg_tablespace
+ORDER BY spcname;
+```
+
+The built-in `pg_default` and `pg_global` tablespaces have special roles and are not ordinary user-managed locations.
+
+## 5.3 Prepare a tablespace directory
+
+At the Linux level, create a dedicated empty directory owned by the PostgreSQL operating-system account.
+
+Illustrative commands:
+
+```bash
+sudo mkdir -p /data/pg-tablespaces/fastspace
+sudo chown postgres:postgres /data/pg-tablespaces/fastspace
+sudo chmod 700 /data/pg-tablespaces/fastspace
+```
+
+The service account may differ by distribution. Verify it before running commands.
+
+The path should be on a mounted filesystem with correct boot-time dependencies, capacity monitoring and backup coverage.
+
+## 5.4 Create a tablespace
+
+```sql
+CREATE TABLESPACE fastspace
+LOCATION '/data/pg-tablespaces/fastspace';
+```
+
+The command must be executed by a role with the required privilege, normally a superuser. The directory must be empty, accessible and correctly owned.
+
+## 5.5 Assign a database default tablespace
+
+```sql
+ALTER DATABASE appdb
+SET TABLESPACE fastspace;
+```
+
+This moves eligible database objects to the new tablespace as part of the operation. The database must not have active connections, and the target tablespace must be suitable. Check the release documentation and plan for potentially significant I/O and downtime.
+
+This is different from changing a default for future object creation.
+
+## 5.6 Set a role or database default tablespace
+
+For future object creation in a session context:
+
+```sql
+SET default_tablespace = 'fastspace';
+```
+
+For a database:
+
+```sql
+ALTER DATABASE appdb
+SET default_tablespace = 'fastspace';
+```
+
+For a role:
+
+```sql
+ALTER ROLE app_user
+SET default_tablespace = 'fastspace';
+```
+
+These settings influence future object creation where supported; they do not relocate existing relations.
+
+## 5.7 Create a table in a tablespace
+
+```sql
+CREATE TABLE sales.orders_archive (
+    order_id bigint,
+    created_at timestamptz
+) TABLESPACE fastspace;
+```
+
+Create an index in a tablespace:
+
+```sql
+CREATE INDEX orders_archive_created_idx
+ON sales.orders_archive (created_at)
+TABLESPACE fastspace;
+```
+
+## 5.8 Move a table or index
+
+```sql
+ALTER TABLE sales.orders_archive
+SET TABLESPACE fastspace;
+```
+
+For an index:
+
+```sql
+ALTER INDEX sales.orders_archive_created_idx
+SET TABLESPACE fastspace;
+```
+
+These operations can rewrite or move relation data and generate substantial I/O. Check locks, free space, WAL volume, backup impact and maintenance windows.
+
+## 5.9 Drop a tablespace
+
+A tablespace must be empty before it can be dropped.
+
+```sql
+DROP TABLESPACE fastspace;
+```
+
+Check for objects first:
+
+```sql
+SELECT d.datname,
+       c.oid::regclass AS relation
+FROM pg_class c
+JOIN pg_tablespace t ON t.oid = c.reltablespace
+JOIN pg_database d ON d.oid = (
+    SELECT oid FROM pg_database
+    WHERE datname = current_database()
+)
+WHERE t.spcname = 'fastspace';
+```
+
+This query inspects relations in the current database; tablespace usage must be checked across all databases in the cluster before dropping a cluster-wide tablespace.
+
+Never delete the filesystem directory first. Drop the tablespace through PostgreSQL after confirming it is empty.
+
+## 5.10 Tablespace operational risks
+
+- Filesystem unavailable at startup.
+- Incorrect owner or permissions.
+- Full filesystem.
+- Storage latency or device failure.
+- Backup omission.
+- Unplanned relation movement.
+- Confusion between default tablespace and object-specific placement.
+
+---
+
+# 6. Role Management
+
+## 6.1 What is a role?
+
+PostgreSQL uses roles for both users and groups. A role can own objects, receive privileges, connect to databases and inherit permissions from other roles.
+
+A role with `LOGIN` can authenticate as a session user. A role without `LOGIN` is commonly used as a group or ownership role.
+
+## 6.2 List roles
+
+In `psql`:
+
+```sql
+\du
+\du+
+```
+
+Using SQL:
+
+```sql
+SELECT rolname,
+       rolsuper,
+       rolinherit,
+       rolcreaterole,
+       rolcreatedb,
+       rolcanlogin,
+       rolreplication,
+       rolconnlimit,
+       rolvaliduntil
+FROM pg_roles
+ORDER BY rolname;
+```
+
+## 6.3 Create a group role
+
+```sql
+CREATE ROLE app_readonly NOLOGIN;
+```
+
+Create a developer group:
+
+```sql
+CREATE ROLE app_developer NOLOGIN;
+```
+
+A group role is a normal role without login capability, intended to receive privileges and be granted to login roles.
+
+## 6.4 Create an administrative role
+
+Example of a non-superuser role allowed to create databases:
+
+```sql
+CREATE ROLE db_operator
+    LOGIN
+    CREATEDB;
+```
+
+Grant only the attributes required. Avoid giving `SUPERUSER` to application or routine operator accounts.
+
+## 6.5 Alter role attributes
+
+```sql
+ALTER ROLE app_user LOGIN;
+ALTER ROLE app_user NOLOGIN;
+ALTER ROLE app_user CONNECTION LIMIT 20;
+ALTER ROLE app_user VALID UNTIL '2027-12-31';
+```
+
+Use expiration dates only when operationally appropriate. A role expiration is not a substitute for access review and offboarding.
+
+## 6.6 Rename a role
+
+```sql
+ALTER ROLE app_user RENAME TO app_service;
+```
+
+Review ownership, grants, application credentials, connection strings and automation before renaming.
+
+## 6.7 Drop a role
+
+A role cannot be dropped while it owns objects or has dependencies that prevent removal.
+
+```sql
+DROP ROLE app_old_user;
+```
+
+The safe workflow is to review and transfer or remove dependencies, then drop the role.
+
+Inspect ownership and dependencies before using `DROP OWNED` or `REASSIGN OWNED`; these commands can affect many objects.
+
+## 6.8 Role attributes
+
+| Attribute | Meaning |
+|---|---|
+| `LOGIN` | Can log in |
+| `SUPERUSER` | Bypasses most permission checks |
+| `CREATEDB` | Can create databases |
+| `CREATEROLE` | Can create and manage roles within its authority |
+| `REPLICATION` | Can initiate replication connections |
+| `BYPASSRLS` | Bypasses row-level security policies |
+| `INHERIT` | Can automatically use privileges from memberships where inheritance applies |
+| `NOLOGIN` | Cannot authenticate as a session role |
+
+Role attributes are powerful. Assign them according to least privilege.
+
+---
+
+# 7. User Creation and Management
+
+## 7.1 User versus role
+
+In PostgreSQL, `CREATE USER` is effectively a convenience form of `CREATE ROLE` with `LOGIN` enabled.
+
+Both are roles. There is no separate user-object subsystem.
+
+## 7.2 Create a login role
+
+```sql
+CREATE USER app_user
+WITH LOGIN;
+```
+
+A secure password can be supplied interactively in `psql`:
+
+```text
+\password app_user
+```
+
+This avoids putting the clear-text password into SQL history or shell command arguments.
+
+## 7.3 Create user with password
+
+For automation, use a secure secret-management process. Avoid embedding passwords in scripts, source control or shell history.
+
+If SQL provisioning requires a password, protect the channel and audit trail and use the authentication method approved by the organization. Prefer SCRAM password storage for password authentication in modern deployments.
+
+## 7.4 Create a read-only application user
+
+```sql
+CREATE ROLE report_user
+    LOGIN
+    CONNECTION LIMIT 15;
+```
+
+Grant database connection and schema/object access separately:
+
+```sql
+GRANT CONNECT ON DATABASE appdb TO report_user;
+GRANT USAGE ON SCHEMA reporting TO report_user;
+GRANT SELECT ON ALL TABLES IN SCHEMA reporting TO report_user;
+```
+
+## 7.5 Change password
+
+Use:
+
+```text
+\password app_user
+```
+
+This prompts for a new password and avoids exposing it in the command text.
+
+## 7.6 Disable a user
+
+```sql
+ALTER ROLE app_user NOLOGIN;
+```
+
+This prevents new logins as that role. It does not automatically terminate existing sessions.
+
+## 7.7 Expire a role
+
+```sql
+ALTER ROLE temporary_user VALID UNTIL '2027-01-31 23:59:59+00';
+```
+
+Use UTC or an explicitly understood timezone for access expiration.
+
+## 7.8 User offboarding checklist
+
+1. Confirm the identity and business owner.
+2. Disable login.
+3. Review active sessions.
+4. Terminate sessions if approved.
+5. Transfer owned objects.
+6. Review role memberships.
+7. Review grants and credentials in applications.
+8. Remove role dependencies.
+9. Drop the role only after validation.
+10. Record the change.
+
+---
+
+# 8. Role Inheritance
+
+## 8.1 Why role inheritance matters
+
+Role membership lets administrators assign privileges to group roles and grant those group roles to login roles. This avoids managing every object privilege separately for every user.
+
+Example:
+
+```text
+app_readonly
+    |
+    +-- SELECT on application tables
+    |
+    +-- USAGE on application schema
+
+alice_login  ---- member of app_readonly
+bob_login    ---- member of app_readonly
+```
+
+## 8.2 Create and grant a group role
+
+```sql
+CREATE ROLE app_readonly NOLOGIN;
+
+GRANT app_readonly TO alice_login;
+GRANT app_readonly TO bob_login;
+```
+
+Members can use the granted privileges according to role membership and inheritance behavior.
+
+## 8.3 INHERIT and SET ROLE
+
+A role's `INHERIT` attribute controls automatic privilege inheritance from memberships where applicable. Role membership options and inheritance semantics have evolved; inspect the exact PostgreSQL release.
+
+A member may explicitly switch role:
+
+```sql
+SET ROLE app_readonly;
+```
+
+Return to the session authorization role:
+
+```sql
+RESET ROLE;
+```
+
+Inspect current role identity:
+
+```sql
+SELECT session_user, current_user;
+```
+
+`session_user` identifies the authenticated session role, while `current_user` reflects the effective role used for permission checks.
+
+## 8.4 Membership options
+
+Modern PostgreSQL supports membership options such as `INHERIT`, `SET` and `ADMIN` on role grants. These control automatic privilege use, ability to `SET ROLE`, and ability to administer membership.
+
+Example syntax on releases that support it:
+
+```sql
+GRANT app_readonly TO alice_login
+WITH INHERIT TRUE, SET TRUE, ADMIN FALSE;
+```
+
+Check the exact version's `GRANT` documentation. Do not assume membership options behave identically on older releases.
+
+## 8.5 Inspect role membership
+
+```sql
+SELECT
+    member.rolname AS member_role,
+    granted.rolname AS granted_role,
+    m.admin_option
+FROM pg_auth_members m
+JOIN pg_roles member ON member.oid = m.member
+JOIN pg_roles granted ON granted.oid = m.roleid
+ORDER BY member.rolname, granted.rolname;
+```
+
+Newer releases expose additional membership option columns. Inspect `pg_auth_members` for the installed version if you need those details.
+
+## 8.6 Revoke membership
+
+```sql
+REVOKE app_readonly FROM alice_login;
+```
+
+Review dependent access before removing a membership.
+
+## 8.7 Recommended role model
+
+Use distinct roles for:
+
+- Object ownership.
+- Application read/write access.
+- Read-only reporting.
+- Deployment and migration operations.
+- DBA administration.
+- Monitoring.
+
+Avoid granting application login roles ownership of all objects unless the application architecture requires it.
+
+---
+
+# 9. Privileges and Permissions
+
+## 9.1 PostgreSQL privilege layers
+
+Access is evaluated at several levels:
+
+1. Can the role connect to the database?
+2. Can it use the schema?
+3. Does it have privileges on the object?
+4. Does it have required sequence or function privileges?
+5. Do row-level security policies apply?
+6. Are there ownership or role-membership rules that affect the operation?
+
+A successful database connection does not imply permission to read a table.
+
+## 9.2 Database privileges
+
+Common database privileges:
+
+- `CONNECT`
+- `CREATE`
+- `TEMPORARY` (or `TEMP`)
+
+Example:
+
+```sql
+GRANT CONNECT ON DATABASE appdb TO app_user;
+GRANT TEMPORARY ON DATABASE appdb TO app_user;
+```
+
+Database `CREATE` permits schema creation in the database; it is not equivalent to creating arbitrary objects in every schema.
+
+## 9.3 Schema privileges
+
+```sql
+GRANT USAGE ON SCHEMA sales TO app_user;
+GRANT CREATE ON SCHEMA sales TO app_developer;
+```
+
+## 9.4 Table privileges
+
+```sql
+GRANT SELECT ON sales.orders TO report_user;
+
+GRANT SELECT, INSERT, UPDATE, DELETE
+ON sales.orders
+TO app_user;
+```
+
+Other table privileges include `TRUNCATE`, `REFERENCES` and `TRIGGER`.
+
+## 9.5 Column-level privileges
+
+```sql
+GRANT SELECT (order_id, created_at, status)
+ON sales.orders
+TO report_user;
+```
+
+Column-level privileges can limit access to selected columns, but they should be evaluated alongside views, functions and application access paths.
+
+## 9.6 Sequence privileges
+
+Serial and identity-backed columns can involve sequences. Depending on the operation, a role may require sequence privileges.
+
+```sql
+GRANT USAGE, SELECT
+ON SEQUENCE sales.orders_order_id_seq
+TO app_user;
+```
+
+For all sequences in a schema:
+
+```sql
+GRANT USAGE, SELECT
+ON ALL SEQUENCES IN SCHEMA sales
+TO app_user;
+```
+
+Verify actual sequence names and identity behavior.
+
+## 9.7 Function privileges
+
+Functions and procedures have separate privileges.
+
+```sql
+GRANT EXECUTE
+ON FUNCTION sales.calculate_tax(numeric)
+TO app_user;
+```
+
+Function identity includes its argument types. Use `\df+` or catalog queries to confirm the exact signature.
+
+## 9.8 PUBLIC privileges
+
+`PUBLIC` represents all roles. A grant to `PUBLIC` is broad.
+
+Inspect default and explicit privileges carefully. Revoke unnecessary access from `PUBLIC` only after checking application and extension requirements.
+
+Example:
+
+```sql
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+```
+
+The default privileges and ownership of the `public` schema vary with PostgreSQL release and database creation history. Inspect before changing.
+
+## 9.9 Check effective privileges
+
+Use built-in privilege inquiry functions:
+
+```sql
+SELECT has_database_privilege('app_user', 'appdb', 'CONNECT');
+SELECT has_schema_privilege('app_user', 'sales', 'USAGE');
+SELECT has_table_privilege('app_user', 'sales.orders', 'SELECT');
+```
+
+These functions help evaluate access but do not replace testing as the actual role, especially where row-level security, security-definer functions or search path behavior is involved.
+
+---
+
+# 10. GRANT and REVOKE
+
+## 10.1 GRANT syntax
+
+```sql
+GRANT privilege_list
+ON object
+TO role_list;
+```
+
+Example:
+
+```sql
+GRANT SELECT, INSERT, UPDATE
+ON TABLE sales.orders
+TO app_user;
+```
+
+## 10.2 Grant all table privileges
+
+```sql
+GRANT ALL PRIVILEGES
+ON TABLE sales.orders
+TO app_owner;
+```
+
+`ALL PRIVILEGES` means all privileges applicable to that object type. It does not grant superuser or ownership.
+
+## 10.3 Grant privileges on all current tables
+
+```sql
+GRANT SELECT
+ON ALL TABLES IN SCHEMA reporting
+TO report_user;
+```
+
+This affects existing objects at the time the statement runs. It does not automatically grant privileges on tables created later.
+
+## 10.4 Grant on all sequences
+
+```sql
+GRANT USAGE, SELECT
+ON ALL SEQUENCES IN SCHEMA sales
+TO app_user;
+```
+
+## 10.5 REVOKE
+
+```sql
+REVOKE INSERT, UPDATE, DELETE
+ON TABLE sales.orders
+FROM report_user;
+```
+
+Remove schema create access:
+
+```sql
+REVOKE CREATE ON SCHEMA sales FROM app_user;
+```
+
+## 10.6 CASCADE and RESTRICT
+
+When revoking a grant that was passed on to other roles, PostgreSQL can require handling dependent grants.
+
+- `RESTRICT` prevents revocation when dependent privileges exist.
+- `CASCADE` removes dependent grants as well.
+
+Use the default restrictive behavior unless the downstream effect is understood.
+
+## 10.7 Grant option
+
+A role can be permitted to grant a privilege onward:
+
+```sql
+GRANT SELECT
+ON sales.orders
+TO reporting_admin
+WITH GRANT OPTION;
+```
+
+Revoke the grant option while retaining the privilege where supported by syntax:
+
+```sql
+REVOKE GRANT OPTION FOR SELECT
+ON sales.orders
+FROM reporting_admin;
+```
+
+Grant options should be limited to roles responsible for access administration.
+
+## 10.8 Audit current grants
+
+In `psql`:
+
+```sql
+\dp
+\dp sales.*
+```
+
+Catalog-based inspection:
+
+```sql
+SELECT grantee,
+       table_schema,
+       table_name,
+       privilege_type,
+       is_grantable
+FROM information_schema.role_table_grants
+ORDER BY table_schema, table_name, grantee, privilege_type;
+```
+
+Information schema views have visibility rules and may not show every privilege relevant to every administrator. Combine them with catalog inspection and effective privilege tests.
+
+---
+
+# 11. Default Privileges
+
+## 11.1 What are default privileges?
+
+Default privileges define grants that should be applied automatically to objects created in the future by a particular role.
+
+They do not modify privileges on objects that already exist.
+
+## 11.2 Grant future table privileges
+
+If `app_owner` creates tables in the `sales` schema:
+
+```sql
+ALTER DEFAULT PRIVILEGES
+FOR ROLE app_owner
+IN SCHEMA sales
+GRANT SELECT ON TABLES TO report_user;
+```
+
+This applies to future tables and related object types covered by the command, created by `app_owner` in the specified schema.
+
+## 11.3 Default sequence privileges
+
+```sql
+ALTER DEFAULT PRIVILEGES
+FOR ROLE app_owner
+IN SCHEMA sales
+GRANT USAGE, SELECT ON SEQUENCES TO app_user;
+```
+
+## 11.4 Default function privileges
+
+```sql
+ALTER DEFAULT PRIVILEGES
+FOR ROLE app_owner
+IN SCHEMA sales
+GRANT EXECUTE ON FUNCTIONS TO app_user;
+```
+
+## 11.5 Revoke default privileges
+
+```sql
+ALTER DEFAULT PRIVILEGES
+FOR ROLE app_owner
+IN SCHEMA sales
+REVOKE SELECT ON TABLES FROM report_user;
+```
+
+## 11.6 Important ownership rule
+
+Default privileges are associated with the role that creates the object. If migrations run under `migration_role` but default privileges are configured only for `app_owner`, the new objects may not receive the expected grants.
+
+Ensure the migration process creates objects under the intended owner role or configure defaults for the actual object-creating role.
+
+## 11.7 Global and schema-specific defaults
+
+Global defaults and schema-specific defaults can interact. A schema-specific revoke does not necessarily undo a privilege granted globally. Review the default-privilege documentation and inspect the resulting object ACLs.
+
+## 11.8 Inspect default privileges
+
+In `psql`:
+
+```sql
+\ddp
+```
+
+Catalog inspection:
+
+```sql
+SELECT *
+FROM pg_default_acl;
+```
+
+Use `\ddp` for a readable summary and catalog queries for detailed administration.
+
+---
+
+# 12. Ownership Management
+
+## 12.1 What does ownership mean?
+
+An object owner has inherent authority over that object, including the ability to alter or drop it and to grant privileges, subject to PostgreSQL rules.
+
+Ownership is different from an ordinary grant. Granting `ALL PRIVILEGES` does not make the grantee the owner.
+
+## 12.2 Change database owner
+
+```sql
+ALTER DATABASE appdb OWNER TO app_owner;
+```
+
+## 12.3 Change schema owner
+
+```sql
+ALTER SCHEMA sales OWNER TO app_owner;
+```
+
+This does not automatically change the owner of every object within the schema.
+
+## 12.4 Change table owner
+
+```sql
+ALTER TABLE sales.orders OWNER TO app_owner;
+```
+
+## 12.5 Change sequence owner
+
+```sql
+ALTER SEQUENCE sales.orders_order_id_seq OWNER TO app_owner;
+```
+
+## 12.6 Change function owner
+
+```sql
+ALTER FUNCTION sales.calculate_tax(numeric)
+OWNER TO app_owner;
+```
+
+The function signature must match exactly.
+
+## 12.7 Reassign owned objects
+
+For a controlled migration between roles:
+
+```sql
+REASSIGN OWNED BY old_owner TO new_owner;
+```
+
+This operates in the current database and can also affect shared objects owned by the old role, depending on object type and command semantics. Review the exact release documentation and inventory before execution.
+
+## 12.8 DROP OWNED
+
+```sql
+DROP OWNED BY old_role;
+```
+
+This removes objects owned by the role in the current database and revokes privileges granted to it. It can be destructive.
+
+Do not run `DROP OWNED` as a routine role-cleanup step without a complete dependency and ownership review.
+
+## 12.9 Ownership inventory
+
+Tables:
+
+```sql
+SELECT schemaname,
+       tablename,
+       tableowner
+FROM pg_tables
+WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+ORDER BY schemaname, tablename;
+```
+
+Schemas:
+
+```sql
+SELECT nspname,
+       pg_get_userbyid(nspowner) AS owner
+FROM pg_namespace
+ORDER BY nspname;
+```
+
+Databases:
+
+```sql
+SELECT datname,
+       pg_get_userbyid(datdba) AS owner
+FROM pg_database
+ORDER BY datname;
+```
+
+---
+
+# 13. Connection Management
+
+## 13.1 PostgreSQL connection model
+
+Each client connection is normally served by a backend process. Connection capacity is controlled by server settings, role/database limits and available host resources.
+
+A connection can be active, idle, idle in transaction or waiting on a lock or other event.
+
+## 13.2 Inspect connection settings
+
+```sql
+SHOW max_connections;
+SHOW superuser_reserved_connections;
+```
+
+Inspect the effective setting:
+
+```sql
+SELECT name, setting, unit, context
+FROM pg_settings
+WHERE name IN (
+    'max_connections',
+    'superuser_reserved_connections'
+);
+```
+
+Some releases provide additional reserved connection settings. Inspect the target release.
+
+## 13.3 Count connections
+
+```sql
+SELECT count(*) AS total_connections
+FROM pg_stat_activity;
+```
+
+By database:
+
+```sql
+SELECT datname, count(*) AS connections
+FROM pg_stat_activity
+GROUP BY datname
+ORDER BY connections DESC;
+```
+
+By user and state:
+
+```sql
+SELECT usename, state, count(*) AS connections
+FROM pg_stat_activity
+GROUP BY usename, state
+ORDER BY usename, state;
+```
+
+## 13.4 Inspect active sessions
+
+```sql
+SELECT pid,
+       usename,
+       datname,
+       application_name,
+       client_addr,
+       state,
+       wait_event_type,
+       wait_event,
+       query_start,
+       xact_start,
+       left(query, 200) AS query
+FROM pg_stat_activity
+ORDER BY query_start NULLS LAST;
+```
+
+Query text visibility is subject to permissions and security considerations.
+
+## 13.5 Find idle-in-transaction sessions
+
+```sql
+SELECT pid,
+       usename,
+       datname,
+       now() - xact_start AS transaction_age,
+       state,
+       left(query, 200) AS last_query
+FROM pg_stat_activity
+WHERE state LIKE 'idle in transaction%'
+ORDER BY xact_start;
+```
+
+Long-running idle transactions can retain old snapshots, delay vacuum cleanup and contribute to bloat.
+
+## 13.6 Set role connection limit
+
+```sql
+ALTER ROLE app_user CONNECTION LIMIT 20;
+```
+
+A role connection limit is not a full connection-pooling strategy. Superusers and some special roles can have different behavior.
+
+## 13.7 Cancel versus terminate
+
+Cancel the current query:
+
+```sql
+SELECT pg_cancel_backend(<pid>);
+```
+
+Terminate the backend:
+
+```sql
+SELECT pg_terminate_backend(<pid>);
+```
+
+Cancellation interrupts the current query when possible. Termination disconnects the session and rolls back its active transaction.
+
+Use these functions only after verifying the PID, user, database, application and business impact. Do not terminate PostgreSQL background processes indiscriminately.
+
+## 13.8 Connection pooling
+
+PgBouncer is commonly used to pool client connections. Pooling can reduce backend process count and connection overhead.
+
+Evaluate:
+
+- Pool mode.
+- Application transaction behavior.
+- Prepared statements.
+- Temporary tables.
+- Session-level settings.
+- Advisory locks.
+- Connection lifetime and timeouts.
+
+## 13.9 Connection exhaustion response
+
+When the server approaches connection capacity:
+
+1. Identify connection sources and application names.
+2. Group sessions by database, user and state.
+3. Check for connection leaks and idle transactions.
+4. Check pooler health and pool sizes.
+5. Reserve DBA access.
+6. Apply approved cancellation or termination only if needed.
+7. Fix the application or pooler cause.
+8. Do not simply raise `max_connections` without capacity analysis.
+
+---
+
+# 14. Database Size Management
+
+## 14.1 Database size
+
+```sql
+SELECT datname,
+       pg_size_pretty(pg_database_size(datname)) AS size
+FROM pg_database
+ORDER BY pg_database_size(datname) DESC;
+```
+
+For the current database:
+
+```sql
+SELECT pg_size_pretty(pg_database_size(current_database()));
+```
+
+## 14.2 Table size
+
+```sql
+SELECT pg_size_pretty(pg_relation_size('sales.orders')) AS heap_size;
+```
+
+Total including indexes and TOAST:
+
+```sql
+SELECT pg_size_pretty(pg_total_relation_size('sales.orders')) AS total_size;
+```
+
+## 14.3 Index size
+
+```sql
+SELECT pg_size_pretty(pg_indexes_size('sales.orders')) AS index_size;
+```
+
+## 14.4 Largest tables
+
+```sql
+SELECT schemaname,
+       relname,
+       pg_size_pretty(pg_relation_size(relid)) AS table_size,
+       pg_size_pretty(pg_indexes_size(relid)) AS indexes_size,
+       pg_size_pretty(pg_total_relation_size(relid)) AS total_size
+FROM pg_stat_user_tables
+ORDER BY pg_total_relation_size(relid) DESC
+LIMIT 20;
+```
+
+## 14.5 Schema size
+
+PostgreSQL does not provide one simple built-in `pg_schema_size()` function. Aggregate relation sizes for objects in a schema:
+
+```sql
+SELECT n.nspname AS schema_name,
+       pg_size_pretty(
+         sum(pg_total_relation_size(c.oid))
+       ) AS total_relation_size
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'm', 'p')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+GROUP BY n.nspname
+ORDER BY sum(pg_total_relation_size(c.oid)) DESC;
+```
+
+Partitioned parent tables (`relkind = 'p'`) do not themselves contain the storage of their partitions; partition relations are included as their own objects. Avoid double-counting by choosing the relation types and aggregation model appropriate to your inventory.
+
+## 14.6 Database size versus filesystem usage
+
+`pg_database_size()` measures database relation and related storage in PostgreSQL's accounting. It is not a complete measure of all disk space used by the PostgreSQL service.
+
+Filesystem usage can also include:
+
+- WAL.
+- Logs.
+- Temporary files.
+- Backups.
+- Archived WAL.
+- Tablespaces.
+- Operating-system and package files.
+
+Use Linux tools as well:
+
+```bash
+df -hT
+df -i
+du -sh <approved-postgresql-log-directory>
+```
+
+Do not run an unrestricted recursive `du` over a busy production data directory as your only capacity metric. Use PostgreSQL size functions and storage monitoring.
+
+## 14.7 Capacity monitoring
+
+Track:
+
+- Database and relation growth.
+- Tablespace filesystem free space.
+- WAL generation and retention.
+- Replication slot retention.
+- Temporary file usage.
+- Backup storage.
+- Log growth.
+- Inode usage.
+
+Set thresholds based on growth rate and time to exhaustion, not only a fixed percentage.
+
+---
+
+# 15. Schema and Object Ownership
+
+## 15.1 Why a consistent ownership model matters
+
+A common production problem occurs when objects are created by different login roles. Tables, sequences and functions then have inconsistent owners, and later migrations fail because the deployment role does not own the objects.
+
+Separate the login identity from the object owner.
+
+Example:
+
+```text
+app_owner       NOLOGIN  owns application objects
+app_migrator    LOGIN    performs approved migrations
+app_runtime     LOGIN    performs application operations
+app_readonly    NOLOGIN  holds read-only privileges
+report_user     LOGIN    member of app_readonly
+```
+
+The migration process can use an approved role-switching arrangement so that objects are created under the intended owner.
+
+## 15.2 Create an ownership role
+
+```sql
+CREATE ROLE app_owner NOLOGIN;
+CREATE ROLE app_migrator LOGIN;
+CREATE ROLE app_runtime LOGIN;
+CREATE ROLE app_readonly NOLOGIN;
+```
+
+Membership and `SET ROLE` privileges must be configured according to the exact deployment workflow and least-privilege policy.
+
+## 15.3 Create schema with owner
+
+```sql
+CREATE SCHEMA app AUTHORIZATION app_owner;
+```
+
+## 15.4 Grant runtime privileges
+
+```sql
+GRANT CONNECT ON DATABASE appdb TO app_runtime;
+GRANT USAGE ON SCHEMA app TO app_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE
+ON ALL TABLES IN SCHEMA app
+TO app_runtime;
+GRANT USAGE, SELECT
+ON ALL SEQUENCES IN SCHEMA app
+TO app_runtime;
+```
+
+Grant only the operations the application actually needs. A read-only service should not receive write privileges.
+
+## 15.5 Configure future privileges
+
+```sql
+ALTER DEFAULT PRIVILEGES
+FOR ROLE app_owner
+IN SCHEMA app
+GRANT SELECT, INSERT, UPDATE, DELETE
+ON TABLES TO app_runtime;
+
+ALTER DEFAULT PRIVILEGES
+FOR ROLE app_owner
+IN SCHEMA app
+GRANT USAGE, SELECT
+ON SEQUENCES TO app_runtime;
+```
+
+These defaults apply only to objects created by `app_owner`. Ensure migrations create objects as that role.
+
+## 15.6 Ownership audit
+
+```sql
+SELECT n.nspname AS schema_name,
+       c.relname AS object_name,
+       c.relkind,
+       pg_get_userbyid(c.relowner) AS owner
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'app'
+ORDER BY c.relkind, c.relname;
+```
+
+This covers relations represented in `pg_class`. Functions, types and other object classes require their own catalog views or queries.
+
+---
+
+# 16. Database Migration Basics
+
+## 16.1 What is database migration?
+
+Database migration is the controlled movement of database structure and/or data between environments, servers or PostgreSQL major versions.
+
+Examples:
+
+- Development to staging.
+- On-premises PostgreSQL to a new Linux host.
+- One PostgreSQL major version to another.
+- A legacy database to a redesigned schema.
+- Moving a database between infrastructure providers.
+
+Migration is broader than copying files. It includes schema, data, roles, permissions, extensions, configuration, application compatibility, validation and cutover.
+
+## 16.2 Migration categories
+
+| Migration type | Purpose | Common approach |
+|---|---|---|
+| Logical database migration | Move schema and data | `pg_dump`, `pg_restore` |
+| Full cluster logical migration | Move multiple databases and global objects | `pg_dumpall` or coordinated dumps |
+| Physical migration | Move a compatible cluster's physical files | Base backup or storage-level supported process |
+| Major-version upgrade | Move to a newer major release | `pg_upgrade`, dump/restore, logical replication |
+| Low-downtime migration | Keep source serving while target catches up | Logical replication or specialized migration tooling |
+
+Choose the method based on size, downtime, version compatibility, extensions and rollback requirements.
+
+## 16.3 Inventory before migration
+
+Record:
+
+- PostgreSQL source and target versions.
+- OS and architecture.
+- Database names and sizes.
+- Roles and memberships.
+- Object owners.
+- Tablespaces and filesystem paths.
+- Extensions and versions.
+- Collation and encoding.
+- Authentication and TLS configuration.
+- Replication and logical slots.
+- Scheduled jobs and external integrations.
+- Application drivers and connection strings.
+
+## 16.4 Logical backup with pg_dump
+
+Dump one database in custom format:
+
+```bash
+pg_dump -h source-db -U backup_user \
+  -d appdb \
+  -Fc \
+  -f appdb.dump
+```
+
+The custom format supports selective and parallel restore with `pg_restore`.
+
+Do not store database passwords in shell history. Use a secure credential method.
+
+## 16.5 Restore with pg_restore
+
+Create the target database first, with correct owner and required properties, then:
+
+```bash
+pg_restore -h target-db -U restore_user \
+  -d appdb \
+  --verbose \
+  appdb.dump
+```
+
+For a new target database, options such as `--create` can be used with appropriate planning. Review ownership and privilege behavior before restoring into a different role environment.
+
+## 16.6 Dump and restore global objects
+
+Roles and tablespaces are cluster-wide and are not included as ordinary database objects in a single `pg_dump`.
+
+A globals-only dump can be created with:
+
+```bash
+pg_dumpall --globals-only \
+  -h source-db -U postgres \
+  -f globals.sql
+```
+
+Review the output before restoring. It may include role definitions and password verifiers; protect it as sensitive material.
+
+## 16.7 Schema-only and data-only dumps
+
+Schema only:
+
+```bash
+pg_dump -h source-db -U backup_user \
+  -d appdb --schema-only -f appdb-schema.sql
+```
+
+Data only:
+
+```bash
+pg_dump -h source-db -U backup_user \
+  -d appdb --data-only -Fc -f appdb-data.dump
+```
+
+Selective schema/table dump and restore options are useful for partial migrations. Validate dependencies before using selective restore.
+
+## 16.8 Migration validation
+
+Compare:
+
+- Database and schema inventory.
+- Table and partition counts.
+- Row counts for critical tables.
+- Sequence values.
+- Constraints and indexes.
+- Functions and triggers.
+- Extensions.
+- Owners and grants.
+- Application queries and workflows.
+- Data checksums or business reconciliation where appropriate.
+
+Do not rely only on a successful `pg_restore` exit status.
+
+## 16.9 Cutover planning
+
+A controlled migration cutover usually includes:
+
+1. Prepare and test target.
+2. Complete initial data transfer.
+3. Validate target configuration and access.
+4. Establish final synchronization strategy if required.
+5. Put the application into maintenance/read-only mode as designed.
+6. Apply final data changes.
+7. Validate critical data and object state.
+8. Switch application connections.
+9. Monitor errors and performance.
+10. Keep source protected until rollback criteria expire.
+
+The exact process differs for dump/restore, physical migration and logical replication.
+
+## 16.10 Rollback planning
+
+A rollback plan must specify:
+
+- What conditions trigger rollback.
+- Who authorizes it.
+- How writes are handled after cutover.
+- Whether reverse synchronization exists.
+- How application connections are switched back.
+- How data written on the target is reconciled.
+
+Simply pointing the application back to the old server after target writes have occurred can lose data or create divergence.
+
+## 16.11 Migration security
+
+- Encrypt backup files at rest and in transit.
+- Restrict dump and restore accounts.
+- Protect global role dumps.
+- Avoid embedding passwords in commands.
+- Verify target TLS and HBA policies.
+- Secure temporary migration storage.
+- Delete temporary files according to retention policy.
+- Audit access and migration activity.
+
+---
+
+# 17. Practical DBA Administration Workflows
+
+## 17.1 Create a new application database
+
+A controlled sequence:
+
+```sql
+CREATE ROLE app_owner NOLOGIN;
+CREATE ROLE app_runtime LOGIN;
+CREATE DATABASE appdb OWNER app_owner;
+```
+
+Connect to the new database:
+
+```sql
+\c appdb
+```
+
+Create schema:
+
+```sql
+CREATE SCHEMA app AUTHORIZATION app_owner;
+```
+
+Grant required access:
+
+```sql
+GRANT CONNECT ON DATABASE appdb TO app_runtime;
+GRANT USAGE ON SCHEMA app TO app_runtime;
+```
+
+Configure default privileges as the actual object-creating owner. Validate with a test object before deploying application migrations.
+
+## 17.2 Provision a read-only reporting user
+
+```sql
+CREATE ROLE report_group NOLOGIN;
+CREATE ROLE report_user LOGIN;
+
+GRANT report_group TO report_user;
+GRANT CONNECT ON DATABASE appdb TO report_group;
+GRANT USAGE ON SCHEMA reporting TO report_group;
+GRANT SELECT ON ALL TABLES IN SCHEMA reporting TO report_group;
+```
+
+Add default privileges for the role that creates future reporting objects. Test as `report_user`.
+
+## 17.3 Audit unused or excessive privileges
+
+Review:
+
+- Roles with `SUPERUSER`, `CREATEDB`, `CREATEROLE`, `REPLICATION` or `BYPASSRLS`.
+- Login roles with broad memberships.
+- Grants to `PUBLIC`.
+- Roles with no known owner.
+- Stale login roles.
+- Object owners that no longer exist in the application process.
+- Default privileges that are broader than intended.
+
+Use `pg_roles`, `pg_auth_members`, `information_schema` and catalog views. Document business ownership for every privileged role.
+
+## 17.4 Database maintenance record
+
+For every significant administrative change, record:
+
+- Date and operator.
+- Environment and cluster.
+- Database and object names.
+- Change request or reason.
+- Commands executed.
+- Before/after state.
+- Validation result.
+- Rollback plan.
+- Application owner notification.
+
+---
+
+# 18. Common Administration Problems
+
+## 18.1 Permission denied for database
+
+Check:
+
+```sql
+SELECT has_database_privilege('app_user', 'appdb', 'CONNECT');
+```
+
+Verify role membership and database connection privileges.
+
+## 18.2 Permission denied for schema
+
+Check:
+
+```sql
+SELECT has_schema_privilege('app_user', 'sales', 'USAGE');
+SELECT has_schema_privilege('app_user', 'sales', 'CREATE');
+```
+
+Grant only the required schema privilege.
+
+## 18.3 Permission denied for table
+
+Check:
+
+```sql
+SELECT has_table_privilege('app_user', 'sales.orders', 'SELECT');
+```
+
+Also check ownership, role memberships and row-level security.
+
+## 18.4 New tables are inaccessible
+
+Likely causes:
+
+- Default privileges were not configured.
+- The migration used a different creating role.
+- Objects were created in another schema.
+- The role lacks schema `USAGE`.
+- The role lacks required sequence privileges.
+
+Inspect object owners and default privileges.
+
+## 18.5 Cannot drop role
+
+The role may own objects or have privileges/dependencies.
+
+Inventory ownership, transfer objects where appropriate, revoke memberships and grants, and use `REASSIGN OWNED` or `DROP OWNED` only after reviewing their scope.
+
+## 18.6 Cannot drop database
+
+Active connections or other database dependencies may prevent the operation. Inspect `pg_stat_activity`, prepared transactions, subscriptions and other relevant objects. Drain application traffic before terminating sessions.
+
+## 18.7 Tablespace cannot be dropped
+
+The tablespace still contains relations in one or more databases. Inspect all databases and move or drop the dependent objects through PostgreSQL.
+
+## 18.8 Database size differs from disk usage
+
+Database size functions do not include every file used by the PostgreSQL service. Check WAL, logs, backups, temporary files, tablespaces and other filesystem usage separately.
+
+## 18.9 Migration restore fails
+
+Common causes:
+
+- Missing roles or owners.
+- Missing extensions.
+- Tablespace path mismatch.
+- Version incompatibility.
+- Insufficient privileges.
+- Existing conflicting objects.
+- Encoding or collation differences.
+
+Read the complete restore log and resolve the first underlying error rather than repeatedly rerunning a partial restore without a plan.
+
+---
+
+# 19. Hands-on Database and User Administration Labs
+
+Perform these exercises in a disposable lab environment. Use a naming prefix such as `lab_` and clean up only objects created for the exercises.
+
+## Lab 1 – Database inventory
+
+**Objective:** Inspect databases and properties.
+
+Tasks:
+
+1. List all databases using `\l+`.
+2. Query `pg_database`.
+3. Record owner, encoding, collation and connection limit.
+4. Measure each database size.
+5. Identify template databases.
+
+**Deliverable:** Database inventory report.
+
+## Lab 2 – Create and modify a database
+
+**Objective:** Manage a database lifecycle.
+
+Tasks:
+
+1. Create `lab_appdb` with a dedicated owner.
+2. Set a connection limit.
+3. Apply a database-level `statement_timeout`.
+4. Verify the settings from a new session.
+5. Rename the database in the lab.
+6. Record the final properties.
+
+**Deliverable:** Database provisioning script.
+
+## Lab 3 – Database deletion safety
+
+**Objective:** Understand destructive database operations.
+
+Tasks:
+
+1. Create a disposable database.
+2. Connect to it from a second session.
+3. Inspect active connections from another database.
+4. Prevent new connections if appropriate.
+5. Drain the test session.
+6. Drop the lab database.
+7. Verify removal.
+
+**Deliverable:** Database decommissioning runbook.
+
+## Lab 4 – Schema administration
+
+**Objective:** Create and manage schemas.
+
+Tasks:
+
+1. Create `lab_sales`.
+2. Assign a dedicated owner.
+3. Create a table and view.
+4. Change schema owner.
+5. Inspect object owners separately.
+6. Rename and then drop the lab schema.
+
+**Deliverable:** Schema ownership report.
+
+## Lab 5 – Tablespace administration
+
+**Objective:** Create and use a tablespace.
+
+Tasks:
+
+1. Prepare a dedicated empty lab directory.
+2. Set the correct OS owner and permissions.
+3. Create `lab_fastspace`.
+4. Create a table and index in it.
+5. Inspect tablespace location and relation path.
+6. Move the lab table.
+7. Drop the tablespace only after it is empty.
+
+**Deliverable:** Tablespace operations report.
+
+## Lab 6 – Role and user provisioning
+
+**Objective:** Create roles using least privilege.
+
+Tasks:
+
+1. Create a non-login owner role.
+2. Create a read-only group role.
+3. Create a runtime login role.
+4. Create a migration login role.
+5. Set passwords securely.
+6. Inspect role attributes and memberships.
+
+**Deliverable:** Role inventory and access design.
+
+## Lab 7 – Role inheritance
+
+**Objective:** Understand group role membership.
+
+Tasks:
+
+1. Grant a read-only group to a login role.
+2. Test inherited privileges.
+3. Use `SET ROLE` where allowed.
+4. Compare `session_user` and `current_user`.
+5. Revoke membership.
+6. Test access again.
+
+**Deliverable:** Role inheritance test results.
+
+## Lab 8 – GRANT and REVOKE
+
+**Objective:** Control database and object permissions.
+
+Tasks:
+
+1. Grant database `CONNECT`.
+2. Grant schema `USAGE`.
+3. Grant table `SELECT`.
+4. Grant selected column access.
+5. Grant sequence usage.
+6. Revoke a privilege.
+7. Verify effective privileges with inquiry functions.
+
+**Deliverable:** Privilege matrix.
+
+## Lab 9 – Default privileges
+
+**Objective:** Apply privileges to future objects.
+
+Tasks:
+
+1. Configure default table privileges for the object owner.
+2. Create a table as that owner.
+3. Verify grants.
+4. Create a second table as another role.
+5. Compare access.
+6. Configure defaults for the actual migration role.
+7. Test again.
+
+**Deliverable:** Default privilege test report.
+
+## Lab 10 – Ownership transfer
+
+**Objective:** Change object ownership safely.
+
+Tasks:
+
+1. Create a schema and multiple objects.
+2. Record owners.
+3. Change schema owner.
+4. Verify table ownership remains separately managed.
+5. Change selected table and sequence owners.
+6. Test access as the new owner.
+
+**Deliverable:** Ownership transfer record.
+
+## Lab 11 – Connection management
+
+**Objective:** Inspect and manage sessions.
+
+Tasks:
+
+1. Open several `psql` sessions.
+2. Set distinct `application_name` values.
+3. Query `pg_stat_activity`.
+4. Group connections by database, user and state.
+5. Identify idle-in-transaction sessions.
+6. Cancel a lab query.
+7. Terminate a disposable lab session.
+
+**Deliverable:** Connection monitoring report.
+
+## Lab 12 – Database capacity report
+
+**Objective:** Build a storage inventory.
+
+Tasks:
+
+1. Measure database sizes.
+2. Identify largest tables.
+3. Measure index sizes.
+4. Compare heap and total relation size.
+5. Aggregate relation sizes by schema.
+6. Compare PostgreSQL sizes with filesystem capacity.
+
+**Deliverable:** Database capacity report.
+
+## Lab 13 – Logical backup and restore
+
+**Objective:** Perform a basic database migration.
+
+Tasks:
+
+1. Create a lab database with schema, data and roles.
+2. Create a custom-format `pg_dump`.
+3. Create a target database.
+4. Restore using `pg_restore`.
+5. Compare schema and row counts.
+6. Verify ownership and privileges.
+7. Record restore duration and errors.
+
+**Deliverable:** Migration validation report.
+
+## Lab 14 – Full database provisioning project
+
+**Objective:** Provision a small application database from start to finish.
+
+Tasks:
+
+1. Create owner, migration, runtime and reporting roles.
+2. Create a database with the correct owner.
+3. Create application and reporting schemas.
+4. Configure database and schema privileges.
+5. Configure default privileges.
+6. Create sample tables and sequences.
+7. Test runtime and read-only access.
+8. Generate a size report.
+9. Produce a backup.
+10. Document decommissioning and rollback.
+
+**Deliverable:** Complete DBA provisioning runbook.
+
+---
+
+# 20. Production Database Administration Checklist
+
+## Database lifecycle
+
+- [ ] Database name and purpose approved.
+- [ ] Correct owner assigned.
+- [ ] Encoding and locale verified.
+- [ ] Connection limit reviewed.
+- [ ] Database-level settings documented.
+- [ ] Backup and restore validated.
+- [ ] Drop/decommission plan documented.
+
+## Schema and tablespace
+
+- [ ] Schema owner is correct.
+- [ ] Schema `USAGE` and `CREATE` grants reviewed.
+- [ ] Search path is controlled.
+- [ ] Tablespace filesystem is mounted and monitored.
+- [ ] Tablespace directory ownership is correct.
+- [ ] Relation placement is documented.
+- [ ] Tablespace is included in backup and recovery planning.
+
+## Roles and users
+
+- [ ] Every login has an identified owner.
+- [ ] Application roles are not superusers.
+- [ ] Group roles are used for reusable permissions.
+- [ ] Role attributes follow least privilege.
+- [ ] Passwords are securely managed.
+- [ ] Role expiration and offboarding are reviewed.
+- [ ] Privileged memberships are audited.
+
+## Privileges and ownership
+
+- [ ] Database `CONNECT` privileges reviewed.
+- [ ] Schema `USAGE` and `CREATE` privileges reviewed.
+- [ ] Table, sequence and function privileges reviewed.
+- [ ] `PUBLIC` privileges reviewed.
+- [ ] Default privileges configured for actual object creators.
+- [ ] Object ownership is consistent.
+- [ ] `REASSIGN OWNED` and `DROP OWNED` use is controlled.
+
+## Connections and capacity
+
+- [ ] Connection counts monitored.
+- [ ] Application names configured.
+- [ ] Idle-in-transaction sessions monitored.
+- [ ] Pooler capacity reviewed.
+- [ ] Database and relation growth monitored.
+- [ ] Tablespace filesystem capacity monitored.
+- [ ] WAL, log and backup storage monitored.
+
+## Migration
+
+- [ ] Source and target versions compatible.
+- [ ] Roles and global objects inventoried.
+- [ ] Extensions and tablespaces planned.
+- [ ] Data transfer method selected.
+- [ ] Target access and ownership validated.
+- [ ] Data reconciliation completed.
+- [ ] Cutover and rollback plans approved.
+- [ ] Source retained until rollback window closes.
+
+---
+
+# 21. DBA Quick Reference
+
+| Task | Command |
+|---|---|
+| List databases | `\l+` |
+| Create database | `CREATE DATABASE name OWNER role;` |
+| Change database owner | `ALTER DATABASE name OWNER TO role;` |
+| Rename database | `ALTER DATABASE old RENAME TO new;` |
+| Drop database | `DROP DATABASE name;` |
+| List schemas | `\dn+` |
+| Create schema | `CREATE SCHEMA name AUTHORIZATION role;` |
+| Change schema owner | `ALTER SCHEMA name OWNER TO role;` |
+| List tablespaces | `\db+` |
+| Create tablespace | `CREATE TABLESPACE name LOCATION 'path';` |
+| List roles | `\du+` |
+| Create group role | `CREATE ROLE name NOLOGIN;` |
+| Create login role | `CREATE ROLE name LOGIN;` |
+| Grant membership | `GRANT group_role TO login_role;` |
+| Revoke membership | `REVOKE group_role FROM login_role;` |
+| Grant table access | `GRANT SELECT ON table TO role;` |
+| Revoke table access | `REVOKE SELECT ON table FROM role;` |
+| Set default privileges | `ALTER DEFAULT PRIVILEGES ...` |
+| Inspect sessions | Query `pg_stat_activity` |
+| Cancel query | `pg_cancel_backend(pid)` |
+| Terminate session | `pg_terminate_backend(pid)` |
+| Database size | `pg_database_size()` |
+| Relation total size | `pg_total_relation_size()` |
+| Dump database | `pg_dump -Fc` |
+| Restore database | `pg_restore` |
+| Dump global objects | `pg_dumpall --globals-only` |
+
+---
+
+# 22. What You Must Master
+
+Prioritize these DBA skills:
+
+1. Database creation, modification and safe deletion.
+2. Database owner versus object owner.
+3. Schema creation, ownership and search path.
+4. Tablespace creation, use and safe removal.
+5. Login roles versus non-login group roles.
+6. Role membership and inheritance.
+7. Database, schema, table, sequence and function privileges.
+8. `GRANT`, `REVOKE` and grant options.
+9. Default privileges and the object-creating role.
+10. Object ownership transfer.
+11. Connection inspection and safe session termination.
+12. Database and relation size reporting.
+13. Logical dump/restore and migration validation.
+
+You should be able to provision a database with a secure ownership model, create application and reporting users, verify effective privileges, diagnose permission errors, inspect connection usage and produce a migration-ready inventory.
+
+## Suggested study sequence
+
+| Stage | Topics | Suggested effort |
+|---|---|---:|
+| 1 | Database creation and modification | 1–2 days |
+| 2 | Schema and tablespace administration | 2 days |
+| 3 | Role and user management | 2 days |
+| 4 | Inheritance, privileges and GRANT/REVOKE | 2–3 days |
+| 5 | Default privileges and ownership | 2 days |
+| 6 | Connection and size management | 2 days |
+| 7 | Migration fundamentals | 2–3 days |
+| 8 | Integrated provisioning labs | 2–3 days |
+
+**Suggested total:** Approximately 15–19 focused study days, including practical exercises.
+
+## Next module
+
+**Module 06 – PostgreSQL SQL and Query Fundamentals for DBAs**
+
+Suggested topics:
+
+1. SQL command categories.
+2. SELECT and filtering.
+3. Sorting and limiting.
+4. INSERT, UPDATE and DELETE.
+5. Joins and subqueries.
+6. Aggregation and window functions.
+7. Views and materialized views.
+8. Constraints and data integrity.
+9. Transactions and savepoints.
+10. Isolation levels and concurrency.
+11. Query execution basics.
+12. EXPLAIN and EXPLAIN ANALYZE.
+
+---
+
+# Official Documentation and References
+
+Use documentation matching the installed PostgreSQL major release.
+
+- [PostgreSQL Documentation](https://www.postgresql.org/docs/)
+- [CREATE DATABASE](https://www.postgresql.org/docs/current/sql-createdatabase.html)
+- [ALTER DATABASE](https://www.postgresql.org/docs/current/sql-alterdatabase.html)
+- [DROP DATABASE](https://www.postgresql.org/docs/current/sql-dropdatabase.html)
+- [CREATE SCHEMA](https://www.postgresql.org/docs/current/sql-createschema.html)
+- [CREATE TABLESPACE](https://www.postgresql.org/docs/current/sql-createtablespace.html)
+- [CREATE ROLE](https://www.postgresql.org/docs/current/sql-createrole.html)
+- [Role Membership](https://www.postgresql.org/docs/current/role-membership.html)
+- [GRANT](https://www.postgresql.org/docs/current/sql-grant.html)
+- [REVOKE](https://www.postgresql.org/docs/current/sql-revoke.html)
+- [ALTER DEFAULT PRIVILEGES](https://www.postgresql.org/docs/current/sql-alterdefaultprivileges.html)
+- [ALTER OWNER and Object Ownership](https://www.postgresql.org/docs/current/ddl-priv.html)
+- [Monitoring Database Activity](https://www.postgresql.org/docs/current/monitoring-stats.html)
+- [Database Object Size Functions](https://www.postgresql.org/docs/current/functions-admin.html)
+- [pg_dump](https://www.postgresql.org/docs/current/app-pgdump.html)
+- [pg_restore](https://www.postgresql.org/docs/current/app-pgrestore.html)
+- [pg_dumpall](https://www.postgresql.org/docs/current/app-pg-dumpall.html)
+
+**Operational warning:** Database deletion, forced connection termination, ownership reassignment, `DROP OWNED`, tablespace movement and migration cutovers can cause data loss or application downtime. Review scope, backups, dependencies and rollback procedures before performing them in production.

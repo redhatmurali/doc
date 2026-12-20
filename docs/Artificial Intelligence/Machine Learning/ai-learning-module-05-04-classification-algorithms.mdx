@@ -1,0 +1,354 @@
+---
+title: Module 05.04 – Classification Algorithms
+description: Understand Support Vector Machines, K-Nearest Neighbors and Naive Bayes for practical classification.
+sidebar_position: 4
+---
+
+# Module 05.04 – Classification Algorithms
+
+## 1. Learning objectives
+
+- Explain classification and decision boundaries.
+- Understand Support Vector Machines and margins.
+- Understand K-Nearest Neighbors and distance-based voting.
+- Explain Bayes' theorem and the Naive Bayes independence assumption.
+- Select scaling, distance metrics and kernels appropriately.
+- Train and evaluate classifiers using Scikit-learn.
+
+## 2. Classification fundamentals
+
+Classification predicts a discrete class from input features. Examples include:
+- Spam or not spam.
+- Fraud or legitimate.
+- Churn or retained.
+- Equipment fault category.
+- Document topic.
+
+A classifier may output a class, a probability or a decision score. These outputs are not interchangeable. Probability calibration may be needed when probabilities drive decisions.
+
+### 2.1 Binary, multiclass and multilabel
+
+- **Binary:** exactly two classes.
+- **Multiclass:** one of more than two mutually exclusive classes.
+- **Multilabel:** an observation can have multiple labels.
+
+### 2.2 Decision boundary
+
+A decision boundary separates regions of feature space assigned to different classes. Linear models use a straight hyperplane in the transformed feature space. Kernel methods and nonlinear models can create more complex boundaries.
+
+## 3. Support Vector Machines (SVM)
+
+A Support Vector Machine finds a separating boundary with a large margin between classes. The closest training observations are called support vectors; they influence the position of the boundary.
+
+### 3.1 Margin and support vectors
+
+The margin is the distance between the decision boundary and the closest observations from each class. A larger margin can improve generalisation, subject to the data and model assumptions.
+
+When classes are not perfectly separable, a soft-margin SVM allows some violations. The parameter `C` controls the trade-off between a wider margin and training errors.
+
+- Larger `C`: penalises training errors more strongly; can create a more complex boundary.
+- Smaller `C`: allows more violations; stronger regularisation.
+
+### 3.2 Linear and kernel SVM
+
+A linear SVM uses a linear decision boundary. Kernel SVMs can model nonlinear relationships by computing similarities in an implicit feature space.
+
+Common kernels:
+- `linear`
+- `rbf`
+- `poly`
+- `sigmoid`
+
+The RBF kernel is a common starting point for nonlinear experiments. `gamma` controls the influence range of individual training observations for RBF and other applicable kernels.
+
+### 3.3 Feature scaling
+
+SVMs are sensitive to feature scale. Standardise numeric features within a pipeline so the scaler is fitted only on each training fold.
+
+### 3.4 Python example
+
+```python
+from sklearn.datasets import load_breast_cancer
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
+from sklearn.metrics import classification_report, roc_auc_score
+
+data = load_breast_cancer()
+X_train, X_test, y_train, y_test = train_test_split(
+    data.data, data.target, test_size=0.2,
+    random_state=42, stratify=data.target
+)
+
+svm = make_pipeline(
+    StandardScaler(),
+    SVC(kernel="rbf", C=1.0, gamma="scale", probability=True)
+)
+svm.fit(X_train, y_train)
+
+pred = svm.predict(X_test)
+prob = svm.predict_proba(X_test)[:, 1]
+print(classification_report(y_test, pred))
+print("ROC AUC:", roc_auc_score(y_test, prob))
+```
+
+`probability=True` enables probability estimates with additional fitting cost. For some applications, decision scores or a separate calibration procedure may be more suitable.
+
+## 4. K-Nearest Neighbors (KNN)
+
+KNN is an instance-based algorithm. To predict a new observation, it finds the `k` closest training observations.
+
+- Classification: use the neighbours' class votes, optionally weighted by distance.
+- Regression: aggregate neighbours' numeric targets, often by averaging.
+
+### 4.1 How KNN works
+
+1. Store the training observations.
+2. Choose a value of `k`.
+3. Calculate distance from the new point to training points.
+4. Select the nearest `k` observations.
+5. Vote or aggregate their targets.
+
+KNN does not build a compact parametric model in the same way as linear regression. Prediction can be expensive when the training set is large.
+
+### 4.2 Distance metrics
+
+Euclidean distance:
+
+```text
+distance(x, z) = sqrt(sum((x_j - z_j)^2))
+```
+
+Other metrics include Manhattan and Minkowski distances. The correct metric depends on the feature representation and problem.
+
+### 4.3 Choosing k
+
+- Small `k`: flexible boundary, sensitive to noise.
+- Large `k`: smoother boundary, may miss local structure.
+
+Select `k` using cross-validation. An odd `k` can reduce ties in binary classification, but does not guarantee that ties are impossible in all settings.
+
+### 4.4 Python example
+
+```python
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import classification_report
+
+knn = make_pipeline(
+    StandardScaler(),
+    KNeighborsClassifier(n_neighbors=7, weights="distance")
+)
+knn.fit(X_train, y_train)
+print(classification_report(y_test, knn.predict(X_test)))
+```
+
+### 4.5 KNN limitations
+
+- Sensitive to feature scaling.
+- Can perform poorly in high-dimensional spaces.
+- Prediction can be slow for large training sets.
+- Irrelevant features can distort distance.
+- Missing values need suitable handling before distance calculations.
+
+## 5. Naive Bayes
+
+Naive Bayes is a family of probabilistic classifiers based on Bayes' theorem and a conditional-independence assumption between features given the class.
+
+Bayes' theorem:
+
+```text
+P(class | features) =
+    P(features | class) * P(class) / P(features)
+```
+
+The classifier estimates class probabilities and selects a class according to its decision rule.
+
+### 5.1 Why “naive”?
+
+The model assumes features are conditionally independent given the class. This assumption is often unrealistic, but Naive Bayes can still perform well, especially in some text-classification tasks.
+
+### 5.2 Common variants
+
+| Variant | Typical input |
+|---|---|
+| GaussianNB | Continuous features modelled with Gaussian class-conditional distributions |
+| MultinomialNB | Non-negative counts or frequencies, often text counts |
+| BernoulliNB | Binary feature indicators |
+| ComplementNB | Text classification with imbalanced classes in some settings |
+| CategoricalNB | Categorical feature values encoded as category indices |
+
+Choose the variant to match the representation. Do not feed arbitrary negative or continuous values into a model whose likelihood assumptions require non-negative counts.
+
+### 5.3 Text classification example
+
+```python
+from sklearn.datasets import fetch_20newsgroups
+from sklearn.model_selection import train_test_split
+from sklearn.feature_extraction.text import CountVectorizer
+from sklearn.naive_bayes import MultinomialNB
+from sklearn.pipeline import make_pipeline
+from sklearn.metrics import classification_report
+
+data = fetch_20newsgroups(
+    subset="all",
+    categories=["sci.space", "rec.sport.baseball"],
+    remove=("headers", "footers", "quotes")
+)
+
+X_train, X_test, y_train, y_test = train_test_split(
+    data.data, data.target, test_size=0.2,
+    random_state=42, stratify=data.target
+)
+
+model = make_pipeline(
+    CountVectorizer(stop_words="english"),
+    MultinomialNB(alpha=1.0)
+)
+model.fit(X_train, y_train)
+print(classification_report(y_test, model.predict(X_test)))
+```
+
+The dataset may need to be downloaded the first time it is used. For private data, check licensing and data-handling requirements before external downloads.
+
+### 5.4 Smoothing
+
+Some words or feature values may not appear in a class during training. Without smoothing, their estimated likelihood may become zero and dominate the probability product. Additive smoothing, controlled by `alpha` in common Naive Bayes estimators, reduces this issue.
+
+## 6. Algorithm comparison
+
+| Aspect | SVM | KNN | Naive Bayes |
+|---|---|---|---|
+| Core idea | Maximum-margin boundary | Neighbour similarity | Bayes' rule with feature assumption |
+| Scaling | Usually important | Usually important | Depends on variant |
+| Training cost | Can be significant | Low model-fitting cost | Usually low |
+| Prediction cost | Depends on support vectors | Can be high | Usually low |
+| Nonlinear capability | Kernel SVM | Flexible local boundaries | Variant-dependent assumptions |
+| Typical use | Medium-sized structured classification | Smaller datasets and local patterns | Text and high-dimensional sparse features |
+
+## 7. Evaluation
+
+Use metrics that match the business cost of errors:
+- Confusion matrix.
+- Precision.
+- Recall.
+- F1-score.
+- ROC AUC.
+- Precision-recall curve and average precision for some imbalanced tasks.
+- Calibration metrics when probability quality matters.
+
+For highly imbalanced data, accuracy alone can be misleading. Compare with a baseline and inspect per-class performance.
+
+## 8. Practical labs
+
+### Lab 1 – SVM kernel comparison
+
+1. Use the breast cancer dataset.
+2. Create one stratified split.
+3. Compare linear and RBF SVM.
+4. Put StandardScaler inside each pipeline.
+5. Compare validation F1 and ROC AUC.
+6. Test several `C` values and RBF `gamma` values using cross-validation.
+
+### Lab 2 – KNN tuning
+
+1. Compare `k` values such as 3, 5, 7, 9 and 15.
+2. Compare uniform and distance weighting.
+3. Compare scaled and unscaled pipelines to observe the effect of scale.
+4. Record validation metrics and prediction time.
+
+### Lab 3 – Naive Bayes for text
+
+1. Load a labelled text dataset.
+2. Convert text into token counts.
+3. Train MultinomialNB.
+4. Inspect precision and recall.
+5. Review common misclassified examples.
+6. Explain why the independence assumption is a simplification.
+
+## 9. Common mistakes
+
+- Running SVM or KNN without appropriate scaling.
+- Choosing `k` based only on training accuracy.
+- Using an inappropriate Naive Bayes variant.
+- Assuming Naive Bayes' independence assumption is literally true.
+- Using accuracy alone on imbalanced data.
+- Tuning on the final test set.
+- Treating model probabilities as calibrated without checking.
+
+## 10. Interview questions and answers
+
+**1. What is an SVM?**
+
+A supervised algorithm that finds a decision boundary with a large margin between classes.
+
+**2. What are support vectors?**
+
+Training observations closest to the separating boundary that determine its position.
+
+**3. What does C control?**
+
+The trade-off between margin width and penalties for training violations.
+
+**4. What is a kernel?**
+
+A function that computes similarity in a way that allows a model to represent nonlinear boundaries.
+
+**5. Why does KNN need scaling?**
+
+Distance calculations can be dominated by features with larger numeric ranges.
+
+**6. What happens when k is very small?**
+
+Predictions can become sensitive to noise and individual observations.
+
+**7. Is KNN a lazy learner?**
+
+Yes. It stores training examples and performs much of its work at prediction time.
+
+**8. What is Naive Bayes based on?**
+
+Bayes' theorem with a conditional-independence assumption between features given the class.
+
+**9. Which Naive Bayes variant is often used for word counts?**
+
+Multinomial Naive Bayes.
+
+**10. Does Naive Bayes require independent features in reality?**
+
+The model assumes conditional independence, but real-world features may be dependent. It can still be effective.
+
+## 11. Knowledge check
+
+1. What determines the SVM margin?
+2. Why is scaling important for KNN?
+3. What does k mean in KNN?
+4. Which Naive Bayes variant is commonly used with word counts?
+5. Why can accuracy be misleading for imbalanced data?
+
+### Answers
+
+1. The distance from the decision boundary to the closest training observations.
+2. Distance-based predictions are sensitive to feature magnitudes.
+3. The number of neighbours used for prediction.
+4. MultinomialNB.
+5. A model can predict the majority class frequently and still have high accuracy while missing the minority class.
+
+## 12. Completion checklist
+
+- [ ] I can explain SVM margins and support vectors.
+- [ ] I understand kernels, C and gamma.
+- [ ] I can explain KNN voting and distance.
+- [ ] I know why scaling matters for distance-based models.
+- [ ] I can distinguish Naive Bayes variants.
+- [ ] I can compare classification metrics.
+- [ ] I can build reproducible Scikit-learn pipelines.
+
+## 13. Official references
+
+- [Scikit-learn SVM](https://scikit-learn.org/stable/modules/svm.html)
+- [Scikit-learn nearest neighbours](https://scikit-learn.org/stable/modules/neighbors.html)
+- [Scikit-learn Naive Bayes](https://scikit-learn.org/stable/modules/naive_bayes.html)
+- [Scikit-learn text feature extraction](https://scikit-learn.org/stable/modules/feature_extraction.html)

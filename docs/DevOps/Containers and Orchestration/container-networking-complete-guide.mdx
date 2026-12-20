@@ -1,0 +1,1218 @@
+---
+title: Container Networking
+description: Practical guide to Docker and Kubernetes container networking, addressing, DNS, routing, port publishing, network policies, troubleshooting, and production design.
+sidebar_position: 1
+---
+
+# Container Networking
+
+Container networking connects containers to one another, to the host, and to external networks. It provides the communication paths required by applications, databases, reverse proxies, service discovery, and distributed systems.
+
+This guide focuses on practical networking concepts for Docker and Kubernetes, with Linux networking fundamentals, packet flow, DNS, routing, security, troubleshooting, and production examples.
+
+## 1. Container Networking Fundamentals
+
+A container is an isolated process environment, but it still needs network connectivity. Container platforms use Linux networking features and network drivers to connect containers.
+
+Important Linux technologies include:
+
+- Network namespaces.
+- Virtual Ethernet (veth) pairs.
+- Linux bridges.
+- Routing tables.
+- iptables and nftables.
+- Network address translation (NAT).
+- Connection tracking (conntrack).
+- DNS.
+- Overlay networking.
+- Traffic control (tc).
+
+### Network namespace
+
+A network namespace provides an isolated network stack. It can have its own:
+
+- Network interfaces.
+- IP addresses.
+- Routing table.
+- ARP or neighbor table.
+- Firewall rules.
+- Port number space.
+
+Containers commonly receive their own network namespace. Processes in different network namespaces can use the same port number without conflicting, provided they are not sharing the same network namespace.
+
+### veth pair
+
+A veth pair is a pair of interconnected virtual Ethernet interfaces. Packets transmitted on one end are received on the other.
+
+A common Linux container arrangement is:
+
+```text
+Container network namespace             Host network namespace
+
++----------------------+                 +----------------------+
+| eth0                 |<==== veth ====>| vethXXXX             |
+| 172.18.0.2/16        |                 |                      |
+| default route       |                 |                      |
++----------------------+                 +----------+-----------+
+                                                    |
+                                                    v
+                                             Linux bridge
+                                                    |
+                                                    v
+                                             Host routing /
+                                             firewall / NAT
+                                                    |
+                                                    v
+                                               External network
+```
+
+The exact implementation depends on the container runtime and network driver.
+
+## 2. Container Networking Architecture
+
+### Typical Docker bridge networking
+
+When Docker creates a user-defined bridge network on Linux, containers attached to it commonly receive virtual interfaces connected to a host-side bridge.
+
+```text
+                  Host machine
++-------------------------------------------------------+
+|                                                       |
+|  Container A                 Container B              |
+|  +-------------+             +-------------+          |
+|  | eth0        |             | eth0        |          |
+|  | 172.20.0.2  |             | 172.20.0.3  |          |
+|  +------+------+             +------+------+          |
+|         | veth                       | veth            |
+|         +-------------+--------------+                 |
+|                       |                                |
+|                 docker bridge                          |
+|                       |                                |
+|                Host routing / NAT                      |
+|                       |                                |
++-----------------------+-------------------------------+
+                        |
+                   Host interface
+                        |
+                    External LAN
+```
+
+### Kubernetes networking model
+
+Kubernetes networking normally provides:
+
+- A unique Pod IP address within the cluster network.
+- Pod-to-Pod communication according to the cluster network design.
+- Service virtual addressing and service discovery.
+- Integration with external networks through supported routing, load-balancing, or ingress mechanisms.
+
+A CNI plugin configures Pod networking. A Service implementation may use kube-proxy or an alternative implementation provided by the cluster networking solution.
+
+## 3. Linux Networking Tools Required
+
+Learn Linux networking before troubleshooting container connectivity.
+
+| Tool | Purpose |
+| --- | --- |
+| `ip` | Interfaces, addresses, routes, and neighbors |
+| `ss` | Listening sockets and connections |
+| `ping` | Basic reachability testing |
+| `curl` | HTTP and HTTPS testing |
+| `dig` | DNS queries |
+| `nslookup` | DNS lookup |
+| `tcpdump` | Packet capture |
+| `traceroute` / `tracepath` | Path and MTU investigation |
+| `bridge` | Linux bridge inspection |
+| `ethtool` | Interface and link information |
+| `iptables` | Firewall and NAT inspection on iptables systems |
+| `nft` | nftables rules inspection |
+| `conntrack` | Connection tracking inspection |
+| `ip netns` | Network namespace management |
+
+Useful commands:
+
+```bash
+ip addr
+ip route
+ip neigh
+ss -lntup
+bridge link
+bridge fdb show
+```
+
+For packet captures:
+
+```bash
+sudo tcpdump -ni any
+sudo tcpdump -ni any port 443
+sudo tcpdump -ni any host 172.20.0.2
+```
+
+Use packet captures carefully on production systems because they can expose sensitive traffic.
+
+## 4. Docker Network Drivers
+
+Docker provides multiple network drivers. Their behavior and availability depend on platform and configuration.
+
+| Driver | Main purpose |
+| --- | --- |
+| `bridge` | Connects containers on one Docker host |
+| `host` | Shares the host network namespace on supported platforms |
+| `none` | Provides no normal external container networking |
+| `overlay` | Connects services across multiple Docker hosts in supported Swarm configurations |
+| `macvlan` | Assigns containers addresses on a physical network |
+| `ipvlan` | Provides container connectivity using an IPvlan interface |
+
+### List networks
+
+```bash
+docker network ls
+```
+
+### Inspect a network
+
+```bash
+docker network inspect bridge
+```
+
+### Create a user-defined bridge
+
+```bash
+docker network create app-net
+docker network ls
+docker network inspect app-net
+```
+
+### Connect a container
+
+```bash
+docker run -d --name web --network app-net nginx:stable
+docker run -d --name app --network app-net myapp:1.0
+```
+
+Containers on the same user-defined bridge can normally resolve one another by container name or network alias through Docker's embedded DNS.
+
+### Disconnect a container
+
+```bash
+docker network disconnect app-net app
+docker network connect app-net app
+```
+
+## 5. Default Bridge vs User-Defined Bridge
+
+A user-defined bridge is generally preferred for application stacks.
+
+| Feature | Default bridge | User-defined bridge |
+| --- | --- | --- |
+| Container DNS by name | Legacy behavior; links may be needed | Built-in name resolution |
+| Isolation | Shared default network | Separate networks can isolate groups |
+| Network configuration | Less flexible | Configurable subnet, gateway, and options |
+| Connect/disconnect | More limited in common workflows | Can connect and disconnect running containers |
+| Recommended use | Simple compatibility cases | Normal multi-container applications |
+
+Example:
+
+```bash
+docker network create frontend-net
+docker network create backend-net
+
+docker run -d --name proxy --network frontend-net nginx:stable
+docker run -d --name app --network backend-net myapp:1.0
+```
+
+A container can be attached to more than one network if the design requires it. Avoid connecting every service to every network.
+
+## 6. IP Addressing, Subnets, and Routing
+
+Container networks use IP address ranges. Plan them so they do not overlap with:
+
+- Host LAN ranges.
+- VPN address pools.
+- Cloud VPC or VNet ranges.
+- Kubernetes Pod and Service CIDRs.
+- Other Docker networks.
+- Remote office or data-center networks.
+
+### Inspect container addressing
+
+```bash
+docker inspect -f '{{json .NetworkSettings.Networks}}' web
+docker network inspect app-net
+```
+
+### Configure a bridge subnet
+
+```bash
+docker network create \
+  --driver bridge \
+  --subnet 172.30.0.0/24 \
+  --gateway 172.30.0.1 \
+  app-net
+```
+
+Use an address range that is verified as unused in your environment.
+
+### Routing concepts
+
+Understand:
+
+- Connected routes.
+- Default gateway.
+- Host routes.
+- Static routes.
+- Policy routing.
+- NAT and masquerading.
+- Reverse path filtering.
+- MTU and fragmentation.
+
+Container-to-container traffic on the same bridge may stay within the host bridge. Traffic to external networks commonly passes through host routing and NAT, depending on the network configuration.
+
+## 7. Port Publishing and Port Mapping
+
+Containers have their own network namespace. Publishing a port makes a container service reachable through a host address and port.
+
+### Publish a port
+
+```bash
+docker run -d \
+  --name web \
+  -p 8080:80 \
+  nginx:stable
+```
+
+Traffic to the host's port 8080 is forwarded to port 80 in the container.
+
+### Bind to a specific host address
+
+```bash
+docker run -d \
+  --name web \
+  -p 127.0.0.1:8080:80 \
+  nginx:stable
+```
+
+This limits the published binding to the host loopback address in common Linux Docker configurations.
+
+### Publish UDP
+
+```bash
+docker run -d \
+  --name dns-test \
+  -p 1053:53/udp \
+  example/dns-image:latest
+```
+
+The example image is illustrative. Use an actual DNS image and configuration for a real service.
+
+### Inspect published ports
+
+```bash
+docker port web
+docker ps
+ss -lntup
+```
+
+Docker may implement published-port forwarding using firewall/NAT rules rather than a conventional userspace listening socket, so `ss` alone may not show every published port path.
+
+## 8. Container DNS and Service Discovery
+
+Containers need to resolve service names to IP addresses.
+
+### Docker embedded DNS
+
+On user-defined Docker networks, containers can normally resolve other attached containers by name or network alias.
+
+Example:
+
+```bash
+docker network create app-net
+
+docker run -d --name web --network app-net nginx:stable
+
+docker run --rm --network app-net busybox nslookup web
+```
+
+### DNS configuration
+
+Inspect DNS configuration inside a container:
+
+```bash
+docker exec web cat /etc/resolv.conf
+```
+
+Run a DNS query from a test container:
+
+```bash
+docker run --rm --network app-net busybox nslookup web
+```
+
+### DNS troubleshooting
+
+Check:
+
+- Whether containers share a network.
+- Whether the target name or alias is correct.
+- Whether the DNS server is reachable.
+- Whether custom DNS settings are valid.
+- Whether upstream DNS resolution works.
+- Whether firewall rules block DNS traffic.
+- Whether the application caches stale DNS results.
+
+DNS uses UDP and, in some cases, TCP port 53. Do not assume every DNS query uses UDP only.
+
+## 9. Container-to-Container Communication
+
+A common application architecture has a reverse proxy, application, and database.
+
+```text
+Client
+  |
+  v
+Host published port
+  |
+  v
+Reverse proxy container
+  |
+  v
+Application container
+  |
+  v
+Database container
+```
+
+Create separate networks where appropriate:
+
+```bash
+docker network create frontend
+docker network create backend
+
+docker run -d \
+  --name db \
+  --network backend \
+  postgres:17
+
+docker run -d \
+  --name app \
+  --network backend \
+  myapp:1.0
+
+docker network connect frontend app
+
+docker run -d \
+  --name proxy \
+  --network frontend \
+  -p 80:80 \
+  nginx:stable
+```
+
+This example illustrates network attachment, not a complete secure deployment. Configure database credentials, persistent storage, health checks, and proxy routing separately.
+
+### Network segmentation principles
+
+- Expose only the reverse proxy or required public service.
+- Keep databases on private networks.
+- Allow only required service-to-service paths.
+- Avoid unnecessary dual-homed containers.
+- Use application authentication and encryption where required.
+- Apply host firewall and platform security controls.
+
+## 10. Host Networking
+
+Host networking removes the usual network namespace isolation for a container and makes it share the host network namespace on supported platforms.
+
+Example:
+
+```bash
+docker run --rm --network host nginx:stable
+```
+
+Important considerations:
+
+- The container shares host interfaces and port space.
+- Port publishing options are not used in the same way as bridge mode.
+- Port conflicts can occur with host processes or other containers.
+- Network isolation is reduced.
+- Behavior differs across operating systems and Docker environments.
+
+Use host networking only when the workload needs it and the security implications are understood.
+
+## 11. None Network and Isolated Workloads
+
+The `none` driver provides a container with loopback networking but no normal external network connectivity.
+
+```bash
+docker run --rm --network none busybox ip addr
+```
+
+Possible use cases include:
+
+- Offline processing.
+- Isolated build or test workloads.
+- Workloads that do not require network access.
+
+A container with `none` networking may still have loopback connectivity. It is not the same as having no network stack at all.
+
+## 12. Macvlan and IPvlan
+
+Macvlan and IPvlan can connect containers more directly to an external Layer 2 or Layer 3 network.
+
+### Macvlan
+
+Macvlan can assign a separate MAC address to a container interface. The container can appear as a distinct device on the physical network.
+
+Typical considerations:
+
+- Switch and network support for multiple MAC addresses.
+- VLAN configuration.
+- IP address allocation.
+- Host-to-container connectivity behavior.
+- Security and network access controls.
+
+### IPvlan
+
+IPvlan provides container interfaces using an IPvlan parent interface and can operate in L2 or L3 modes depending on configuration.
+
+### Example Macvlan creation
+
+```bash
+docker network create -d macvlan \
+  --subnet=192.168.50.0/24 \
+  --gateway=192.168.50.1 \
+  -o parent=eth0 \
+  macvlan-net
+```
+
+This is an example only. Replace the subnet, gateway, and parent interface with values approved for the actual LAN. Do not run it on a production network without checking address allocation and switch behavior.
+
+### When to consider these drivers
+
+- Legacy applications that require LAN addresses.
+- Network appliances or monitoring systems.
+- Environments with explicit Layer 2 or Layer 3 integration needs.
+
+For most web application stacks, a user-defined bridge network is simpler.
+
+## 13. Overlay Networking
+
+Overlay networking connects workloads across multiple hosts using a virtual network built over an existing network.
+
+Common concepts:
+
+- Encapsulation.
+- Underlay network.
+- Overlay network.
+- VXLAN.
+- Distributed endpoint information.
+- Cross-node routing.
+- MTU overhead.
+- Encryption options.
+
+Docker overlay networks are commonly associated with Docker Swarm. Kubernetes CNI implementations may use overlay or routed networking models.
+
+### Overlay troubleshooting
+
+Check:
+
+- Node-to-node connectivity.
+- Required firewall ports.
+- MTU and encapsulation overhead.
+- Underlay packet loss.
+- Network driver health.
+- Service endpoint distribution.
+- Encryption configuration.
+
+Do not assume that Docker overlay networking and Kubernetes CNI networking are interchangeable.
+
+## 14. Network Address Translation and Firewall Rules
+
+NAT allows containers on private address ranges to communicate through host interfaces and can implement published port forwarding.
+
+Linux firewall configuration may use iptables, nftables, or a compatibility layer. Docker's behavior depends on Engine version, host distribution, and firewall backend.
+
+### Inspect firewall rules
+
+```bash
+sudo iptables -t nat -S
+sudo iptables -S
+sudo nft list ruleset
+```
+
+Use the tools appropriate to the host's active firewall system. Avoid modifying Docker-managed chains manually unless you understand the consequences.
+
+### NAT concepts
+
+- Source NAT (SNAT).
+- Masquerading.
+- Destination NAT (DNAT).
+- Connection tracking.
+- Port forwarding.
+- Return path routing.
+
+### Firewall practices
+
+- Permit only required traffic.
+- Restrict management ports.
+- Avoid exposing database ports publicly.
+- Review host firewall rules after Docker installation.
+- Test both IPv4 and IPv6 behavior if enabled.
+- Document any custom rules and their persistence method.
+
+## 15. IPv6 for Containers
+
+IPv6 support depends on Docker configuration, host networking, and the selected network driver.
+
+Learn:
+
+- IPv6 addressing and prefixes.
+- Router advertisements.
+- IPv6 default routes.
+- IPv6 DNS records.
+- Dual-stack behavior.
+- Firewall rules for IPv6.
+- Published-port behavior.
+- IPv6 address planning.
+
+Do not assume that an IPv4 firewall rule also protects IPv6. Test both protocol families when IPv6 is enabled.
+
+## 16. Container Network Security
+
+Container network security is built from segmentation, access control, host security, and application-layer protections.
+
+### Essential controls
+
+- Use separate networks for different trust zones.
+- Do not publish ports that do not need external access.
+- Bind administrative services to restricted addresses.
+- Keep databases private.
+- Restrict host access to the Docker socket.
+- Apply host firewall rules.
+- Use TLS for sensitive service communication.
+- Authenticate service-to-service requests.
+- Monitor unexpected connections.
+- Keep container runtime and host patched.
+- Use Kubernetes NetworkPolicy where supported in Kubernetes clusters.
+
+### Docker network isolation example
+
+```bash
+docker network create frontend-net
+docker network create backend-net
+```
+
+Attach only the services that need to communicate to each network. Network membership alone is not a substitute for application authentication or host-level security.
+
+### Docker socket warning
+
+Access to the Docker daemon socket can provide extensive control over the host. Avoid mounting `/var/run/docker.sock` into application containers unless there is a carefully reviewed, restricted design.
+
+## 17. Kubernetes Container Networking
+
+Kubernetes has a different networking model from Docker's single-host bridge networking.
+
+### Core Kubernetes network requirements
+
+A Kubernetes cluster networking implementation generally provides:
+
+- Pod-to-Pod connectivity.
+- Pod-to-Service connectivity.
+- Service discovery.
+- External connectivity according to cluster design.
+- Network policy enforcement when supported.
+
+Each Pod receives its own network namespace and IP address. Containers inside the same Pod share the Pod network namespace and can communicate through `localhost`.
+
+### Kubernetes networking components
+
+| Component | Role |
+| --- | --- |
+| CNI plugin | Configures Pod network interfaces and connectivity |
+| kube-proxy or replacement | Implements Service traffic forwarding behavior |
+| CoreDNS | Provides cluster DNS service |
+| Service | Stable virtual endpoint for selected Pods |
+| Ingress controller / Gateway implementation | Handles configured north-south traffic |
+| NetworkPolicy | Declares allowed Pod traffic when enforced by the CNI |
+
+## 18. Kubernetes CNI Plugins
+
+CNI is a specification and plugin model for configuring container network interfaces.
+
+Common Kubernetes network solutions include:
+
+- Cilium.
+- Calico.
+- Flannel.
+- Other CNI implementations supported by the chosen distribution.
+
+Their capabilities differ. Some provide advanced policy, observability, routing, encryption, or eBPF-based data paths.
+
+### CNI concepts to learn
+
+- CNI configuration.
+- Pod CIDR.
+- Node CIDR.
+- IP address management (IPAM).
+- veth interfaces.
+- Routing and encapsulation.
+- MTU.
+- NetworkPolicy support.
+- Node-to-node connectivity.
+- CNI plugin lifecycle and upgrades.
+
+### Inspect Kubernetes networking
+
+```bash
+kubectl get pods -A -o wide
+kubectl get nodes -o wide
+kubectl get daemonsets -A
+kubectl get services -A
+```
+
+Inspect the networking system Pods and DaemonSets in the cluster's system namespace.
+
+## 19. Kubernetes Services and DNS
+
+Kubernetes Services provide stable endpoints for changing Pod backends.
+
+### Service types
+
+| Type | Purpose |
+| --- | --- |
+| ClusterIP | Internal virtual IP |
+| NodePort | Exposes a port on cluster nodes |
+| LoadBalancer | Integrates with an external load balancer where supported |
+| ExternalName | DNS alias to an external name |
+
+### Service DNS
+
+A Service can normally be resolved by name within its namespace. Cross-namespace access commonly uses a fully qualified name such as:
+
+```text
+service-name.namespace.svc.cluster.local
+```
+
+The cluster domain may be configured differently, so verify the environment.
+
+### Test DNS from a Pod
+
+```bash
+kubectl run dns-test \
+  --rm -it \
+  --image=busybox:1.36 \
+  --restart=Never \
+  -- nslookup kubernetes.default
+```
+
+### Inspect endpoints
+
+```bash
+kubectl get services -A
+kubectl get endpoints -A
+kubectl get endpointslices -A
+```
+
+If a Service is not routing traffic, verify selectors, Pod labels, readiness, endpoints, and network implementation health.
+
+## 20. Kubernetes NetworkPolicy
+
+NetworkPolicy declares Layer 3 and Layer 4 traffic rules for selected Pods. It only works when the installed CNI implementation supports and enforces it.
+
+### Default deny ingress example
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: app
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+```
+
+This selects all Pods in the `app` namespace and denies ingress not allowed by another applicable policy.
+
+### Allow traffic from a frontend Pod
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-frontend-to-api
+  namespace: app
+spec:
+  podSelector:
+    matchLabels:
+      role: api
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              role: frontend
+      ports:
+        - protocol: TCP
+          port: 8080
+```
+
+### Policy topics
+
+- Pod selectors.
+- Namespace selectors.
+- Ingress and egress.
+- Ports and protocols.
+- Default-deny patterns.
+- DNS egress requirements.
+- CNI-specific extensions.
+- Testing and policy troubleshooting.
+
+Start with a lab and verify actual traffic behavior before enforcing policies in production.
+
+## 21. Kubernetes Ingress and Gateway Traffic
+
+Ingress and Gateway API provide HTTP routing from outside the cluster to Services.
+
+Understand the traffic path:
+
+```text
+External client
+      |
+      v
+Cloud / edge load balancer
+      |
+      v
+Ingress controller or Gateway
+      |
+      v
+Kubernetes Service
+      |
+      v
+Ready Pod
+```
+
+The exact path depends on the cluster provider, load balancer, controller, and network implementation.
+
+### Topics to learn
+
+- IngressClass.
+- Host and path routing.
+- TLS termination.
+- GatewayClass and Gateway.
+- HTTPRoute.
+- Load balancer health checks.
+- Source IP preservation.
+- Proxy headers.
+- Timeouts and connection draining.
+
+## 22. Container Network Troubleshooting
+
+Use a layered troubleshooting method. Start at the application and move through container, host, network, DNS, and external infrastructure.
+
+### Step 1 — Check application listener
+
+Inside the container:
+
+```bash
+docker exec -it web sh
+ss -lntup
+```
+
+Confirm the application listens on the expected port and address. An application bound only to `127.0.0.1` inside a container may not be reachable through the container interface.
+
+### Step 2 — Inspect container IP and routes
+
+```bash
+docker exec web ip addr
+docker exec web ip route
+```
+
+Some minimal images do not include `ip`. Use a diagnostic container attached to the same network when needed.
+
+### Step 3 — Inspect Docker network
+
+```bash
+docker network inspect app-net
+docker inspect web
+```
+
+Check the container's network attachment, address, aliases, and gateway.
+
+### Step 4 — Test name resolution
+
+```bash
+docker run --rm --network app-net busybox nslookup app
+```
+
+### Step 5 — Test connectivity
+
+```bash
+docker run --rm --network app-net busybox \
+  wget -qO- http://app:3000/health
+```
+
+Use a diagnostic image that includes the required tools and protocol support.
+
+### Step 6 — Inspect host routes and firewall
+
+```bash
+ip route
+sudo iptables -t nat -S
+sudo nft list ruleset
+```
+
+### Step 7 — Capture packets
+
+```bash
+sudo tcpdump -ni any host 172.20.0.2
+```
+
+Use the actual address and interface relevant to the issue.
+
+## 23. Common Container Networking Problems
+
+| Symptom | Areas to investigate |
+| --- | --- |
+| Container cannot reach internet | Default route, NAT, host firewall, DNS, upstream network |
+| Containers cannot resolve each other | Network membership, aliases, embedded DNS |
+| Published port is unreachable | Port mapping, bind address, host firewall, application listener |
+| Service works inside container but not outside | Listener address, port publishing, routing, firewall |
+| DNS works intermittently | Resolver health, upstream DNS, packet loss, timeout, caching |
+| Container-to-container connection fails | Network attachment, destination port, policy, application bind |
+| Macvlan container cannot reach host | Macvlan host-interface behavior and route design |
+| Overlay traffic fails | Node connectivity, encapsulation ports, MTU, routing |
+| Kubernetes Service has no traffic | Selector, endpoints, readiness, kube-proxy/CNI |
+| Kubernetes Pods cannot communicate | CNI health, Pod routes, policy, MTU, node firewall |
+| Large requests fail | MTU, fragmentation, path MTU discovery, proxy limits |
+| Intermittent connection resets | Conntrack, packet loss, application timeouts, node pressure |
+
+## 24. MTU and Performance
+
+MTU is the maximum packet size that can be transmitted on a network interface without fragmentation at that layer.
+
+Overlay encapsulation adds packet overhead and can reduce the effective payload size. Incorrect MTU settings can cause symptoms such as:
+
+- Small requests succeed but large transfers fail.
+- TLS handshakes or large responses stall.
+- Intermittent connectivity between nodes.
+- Retransmissions and poor throughput.
+
+### Check MTU
+
+```bash
+ip link show
+ip route get 1.1.1.1
+```
+
+### Performance areas to investigate
+
+- Host NIC speed and duplex.
+- CPU usage and softirq load.
+- Packet drops.
+- Interface errors.
+- Conntrack table pressure.
+- Overlay encapsulation overhead.
+- MTU mismatch.
+- DNS latency.
+- Application connection pooling.
+- Network policy processing overhead.
+
+Do not change MTU based on guesswork. Confirm the full network path and test with appropriate packet sizes.
+
+## 25. Network Observability
+
+Monitor network behavior at both host and container levels.
+
+### Useful Linux commands
+
+```bash
+ip -s link
+ss -s
+nstat
+sar -n DEV 1
+ethtool -S eth0
+```
+
+Some commands require packages such as `sysstat` and `ethtool`.
+
+### Packet and flow visibility
+
+Tools and approaches include:
+
+- tcpdump.
+- Wireshark.
+- conntrack.
+- Prometheus node metrics.
+- CNI-specific metrics.
+- Cilium Hubble where Cilium is used.
+- Flow logs from cloud networks.
+- Centralized network telemetry.
+
+Monitor:
+
+- Throughput and packet rates.
+- Drops and errors.
+- Connection counts.
+- DNS latency and failures.
+- Retransmissions.
+- Network policy drops.
+- Cross-node traffic.
+- Load balancer health.
+
+## 26. Production Network Design
+
+A production design should document the traffic paths, address ranges, trust boundaries, and failure behavior.
+
+### Address planning
+
+Maintain a documented allocation plan for:
+
+- Host LAN and management networks.
+- Docker bridge subnets.
+- Kubernetes Pod CIDR.
+- Kubernetes Service CIDR.
+- VPN ranges.
+- Cloud VPC or VNet ranges.
+- External and partner networks.
+
+Avoid overlapping address spaces, especially when connecting environments through VPNs or hybrid networking.
+
+### Segmentation
+
+A practical application design may separate:
+
+```text
+External / client network
+          |
+          v
+     Edge proxy
+          |
+          v
+    Application network
+          |
+          v
+      Data network
+```
+
+Only permit the traffic required between zones.
+
+### High availability
+
+Consider:
+
+- Redundant host interfaces and switches.
+- Multiple worker nodes.
+- Load balancer redundancy.
+- DNS availability.
+- CNI and control-plane health.
+- Failure-domain-aware Pod placement.
+- Connection draining.
+- Monitoring and alerting.
+
+### Security
+
+- Restrict management access.
+- Do not expose internal databases.
+- Use TLS for sensitive traffic.
+- Restrict east-west communication.
+- Review host firewall and cloud security rules.
+- Monitor unexpected port exposure.
+- Maintain a documented network change process.
+
+## 27. Practical Lab Projects
+
+Complete these projects on a Linux lab host. Use private test address ranges and avoid modifying production firewall or routing rules.
+
+### Project 1 — Inspect Linux network namespaces
+
+- List network namespaces.
+- Inspect interfaces and routes.
+- Create a test namespace.
+- Connect namespaces using a veth pair.
+- Assign addresses and test connectivity.
+
+**Outcome:** Understand the Linux primitives behind container networking.
+
+### Project 2 — Build a Docker bridge network
+
+- Create a user-defined bridge.
+- Start two containers.
+- Inspect IP addresses.
+- Test container-name DNS.
+- Test HTTP connectivity.
+- Disconnect and reconnect a container.
+
+**Outcome:** Understand Docker bridge networking and embedded DNS.
+
+### Project 3 — Publish a service port
+
+- Run an Nginx container.
+- Publish a host port.
+- Test access from localhost and another host.
+- Bind a port to loopback only.
+- Inspect port mappings and firewall behavior.
+
+**Outcome:** Understand port publishing and host exposure.
+
+### Project 4 — Build a three-tier application network
+
+- Create frontend and backend networks.
+- Deploy a proxy, application, and database.
+- Attach services only to required networks.
+- Verify permitted communication.
+- Confirm the database is not externally published.
+
+**Outcome:** Practice network segmentation.
+
+### Project 5 — Test DNS and routing
+
+- Run a DNS diagnostic container.
+- Inspect resolver configuration.
+- Test internal and external name resolution.
+- Inspect routes and gateways.
+- Capture a DNS query with tcpdump.
+
+**Outcome:** Diagnose DNS and routing issues.
+
+### Project 6 — Explore host and none networking
+
+- Run a test container with host networking.
+- Compare its interfaces and port behavior.
+- Run a container with none networking.
+- Document security and operational differences.
+
+**Outcome:** Understand alternative network drivers.
+
+### Project 7 — Explore macvlan in an isolated lab
+
+- Confirm a spare physical or virtual interface.
+- Select an unused test subnet.
+- Create a macvlan network.
+- Attach a test container.
+- Test LAN access and document host reachability behavior.
+
+**Outcome:** Understand direct LAN integration.
+
+### Project 8 — Diagnose MTU behavior
+
+- Inspect interface MTUs.
+- Identify whether overlay networking is in use.
+- Test packet sizes across the path.
+- Capture traffic.
+- Document the correct MTU configuration.
+
+**Outcome:** Recognize MTU-related failures.
+
+### Project 9 — Inspect Kubernetes Pod networking
+
+- Create a local Kubernetes cluster.
+- Deploy two Pods.
+- Inspect Pod IP addresses.
+- Test Pod-to-Pod communication.
+- Inspect CNI components and node routes.
+
+**Outcome:** Understand Kubernetes Pod networking.
+
+### Project 10 — Implement Kubernetes NetworkPolicy
+
+- Deploy frontend and API Pods.
+- Create a default-deny policy.
+- Allow required frontend-to-API traffic.
+- Test allowed and denied paths.
+- Verify that the CNI enforces policies.
+
+**Outcome:** Practice Kubernetes network segmentation.
+
+### Project 11 — Troubleshoot a Kubernetes Service
+
+- Deploy an application and Service.
+- Test Service DNS.
+- Inspect endpoints and EndpointSlices.
+- Introduce a selector mismatch.
+- Diagnose and fix the issue.
+
+**Outcome:** Understand Service routing and troubleshooting.
+
+### Project 12 — Build a network monitoring view
+
+- Collect host network metrics.
+- Add container or CNI metrics where available.
+- Build dashboards for throughput, errors, and drops.
+- Generate test traffic.
+- Configure an alert for a selected failure condition.
+
+**Outcome:** Monitor container network health.
+
+## 28. Recommended Learning Order
+
+Follow this sequence:
+
+1. Linux network namespaces and veth pairs.
+2. Linux bridges, routes, and NAT.
+3. Docker network drivers.
+4. Docker bridge and user-defined networks.
+5. Container IP addressing and subnet planning.
+6. Port publishing and host networking.
+7. DNS and service discovery.
+8. Container-to-container communication.
+9. Firewall rules and connection tracking.
+10. Overlay networking and MTU.
+11. Macvlan and IPvlan.
+12. Container network security and segmentation.
+13. Kubernetes Pod networking and CNI.
+14. Kubernetes Services and DNS.
+15. Kubernetes NetworkPolicy.
+16. Ingress and Gateway traffic.
+17. Packet capture, monitoring, and troubleshooting.
+18. Production network design.
+
+## 29. Essential Knowledge Checklist
+
+- [ ] Explain network namespaces and veth pairs.
+- [ ] Understand Linux bridges and routing.
+- [ ] Inspect container interfaces and routes.
+- [ ] Understand Docker network drivers.
+- [ ] Create and inspect user-defined bridge networks.
+- [ ] Understand container IP addressing and subnet planning.
+- [ ] Configure port publishing and restricted bindings.
+- [ ] Troubleshoot container DNS.
+- [ ] Configure container-to-container communication.
+- [ ] Understand host and none networking.
+- [ ] Understand macvlan and IPvlan use cases.
+- [ ] Understand overlay networking and VXLAN concepts.
+- [ ] Inspect NAT, firewall, and conntrack behavior.
+- [ ] Understand IPv6 considerations.
+- [ ] Diagnose MTU and packet loss issues.
+- [ ] Capture and inspect packets.
+- [ ] Understand Kubernetes CNI networking.
+- [ ] Troubleshoot Kubernetes Services and DNS.
+- [ ] Apply Kubernetes NetworkPolicy where supported.
+- [ ] Understand Ingress and Gateway traffic paths.
+- [ ] Design secure network segmentation.
+- [ ] Monitor network performance and failures.
+
+## 30. Official Documentation
+
+Use official documentation for current driver behavior and platform-specific configuration.
+
+- [Docker networking overview](https://docs.docker.com/engine/network/)
+- [Docker bridge driver](https://docs.docker.com/engine/network/drivers/bridge/)
+- [Docker host driver](https://docs.docker.com/engine/network/drivers/host/)
+- [Docker overlay driver](https://docs.docker.com/engine/network/drivers/overlay/)
+- [Docker macvlan driver](https://docs.docker.com/engine/network/drivers/macvlan/)
+- [Docker IPvlan driver](https://docs.docker.com/engine/network/drivers/ipvlan/)
+- [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
+- [Kubernetes networking concepts](https://kubernetes.io/docs/concepts/cluster-administration/networking/)
+- [Kubernetes Services](https://kubernetes.io/docs/concepts/services-networking/service/)
+- [Kubernetes NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
+- [CNI project](https://www.cni.dev/)
+- [Linux iproute2 documentation](https://man7.org/linux/man-pages/man8/ip.8.html)
+
+---
+
+## Final Recommendation
+
+For container networking, first become confident with Linux network namespaces, veth pairs, bridges, routing, NAT, DNS, and packet capture. Then learn Docker bridge networking and port publishing. After that, study Kubernetes CNI, Services, DNS, and NetworkPolicy.
+
+The most valuable practical skill is being able to trace a connection from the client to the application, identify each network hop, and prove where packets are being dropped or misrouted.

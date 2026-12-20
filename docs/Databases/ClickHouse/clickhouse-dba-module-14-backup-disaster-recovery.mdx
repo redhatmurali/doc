@@ -1,0 +1,1667 @@
+---
+title: Module 14 – Backup and Disaster Recovery
+description: Practical ClickHouse DBA guide to BACKUP and RESTORE, local and S3 backups, incremental chains, retention, cross-cluster recovery, RPO, RTO and disaster recovery testing.
+sidebar_position: 14
+---
+
+# Module 14 – Backup and Disaster Recovery
+
+## Module objectives
+
+After completing this module, you should be able to:
+
+- Explain ClickHouse backup architecture and backup fundamentals.
+- Understand native `BACKUP` and `RESTORE` operations.
+- Back up databases, tables and selected objects.
+- Plan full and incremental backups.
+- Configure local and S3 backup destinations.
+- Manage backup access, scheduling and retention.
+- Restore data safely and validate the result.
+- Restore data into another cluster.
+- Explain why replication is not a backup.
+- Design disaster recovery architecture.
+- Define and measure RPO and RTO.
+- Test backups and document recovery procedures.
+
+> **Version note:** Native backup capabilities, syntax, storage configuration, supported object types and incremental-backup behavior vary by ClickHouse release and deployment. Validate all examples against the exact server version. Test backup and restore workflows in a non-production environment before relying on them.
+
+> **Core principle:** A backup is useful only if it can be restored. A successful backup command alone does not prove recoverability, consistency, completeness or that the recovery time meets the business requirement.
+
+# 1. ClickHouse Backup Architecture
+
+A ClickHouse backup is a recoverable copy of required database objects and data, stored independently enough to survive the failure scenarios it is intended to protect against.
+
+## 1.1 Backup architecture components
+
+| Component | Purpose |
+|---|---|
+| Source cluster | Production ClickHouse data |
+| Backup operation | Captures selected databases, tables or objects |
+| Backup destination | Local disk, S3-compatible object storage or supported destination |
+| Backup metadata | Identifies backup contents and dependencies |
+| Backup catalog | Records backup name, time, scope and status |
+| Retention process | Expires backups according to policy |
+| Restore target | Original cluster or another cluster |
+| Validation process | Confirms restored data and service behavior |
+
+## 1.2 Logical architecture
+
+```text
+Production ClickHouse Cluster
+       |
+       v
+BACKUP operation
+       |
+       +--------------------------+
+       |                          |
+       v                          v
+Local backup disk          Object storage
+                           (S3-compatible)
+       |                          |
+       +------------+-------------+
+                    |
+                    v
+          Backup inventory
+          and retention policy
+                    |
+                    v
+          Restore / DR environment
+                    |
+                    v
+          Validation and sign-off
+```
+
+## 1.3 Backup design questions
+
+Before implementation, define:
+- Which databases and tables are in scope?
+- Are users, roles, policies and configuration also protected?
+- How much data can the business afford to lose?
+- How quickly must service recover?
+- How frequently does data change?
+- What is the backup window?
+- Where are backups stored?
+- Are backups encrypted?
+- Who can read, delete or restore them?
+- How long must each backup be retained?
+- How will restore be tested?
+
+## 1.4 Backup layers
+
+A complete recovery design may require more than table data:
+- Table definitions and data.
+- Database definitions.
+- User and role definitions.
+- Access-control configuration.
+- Server configuration.
+- TLS certificates and private keys.
+- Keeper and cluster configuration.
+- Application configuration and secrets.
+- Backup encryption keys and recovery material.
+
+Native database backup scope must not be assumed to include every server-level dependency.
+
+# 2. Backup Fundamentals
+
+## 2.1 Backup types
+
+| Type | Description | Typical use |
+|---|---|---|
+| Full | Captures the selected backup scope | Baseline recovery point |
+| Incremental | Captures data relative to a previous backup where supported | Reduce repeated storage and transfer |
+| Snapshot | Storage-level point-in-time copy | Infrastructure recovery when consistency is guaranteed |
+| Logical export | Exports data in a portable format | Migration or selective data movement |
+| Replica copy | Another live copy maintained by replication | Availability, not independent backup |
+
+## 2.2 Backup consistency
+
+A backup must represent a recoverable state. Understand how the chosen backup method handles:
+- Concurrent inserts.
+- Background merges.
+- Mutations.
+- Replicated tables.
+- DDL changes.
+- Object-storage uploads.
+- External dependencies.
+
+Do not assume that an arbitrary filesystem copy of a live data directory is consistent.
+
+## 2.3 Backup storage independence
+
+A backup on the same disk, host or administrative boundary as production may be lost in the same incident.
+
+Use independent storage and access controls. For critical workloads, maintain an off-site or separate-account copy.
+
+## 2.4 Backup naming
+
+Use a naming convention that records:
+- Environment.
+- Cluster.
+- Backup scope.
+- Backup type.
+- UTC timestamp.
+- Sequence or unique identifier.
+
+Example:
+
+```text
+prod-analytics-full-20261220T010000Z
+prod-analytics-incr-20261220T130000Z
+```
+
+Avoid reusing names in ways that could overwrite or confuse backup history.
+
+## 2.5 Backup inventory
+
+Maintain a catalog with:
+- Backup name and ID.
+- Source cluster and version.
+- Scope.
+- Start and finish time.
+- Type and base backup.
+- Destination.
+- Status and size.
+- Encryption details.
+- Retention expiry.
+- Validation result.
+- Restore test reference.
+
+# 3. ClickHouse BACKUP and RESTORE
+
+ClickHouse provides SQL `BACKUP` and `RESTORE` statements in supported releases.
+
+## 3.1 Inspect supported syntax
+
+Before using a command, consult the SQL reference for your server release. Confirm:
+- Supported backup targets.
+- Supported object types.
+- Incremental syntax.
+- Access requirements.
+- Async execution behavior.
+- Restore options and conflict handling.
+
+## 3.2 Basic table backup
+
+Illustrative command:
+
+```sql
+BACKUP TABLE analytics.events
+TO Disk('backups', 'events-backup-20261220');
+```
+
+This example assumes a configured disk named `backups`. The disk must be available to the server and suitable for backup storage.
+
+## 3.3 Basic table restore
+
+```sql
+RESTORE TABLE analytics.events
+FROM Disk('backups', 'events-backup-20261220');
+```
+
+The destination table must not conflict with existing objects unless the selected restore options explicitly support the intended behavior.
+
+## 3.4 Database backup
+
+```sql
+BACKUP DATABASE analytics
+TO Disk('backups', 'analytics-backup-20261220');
+```
+
+## 3.5 Database restore
+
+```sql
+RESTORE DATABASE analytics
+FROM Disk('backups', 'analytics-backup-20261220');
+```
+
+## 3.6 Backup status
+
+Depending on release and execution mode, inspect backup operations through the relevant system tables and query logs. Discover available tables:
+
+```sql
+SHOW TABLES FROM system LIKE '%backup%';
+```
+
+Inspect candidate schemas:
+
+```sql
+DESCRIBE TABLE system.backups;
+```
+
+Do not assume that a particular system table or field exists in every release.
+
+## 3.7 Asynchronous execution
+
+Some backup and restore operations can be run asynchronously using supported syntax and settings. Follow the release documentation for how to obtain the operation ID and check completion.
+
+Do not treat submission of an asynchronous command as successful completion.
+
+## 3.8 Backup permissions
+
+The executing user needs the relevant backup/restore privileges and access to the destination. Use a dedicated backup identity with only the permissions required by the chosen workflow.
+
+# 4. Database Backup
+
+Database-level backup is useful when a complete database scope needs to be captured.
+
+## 4.1 Full database backup
+
+```sql
+BACKUP DATABASE analytics
+TO Disk('backups', 'analytics-full-20261220');
+```
+
+## 4.2 Database scope review
+
+Before backup, inventory objects:
+
+```sql
+SHOW TABLES FROM analytics;
+```
+
+Review definitions:
+
+```sql
+SHOW CREATE DATABASE analytics;
+```
+
+For important tables:
+
+```sql
+SHOW CREATE TABLE analytics.events;
+```
+
+## 4.3 Database backup planning
+
+Consider:
+- Database engine.
+- Table engines.
+- Replicated table behavior.
+- External dependencies.
+- Dictionaries and named collections.
+- Views and materialized views.
+- Functions and other metadata.
+- User and access-control objects, which may require separate protection.
+
+## 4.4 Database backup verification
+
+After completion:
+1. Confirm backup operation status.
+2. Confirm destination objects exist.
+3. Record backup size and timestamp.
+4. Check server logs for warnings or errors.
+5. Perform a restore test.
+6. Compare object inventory and data.
+
+# 5. Table Backup
+
+Table-level backups support selective recovery, migration and smaller restore scopes.
+
+## 5.1 Back up a table
+
+```sql
+BACKUP TABLE analytics.events
+TO Disk('backups', 'events-full-20261220');
+```
+
+## 5.2 Back up selected tables
+
+```sql
+BACKUP TABLE
+    analytics.events,
+    analytics.customers,
+    analytics.products
+TO Disk('backups', 'analytics-selected-20261220');
+```
+
+Confirm the exact multi-object syntax for the installed version.
+
+## 5.3 Restore a table
+
+```sql
+RESTORE TABLE analytics.events
+FROM Disk('backups', 'events-full-20261220');
+```
+
+## 5.4 Restore under a different name
+
+Where supported by the release:
+
+```sql
+RESTORE TABLE analytics.events AS analytics.events_recovered
+FROM Disk('backups', 'events-full-20261220');
+```
+
+Check exact `AS` and rename syntax in the version-specific SQL reference.
+
+## 5.5 Selective restore use cases
+
+- Accidental table drop.
+- Corrupted or incorrect data load.
+- Recovery of a subset of a database.
+- Test-environment refresh.
+- Migration of selected tables.
+
+## 5.6 Table restore validation
+
+Compare:
+- Table definition.
+- Row counts.
+- Min/max event timestamps.
+- Key aggregates.
+- Partition inventory.
+- Application query results.
+
+Row counts alone do not prove correctness.
+
+# 6. Incremental Backup
+
+Incremental backups reduce repeated storage and transfer by recording changes relative to a previous backup, where supported by the ClickHouse version and backup destination.
+
+## 6.1 Full and incremental chain
+
+```text
+Full backup
+    |
+    +---- Incremental 1
+               |
+               +---- Incremental 2
+                          |
+                          +---- Incremental 3
+```
+
+The exact dependency model depends on the implementation. Protect every required base and incremental component.
+
+## 6.2 Illustrative incremental backup
+
+A supported release may provide syntax that references a base backup:
+
+```sql
+BACKUP DATABASE analytics
+TO Disk('backups', 'analytics-incr-20261220')
+SETTINGS base_backup =
+    Disk('backups', 'analytics-full-20261220');
+```
+
+This is an illustrative pattern, not a universal syntax guarantee. Confirm the exact setting and destination requirements in the documentation for the installed version.
+
+## 6.3 Incremental backup considerations
+
+- A full backup is required as a base for a dependent chain.
+- Retention must preserve all required dependencies.
+- Losing a base can make later incrementals unusable.
+- Restore procedures must understand the chain.
+- Backup catalog metadata must be protected.
+- Periodic new full backups can limit chain length.
+- Validate the entire restore sequence, not only the newest incremental.
+
+## 6.4 Incremental strategy example
+
+A possible policy:
+- Weekly full backup.
+- Daily incremental backups.
+- More frequent backups for critical datasets.
+- Monthly restore test.
+- Periodic independent full restore.
+- Retain chain components until no retained recovery point depends on them.
+
+Choose frequency based on RPO, data-change rate, restore time and storage cost.
+
+# 7. Backup to Local Storage
+
+Local storage can provide fast backup and restore, especially for staging and smaller environments.
+
+## 7.1 Configure a backup disk
+
+Illustrative `storage_configuration` fragment:
+
+```xml
+<clickhouse>
+    <storage_configuration>
+        <disks>
+            <backups>
+                <type>local</type>
+                <path>/var/lib/clickhouse/backups/</path>
+            </backups>
+        </disks>
+    </storage_configuration>
+</clickhouse>
+```
+
+Configuration hierarchy and disk type syntax must be verified for your release and deployment.
+
+## 7.2 Prepare the directory
+
+```bash
+sudo install -d \
+  -o clickhouse \
+  -g clickhouse \
+  -m 0750 \
+  /var/lib/clickhouse/backups
+```
+
+Use the actual ClickHouse service account and approved storage path.
+
+## 7.3 Run a backup
+
+```sql
+BACKUP DATABASE analytics
+TO Disk('backups', 'analytics-full-20261220');
+```
+
+## 7.4 Inspect storage
+
+```bash
+df -h
+du -sh /var/lib/clickhouse/backups
+find /var/lib/clickhouse/backups -maxdepth 2 -type f | head
+```
+
+Do not manipulate backup contents manually unless the backup format and operation explicitly support it.
+
+## 7.5 Local storage risks
+
+- Host failure can destroy production and backup together.
+- Filesystem exhaustion can affect the database.
+- Local disk access may be too broad.
+- Backups may be deleted by the same administrator or malware.
+- Backup I/O may compete with production.
+
+## 7.6 Recommended use
+
+Use local backup storage as a staging or fast-recovery tier, and copy protected backups to independent storage according to the recovery design.
+
+# 8. Backup to S3
+
+Object storage is useful for off-host backup retention, geographic separation and scalable capacity.
+
+## 8.1 S3 backup architecture
+
+```text
+ClickHouse
+    |
+    v
+Backup operation
+    |
+    v
+S3-compatible object storage
+    |
+    +---- Bucket
+    +---- Prefix
+    +---- Encryption
+    +---- Versioning / retention controls
+    +---- Access policy
+```
+
+## 8.2 Configure an S3 disk
+
+An illustrative configuration can define an S3-backed disk:
+
+```xml
+<clickhouse>
+    <storage_configuration>
+        <disks>
+            <s3_backups>
+                <type>s3</type>
+                <endpoint>https://s3.example.com/clickhouse-backups/</endpoint>
+                <access_key_id from_env="S3_ACCESS_KEY_ID"/>
+                <secret_access_key from_env="S3_SECRET_ACCESS_KEY"/>
+            </s3_backups>
+        </disks>
+    </storage_configuration>
+</clickhouse>
+```
+
+This is a conceptual example. Actual S3 disk configuration can require additional parameters such as region, metadata handling, object path, authentication and multipart behavior. Use the official configuration reference.
+
+## 8.3 Backup to the configured S3 disk
+
+```sql
+BACKUP DATABASE analytics
+TO Disk('s3_backups', 'analytics-full-20261220');
+```
+
+## 8.4 S3 security requirements
+
+- Use a dedicated IAM role or service identity.
+- Grant access only to the required bucket and prefix.
+- Avoid long-lived access keys where role-based access is available.
+- Enable encryption according to policy.
+- Restrict bucket public access.
+- Use versioning or object-lock controls where appropriate.
+- Log object access and administrative changes.
+- Separate backup write and delete permissions when practical.
+
+## 8.5 S3 reliability considerations
+
+- Network throughput.
+- API throttling.
+- Multipart upload behavior.
+- Object consistency and listing behavior as applicable.
+- Request failures and retries.
+- Storage class retrieval delay.
+- Egress cost.
+- Region and account availability.
+
+## 8.6 Test S3 recovery
+
+A successful upload is not enough. Restore from the object-storage backup into an isolated test environment and verify data.
+
+# 9. Backup Configuration
+
+Backup configuration includes destination definitions, credentials, access control, concurrency, performance and logging.
+
+## 9.1 Configuration areas
+
+- Backup destination disks.
+- S3 endpoint and region.
+- Credentials or workload identity.
+- TLS trust.
+- Storage permissions.
+- Backup and restore resource limits.
+- Async operation behavior.
+- Logging and monitoring.
+- Retention automation.
+
+## 9.2 Configuration validation
+
+After changing server configuration:
+1. Validate XML or configuration syntax.
+2. Check ClickHouse logs.
+3. Confirm the disk is visible.
+4. Test a small backup.
+5. Verify object creation.
+6. Restore into a test location.
+7. Document the active configuration.
+
+## 9.3 Inspect configured disks
+
+```sql
+SELECT
+    name,
+    path,
+    type,
+    free_space,
+    total_space
+FROM system.disks
+ORDER BY name;
+```
+
+Column availability can vary. Inspect the table schema first.
+
+## 9.4 Protect configuration
+
+```bash
+sudo chown root:clickhouse /etc/clickhouse-server/config.d/backup.xml
+sudo chmod 640 /etc/clickhouse-server/config.d/backup.xml
+```
+
+If credentials are present, prefer supported environment, secret-store or role-based mechanisms. Do not expose them in world-readable files.
+
+## 9.5 Configuration drift
+
+Compare backup configuration across nodes and environments. Avoid inconsistent destination names or credentials that make recovery dependent on undocumented node-specific state.
+
+# 10. Backup Access Management
+
+Backup permissions should be separate from ordinary application access.
+
+## 10.1 Access categories
+
+| Identity | Typical responsibility |
+|---|---|
+| Backup operator | Run approved backup jobs |
+| Restore operator | Restore into approved targets |
+| Storage administrator | Manage bucket, lifecycle and access policy |
+| DBA | Review database scope and recovery |
+| Auditor | Read backup evidence and logs |
+
+## 10.2 Least privilege
+
+A backup identity should not automatically have permission to:
+- Drop production databases.
+- Change user grants.
+- Read unrelated buckets.
+- Delete all historical backups.
+- Modify cluster security configuration.
+
+## 10.3 Protect restore authority
+
+Restore privileges can overwrite or create database objects. Restrict them and require change approval for production restores.
+
+## 10.4 S3 access design
+
+Separate permissions where practical:
+- Write new backup objects.
+- Read backup objects for restore.
+- List the required prefix.
+- Delete objects through controlled retention automation.
+- Manage bucket policy and retention settings.
+
+## 10.5 Audit backup access
+
+Record:
+- Who started a backup.
+- Who restored data.
+- Which source and destination were used.
+- Which objects were included.
+- Whether retention deleted an object.
+- Whether backup credentials or bucket policies changed.
+
+# 11. Backup Scheduling
+
+Scheduling must align with workload, backup duration, data-change rate and recovery objectives.
+
+## 11.1 Scheduling considerations
+
+- Backup start and completion time.
+- Ingestion and query peaks.
+- Merge and mutation workload.
+- Available network throughput.
+- Storage capacity.
+- Full versus incremental frequency.
+- Backup validation windows.
+- Maintenance and upgrade windows.
+
+## 11.2 Cron scheduling example
+
+A simple scheduler may invoke a controlled script:
+
+```cron
+0 1 * * * /usr/local/sbin/clickhouse-backup-job.sh
+```
+
+This example schedules a daily job at 01:00 according to the host's local time. Prefer UTC or explicitly documented timezone behavior for distributed operations.
+
+## 11.3 Example shell wrapper
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+LOG_FILE="/var/log/clickhouse-backup-job.log"
+BACKUP_NAME="analytics-$(date -u +%Y%m%dT%H%M%SZ)"
+
+{
+  echo "Starting backup: ${BACKUP_NAME}"
+  clickhouse-client --query \
+    "BACKUP DATABASE analytics TO Disk('backups', '${BACKUP_NAME}')"
+  echo "Backup command completed: ${BACKUP_NAME}"
+} >> "${LOG_FILE}" 2>&1
+```
+
+This is a minimal illustration. Production automation must also:
+- Use secure authentication.
+- Capture command exit status.
+- Verify backup completion and destination.
+- Avoid name collisions.
+- Emit monitoring events.
+- Record backup metadata.
+- Handle retries safely.
+- Validate restore periodically.
+
+## 11.4 Prefer systemd timers for managed jobs
+
+A systemd service and timer can provide:
+- Explicit execution identity.
+- Journal logging.
+- Dependency management.
+- Persistent scheduling behavior.
+- Easier operational status checks.
+
+## 11.5 Prevent overlapping jobs
+
+Use a lock mechanism or scheduler-level concurrency control. An overlapping backup may increase resource pressure or create confusing backup inventory.
+
+# 12. Backup Retention
+
+Retention defines how long backup copies and their dependencies remain available.
+
+## 12.1 Retention policy example
+
+| Backup class | Example retention |
+|---|---|
+| Hourly recovery points | 48 hours |
+| Daily backups | 14 days |
+| Weekly backups | 8 weeks |
+| Monthly backups | 12 months |
+| Annual compliance copy | According to policy |
+
+These are examples only. Define retention based on business, legal, regulatory and operational requirements.
+
+## 12.2 Incremental chain retention
+
+Never delete a full backup while retained incremental backups depend on it.
+
+Before deleting a backup:
+1. Identify dependent incrementals.
+2. Identify required recovery points.
+3. Confirm another valid chain exists.
+4. Check retention and legal holds.
+5. Confirm the delete operation is approved.
+6. Record the action.
+
+## 12.3 Object-storage lifecycle
+
+S3 lifecycle rules can transition or expire objects, but lifecycle behavior must align with backup dependencies and restore requirements.
+
+Avoid automatic deletion of objects that are still required by an incremental chain.
+
+## 12.4 Retention protection
+
+Consider:
+- Object versioning.
+- Object lock or immutability where appropriate.
+- Separate delete privileges.
+- MFA or approval for destructive actions.
+- Cross-account copies.
+- Audit logs.
+
+## 12.5 Retention verification
+
+Run periodic checks that:
+- Expected recovery points exist.
+- Expired backups are removed only when safe.
+- Incremental chains remain complete.
+- Storage capacity is within budget.
+- Restore points meet the stated retention policy.
+
+# 13. Restore Operations
+
+Restore is the process of rebuilding database objects and data from a backup.
+
+## 13.1 Restore planning
+
+Before restoring:
+- Identify the correct backup.
+- Confirm source version and compatibility.
+- Confirm backup integrity and dependencies.
+- Identify destination cluster and database.
+- Check available disk capacity.
+- Review name conflicts.
+- Confirm required access and encryption keys.
+- Decide whether the application must be stopped or isolated.
+
+## 13.2 Restore a database
+
+```sql
+RESTORE DATABASE analytics
+FROM Disk('backups', 'analytics-full-20261220');
+```
+
+## 13.3 Restore a table
+
+```sql
+RESTORE TABLE analytics.events
+FROM Disk('backups', 'events-full-20261220');
+```
+
+## 13.4 Restore into a different name
+
+Where supported:
+
+```sql
+RESTORE TABLE analytics.events AS analytics.events_recovery
+FROM Disk('backups', 'events-full-20261220');
+```
+
+Confirm exact syntax for the installed release.
+
+## 13.5 Restore conflict handling
+
+Do not drop or overwrite existing production objects without:
+- Confirming the target.
+- Capturing the current state.
+- Reviewing dependencies.
+- Obtaining approval.
+- Having a rollback or alternate recovery path.
+
+Prefer restoring to an isolated database or alternate table name for initial validation.
+
+## 13.6 Restore monitoring
+
+Monitor:
+- Restore command state.
+- Server logs.
+- Disk capacity.
+- Network throughput for remote backup.
+- Object availability.
+- Table creation.
+- Data validation results.
+
+## 13.7 Restore completion checklist
+
+- [ ] Restore operation completed successfully.
+- [ ] Expected database and tables exist.
+- [ ] Table definitions match expected schema.
+- [ ] Data checks pass.
+- [ ] Application queries succeed.
+- [ ] Permissions and policies are correct.
+- [ ] Monitoring is active.
+- [ ] Recovery time is recorded.
+
+# 14. Restore to Another Cluster
+
+Cross-cluster restore supports disaster recovery, migration and test-environment creation.
+
+## 14.1 Architecture
+
+```text
+Primary Cluster
+      |
+      v
+Backup destination
+      |
+      v
+Independent storage / region
+      |
+      v
+DR Cluster
+      |
+      v
+Restore and validate
+      |
+      v
+Application cutover
+```
+
+## 14.2 Compatibility checks
+
+Before restore, confirm:
+- ClickHouse version compatibility.
+- Required table engines and features.
+- Cluster and shard topology.
+- Keeper configuration.
+- Storage policies and disks.
+- User and role definitions.
+- External dictionaries and integrations.
+- S3 or other remote credentials.
+- Network and TLS settings.
+
+## 14.3 Restore to an alternate database
+
+Where supported, use restore naming options to isolate restored objects:
+
+```sql
+RESTORE DATABASE analytics
+AS analytics_recovered
+FROM Disk('backups', 'analytics-full-20261220');
+```
+
+Check exact syntax and object mapping support in the current release.
+
+## 14.4 Cluster-specific considerations
+
+A database backup does not automatically create a complete replacement cluster. Prepare:
+- Cluster definitions.
+- Shard and replica configuration.
+- Keeper quorum.
+- Server configuration.
+- Users and roles.
+- Secrets and certificates.
+- Monitoring and alerting.
+- Application connection endpoints.
+
+## 14.5 Cutover procedure
+
+1. Freeze or control writes to the primary if required.
+2. Confirm final recovery point.
+3. Restore into the DR environment.
+4. Validate schemas and data.
+5. Validate access controls.
+6. Run application smoke tests.
+7. Update application routing or connection configuration.
+8. Monitor errors and latency.
+9. Preserve the original environment until rollback risk is acceptable.
+
+# 15. Replication and Backup Differences
+
+Replication and backup solve different problems.
+
+## 15.1 Comparison
+
+| Feature | Replication | Backup |
+|---|---|---|
+| Main purpose | Availability and replica consistency | Recovery from historical states |
+| Data freshness | Usually near real time, subject to lag | Point-in-time backup schedule |
+| Accidental deletion | May replicate the deletion | Older backup may recover it |
+| Logical corruption | May propagate | Historical copy may remain usable |
+| Node failure | Replica may continue service | Restore can rebuild data |
+| Independent retention | Not inherent | Explicit retention |
+| Ransomware or admin deletion | May affect replicas | Protected/immutable copy can survive |
+| Recovery method | Failover or replica repair | Restore and validation |
+
+## 15.2 Why replication is not backup
+
+A replicated delete, mutation or bad ingestion can be applied to replicas. Replicas may also share the same administrative and security failure domain.
+
+## 15.3 Recommended design
+
+Use:
+- Replication for availability.
+- Backups for historical recovery.
+- Independent storage for disaster resilience.
+- Immutable or protected copies for destructive-incident resilience.
+- Regular restore tests for proof of recoverability.
+
+# 16. Disaster Recovery Architecture
+
+Disaster recovery (DR) restores business services after a major outage or loss of the primary environment.
+
+## 16.1 Common DR models
+
+| Model | Description | Trade-off |
+|---|---|---|
+| Backup and restore | Rebuild from backups | Lower standby cost; longer recovery |
+| Pilot light | Minimal core services remain ready | Moderate cost and recovery time |
+| Warm standby | Reduced-capacity environment is running | Faster recovery; ongoing cost |
+| Hot standby | Near-ready secondary environment | Faster failover; higher cost and operational complexity |
+
+## 16.2 Example DR architecture
+
+```text
+                 Applications
+                      |
+               Primary endpoint
+                      |
+             +--------+--------+
+             |                 |
+             v                 v
+       Primary cluster     DR cluster
+             |                 ^
+             |                 |
+             v                 |
+       Backup process          |
+             |                 |
+             v                 |
+       Independent object storage
+             |
+             +-----------------+
+                 restore path
+```
+
+## 16.3 DR design choices
+
+Define:
+- Separate site, region or account.
+- Network connectivity.
+- DNS or endpoint failover.
+- Backup copy schedule.
+- Storage and compute capacity.
+- Identity and secret availability.
+- Keeper deployment.
+- Cluster configuration.
+- Application dependencies.
+- Monitoring and incident ownership.
+
+## 16.4 Failure scenarios
+
+Plan for:
+- Single node failure.
+- Disk or filesystem loss.
+- Cluster-wide outage.
+- Accidental data deletion.
+- Corruption or bad ingestion.
+- Credential compromise.
+- Ransomware or destructive administrator action.
+- Region or cloud-provider outage.
+- Backup-account compromise.
+
+## 16.5 DR security
+
+A DR environment should not depend on the same credentials, network boundary and administrative access that may have been compromised in the primary incident.
+
+# 17. Recovery Testing
+
+Recovery testing demonstrates that backup data can actually restore service.
+
+## 17.1 Types of tests
+
+- Backup integrity and metadata checks.
+- Single-table restore.
+- Full database restore.
+- Incremental-chain restore.
+- Cross-cluster restore.
+- Application smoke test.
+- Full DR exercise.
+- Access and key recovery test.
+
+## 17.2 Test environment
+
+Use an isolated environment with:
+- Compatible ClickHouse version.
+- Required storage configuration.
+- Required certificates and keys.
+- Network access to backup storage.
+- Representative capacity.
+- Test application configuration.
+
+## 17.3 Restore test procedure
+
+1. Select a backup within the retention window.
+2. Record its backup ID and metadata.
+3. Provision or identify the test target.
+4. Restore the selected scope.
+5. Verify table definitions.
+6. Compare row counts and aggregates.
+7. Check time boundaries and partition coverage.
+8. Run representative application queries.
+9. Record elapsed recovery time.
+10. Document failures and remediation.
+
+## 17.4 Recovery evidence
+
+Record:
+- Backup used.
+- Source and target versions.
+- Restore start and end.
+- Objects restored.
+- Validation queries and results.
+- Data gaps or discrepancies.
+- RPO achieved.
+- RTO achieved.
+- Test owner and approval.
+
+## 17.5 Test frequency
+
+Set a schedule based on data criticality and risk. A backup process should be tested regularly, and also after significant changes to versions, storage, credentials or backup architecture.
+
+# 18. RPO and RTO
+
+RPO and RTO are business recovery objectives.
+
+## 18.1 RPO – Recovery Point Objective
+
+RPO is the maximum acceptable amount of data loss measured in time.
+
+Example:
+- RPO = 15 minutes.
+- A disaster recovery point should be no more than 15 minutes behind the required recovery boundary.
+
+## 18.2 RTO – Recovery Time Objective
+
+RTO is the target time to restore the required service after an incident.
+
+Example:
+- RTO = 2 hours.
+- The service should be restored within two hours of the incident start, according to the agreed measurement definition.
+
+## 18.3 RPO and backup frequency
+
+A daily backup alone generally cannot satisfy a 15-minute RPO unless another supported recovery mechanism captures changes more frequently.
+
+Possible approaches include:
+- More frequent backups.
+- Incremental backups.
+- Continuous or near-continuous data capture through an appropriate architecture.
+- Replication combined with independent historical backups.
+
+Replication does not remove the need for backup.
+
+## 18.4 RTO components
+
+Total recovery time may include:
+
+```text
+Incident detection
+      +
+Decision and declaration
+      +
+Infrastructure provisioning
+      +
+Backup access and retrieval
+      +
+Restore execution
+      +
+Validation
+      +
+Application cutover
+      =
+Service recovery time
+```
+
+## 18.5 Example objective matrix
+
+| Workload | Example RPO | Example RTO |
+|---|---:|---:|
+| Critical analytics API | 15 minutes | 2 hours |
+| Internal reporting | 4 hours | 8 hours |
+| Historical analytics | 24 hours | 48 hours |
+
+These are illustrative targets, not recommended defaults. Obtain business-owner approval.
+
+## 18.6 Measure actual results
+
+After each recovery test, compare:
+- Actual data-loss window against RPO.
+- Actual service restoration time against RTO.
+- Restore throughput against expectation.
+- Validation duration.
+- Dependency and access delays.
+
+# 19. Backup Validation
+
+Validation proves that backup data is present, readable and recoverable.
+
+## 19.1 Validation layers
+
+| Layer | Validation |
+|---|---|
+| Job | Command and operation completed |
+| Destination | Backup objects exist |
+| Metadata | Backup contents can be identified |
+| Integrity | Backup data can be read |
+| Restore | Objects can be restored |
+| Data | Expected rows and values exist |
+| Application | Workload operates correctly |
+| Recovery | RPO and RTO targets are met |
+
+## 19.2 Backup job status
+
+Check operation state through supported system tables and query logs. Inspect available tables first:
+
+```sql
+SHOW TABLES FROM system LIKE '%backup%';
+```
+
+## 19.3 Destination checks
+
+For local storage:
+
+```bash
+find /var/lib/clickhouse/backups -maxdepth 2 -type f -ls
+du -sh /var/lib/clickhouse/backups
+```
+
+For S3, use approved provider tools or APIs to verify the expected bucket and prefix. Do not expose access keys in scripts or logs.
+
+## 19.4 Data validation queries
+
+Row count:
+
+```sql
+SELECT count()
+FROM analytics.events;
+```
+
+Time coverage:
+
+```sql
+SELECT
+    min(event_time) AS first_event,
+    max(event_time) AS last_event
+FROM analytics.events;
+```
+
+Aggregate validation:
+
+```sql
+SELECT
+    count() AS rows,
+    uniqExact(customer_id) AS customers,
+    sum(amount) AS total_amount
+FROM analytics.transactions;
+```
+
+Choose validation queries based on the table's semantics. Some aggregates may be expensive.
+
+## 19.5 Compare source and restored data
+
+Compare stable business keys and aggregates. For very large tables, use partition-level summaries, deterministic samples or checksums designed for the data model.
+
+## 19.6 Validation limitations
+
+- A matching row count does not prove row-level correctness.
+- A readable backup does not prove every object can be restored.
+- A successful table restore does not prove the application can operate.
+- A successful primary-cluster restore does not prove cross-region recovery.
+- A backup test that omits credentials or encryption keys may not represent a real disaster.
+
+# 20. Disaster Recovery Planning
+
+A DR plan is an operational document that tells the team how to recover, who makes decisions and how service is returned safely.
+
+## 20.1 DR plan contents
+
+- Scope and business services.
+- Critical databases and tables.
+- RPO and RTO.
+- Backup architecture and locations.
+- Recovery infrastructure.
+- Version compatibility requirements.
+- Network and DNS failover.
+- Credentials and key recovery.
+- Restore steps.
+- Validation criteria.
+- Application cutover.
+- Rollback strategy.
+- Roles and escalation contacts.
+- Communication plan.
+- Test schedule.
+
+## 20.2 DR roles
+
+| Role | Responsibility |
+|---|---|
+| Incident commander | Coordinates recovery decisions |
+| ClickHouse DBA | Restores and validates database |
+| Infrastructure team | Provisions hosts, disks and network |
+| Security team | Validates access, identity and key controls |
+| Application owner | Runs application tests |
+| Business owner | Approves service restoration |
+
+## 20.3 DR runbook outline
+
+```text
+1. Declare incident and identify scope.
+2. Confirm primary environment status.
+3. Select approved recovery point.
+4. Verify backup availability and required keys.
+5. Provision or activate DR infrastructure.
+6. Configure ClickHouse and Keeper dependencies.
+7. Restore database objects and data.
+8. Validate schemas, data and access controls.
+9. Run application smoke tests.
+10. Approve and execute cutover.
+11. Monitor service and reconcile data.
+12. Record RPO, RTO and incident findings.
+```
+
+## 20.4 Failback planning
+
+Returning to the primary environment requires its own procedure:
+- Determine which environment is authoritative.
+- Reconcile writes created during DR operation.
+- Plan reverse data movement or reload.
+- Validate data consistency.
+- Coordinate application downtime or write control.
+- Switch endpoints.
+- Monitor for errors.
+- Preserve recovery copies until the failback is confirmed.
+
+Do not simply restart the old primary and allow two independent writable environments to diverge.
+
+---
+
+# Practical DBA Backup and DR Labs
+
+Perform these labs in a test environment with disposable data.
+
+## Lab 1 – Inspect backup-related system tables
+
+```sql
+SHOW TABLES FROM system LIKE '%backup%';
+```
+
+Inspect any available backup-related table:
+
+```sql
+DESCRIBE TABLE system.backups;
+```
+
+**Expected outcome:** Identify the backup observability interfaces supported by your release.
+
+## Lab 2 – Configure a local backup disk
+
+Create a dedicated test backup directory, configure the disk using the documented syntax for your version, and verify it:
+
+```sql
+SELECT *
+FROM system.disks
+ORDER BY name;
+```
+
+**Expected outcome:** Confirm the destination is visible to ClickHouse.
+
+## Lab 3 – Back up a test table
+
+```sql
+BACKUP TABLE lab.events
+TO Disk('backups', 'lab-events-full');
+```
+
+**Expected outcome:** Create a table backup and record the operation result.
+
+## Lab 4 – Restore a test table
+
+Restore the backup to an isolated name using syntax supported by your release.
+
+**Expected outcome:** Recover the table without overwriting the source.
+
+## Lab 5 – Validate restored data
+
+```sql
+SELECT count() FROM lab.events;
+SELECT min(event_time), max(event_time) FROM lab.events;
+```
+
+Compare with the restored table.
+
+**Expected outcome:** Validate row count and time coverage.
+
+## Lab 6 – Back up a database
+
+```sql
+BACKUP DATABASE lab
+TO Disk('backups', 'lab-database-full');
+```
+
+**Expected outcome:** Back up the database scope and inventory its contents.
+
+## Lab 7 – Restore a database
+
+Restore the lab database into an isolated target where supported.
+
+**Expected outcome:** Verify database-level recovery.
+
+## Lab 8 – Test incremental backup
+
+Create a full backup, add controlled test data, and create an incremental backup using the syntax supported by your ClickHouse release.
+
+**Expected outcome:** Understand base-backup dependency and incremental-chain handling.
+
+## Lab 9 – Test S3 backup
+
+Configure a dedicated test bucket or prefix and perform a small backup.
+
+**Expected outcome:** Verify identity, network, TLS, object creation and operation completion.
+
+## Lab 10 – Test restore from S3
+
+Restore the test backup into an isolated target.
+
+**Expected outcome:** Prove that the object-storage copy is recoverable.
+
+## Lab 11 – Test backup permissions
+
+Use a dedicated backup identity. Verify that it can perform the approved backup operation but cannot perform unrelated administrative tasks.
+
+**Expected outcome:** Demonstrate least-privilege backup access.
+
+## Lab 12 – Test retention logic
+
+Create test backup objects and model a retention policy. Verify that the process preserves every base backup required by retained incremental backups.
+
+**Expected outcome:** Prevent accidental deletion of dependent backup chains.
+
+## Lab 13 – Simulate a table recovery
+
+Drop only a disposable lab table after confirming its backup exists. Restore it and validate its contents.
+
+**Expected outcome:** Practice recovery from accidental table deletion.
+
+## Lab 14 – Restore to another cluster
+
+Use a compatible isolated target cluster. Restore the backup and verify cluster-specific dependencies.
+
+**Expected outcome:** Demonstrate cross-cluster recovery.
+
+## Lab 15 – Measure RTO
+
+Record start time at incident declaration and end time when application validation passes.
+
+**Expected outcome:** Calculate actual recovery duration.
+
+## Lab 16 – Measure RPO
+
+Compare the latest recoverable data timestamp with the incident boundary.
+
+**Expected outcome:** Calculate the actual data-loss window.
+
+## Lab 17 – Test key and credential recovery
+
+In a controlled environment, retrieve required credentials and encryption keys through the approved recovery process.
+
+**Expected outcome:** Confirm that recovery does not depend on inaccessible primary-site secrets.
+
+## Lab 18 – Run a DR tabletop exercise
+
+Simulate a primary-region outage. Assign roles, select a recovery point, walk through restore, validation, cutover and communication.
+
+**Expected outcome:** Identify missing dependencies and unclear ownership.
+
+---
+
+# Production Backup and DR Checklist
+
+## Backup architecture
+
+- [ ] Backup scope documented.
+- [ ] Backup method selected and version verified.
+- [ ] Independent destination configured.
+- [ ] Backup capacity planned.
+- [ ] Backup catalog maintained.
+- [ ] Server-level dependencies documented.
+- [ ] Backup monitoring enabled.
+
+## Execution
+
+- [ ] Full backup schedule defined.
+- [ ] Incremental chain tested if used.
+- [ ] Jobs do not overlap unexpectedly.
+- [ ] Operation completion is verified.
+- [ ] Failures alert the responsible team.
+- [ ] Backup logs and metadata are retained.
+
+## Storage and security
+
+- [ ] Backup destination is independent of production failure domain.
+- [ ] S3 or object-storage access is least privilege.
+- [ ] Backup encryption requirements are met.
+- [ ] Credentials and keys are protected.
+- [ ] Delete privileges are restricted.
+- [ ] Immutability or versioning is considered.
+- [ ] Access is audited.
+
+## Retention
+
+- [ ] Retention policy approved.
+- [ ] Incremental dependencies protected.
+- [ ] Lifecycle rules reviewed.
+- [ ] Legal holds considered.
+- [ ] Expiration actions audited.
+- [ ] Storage growth monitored.
+
+## Restore and validation
+
+- [ ] Table restore tested.
+- [ ] Database restore tested.
+- [ ] Incremental restore tested.
+- [ ] Cross-cluster restore tested.
+- [ ] Data validation queries defined.
+- [ ] Application smoke tests defined.
+- [ ] Restore time recorded.
+- [ ] Recovery point recorded.
+
+## Disaster recovery
+
+- [ ] RPO approved.
+- [ ] RTO approved.
+- [ ] DR infrastructure documented.
+- [ ] Keeper and cluster dependencies documented.
+- [ ] Credentials and keys recoverable.
+- [ ] Cutover and failback procedures documented.
+- [ ] Owners and escalation paths assigned.
+- [ ] DR exercise completed and findings tracked.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What is the purpose of a ClickHouse backup?
+
+It creates a recoverable copy of selected database objects and data for accidental deletion, corruption, infrastructure failure or disaster recovery.
+
+## 2. What is the difference between backup and replication?
+
+Replication maintains additional live copies for availability. Backup preserves recovery points that can protect against historical or destructive changes.
+
+## 3. What is the ClickHouse BACKUP statement?
+
+It is a SQL statement used to back up supported database objects to a configured destination.
+
+## 4. What is the RESTORE statement?
+
+It restores supported database objects from a backup destination into a ClickHouse server.
+
+## 5. Can you back up one table?
+
+Yes. Use table-level backup syntax supported by the installed version.
+
+## 6. Can you back up an entire database?
+
+Yes, using database-level backup syntax for supported database objects and engines.
+
+## 7. What is an incremental backup?
+
+A backup that records changes relative to a prior backup where supported, reducing repeated data transfer or storage.
+
+## 8. Why must incremental backup dependencies be retained?
+
+A later incremental may depend on an earlier base backup. Deleting a required base can make the chain unusable.
+
+## 9. What are the benefits of S3 backup storage?
+
+It provides off-host object storage, scalable capacity and the ability to separate backup data from production infrastructure.
+
+## 10. What are the risks of local backup storage?
+
+A host or disk failure, ransomware or destructive administrative action may affect both production and backup copies.
+
+## 11. What should be included in backup access management?
+
+Dedicated identities, least-privilege permissions, protected credentials, restricted deletion and auditing of backup and restore actions.
+
+## 12. How do you schedule ClickHouse backups?
+
+Use an approved scheduler such as cron or systemd timers, with secure credentials, locking, completion checks, monitoring and failure handling.
+
+## 13. What is backup retention?
+
+The policy defining how long backup recovery points are kept and when they may safely expire.
+
+## 14. Why is backup validation required?
+
+A backup command can finish without proving that all required objects can be restored or that restored data is correct.
+
+## 15. How do you validate a restored table?
+
+Compare its schema, row counts, time coverage, key aggregates and representative application query results.
+
+## 16. Can a backup be restored to another cluster?
+
+Yes, subject to version, engine, configuration, storage, security and topology compatibility.
+
+## 17. Does restoring a database create a complete replacement cluster?
+
+No. Cluster topology, Keeper, server configuration, users, secrets, certificates and monitoring may require separate preparation or restoration.
+
+## 18. What is RPO?
+
+Recovery Point Objective is the maximum acceptable data-loss interval measured in time.
+
+## 19. What is RTO?
+
+Recovery Time Objective is the target time to restore the required service after an incident.
+
+## 20. How does backup frequency affect RPO?
+
+More frequent recoverable points can reduce the potential data-loss window, but the actual RPO depends on successful backup completion and recovery-point availability.
+
+## 21. Does replication satisfy backup requirements?
+
+No. Replication can propagate accidental deletes, bad mutations and corruption. Independent historical backups are still required.
+
+## 22. What is a disaster recovery plan?
+
+A documented procedure covering recovery objectives, infrastructure, backup access, restore steps, validation, cutover, roles and communication.
+
+## 23. What is a warm standby?
+
+A secondary environment that is running at reduced capacity and can be scaled or promoted during a disaster.
+
+## 24. What is a cold recovery model?
+
+A model where infrastructure is provisioned or activated after the incident, usually resulting in longer recovery time but lower standby cost.
+
+## 25. Why test incremental restores?
+
+Because the backup chain may contain missing dependencies, invalid metadata or compatibility problems that are not revealed by checking the newest backup alone.
+
+## 26. What should be checked before a production restore?
+
+Backup identity, target, version compatibility, dependencies, available capacity, conflicts, permissions, keys, approval and rollback plan.
+
+## 27. Why should backups be stored in another failure domain?
+
+To reduce the chance that the same infrastructure failure or compromise destroys both production data and recovery copies.
+
+## 28. What is immutable backup storage?
+
+Storage controls that prevent or limit modification and deletion for a defined retention period, helping protect against destructive actions.
+
+## 29. How do you measure actual RTO?
+
+Measure elapsed time from the agreed incident start point until the service passes the defined recovery and application validation criteria.
+
+## 30. What proves a disaster recovery plan is effective?
+
+A successful exercise demonstrating that the required data and service can be restored within approved RPO and RTO, with documented evidence.
+
+---
+
+# Knowledge Assessment
+
+You should be able to:
+
+- [ ] Explain ClickHouse backup architecture.
+- [ ] Use `BACKUP` and `RESTORE` in a test environment.
+- [ ] Back up databases and individual tables.
+- [ ] Explain incremental backup dependencies.
+- [ ] Configure local backup storage.
+- [ ] Configure and secure S3 backup storage.
+- [ ] Manage backup identities and privileges.
+- [ ] Schedule backup jobs and verify completion.
+- [ ] Apply safe retention policies.
+- [ ] Restore data to the original or another cluster.
+- [ ] Explain replication versus backup.
+- [ ] Design a disaster recovery architecture.
+- [ ] Define and measure RPO and RTO.
+- [ ] Validate backups and restored data.
+- [ ] Write and test a DR runbook.
+
+# Recommended Learning Sequence
+
+1. Understand backup architecture and recovery requirements.
+2. Review native `BACKUP` and `RESTORE` syntax for your ClickHouse version.
+3. Perform table-level and database-level backups.
+4. Configure a local backup destination.
+5. Configure an S3 or compatible object-storage destination.
+6. Design full and incremental backup schedules.
+7. Implement backup identity and storage access controls.
+8. Define retention and protect incremental dependencies.
+9. Practice selective and full restore operations.
+10. Restore into an isolated second cluster.
+11. Validate data and application behavior.
+12. Define business-approved RPO and RTO.
+13. Run a DR exercise and document evidence.
+14. Automate monitoring, alerting and backup inventory.
+
+# Official Documentation
+
+Use the documentation for the exact ClickHouse release installed in your environment:
+
+- [ClickHouse Documentation](https://clickhouse.com/docs)
+- [BACKUP Statement](https://clickhouse.com/docs/sql-reference/statements/backup)
+- [RESTORE Statement](https://clickhouse.com/docs/sql-reference/statements/restore)
+- [Backup and Restore](https://clickhouse.com/docs/operations/backup)
+- [Disk Configuration](https://clickhouse.com/docs/operations/storing-data)
+- [S3 Storage](https://clickhouse.com/docs/operations/storing-data/s3)
+- [Access Control](https://clickhouse.com/docs/operations/access-rights)
+- [System Tables](https://clickhouse.com/docs/operations/system-tables)
+
+---
+
+**Module 14 complete – Backup and Disaster Recovery.**
+
+Next recommended module: **Module 15 – ClickHouse Maintenance and Upgrades**, covering server maintenance, version planning, rolling upgrades, configuration changes, schema changes, compatibility checks, post-upgrade validation and rollback planning.

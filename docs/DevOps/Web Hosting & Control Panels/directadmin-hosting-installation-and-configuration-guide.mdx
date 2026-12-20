@@ -1,0 +1,678 @@
+---
+title: "DirectAdmin – Installation and Configuration Guide"
+description: "Practical Linux administrator reference for installing, configuring, securing and maintaining DirectAdmin hosting."
+sidebar_position: 3
+---
+
+# DirectAdmin – Installation and Configuration Guide
+
+DirectAdmin is a Linux web-hosting control panel with three main permission levels: Administrator, Reseller and User. It manages hosting accounts and integrates with web, database, DNS, mail, SSL and other server services.
+
+This guide is intended as a practical reference for Linux administrators. DirectAdmin's supported operating systems, installer behaviour, service versions and configuration options change over time. Verify the current official documentation for the exact release before making production changes.
+
+> **Important:** Install DirectAdmin on a clean, supported operating-system installation. The official documentation advises against installing it on an existing live production server or a server with another control panel. DirectAdmin does not automatically convert existing server data during installation.
+
+## 1. DirectAdmin architecture
+
+### 1.1 Permission levels
+
+| Level | Responsibility |
+|---|---|
+| Administrator | Server configuration, services, IPs, packages, resellers and system-wide settings |
+| Reseller | Customer accounts, packages and assigned resources |
+| User | Domains, files, databases, email, DNS and application-level hosting features |
+
+The three levels are available through the DirectAdmin interface, subject to account permissions.
+
+### 1.2 Main components
+
+The exact software stack depends on the operating system, DirectAdmin release and CustomBuild configuration.
+
+| Component | Purpose |
+|---|---|
+| DirectAdmin | Hosting control panel |
+| CustomBuild | Installs, builds, removes and updates supported server software |
+| Web server | Apache, Nginx or another supported configuration |
+| PHP | PHP runtimes and handlers |
+| MySQL / MariaDB | Relational database service |
+| Exim | Common default mail transfer agent |
+| Dovecot | IMAP/POP3 mailbox access |
+| Named / BIND | DNS service where enabled |
+| Let's Encrypt integration | SSL certificate issuance and renewal |
+| FTP service | FTP access where enabled |
+| Backup system | Account and data backup/restore |
+
+Do not assume that every component is enabled. Inspect the actual server configuration.
+
+## 2. Supported operating systems and prerequisites
+
+DirectAdmin's supported OS list changes. At the time this guide was prepared, official documentation listed RHEL-compatible distributions, Debian and Ubuntu, including 64-bit AMD/Intel and ARM architectures. Check the current support matrix and OS end-of-life policy before provisioning.
+
+Official references:
+
+- [DirectAdmin system requirements](https://docs.directadmin.com/getting-started/installation/system-requirements.html)
+- [Supported operating systems and EOL policy](https://docs.directadmin.com/operation-system-level/os-general/)
+
+### 2.1 Hardware planning
+
+The official requirements page lists a minimum of 4 GB RAM, at least 4 GB swap, root access, working SSH and at least 2 GB of free disk space after OS installation (excluding website data). These are minimum requirements, not a recommendation for a busy shared-hosting workload.
+
+Practical planning examples:
+
+| Workload | Example starting capacity |
+|---|---|
+| Lab / evaluation | 2–4 CPU cores, 4–8 GB RAM |
+| Small hosting server | 4–8 CPU cores, 8–16 GB RAM |
+| Busy shared hosting | 8–16 CPU cores, 16–32 GB RAM or more |
+| Database-heavy workloads | Additional RAM and fast SSD/NVMe storage |
+
+Actual capacity depends on traffic, PHP concurrency, database workload, email volume, backups and account isolation.
+
+### 2.2 Storage planning
+
+Plan storage for:
+
+- Operating system and DirectAdmin software.
+- Website files and customer data.
+- Database files.
+- Mailboxes and queues.
+- Logs and temporary files.
+- Backups and restore staging.
+
+The official documentation provides example partition layouts. A simple layout may use `/boot`, swap and the remaining space for `/`. A more segmented design may separate `/home`, `/var`, `/usr` and `/tmp`. Choose a layout based on your filesystem, workload and operational requirements.
+
+Check filesystem and inode capacity regularly.
+
+## 3. Server preparation
+
+### 3.1 Use a clean operating system
+
+1. Provision a minimal installation of a currently supported OS.
+2. Do not pre-install Apache, PHP, MySQL, FTP or mail services; DirectAdmin's installer and CustomBuild manage the hosting stack.
+3. Do not install another control panel.
+4. Confirm root SSH access.
+5. Verify static public IP configuration.
+6. Set the server hostname.
+7. Verify DNS and time synchronisation.
+8. Take a provider snapshot if available.
+
+### 3.2 Set the hostname
+
+Use a dedicated fully qualified hostname, for example:
+
+```bash
+hostnamectl set-hostname server1.example.com
+hostnamectl status
+hostname -f
+```
+
+Create the corresponding DNS A record. Configure reverse DNS (PTR) with the IP provider if the server will send email.
+
+### 3.3 Check the system
+
+```bash
+cat /etc/os-release
+uname -a
+hostname -f
+ip address
+ip route
+df -h
+df -i
+free -h
+timedatectl
+```
+
+Resolve network, DNS, storage and time problems before installing DirectAdmin.
+
+## 4. IP address and DNS planning
+
+At minimum, DirectAdmin requires a static IPv4 address according to its system requirements. DNS control and nameserver arrangements may require additional IP addresses depending on registrar and provider requirements. An external DNS service can be used when appropriate.
+
+Prepare:
+
+- Main server hostname.
+- Public IPv4 address.
+- Optional IPv6 address and routing.
+- Nameserver hostnames if hosting DNS.
+- Glue records at the registrar if required.
+- Reverse DNS for mail delivery.
+- DNS zone plan for hosted domains.
+
+Do not change domain delegation until authoritative DNS is configured and tested.
+
+## 5. Firewall and network ports
+
+The exact required ports depend on enabled services and configuration. Confirm the current DirectAdmin port documentation and the services you intend to expose.
+
+Common ports include:
+
+| Port | Protocol | Typical purpose |
+|---|---|---|
+| 22 | TCP | SSH |
+| 2222 | TCP | DirectAdmin panel |
+| 80 | TCP | HTTP |
+| 443 | TCP | HTTPS |
+| 53 | TCP/UDP | DNS |
+| 25 | TCP | SMTP server-to-server |
+| 465 / 587 | TCP | Mail submission |
+| 110 / 995 | TCP | POP3 / POP3S, if enabled |
+| 143 / 993 | TCP | IMAP / IMAPS, if enabled |
+| 21 | TCP | FTP control, if enabled |
+| Passive FTP range | TCP | FTP data connections, if enabled |
+| Database port | TCP | Usually keep private; expose only when required |
+
+Security practices:
+
+- Permit only services that are actually enabled.
+- Restrict SSH and panel access by source IP or VPN where practical.
+- Keep provider console access available.
+- Avoid multiple firewall managers that overwrite one another.
+- Test firewall changes from a second session before closing the working SSH session.
+
+## 6. DirectAdmin licensing
+
+A valid and active DirectAdmin licence is required for normal installation and operation.
+
+Before installing:
+
+1. Create or access your DirectAdmin client account.
+2. Purchase or obtain an appropriate licence.
+3. Confirm that the licence is active and verified.
+4. Confirm the licence is associated with the intended server IP or licensing method.
+5. Keep account and licence details secure.
+
+Review current plans and licensing conditions on the [official DirectAdmin website](https://www.directadmin.com/).
+
+## 7. Install DirectAdmin
+
+### 7.1 Official installation method
+
+The official installation guide describes a web-based installer and a command-line installer. The documented setup script is:
+
+```bash
+sh <(curl -fsSL https://download.directadmin.com/setup.sh)
+```
+
+Run it from a root shell on a clean, supported server. The script performs initial system setup and displays a URL to continue the web-based installation.
+
+If you use the command-line installer, the official guide documents passing the licence key as an argument:
+
+```bash
+sh <(curl -fsSL https://download.directadmin.com/setup.sh) '__insert_your_license_key_here__'
+```
+
+Replace the placeholder with your valid licence key. Treat licence keys and installer URLs containing temporary access keys as secrets. Do not paste them into public tickets or logs.
+
+Official guide: [DirectAdmin installation](https://docs.directadmin.com/getting-started/installation/).
+
+### 7.2 Installation precautions
+
+- Confirm the download source and TLS connection.
+- Run only as root, as required by the official instructions.
+- Do not run the installer multiple times concurrently.
+- Keep the SSH session stable.
+- Follow the web installer prompts or CLI configuration instructions.
+- Record the final panel URL and administrator credentials securely.
+- Review installer output for errors before proceeding.
+
+## 8. First login and initial configuration
+
+DirectAdmin listens on port `2222` by default. The access URL is generally:
+
+```text
+https://server1.example.com:2222/
+```
+
+You can also use the server IP with port `2222`. Configure valid TLS for the hostname and panel.
+
+The installer displays the administrator credentials. The official documentation also identifies this file:
+
+```text
+/usr/local/directadmin/conf/setup.txt
+```
+
+Protect this file because it contains sensitive setup information.
+
+Initial tasks:
+
+1. Log in as administrator.
+2. Confirm the licence and DirectAdmin version.
+3. Review server IP configuration.
+4. Configure nameservers or external DNS.
+5. Review service and CustomBuild configuration.
+6. Configure web server and PHP versions.
+7. Configure database service.
+8. Configure mail and DNS if required.
+9. Configure SSL.
+10. Configure backups, notifications and security.
+
+## 9. CustomBuild and software management
+
+CustomBuild is DirectAdmin's software management system. It installs, builds, removes and updates supported services and can provide configurable software versions and build options.
+
+Use CustomBuild or documented DirectAdmin procedures to manage supported software. Avoid installing a competing package or manually replacing panel-managed binaries.
+
+Before a major change:
+
+1. Read the relevant DirectAdmin documentation.
+2. Check compatibility with the installed OS and DirectAdmin release.
+3. Back up relevant configuration and data.
+4. Schedule a maintenance window.
+5. Apply one logical change at a time.
+6. Verify service health and hosted applications.
+7. Keep a rollback plan.
+
+Official reference: [DirectAdmin CustomBuild documentation](https://docs.directadmin.com/).
+
+## 10. Web server configuration
+
+DirectAdmin supports several web server arrangements. Available choices and combinations depend on the release and operating system.
+
+### 10.1 Apache
+
+Review:
+
+- Virtual host configuration.
+- MPM and worker model.
+- KeepAlive and timeout settings.
+- PHP handler integration.
+- TLS configuration.
+- Access and error logs.
+- Compression and caching.
+
+### 10.2 Nginx
+
+Where supported and selected, determine whether Nginx is the primary web server or part of a proxy arrangement.
+
+Review:
+
+- Listener ports and upstreams.
+- Proxy headers.
+- Request and connection limits.
+- Static file delivery.
+- TLS termination.
+- Access and error logs.
+
+### 10.3 Other supported web server options
+
+DirectAdmin documentation describes multiple web server choices. Confirm current support and migration requirements before selecting a different stack. A web server switch can change configuration templates, PHP integration and service behaviour.
+
+Do not manually edit generated virtual host files unless using a documented customisation method. Panel rebuilds may overwrite unmanaged changes.
+
+## 11. PHP and PHP-FPM
+
+Use DirectAdmin and CustomBuild-supported methods to install and manage PHP versions.
+
+For each website:
+
+1. Choose a PHP version supported by the application.
+2. Select the appropriate PHP handler.
+3. Enable only required extensions.
+4. Configure PHP-FPM pools where applicable.
+5. Set memory, execution and upload limits.
+6. Enable OPcache where appropriate.
+7. Keep runtimes patched.
+8. Remove obsolete versions only after checking account dependencies.
+
+Common PHP extensions include:
+
+- `mysqli` and `pdo_mysql`
+- `curl`
+- `mbstring`
+- `xml`
+- `zip`
+- `gd` or `imagick`
+- `intl`
+- `opcache`
+- `fileinfo`
+- `openssl`
+
+### 11.1 PHP-FPM capacity
+
+Tune PHP-FPM pool settings using measured memory consumption and concurrency. Important settings include process manager mode, maximum children, spare servers and request timeout.
+
+Too many workers can exhaust RAM. Monitor process counts, memory, request latency and slow logs before increasing concurrency.
+
+## 12. MySQL and MariaDB
+
+Use a database version supported by your DirectAdmin release and operating system.
+
+Review:
+
+- MySQL or MariaDB version.
+- Bind address and network exposure.
+- Root and application credentials.
+- Connection limits.
+- Buffer pool and cache sizing.
+- Slow query log.
+- Database storage and growth.
+- Backup and restore procedures.
+
+Keep database access private unless remote access is required. When remote access is needed, use firewall restrictions, TLS where appropriate and least-privilege accounts.
+
+### 12.1 Database account practices
+
+- Create a separate database per application.
+- Create a dedicated database user.
+- Grant only required privileges.
+- Avoid sharing credentials between customers.
+- Store credentials securely.
+- Test restores, not only backups.
+
+## 13. DNS and nameservers
+
+DirectAdmin can manage DNS zones when a supported DNS service is enabled. DNS clustering is also available for suitable multi-server designs.
+
+### 13.1 Configure nameservers
+
+1. Choose nameserver hostnames such as `ns1.example.com` and `ns2.example.com`.
+2. Create the required A/AAAA records.
+3. Configure glue records at the registrar where required.
+4. Configure nameservers in DirectAdmin.
+5. Create a test DNS zone.
+6. Verify authoritative answers over UDP and TCP.
+7. Confirm external propagation before moving production domains.
+
+For resilience, use a separate secondary DNS server or a supported DNS cluster design. Two nameserver names on one physical server do not provide independent infrastructure redundancy.
+
+### 13.2 External DNS
+
+If DNS is hosted elsewhere, create and maintain:
+
+- A and AAAA records.
+- MX records.
+- SPF.
+- DKIM.
+- DMARC.
+- Records for panel and mail hostnames.
+
+Keep external DNS aligned with the actual service IPs.
+
+## 14. Email configuration
+
+DirectAdmin commonly uses Exim for SMTP transfer and Dovecot for mailbox access, but verify the actual installed configuration and version.
+
+### 14.1 Mail components
+
+- Exim: SMTP transfer and routing.
+- Dovecot: IMAP/POP3 access and mailbox services.
+- Spam filtering: according to installed options.
+- Webmail: if installed and configured.
+- TLS certificates: for mail hostnames.
+
+### 14.2 Mail DNS records
+
+| Record | Purpose |
+|---|---|
+| MX | Mail exchanger |
+| A / AAAA | Mail hostname resolution |
+| PTR | Reverse DNS, controlled by IP provider |
+| SPF | Authorised sending sources |
+| DKIM | Cryptographic domain signing |
+| DMARC | SPF/DKIM alignment policy and reporting |
+
+Publish one valid SPF record per domain. Start DMARC with monitoring while identifying all legitimate sending services.
+
+### 14.3 Deliverability and abuse prevention
+
+- Configure PTR with the IP provider.
+- Enable DKIM signing.
+- Publish SPF and DMARC.
+- Require TLS for mailbox and submission connections where appropriate.
+- Monitor mail queues and deferrals.
+- Apply per-account sending limits.
+- Investigate compromised accounts.
+- Monitor sending IP reputation.
+- Do not send unsolicited bulk email.
+
+## 15. SSL and Let's Encrypt
+
+Use DirectAdmin's supported certificate integration.
+
+For each domain:
+
+1. Confirm DNS points to the correct server.
+2. Confirm the domain can complete the required validation.
+3. Issue the certificate.
+4. Confirm all required hostnames are covered.
+5. Verify the certificate chain.
+6. Confirm renewal is enabled.
+7. Monitor expiry and renewal failures.
+
+Test HTTPS:
+
+```bash
+curl -I https://example.com
+```
+
+Also inspect certificate expiry and chain validity. A successful HTTP response alone does not prove that TLS is correctly configured.
+
+## 16. Resellers, users and hosting packages
+
+### 16.1 Create a reseller
+
+At administrator level:
+
+1. Define a reseller package.
+2. Set resource and account limits.
+3. Create the reseller account.
+4. Assign IP addresses and permissions as required.
+5. Verify the reseller can create customer accounts within the defined limits.
+
+### 16.2 Create a user account
+
+At reseller or administrator level:
+
+1. Select the appropriate hosting package.
+2. Create the user account.
+3. Assign the domain.
+4. Set disk and bandwidth limits.
+5. Configure email, database and DNS permissions.
+6. Provide credentials through a secure channel.
+
+### 16.3 Package limits
+
+Consider limits for:
+
+- Disk quota.
+- Bandwidth.
+- Domains and subdomains.
+- Email accounts.
+- Databases.
+- FTP accounts.
+- Scheduled tasks.
+- Other resources available in the installed version.
+
+Use per-user resource throttling only after checking its OS and service requirements in the official documentation.
+
+## 17. Security hardening
+
+### 17.1 Panel and SSH security
+
+- Use SSH keys where possible.
+- Restrict SSH access by source IP or VPN.
+- Use strong, unique passwords.
+- Enable MFA where supported.
+- Protect panel access with valid TLS.
+- Restrict port `2222` where practical.
+- Keep provider console access available.
+- Do not share root credentials with customers.
+
+### 17.2 Account and service isolation
+
+- Apply least privilege.
+- Use per-account ownership and permissions.
+- Avoid world-writable website directories.
+- Keep PHP and application dependencies patched.
+- Monitor authentication failures.
+- Remove unused services.
+- Review outbound mail behaviour.
+- Protect backups and credentials.
+- Use supported malware scanning and abuse controls.
+
+### 17.3 Configuration management
+
+Prefer DirectAdmin-supported settings and documented custom templates. Keep a record of custom changes and verify that updates or configuration rebuilds preserve them.
+
+## 18. Backup and disaster recovery
+
+Configure backups for:
+
+- Website files.
+- Databases.
+- Email data.
+- Account configuration and metadata.
+- Relevant custom service configuration.
+- DirectAdmin-supported system data.
+
+Store copies off-server. Use encryption and restricted access.
+
+Example retention policy:
+
+| Backup type | Example retention |
+|---|---|
+| Daily | 7 days |
+| Weekly | 4 weeks |
+| Monthly | 3–6 months |
+
+Adjust this to storage capacity, recovery objectives and compliance requirements.
+
+### 18.1 Restore testing
+
+1. Select a representative account backup.
+2. Restore to an isolated test environment.
+3. Verify website files and ownership.
+4. Verify database contents.
+5. Verify mail data if included.
+6. Test application functionality.
+7. Record restore duration and issues.
+8. Update the recovery procedure.
+
+A successful backup job does not prove that the backup is restorable.
+
+## 19. Monitoring and maintenance
+
+Monitor:
+
+- CPU utilisation and load.
+- RAM and swap.
+- Disk capacity and inode usage.
+- Disk latency and I/O wait.
+- Network throughput and errors.
+- DirectAdmin service availability.
+- Web server and PHP-FPM health.
+- Database availability and slow queries.
+- Mail queue and delivery failures.
+- DNS service health.
+- SSL expiry.
+- Backup success and restore readiness.
+- Authentication failures and suspicious processes.
+
+Useful Linux commands:
+
+```bash
+uptime
+free -h
+df -h
+df -i
+top
+ps aux --sort=-%mem | head
+ss -tulpn
+systemctl --failed
+journalctl -p warning -b
+```
+
+Use DirectAdmin's service and system information together with operating-system monitoring. For larger hosting environments, centralise metrics and alerts with tools such as Prometheus and Grafana where suitable exporters are available.
+
+## 20. Troubleshooting
+
+### Panel is inaccessible
+
+- Verify server and hostname reachability.
+- Confirm port `2222` is permitted.
+- Check DirectAdmin service status.
+- Check firewall and provider filtering.
+- Review system resources and logs.
+- Use provider console access if SSH is unavailable.
+
+### Website returns HTTP 500
+
+- Review the domain's error log.
+- Check web server and PHP handler status.
+- Verify PHP version and required extensions.
+- Check application logs.
+- Check ownership and permissions.
+- Check memory and process limits.
+- Roll back the last configuration change if necessary.
+
+### DNS does not resolve
+
+- Verify authoritative nameservers.
+- Check glue records and registrar delegation.
+- Confirm zone records and serial.
+- Test both UDP and TCP DNS.
+- Check firewall rules.
+- Allow for resolver caching and TTL.
+
+### Email is not delivered
+
+- Verify MX, SPF, DKIM, DMARC and PTR.
+- Confirm the active mail transfer agent.
+- Inspect mail queues and logs.
+- Check remote SMTP responses and rate limits.
+- Verify outbound port 25 availability.
+- Check sending IP reputation.
+- Investigate compromised accounts.
+
+### Disk usage is high
+
+- Check account quotas and inode usage.
+- Identify large logs, mailboxes, backups and temporary files.
+- Review database growth.
+- Confirm backup retention.
+- Do not delete active database or system files without understanding their role.
+
+## 21. Production deployment checklist
+
+- [ ] Supported OS and architecture selected.
+- [ ] Clean OS installation completed.
+- [ ] Static IP and hostname configured.
+- [ ] Root SSH access verified.
+- [ ] DirectAdmin licence active and verified.
+- [ ] Installation completed using official instructions.
+- [ ] Panel access secured with TLS.
+- [ ] Firewall reviewed.
+- [ ] Web server and PHP configuration verified.
+- [ ] Database service secured.
+- [ ] DNS or external DNS configured.
+- [ ] Mail services and authentication records configured, if used.
+- [ ] Hosting packages and account limits defined.
+- [ ] Off-server backups configured.
+- [ ] Restore test completed.
+- [ ] Monitoring and alerting enabled.
+- [ ] Update and maintenance process documented.
+- [ ] Recovery procedure documented.
+
+## 22. Recommended operating practices
+
+1. Keep the control panel on a dedicated hosting server.
+2. Use CustomBuild and documented DirectAdmin methods for panel-managed software.
+3. Avoid unmanaged edits to generated configuration.
+4. Maintain off-server backups and test restores.
+5. Monitor resource consumption per account.
+6. Separate DNS, mail or database infrastructure when availability or scale requires it.
+7. Apply updates through a planned maintenance process.
+8. Review release notes and OS support policy before upgrades.
+9. Document changes to web, PHP, mail and DNS services.
+10. Maintain a tested recovery plan.
+
+## 23. Official documentation
+
+- [DirectAdmin official website](https://www.directadmin.com/)
+- [Installation guide](https://docs.directadmin.com/getting-started/installation/)
+- [System requirements](https://docs.directadmin.com/getting-started/installation/system-requirements.html)
+- [Operating system support and EOL policy](https://docs.directadmin.com/operation-system-level/os-general/)
+- [General usage](https://docs.directadmin.com/directadmin/general-usage/)
+- [CustomBuild and product documentation](https://docs.directadmin.com/)
+
+Always verify installer commands, licence requirements, supported OS versions, ports and service behaviour against the official documentation for your installed DirectAdmin release.

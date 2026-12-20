@@ -1,0 +1,385 @@
+---
+title: Module 13.4 – GPU and Distributed Training
+description: Understand GPU memory, mixed precision, checkpointing and distributed data, tensor and pipeline parallel training.
+sidebar_position: 4
+---
+
+# GPU and Distributed Training
+
+## 1. Learning objectives
+
+- Understand GPU resources used in model training.
+- Estimate major categories of training memory.
+- Use mixed precision safely.
+- Understand gradient accumulation and checkpointing.
+- Compare data, tensor and pipeline parallelism.
+- Identify the roles of Accelerate and DeepSpeed.
+
+## 2. Why GPU training?
+
+Modern neural networks perform large numbers of matrix and tensor operations. GPUs provide parallel compute and high-bandwidth memory suited to these workloads.
+
+Training performance depends on more than GPU model name:
+
+- GPU memory capacity.
+- Memory bandwidth.
+- Compute capability.
+- Precision support.
+- Interconnect bandwidth.
+- CPU and RAM.
+- Storage throughput.
+- Batch and sequence length.
+- Software and kernel compatibility.
+
+## 3. GPU memory categories
+
+Training memory may include:
+
+1. Model parameters.
+2. Gradients.
+3. Optimizer states.
+4. Activations.
+5. Temporary buffers and workspaces.
+6. CUDA context and runtime overhead.
+
+Full fine-tuning can require much more memory than just storing model weights. Parameter-efficient methods reduce some categories but do not remove activation and runtime requirements.
+
+## 4. Estimate weight memory
+
+A rough raw weight estimate:
+
+```text
+weight memory = parameter count × bytes per parameter
+```
+
+For illustration, a model with 7 billion parameters stored at 16 bits requires roughly:
+
+```text
+7,000,000,000 × 2 bytes
+= 14,000,000,000 bytes
+```
+
+This is about 14 GB decimal for weights alone. It excludes gradients, optimizer state, activations and runtime overhead.
+
+Use the estimate as a starting point, not a complete GPU sizing plan.
+
+## 5. GPU inspection
+
+Useful commands:
+
+```bash
+nvidia-smi
+```
+
+```bash
+watch -n 1 nvidia-smi
+```
+
+Inspect:
+
+- GPU model.
+- Total and used memory.
+- Process memory.
+- Utilisation.
+- Temperature and power.
+- Driver and CUDA compatibility information.
+
+In PyTorch:
+
+```python
+import torch
+
+print(torch.cuda.is_available())
+
+if torch.cuda.is_available():
+    print(torch.cuda.get_device_name(0))
+    print(torch.cuda.get_device_properties(0).total_memory)
+```
+
+## 6. Mixed precision training
+
+Mixed precision uses lower-precision formats for some operations to improve performance and reduce memory.
+
+Common formats:
+
+- FP32.
+- FP16.
+- BF16.
+
+BF16 has a wider exponent range than FP16 and can be more numerically robust on supported hardware. Actual speed and support depend on GPU architecture and software.
+
+Mixed precision is not simply converting every tensor to a smaller type. Frameworks manage selected operations and accumulation behaviour.
+
+## 7. PyTorch autocast example
+
+```python
+import torch
+
+device = "cuda"
+model = model.to(device)
+optimizer = torch.optim.AdamW(model.parameters(), lr=2e-5)
+
+for batch in train_loader:
+    inputs = batch["input_ids"].to(device)
+    labels = batch["labels"].to(device)
+
+    optimizer.zero_grad()
+
+    with torch.autocast(
+        device_type="cuda",
+        dtype=torch.bfloat16
+    ):
+        outputs = model(
+            input_ids=inputs,
+            labels=labels
+        )
+        loss = outputs.loss
+
+    loss.backward()
+    optimizer.step()
+```
+
+This is a simplified example. For FP16, gradient scaling may be required. Confirm BF16 support and use the precision strategy recommended by the model and framework.
+
+## 8. Gradient accumulation
+
+Gradient accumulation combines gradients across multiple microbatches before an optimizer update.
+
+Approximate effective batch size:
+
+```text
+effective batch size =
+microbatch size × accumulation steps × number of data-parallel workers
+```
+
+Example:
+
+```text
+microbatch per GPU = 2
+accumulation steps = 8
+data-parallel workers = 2
+
+effective batch size = 2 × 8 × 2 = 32
+```
+
+The exact behaviour also depends on loss reduction and trainer implementation.
+
+## 9. Gradient checkpointing
+
+Gradient checkpointing reduces activation memory by recomputing selected forward operations during the backward pass.
+
+Trade-off:
+
+- Lower activation memory.
+- Additional compute and training time.
+
+It can help train longer sequences or larger models when memory is constrained.
+
+## 10. Distributed training
+
+Distributed training uses multiple devices or machines to accelerate training or fit a model that cannot fit on one device.
+
+Main strategies:
+
+- Data parallelism.
+- Tensor parallelism.
+- Pipeline parallelism.
+
+Large-scale systems may combine these strategies.
+
+## 11. Data parallelism
+
+Each worker has a model replica and processes a different portion of the batch.
+
+Gradients are synchronised so replicas update consistently.
+
+```text
+Batch
+  |
+  +------> GPU 0 model replica
+  |
+  +------> GPU 1 model replica
+  |
+  +------> GPU 2 model replica
+  |
+  +------> GPU 3 model replica
+
+Synchronise gradients / update replicas
+```
+
+Data parallelism increases aggregate batch processing, but each worker generally needs to hold the model replica unless a sharded approach is used.
+
+## 12. Tensor parallelism
+
+Tensor parallelism splits operations or model tensors across devices.
+
+It is useful when a layer or model is too large for one device or when parallel compute is needed within layers.
+
+It requires communication between devices. Interconnect bandwidth and topology matter.
+
+## 13. Pipeline parallelism
+
+Pipeline parallelism divides model layers into stages placed on different devices.
+
+```text
+GPU 0: Layers 1–8
+       |
+       v
+GPU 1: Layers 9–16
+       |
+       v
+GPU 2: Layers 17–24
+       |
+       v
+GPU 3: Layers 25–32
+```
+
+Microbatches flow through stages. Poor pipeline scheduling can leave devices idle, creating pipeline bubbles.
+
+## 14. Parallelism comparison
+
+| Method | Splits | Main benefit | Main challenge |
+|---|---|---|---|
+| Data parallel | Data batches | Throughput | Model replica memory and communication |
+| Tensor parallel | Layer tensors | Fits or accelerates large layers | Frequent communication |
+| Pipeline parallel | Model layers | Fits deep models across devices | Pipeline scheduling and idle time |
+
+The appropriate strategy depends on model size, GPU count, interconnect and framework support.
+
+## 15. Hugging Face Accelerate
+
+Accelerate simplifies running PyTorch training across supported hardware and distributed configurations.
+
+Study:
+
+- `Accelerator`.
+- Device placement.
+- Mixed precision.
+- Gradient accumulation.
+- Distributed launch.
+- Checkpoint state.
+- Configuration files.
+
+Conceptual example:
+
+```python
+from accelerate import Accelerator
+
+accelerator = Accelerator(
+    mixed_precision="bf16"
+)
+
+model, optimizer, train_loader = accelerator.prepare(
+    model,
+    optimizer,
+    train_loader
+)
+
+for batch in train_loader:
+    with accelerator.accumulate(model):
+        outputs = model(**batch)
+        loss = outputs.loss
+        accelerator.backward(loss)
+        optimizer.step()
+        optimizer.zero_grad()
+```
+
+This is an illustrative training loop. A real script must handle scheduler stepping, batch placement, evaluation and checkpointing correctly.
+
+## 16. DeepSpeed
+
+DeepSpeed provides distributed training and memory optimisation features.
+
+Study:
+
+- ZeRO stages.
+- Optimizer state partitioning.
+- Gradient partitioning.
+- Parameter partitioning.
+- Offload options.
+- Communication configuration.
+- Checkpoint management.
+
+ZeRO reduces memory duplication across data-parallel workers by partitioning selected training states. Higher stages can save more memory but introduce communication and implementation trade-offs.
+
+Use a configuration validated for the exact DeepSpeed, PyTorch, CUDA and model versions.
+
+## 17. Model checkpointing
+
+A useful training checkpoint may include:
+
+- Model or adapter weights.
+- Optimizer state.
+- Scheduler state.
+- Training step.
+- Random number generator state.
+- Trainer configuration.
+- Tokenizer and model configuration references.
+
+Saving only model weights may not be sufficient to resume training exactly.
+
+Checkpoint frequently enough to limit lost work, but account for storage and save-time overhead.
+
+## 18. Practical lab
+
+Run a small training experiment and compare:
+
+1. FP32 versus supported mixed precision.
+2. Microbatch size 1 versus 2.
+3. Gradient accumulation enabled versus disabled.
+4. Gradient checkpointing enabled versus disabled.
+
+Record:
+
+- Peak GPU memory.
+- Steps per second.
+- Tokens per second.
+- Training loss.
+- Validation metric.
+- GPU utilisation.
+
+Do not compare settings unless the effective batch size and evaluation procedure are understood.
+
+## 19. Troubleshooting
+
+| Problem | Possible cause | Action |
+|---|---|---|
+| CUDA out of memory | Model, batch or activations too large | Reduce sequence and microbatch |
+| GPU utilisation low | Data loading or CPU bottleneck | Profile input pipeline |
+| Distributed job hangs | Network or collective configuration | Inspect rank logs and topology |
+| Loss becomes NaN | Precision or optimisation instability | Review dtype and learning rate |
+| Slow checkpoint | Large state or slow storage | Measure save path and frequency |
+| Poor scaling | Communication overhead | Profile interconnect and worker balance |
+| BF16 unsupported | Hardware limitation | Use supported precision mode |
+
+## 20. Knowledge check
+
+1. What contributes to GPU training memory?
+2. Why is weight-only memory estimation incomplete?
+3. What is mixed precision?
+4. What is the difference between FP16 and BF16?
+5. What is gradient accumulation?
+6. What does gradient checkpointing trade?
+7. How does data parallelism work?
+8. What does tensor parallelism split?
+9. What is a pipeline bubble?
+10. What does ZeRO partition?
+
+## 21. Lesson checklist
+
+- [ ] Inspect GPU resources.
+- [ ] Estimate model weight memory.
+- [ ] Explain activations and optimizer state.
+- [ ] Run a mixed precision example.
+- [ ] Use gradient accumulation.
+- [ ] Explain gradient checkpointing.
+- [ ] Compare three parallelism strategies.
+- [ ] Understand Accelerate and DeepSpeed.
+- [ ] Save resumable checkpoints.
+
+## 22. References
+
+- [PyTorch documentation](https://pytorch.org/docs/stable/)
+- [Accelerate documentation](https://huggingface.co/docs/accelerate/)
+- [DeepSpeed documentation](https://www.deepspeed.ai/)
+- [Transformers performance guide](https://huggingface.co/docs/transformers/perf_train_gpu_one)

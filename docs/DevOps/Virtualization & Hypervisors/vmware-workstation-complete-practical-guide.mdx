@@ -1,0 +1,1086 @@
+---
+title: VMware Workstation – Complete Practical Guide
+description: Practical reference for VMware Workstation installation, VM management, networking, storage, snapshots, cloning, automation, security and troubleshooting.
+sidebar_position: 1
+---
+
+# VMware Workstation – Complete Practical Guide
+
+## 1. Introduction
+
+**VMware Workstation** is a desktop virtualization product for running multiple virtual machines on a Windows or Linux host computer. It is commonly used for software development, operating-system testing, training, networking labs and infrastructure simulation.
+
+VMware Workstation is different from VMware ESXi and vSphere:
+
+- **VMware Workstation** runs as an application on a desktop operating system.
+- **ESXi** is a bare-metal hypervisor installed directly on a physical server.
+- **vCenter** centrally manages supported ESXi hosts and vSphere inventory.
+
+### Common use cases
+
+- Run Linux and Windows guests on a workstation.
+- Build multi-server labs.
+- Practice Linux administration and networking.
+- Test databases and applications.
+- Create Kubernetes and container labs.
+- Test Ansible, Terraform and automation.
+- Simulate DNS, mail, web and database infrastructure.
+- Validate changes before applying them to production.
+
+### What Workstation is not
+
+- It is not a multi-host enterprise virtualization cluster.
+- It does not provide vSphere HA or DRS.
+- A VM snapshot is not a backup.
+- A bridged guest is not automatically isolated from the physical LAN.
+- A desktop VM lab does not reproduce every performance or hardware behavior of a production ESXi cluster.
+
+## 2. Product and host compatibility
+
+VMware Workstation releases, product naming, supported host operating systems and distribution channels have changed over time. Confirm the current Broadcom product information and release notes before downloading or deploying.
+
+### Before installation, verify
+
+- Supported Windows or Linux host release.
+- CPU architecture and virtualization support.
+- Intel VT-x or AMD-V availability.
+- Host memory and storage capacity.
+- Graphics and display compatibility.
+- Kernel compatibility for Linux hosts.
+- Interaction with Hyper-V or other host hypervisors.
+- Current product entitlement and license terms.
+
+Official links are provided at the end of this guide.
+
+## 3. Architecture and terminology
+
+### Main components
+
+| Component | Purpose |
+| --- | --- |
+| Workstation application | Creates and manages desktop VMs |
+| VM process | Runs a guest VM |
+| Virtual hardware | Virtual CPU, RAM, disks, NICs and devices |
+| Virtual disk | File-backed disk presented to a guest |
+| Virtual network | NAT, bridged and host-only connectivity |
+| VMware Tools | Guest drivers and integration services |
+| Snapshot | Captures a VM state for short-term rollback |
+| Clone | Creates a separate VM from an existing VM |
+| Shared VM | VM configured for access through supported shared workflows |
+| `vmrun` | Command-line utility for supported VM operations |
+| OVF/OVA | Virtual appliance packaging and exchange formats |
+
+### High-level architecture
+
+```text
+              Physical workstation
+                      |
+              Windows or Linux host
+                      |
+               VMware Workstation
+                      |
+           +----------+----------+
+           |          |          |
+         Linux      Windows     Linux
+          VM          VM         VM
+           |          |          |
+        vCPU/RAM   vCPU/RAM   vCPU/RAM
+        vDisk      vDisk      vDisk
+        vNIC       vNIC       vNIC
+```
+
+Workstation relies on the host OS and supported hardware virtualization facilities. The exact execution path can vary by release and host configuration.
+
+## 4. Host hardware planning
+
+### CPU
+
+Check:
+
+- Intel VT-x or AMD-V support.
+- BIOS/UEFI virtualization settings.
+- CPU core count and frequency.
+- Nested virtualization requirements.
+- Host hypervisor interaction.
+- CPU feature compatibility for the intended guests.
+
+Linux checks:
+
+```bash
+lscpu
+grep -E -m1 'vmx|svm' /proc/cpuinfo
+```
+
+### Memory
+
+Plan memory for:
+
+- Host OS.
+- Workstation application and background processes.
+- Guest operating systems.
+- IDEs, browsers and other host applications.
+- File cache and background services.
+
+Do not allocate all physical RAM to guests. Leave sufficient headroom for the host.
+
+### Storage
+
+Use SSD or NVMe where possible for active VMs. Plan for:
+
+- Virtual disk capacity.
+- Snapshot growth.
+- Clone storage.
+- ISO images.
+- Exported appliances.
+- Independent backups.
+- Host free-space reserve.
+
+Dynamic virtual disks can grow over time. Monitor the host filesystem rather than relying only on the guest's virtual disk size.
+
+### Example lab sizing
+
+| Workload | Suggested starting allocation |
+| --- | --- |
+| Lightweight Linux VM | 1–2 vCPU, 2–4 GB RAM |
+| General Linux server | 2 vCPU, 4 GB RAM |
+| Windows desktop VM | 2–4 vCPU, 4–8 GB RAM |
+| Database lab VM | 2–4 vCPU, 8 GB RAM or more |
+| Multi-node Kubernetes lab | Several VMs; size to host capacity |
+
+These are starting estimates, not universal minimums. Workload, guest OS and host capacity determine actual requirements.
+
+## 5. Install VMware Workstation
+
+### Download and preparation
+
+Use the official Broadcom support/download portal and the current product documentation. Check release notes and host compatibility before installation.
+
+### Windows host
+
+1. Obtain the supported Workstation installer.
+2. Verify the downloaded package.
+3. Run the installer with administrator permissions.
+4. Review network driver and service installation prompts.
+5. Complete setup.
+6. Reboot if requested.
+7. Start Workstation.
+8. Confirm the installed version and license/entitlement state.
+
+### Linux host
+
+1. Confirm the Linux distribution and kernel are supported.
+2. Obtain the correct Linux installer package.
+3. Install required build tools and kernel headers if needed.
+4. Run the supported installer.
+5. Allow or build required host modules using the documented process.
+6. Address Secure Boot signing requirements if applicable.
+7. Start Workstation and validate VM networking.
+
+Do not assume an installer or module build procedure from an older release applies to a current kernel.
+
+### Verify host virtualization
+
+Ensure VT-x/AMD-V is enabled in firmware. Check whether another host hypervisor is controlling hardware virtualization.
+
+## 6. Workstation interface
+
+The main interface supports:
+
+- Creating and opening VMs.
+- VM library management.
+- Virtual hardware settings.
+- Power operations.
+- Snapshots.
+- Cloning.
+- Virtual network configuration.
+- Appliance import/export.
+- VM console access.
+
+### VM states
+
+| State | Meaning |
+| --- | --- |
+| Powered Off | Guest is stopped |
+| Powered On | Guest is executing |
+| Suspended | VM execution state is saved |
+| Paused | Guest execution is temporarily suspended |
+
+A suspended VM is not the same as a clean guest shutdown. For databases and important services, prefer graceful shutdown.
+
+## 7. Create a virtual machine
+
+### Preparation
+
+Download an ISO from the guest OS vendor or official project. Verify the checksum when provided.
+
+### Creation workflow
+
+1. Open Workstation.
+2. Select **Create a New Virtual Machine**.
+3. Choose a typical or custom configuration.
+4. Select the installation ISO or install the OS later.
+5. Choose guest OS family and version.
+6. Set VM name and storage location.
+7. Configure virtual disk capacity and provisioning.
+8. Configure CPU and memory.
+9. Select network mode.
+10. Review virtual hardware.
+11. Start the VM and install the guest OS.
+
+Wizard options vary by Workstation release.
+
+### Naming convention
+
+Use meaningful names:
+
+```text
+lab-ubuntu-01
+lab-debian-dns
+lab-rocky-db
+lab-windows-client
+```
+
+Keep an inventory of VM purpose, IP address, OS version, owner and backup status.
+
+## 8. VM hardware configuration
+
+### CPU
+
+Set virtual processors and cores based on guest workload and host capacity. Avoid assigning excessive vCPUs to small workloads because the host still has to schedule them.
+
+### Memory
+
+Allocate enough memory for the guest but leave host headroom. Monitor host swapping and guest memory pressure.
+
+### Firmware
+
+Select BIOS or UEFI based on guest OS requirements. Secure Boot support depends on guest OS and Workstation release.
+
+### Display and graphics
+
+Configure graphics memory and acceleration according to guest needs and host support. Install VMware Tools for improved display integration.
+
+### Virtual devices
+
+Common devices include:
+
+- SCSI, SATA and NVMe virtual storage controllers where supported.
+- VMXNET3 network adapters.
+- CD/DVD drives.
+- USB controllers.
+- Shared folders.
+- Sound and display devices.
+
+Choose hardware compatibility settings appropriate for the Workstation release and target guest.
+
+## 9. Virtual disk formats and provisioning
+
+### VMDK
+
+Workstation commonly uses VMDK virtual disk files. A VM may use one or more VMDK files depending on disk type, split-file settings and snapshot chain.
+
+### Split versus single-file disks
+
+A virtual disk may be stored as multiple smaller files or a single large file. Split disks can be easier to move using filesystems with file-size limits; a single file may simplify some storage workflows.
+
+### Dynamically allocated disks
+
+The host files grow as guest data is written, up to the configured virtual capacity. Monitor free host storage.
+
+### Preallocated disks
+
+Preallocated disks reserve storage in advance. This provides more predictable host capacity usage but consumes space immediately.
+
+### Disk controller
+
+Common virtual controllers include SCSI, SATA and NVMe, depending on Workstation version and guest compatibility. Use the controller supported by the guest OS and required workload.
+
+### Disk operations
+
+- Expand virtual disk capacity.
+- Add or remove a virtual disk.
+- Change disk controller when supported.
+- Move VM storage.
+- Clone disks.
+- Compact disks where supported.
+
+Back up important workloads before changing disk layout. Expanding a virtual disk does not automatically expand the guest partition or filesystem.
+
+## 10. VMware Tools
+
+VMware Tools provides guest drivers and integration services.
+
+Possible capabilities include:
+
+- Improved display and mouse integration.
+- Network and storage drivers.
+- Guest information reporting.
+- Graceful shutdown and restart.
+- Time synchronization options.
+- Shared folders.
+- Guest operations used by supported automation.
+
+### Installation overview
+
+1. Start the guest.
+2. Select the VMware Tools installation option from the VM menu where available.
+3. Mount the installer media or use the guest OS's supported package.
+4. Install the guest components.
+5. Reboot if required.
+6. Confirm Tools status in Workstation.
+
+### Linux guest
+
+Many Linux distributions provide `open-vm-tools` packages.
+
+Debian/Ubuntu example:
+
+```bash
+sudo apt update
+sudo apt install open-vm-tools
+```
+
+For desktop guests, a desktop integration package may also be available from the distribution. Follow the guest OS documentation.
+
+Do not install incompatible Tools versions or use obsolete installers without checking release support.
+
+## 11. Virtual networking overview
+
+Workstation commonly provides three primary network modes:
+
+| Mode | Guest to host | Guest to other guests | Guest to external network | Typical use |
+| --- | --- | --- | --- | --- |
+| Bridged | Through physical LAN | Through LAN | Yes | Guest behaves like a LAN device |
+| NAT | Through host NAT | Usually through the same virtual NAT network | Yes | Outbound access and private lab |
+| Host-only | Yes | Yes, on host-only network | Not by default | Isolated host/guest lab |
+
+Exact behavior depends on host OS, network configuration and release.
+
+## 12. Bridged networking
+
+Bridged mode connects a VM to a physical host network adapter.
+
+### Use cases
+
+- Make a VM accessible from other LAN devices.
+- Test server services on a lab VLAN.
+- Test DHCP and DNS.
+- Simulate physical servers on a network.
+
+### Considerations
+
+- The physical network must allow the VM's MAC address.
+- Wi-Fi bridging may have limitations.
+- Corporate networks may restrict additional MAC addresses.
+- The VM becomes a device on the physical LAN and needs its own security controls.
+- Choose the correct physical adapter when the host has multiple NICs.
+
+Use a dedicated lab VLAN when possible.
+
+## 13. NAT networking
+
+NAT allows a VM to access external networks through the host.
+
+### Typical use
+
+- Download packages.
+- Browse the Internet.
+- Access external APIs.
+- Update guest OS packages.
+
+### Limitations
+
+- Inbound access normally requires port forwarding.
+- The guest is not directly addressable from every LAN device.
+- VM-to-VM communication depends on the NAT network arrangement.
+
+### Port forwarding
+
+Workstation provides NAT settings through its virtual network configuration tools. The exact UI and configuration file paths vary by host OS and release.
+
+Example design:
+
+```text
+Host TCP 2222  --->  Guest TCP 22
+```
+
+After configuring a host port forward and allowing it through the host firewall, connect using:
+
+```bash
+ssh -p 2222 user@127.0.0.1
+```
+
+Restrict the host listener and firewall to the required sources. Do not expose management ports unnecessarily.
+
+## 14. Host-only networking
+
+Host-only networking creates a private network between the host and selected VMs.
+
+### Typical uses
+
+- SSH from host to guest.
+- Access a guest web server from the host.
+- Manage private lab servers.
+- Build isolated infrastructure labs.
+
+### Example network
+
+```text
+             Host OS
+           192.168.56.1
+                 |
+          Host-only network
+           192.168.56.0/24
+             /       \
+            /         \
+        Linux VM    DB VM
+        .10         .20
+```
+
+The subnet is an example. Avoid overlap with existing host, VPN or corporate networks.
+
+## 15. Multi-network lab design
+
+A VM can have multiple virtual NICs.
+
+Example:
+
+- Adapter 1: NAT for package downloads.
+- Adapter 2: Host-only for management.
+- Adapter 3: a second host-only or custom virtual network for isolated service traffic.
+
+```text
+                   Host
+                    |
+             +------+------+
+             |             |
+            NAT        Host-only
+             |             |
+          Internet     192.168.56.0/24
+                           |
+                    +------+------+
+                    |             |
+                  Web VM        DB VM
+                  .10           .20
+```
+
+Configure routing and firewall rules deliberately. Avoid bridging an isolated test network to production unintentionally.
+
+## 16. Virtual Network Editor
+
+The Virtual Network Editor can manage supported virtual networks, including:
+
+- Bridged network selection.
+- NAT network configuration.
+- Host-only networks.
+- DHCP services.
+- Subnets and gateway settings.
+
+On some host configurations, administrative permissions are required to change virtual networks.
+
+### Operational checks
+
+- Confirm the selected physical bridge adapter.
+- Check virtual DHCP scope.
+- Avoid overlapping subnets.
+- Verify NAT gateway settings.
+- Test host-to-guest and guest-to-guest connectivity.
+- Document custom virtual networks.
+
+## 17. Shared folders
+
+Shared folders expose selected host directories to a guest.
+
+### Configure
+
+1. Install VMware Tools or supported guest integration.
+2. Open VM settings.
+3. Enable shared folders.
+4. Add the host path.
+5. Set the share name and access mode.
+6. Verify mount and permissions in the guest.
+
+### Security
+
+- Share only required directories.
+- Prefer read-only shares where possible.
+- Do not share host credential or private-key directories.
+- Remove temporary shares after use.
+- Avoid shared folders with untrusted guests.
+
+Shared folders are a convenience feature, not a secure boundary for hostile workloads.
+
+## 18. USB passthrough
+
+USB passthrough connects a host USB device to a guest VM.
+
+### Workflow
+
+1. Connect the USB device to the host.
+2. Start the VM.
+3. Use the VM removable-device menu to connect the device to the guest.
+4. Confirm the guest driver and device.
+5. Disconnect the device safely before removing it physically.
+
+The host may lose access while the guest owns the device. Avoid attaching disks that are mounted or in use by the host.
+
+## 19. Snapshots
+
+A snapshot captures a VM state and its virtual disk changes at a point in time.
+
+### Use cases
+
+- Before a software installation.
+- Before a configuration change.
+- During a controlled lab exercise.
+- Short-term rollback.
+
+### Risks
+
+- Snapshot chains consume storage.
+- Long-lived snapshots can affect performance.
+- Snapshot consolidation can require substantial I/O.
+- Snapshots depend on the underlying VM storage.
+- They do not protect against host or datastore failure.
+
+### Best practices
+
+- Keep snapshots short-lived.
+- Use clear names and descriptions.
+- Monitor snapshot size and age.
+- Remove snapshots using Workstation's supported interface.
+- Do not manually delete snapshot/delta files.
+- Back up important VMs independently.
+
+## 20. Cloning
+
+Cloning creates a separate VM from an existing VM.
+
+### Full clone
+
+A full clone is independent of the source VM's virtual disks after creation.
+
+### Linked clone
+
+A linked clone depends on the source/base disk chain. It can save space but creates a dependency on the parent VM and storage.
+
+### Clone workflow
+
+1. Shut down or prepare the source VM as appropriate.
+2. Select the clone workflow.
+3. Choose full or linked clone.
+4. Select the source state.
+5. Set a new name and destination.
+6. Complete the clone.
+7. Change hostname, IP and machine identity as required.
+8. Validate the clone independently.
+
+Do not run two cloned guests with the same static IP or machine identity on one network.
+
+## 21. OVF and OVA import/export
+
+OVF and OVA package virtual appliances for distribution between supported virtualization platforms.
+
+### Export
+
+Use the supported export workflow to package a VM. Check whether the VM hardware and device configuration are supported by the target format.
+
+### Import
+
+Open or import an OVF/OVA appliance and review:
+
+- CPU and memory.
+- Disk format.
+- Network mapping.
+- Firmware.
+- Virtual device compatibility.
+- Guest boot behavior.
+
+Not every VM feature maps perfectly between hypervisors. Validate after import.
+
+## 22. Shared VMs and remote access
+
+Workstation releases have offered different shared VM and remote access workflows over time. Confirm the supported features in the installed release.
+
+For remote administration, use a controlled management path such as VPN or a secure remote desktop solution. Do not expose VM console or host management services directly to untrusted networks.
+
+## 23. Headless and command-line operation
+
+VMware Workstation includes command-line utilities, but available commands and syntax vary by release and host OS.
+
+### `vmrun`
+
+`vmrun` can perform supported VM lifecycle and guest operations when VMware Tools and guest permissions allow.
+
+Common operation categories include:
+
+- Start and stop VMs.
+- Suspend and reset VMs.
+- List running VMs.
+- Execute supported guest programs.
+- Copy files to/from guests.
+- Manage snapshots in supported workflows.
+
+Inspect the installed utility's help:
+
+```bash
+vmrun -T ws help
+```
+
+List running VMs:
+
+```bash
+vmrun -T ws list
+```
+
+Start a VM using its `.vmx` configuration:
+
+```bash
+vmrun -T ws start "/path/to/lab-ubuntu-01.vmx" nogui
+```
+
+The `nogui` option and command availability should be checked against the installed release and platform.
+
+### `vmware-vdiskmanager`
+
+Some Workstation installations include `vmware-vdiskmanager` for virtual disk operations. Use its help output and the release documentation before resizing or converting disks.
+
+## 24. VM configuration and files
+
+A VM directory commonly contains:
+
+- `.vmx` – VM configuration.
+- `.vmdk` – virtual disk descriptor/data files.
+- `.nvram` – virtual firmware state.
+- `.vmem` – memory-related files for certain states/snapshots.
+- `.vmsd` – snapshot metadata.
+- `.vmsn` – snapshot state.
+- `vmware.log` – VM log.
+
+Actual files depend on VM state, disk type and snapshot usage.
+
+### Important rules
+
+- Do not edit a `.vmx` file while the VM is running unless the operation is explicitly supported.
+- Do not manually delete VMDK snapshot files.
+- Keep the entire VM directory together when moving a VM.
+- Back up all files required by the active snapshot chain.
+- Use Workstation or documented tools for disk and snapshot operations.
+
+## 25. Host hypervisor conflicts
+
+Workstation can interact with host hypervisor features differently depending on host OS and product release.
+
+Potential interacting technologies include:
+
+- Microsoft Hyper-V.
+- Windows Hypervisor Platform.
+- Virtual Machine Platform.
+- Windows Sandbox.
+- WSL2.
+- Linux KVM.
+- Other desktop hypervisors.
+
+A host hypervisor may affect the execution backend or performance. Do not blindly disable security or virtualization features. Identify the active configuration and consult the Workstation release documentation.
+
+## 26. Linux host modules and Secure Boot
+
+On Linux hosts, Workstation may require kernel modules for virtualization and networking.
+
+### Common diagnostic areas
+
+- Kernel version.
+- Kernel headers.
+- Compiler availability.
+- Module build logs.
+- Secure Boot signing and trust.
+- Workstation version compatibility.
+- Conflicts with other hypervisors.
+
+Useful checks:
+
+```bash
+uname -r
+lsmod | grep -E 'vmmon|vmnet'
+dmesg | tail -n 100
+```
+
+Do not download random prebuilt kernel modules. Use the vendor-supported process or trusted distribution packaging.
+
+## 27. Performance tuning
+
+### CPU
+
+- Allocate only the vCPUs required.
+- Avoid over-allocation.
+- Monitor host CPU utilization.
+- Enable hardware virtualization.
+- Understand nested virtualization overhead.
+- Avoid unnecessary CPU limits.
+
+### Memory
+
+- Leave host memory headroom.
+- Monitor host swapping/pagefile use.
+- Avoid running too many memory-heavy VMs.
+- Shut down idle guests.
+- Size guests for the actual workload.
+
+### Storage
+
+- Use SSD/NVMe for active workloads.
+- Keep host free space available.
+- Monitor snapshot growth.
+- Avoid host disk contention.
+- Use suitable virtual disk controllers.
+- Separate backup storage from active VM storage.
+
+### Network
+
+- Choose NAT, bridged or host-only based on need.
+- Use a suitable virtual NIC.
+- Check physical NIC and Wi-Fi limitations.
+- Avoid unnecessary adapters.
+- Validate MTU and routing for multi-VM labs.
+
+### Display
+
+- Install VMware Tools.
+- Select supported graphics settings.
+- Use 3D acceleration only where needed and supported.
+- Keep host graphics drivers updated.
+
+## 28. Security practices
+
+### Host security
+
+- Keep host OS patched.
+- Install Workstation from trusted sources.
+- Restrict administrator access.
+- Protect VM directories with host permissions.
+- Use host full-disk encryption where appropriate.
+- Protect VM files and exports.
+- Maintain independent host backups.
+
+### Guest security
+
+- Patch guest OS and applications.
+- Use strong credentials.
+- Enable guest firewalls.
+- Remove unnecessary services.
+- Use isolated networks for risky tests.
+- Protect snapshots and virtual disks.
+- Avoid shared credentials across guests.
+
+### Network isolation
+
+Use host-only or carefully configured custom networks for isolated labs. Do not connect untrusted or malware-analysis guests to a production LAN or public network without an approved containment design.
+
+## 29. Backup and recovery
+
+### What to back up
+
+- VM configuration files.
+- Virtual disks, including active snapshot chain files.
+- NVRAM and required VM state files where applicable.
+- Exported OVF/OVA appliances where appropriate.
+- Encryption keys and passwords.
+- Lab scripts and network definitions.
+- Host-level Workstation configuration where required.
+
+### Safe backup methods
+
+- Shut down the VM cleanly and copy the complete VM directory.
+- Use supported export workflows.
+- Use a backup product that understands Workstation VM files and snapshot chains.
+- Use guest-level application backups for databases and important services.
+
+Do not copy only a base VMDK while snapshots are active and assume the result is a complete backup.
+
+### Restore test
+
+1. Restore to a separate directory.
+2. Open or register the restored VM.
+3. Confirm all disk paths.
+4. Review network adapter settings.
+5. Boot in an isolated network.
+6. Validate filesystem and application data.
+7. Record recovery time and any data loss.
+
+## 30. Automation and integrations
+
+Automation options include:
+
+- `vmrun`.
+- `vmware-vdiskmanager`.
+- PowerShell.
+- Bash.
+- Python subprocess wrappers.
+- Vagrant.
+- Configuration management tools.
+
+### Automation practices
+
+- Use stable VM names and paths.
+- Check VM state before changing it.
+- Capture command output and exit codes.
+- Avoid hard-coded user-specific paths.
+- Make scripts safe to rerun.
+- Log create/start/stop/delete operations.
+- Confirm target identity before destructive actions.
+- Keep VM definitions and scripts in version control.
+
+### Vagrant
+
+Vagrant can use VMware providers to create repeatable development environments. Provider availability, plugins, licensing and compatibility vary. Confirm support for the exact Workstation and Vagrant versions.
+
+## 31. Practical lab architectures
+
+### Lab A – Single Linux server
+
+```text
+Host OS
+  |
+VMware Workstation
+  |
+Ubuntu Server VM
+  |-- SSH
+  |-- Nginx
+  |-- PostgreSQL
+  |-- Monitoring agent
+```
+
+Use NAT for outbound access and host-only networking for management.
+
+### Lab B – Three-server infrastructure lab
+
+```text
+             Host-only network
+             192.168.56.0/24
+              /      |      \
+             /       |       \
+          Web VM   App VM    DB VM
+           .10      .20       .30
+```
+
+Use static IPs and restrict database access to the application server.
+
+### Lab C – Router and firewall lab
+
+```text
+           NAT / Internet
+                 |
+             Router VM
+              /     \
+        Internal A  Internal B
+           |            |
+        Client VM    Server VM
+```
+
+Use isolated custom virtual networks and test firewall rules without connecting them to production.
+
+### Lab D – Kubernetes lab
+
+```text
+              Host OS
+                 |
+          VMware Workstation
+                 |
+       +---------+---------+
+       |         |         |
+    Control    Worker    Worker
+     Node 1    Node 2    Node 3
+```
+
+Nested labs are resource-intensive. Plan CPU, RAM and disk carefully, and understand that nested networking and performance may differ from bare-metal deployments.
+
+## 32. Practical labs
+
+### Lab 1 – Install Workstation
+
+- Install Workstation on a supported host.
+- Confirm version and virtualization support.
+- Open the VM library.
+- Review host configuration.
+
+**Success criteria:** Workstation starts and reports the expected host environment.
+
+### Lab 2 – Create an Ubuntu VM
+
+- Download a supported Ubuntu ISO.
+- Create a VM.
+- Allocate CPU, memory and disk.
+- Install Ubuntu.
+- Update the guest OS.
+
+**Success criteria:** guest boots and operates normally.
+
+### Lab 3 – Install VMware Tools
+
+- Install `open-vm-tools` or the supported Tools package.
+- Confirm Tools status.
+- Test graceful shutdown and display integration.
+
+**Success criteria:** guest integration works.
+
+### Lab 4 – Configure NAT
+
+- Attach a VM to NAT.
+- Check guest IP.
+- Test DNS and outbound connectivity.
+- Configure a restricted port forward if needed.
+
+**Success criteria:** guest can access external resources and required host-to-guest access works.
+
+### Lab 5 – Build a host-only network
+
+- Configure a host-only network.
+- Attach two VMs.
+- Assign static IP addresses.
+- Test SSH and ping.
+
+**Success criteria:** host and guests communicate on the private subnet.
+
+### Lab 6 – Build a three-tier lab
+
+- Create web, application and database VMs.
+- Connect them to a private network.
+- Configure service access rules.
+- Test application-to-database communication.
+
+**Success criteria:** only intended service paths are allowed.
+
+### Lab 7 – Test snapshots
+
+- Take a snapshot.
+- Change a guest configuration.
+- Restore the snapshot.
+- Verify the restored state.
+- Remove the temporary snapshot.
+
+**Success criteria:** snapshot lifecycle is understood.
+
+### Lab 8 – Clone a VM
+
+- Create a base Linux VM.
+- Create a full clone.
+- Change hostname and IP.
+- Confirm unique guest identity.
+
+**Success criteria:** both VMs can run independently.
+
+### Lab 9 – Export and import an appliance
+
+- Export a VM to OVF/OVA.
+- Import it under a new name.
+- Review hardware and network mapping.
+- Boot and validate the imported guest.
+
+**Success criteria:** appliance portability is demonstrated.
+
+### Lab 10 – Use `vmrun`
+
+- List running VMs.
+- Start a VM.
+- Suspend or gracefully stop it.
+- Inspect command output and exit status.
+
+**Success criteria:** basic lifecycle operations work from CLI.
+
+### Lab 11 – Diagnose slow VM performance
+
+- Observe host CPU, memory and storage.
+- Inspect guest resource usage.
+- Change one setting at a time.
+- Compare performance.
+
+**Success criteria:** identify a measurable bottleneck.
+
+### Lab 12 – Test backup and restore
+
+- Shut down a test VM.
+- Back up its complete VM directory or export it.
+- Restore under a new name.
+- Boot in an isolated network.
+- Verify guest data.
+
+**Success criteria:** a complete restore is demonstrated.
+
+## 33. Production and lab readiness checklist
+
+### Host
+- [ ] Host OS and Workstation release are supported.
+- [ ] Hardware virtualization is enabled.
+- [ ] CPU and RAM capacity are sufficient.
+- [ ] VM storage has adequate free space.
+- [ ] Host OS and Workstation are patched.
+
+### VM configuration
+- [ ] Guest OS and compatibility selected correctly.
+- [ ] CPU and memory allocation are reasonable.
+- [ ] Disk format and capacity are appropriate.
+- [ ] VMware Tools installed where useful.
+- [ ] VM names and purpose documented.
+
+### Networking
+- [ ] NAT, bridged or host-only mode selected intentionally.
+- [ ] Lab subnets do not overlap.
+- [ ] Bridged guests are protected like physical LAN devices.
+- [ ] Port forwards are restricted.
+- [ ] Untrusted guests are isolated.
+
+### Security and recovery
+- [ ] Shared folders limited to required paths.
+- [ ] Guest OS is patched.
+- [ ] Credentials and VM files are protected.
+- [ ] Independent VM backups exist.
+- [ ] Restore test completed.
+- [ ] Snapshot retention is controlled.
+
+## 34. Recommended learning sequence
+
+1. Virtualization fundamentals.
+2. Host hardware and BIOS/UEFI virtualization.
+3. Workstation installation and interface.
+4. VM creation and virtual hardware.
+5. Virtual disks and controllers.
+6. VMware Tools.
+7. NAT and port forwarding.
+8. Bridged and host-only networking.
+9. Virtual Network Editor.
+10. Shared folders and USB.
+11. Snapshots, cloning and OVF/OVA.
+12. `vmrun` and command-line automation.
+13. Multi-VM infrastructure labs.
+14. Performance and troubleshooting.
+15. Security and backup/restore.
+16. Vagrant and repeatable lab automation.
+
+## 35. Official documentation and references
+
+Use the documentation matching the installed Workstation release.
+
+- [VMware by Broadcom](https://www.vmware.com/)
+- [Broadcom Support Portal](https://support.broadcom.com/)
+- [Broadcom TechDocs](https://techdocs.broadcom.com/)
+- [VMware Workstation documentation](https://docs.vmware.com/en/VMware-Workstation-Pro/)
+- [VMware Workstation release information](https://support.broadcom.com/)
+- [VMware Developer Portal](https://developer.broadcom.com/)
+- [Vagrant documentation](https://developer.hashicorp.com/vagrant/docs)
+
+## 36. Version, licensing and operational cautions
+
+- Host OS support and installation requirements vary by Workstation release.
+- Product naming, distribution and licensing terms have changed. Confirm current Broadcom terms for your use case.
+- Linux kernel module behavior depends on host kernel and Workstation compatibility.
+- Secure Boot may require module signing or a supported configuration.
+- Hyper-V and other host hypervisor features can affect Workstation's execution backend and performance.
+- Network Editor options and virtual network behavior differ between Windows and Linux hosts.
+- VMware Tools compatibility should be checked for the guest OS and Workstation release.
+- Snapshots are not independent backups.
+- Do not manually delete virtual disk or snapshot files.
+- Test all destructive disk and network operations on disposable VMs first.
+
+---
+
+**Practical objective:** Be able to install Workstation, build and tune Linux/Windows VMs, create multi-network infrastructure labs, manage virtual disks and snapshots, automate VM lifecycle operations, troubleshoot host/guest issues and maintain reliable independent backups.

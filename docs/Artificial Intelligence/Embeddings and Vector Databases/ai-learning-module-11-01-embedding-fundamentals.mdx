@@ -1,0 +1,282 @@
+---
+title: Module 11.1 – Embedding Fundamentals
+description: Understand embeddings, vector representations, embedding models and text, image and multimodal embeddings.
+sidebar_position: 1
+---
+
+# Embedding Fundamentals
+
+## 1. Learning objectives
+
+By the end of this lesson, you should be able to:
+
+- Explain what an embedding is and why AI systems use embeddings.
+- Distinguish text, image and multimodal embeddings.
+- Understand embedding models and their input/output behaviour.
+- Explain vector dimensions and vector representation.
+- Generate embeddings using Sentence Transformers.
+- Store and inspect embedding vectors for later search.
+
+## 2. What is an embedding?
+
+An **embedding** is a numerical representation of an item, such as a sentence, document, image or audio segment. An embedding model converts the input into a list of numbers called a vector.
+
+The purpose is to represent useful characteristics of the input in a mathematical space. Items with related meaning or content may be positioned close to one another in that space, depending on the model and training objective.
+
+Example:
+
+```text
+Input: "How do I create a PostgreSQL database?"
+Embedding: [0.12, -0.08, 0.31, ..., 0.04]
+```
+
+The numbers are not human-readable keywords. They are learned features. A vector is useful when compared with other vectors using an appropriate similarity or distance measure.
+
+### Why embeddings matter
+
+Traditional keyword search looks for matching words. Semantic search uses vector representations to find content with related meaning, even when the wording differs.
+
+For example, a search for `database backup recovery` may retrieve a document titled `Restoring a PostgreSQL cluster` because the concepts are related.
+
+## 3. Vector representation
+
+A vector is an ordered sequence of numerical values:
+
+```python
+vector = [0.12, -0.08, 0.31, 0.04]
+```
+
+A vector has:
+
+- **Values:** numerical components.
+- **Dimension:** number of components.
+- **Ordering:** each position has meaning learned by the model.
+- **Numeric type:** commonly floating-point values such as float32, though other formats may be used.
+
+Do not manually rearrange, truncate or combine vector values unless the model and indexing method explicitly support that operation.
+
+## 4. Text embeddings
+
+Text embedding models convert words, sentences, paragraphs or documents into vectors.
+
+Typical uses include:
+
+- Semantic document search.
+- FAQ retrieval.
+- Similar-question detection.
+- Retrieval-augmented generation (RAG).
+- Document clustering.
+- Recommendation and deduplication.
+
+A sentence embedding model usually accepts text and returns a fixed-length vector for each input. Some models provide separate query and document encoding methods. Follow the model's documented usage rather than assuming every model has identical behaviour.
+
+## 5. Image embeddings
+
+Image embedding models map image content to vectors. They can support:
+
+- Similar-image search.
+- Product image retrieval.
+- Image clustering.
+- Duplicate or near-duplicate discovery.
+- Image-to-text retrieval when the model uses a compatible shared representation space.
+
+An image vector is not necessarily compatible with a text vector from a different model. Cross-modal comparison requires a model designed and trained to align those modalities.
+
+## 6. Multimodal embeddings
+
+Multimodal models work with more than one content type, such as text and images, or text, audio and video.
+
+Examples of possible tasks:
+
+- Search images using a text description.
+- Retrieve a video segment using a text query.
+- Match a spoken question with relevant text.
+- Search a mixed document collection containing text and images.
+
+Check whether a model produces a shared embedding space. Merely having text and image encoders does not guarantee that their vectors can be compared meaningfully.
+
+## 7. Embedding models
+
+An embedding model is the trained model that converts an input into a vector.
+
+Model selection should consider:
+
+| Factor | Why it matters |
+|---|---|
+| Quality | Retrieval relevance for your data and language |
+| Dimension | Storage, memory and index cost |
+| Maximum input length | How much text can be encoded at once |
+| Latency | Time to create each embedding |
+| Throughput | Number of inputs processed per unit of time |
+| Language coverage | Support for your documents and queries |
+| Licence and deployment | Commercial terms, privacy and hosting |
+| Query/document behaviour | Whether separate encoding instructions are required |
+
+A larger model or vector dimension does not automatically guarantee better retrieval. Evaluate candidate models on representative queries and documents.
+
+## 8. Embedding dimensions
+
+The dimension is the number of values in a vector.
+
+For example:
+
+```python
+embedding = [0.1, 0.2, 0.3, 0.4]
+print(len(embedding))  # 4
+```
+
+Real embedding models often produce hundreds or thousands of values. The exact dimension is model-specific.
+
+For float32 storage, the raw vector payload is approximately:
+
+```text
+bytes per vector = dimensions × 4
+```
+
+For one million vectors with 768 float32 dimensions:
+
+```text
+1,000,000 × 768 × 4 = 3,072,000,000 bytes
+```
+
+This is about 3.07 GB in decimal units, before database row overhead, metadata, indexes, replicas and operational headroom.
+
+## 9. Generate embeddings with Sentence Transformers
+
+Create an isolated Python environment:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+pip install sentence-transformers
+```
+
+Example:
+
+```python
+from sentence_transformers import SentenceTransformer
+
+model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+
+sentences = [
+    "PostgreSQL supports relational database operations.",
+    "A database backup helps recover lost data.",
+    "The weather is warm today."
+]
+
+vectors = model.encode(
+    sentences,
+    normalize_embeddings=True,
+    convert_to_numpy=True
+)
+
+print("Shape:", vectors.shape)
+print("First vector dimensions:", len(vectors[0]))
+print("First vector sample:", vectors[0][:5])
+```
+
+The model name is an example. Verify its current model card, licence, language support and intended use before adopting it in production.
+
+## 10. Store embedding metadata
+
+An embedding should be associated with enough information to identify and reproduce its source.
+
+A useful record may include:
+
+```text
+document_id
+chunk_id
+source_uri
+content_hash
+embedding_model
+embedding_version
+embedding_dimension
+created_at
+vector
+```
+
+Keep the original text or a reliable reference to it. A vector alone is generally insufficient for showing source content or auditing retrieval.
+
+## 11. Model consistency and re-embedding
+
+Do not compare vectors generated by unrelated models simply because their dimensions match. Their coordinate spaces may have different meanings.
+
+When changing the embedding model:
+
+1. Record the new model and version.
+2. Generate a separate set of vectors.
+3. Build or update the appropriate index.
+4. Evaluate retrieval quality.
+5. Switch queries and documents consistently.
+6. Retain a rollback path until the new version is validated.
+
+## 12. Practical lab: create a small embedding dataset
+
+Create `embedding_lab.py`:
+
+```python
+from sentence_transformers import SentenceTransformer
+import numpy as np
+
+documents = [
+    "PostgreSQL uses WAL for crash recovery.",
+    "PostgreSQL supports streaming replication.",
+    "Linux systemd manages services.",
+    "Redis is commonly used as an in-memory data store."
+]
+
+model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+vectors = model.encode(documents, normalize_embeddings=True)
+
+print("Documents:", len(documents))
+print("Vector matrix:", vectors.shape)
+print("Data type:", vectors.dtype)
+
+for index, document in enumerate(documents):
+    print(index, document, vectors[index][:4])
+```
+
+Run:
+
+```bash
+python embedding_lab.py
+```
+
+Record the vector dimension, model name, execution time and memory usage.
+
+## 13. Common mistakes
+
+- Assuming an embedding is a keyword list.
+- Comparing vectors from incompatible models.
+- Ignoring the model's maximum input length.
+- Changing the model without re-embedding stored content.
+- Storing vectors without source identifiers.
+- Assuming a higher dimension always improves search.
+- Treating a sample model as automatically suitable for production.
+
+## 14. Knowledge check
+
+1. What is an embedding?
+2. What does vector dimension mean?
+3. Why can vectors from two different models be incompatible?
+4. What is the difference between text and image embeddings?
+5. Why should the model name and version be stored with embedding records?
+6. Does a larger vector dimension always provide better search quality?
+7. What is a shared multimodal embedding space?
+8. Why should original content or its source reference be retained?
+
+## 15. Lesson checklist
+
+- [ ] Explain embeddings in your own words.
+- [ ] Generate text embeddings using Sentence Transformers.
+- [ ] Inspect vector dimensions and numeric types.
+- [ ] Explain text, image and multimodal embeddings.
+- [ ] Record model and source metadata.
+- [ ] Explain why model consistency matters.
+
+## 16. References
+
+- [Sentence Transformers documentation](https://www.sbert.net/)
+- [Hugging Face model hub](https://huggingface.co/models)
+- [NumPy documentation](https://numpy.org/doc/)

@@ -1,0 +1,1642 @@
+---
+title: Module 15 – Materialized Views and Data Aggregation
+description: Practical ClickHouse DBA guide to incremental and refreshable materialized views, aggregate target tables, aggregate states, pre-aggregation, real-time analytics, performance and troubleshooting.
+sidebar_position: 15
+---
+
+# Module 15 – Materialized Views and Data Aggregation
+
+## Module objectives
+
+After completing this module, you should be able to:
+
+- Explain ClickHouse materialized view architecture.
+- Distinguish incremental and refreshable materialized views.
+- Design source and target tables for aggregation workloads.
+- Use `AggregatingMergeTree` and `SummingMergeTree`.
+- Understand aggregate functions and aggregate-state data types.
+- Use `State`, `Merge` and related aggregate combinators.
+- Build pre-aggregated data pipelines.
+- Design real-time analytical summaries.
+- Measure and tune materialized view performance.
+- Troubleshoot incorrect, slow or failed materialized views.
+
+> **Version note:** Refreshable materialized views, scheduling options, supported settings and some SQL syntax depend on ClickHouse version. Verify behavior against the documentation for the exact release deployed.
+
+> **Critical concept:** A ClickHouse incremental materialized view is generally an insert-triggered transformation over newly inserted blocks. It is not automatically a continuously refreshed query over the complete source table, and it does not automatically backfill historical rows when created.
+
+# 1. Materialized View Fundamentals
+
+## 1.1 What is a materialized view?
+
+A materialized view stores the result of a query or writes transformed data into a target table. It is used to reduce repeated computation and support analytical access patterns.
+
+ClickHouse supports different materialized-view behaviors. The most common is the incremental materialized view, which processes inserted data blocks. Refreshable materialized views periodically execute a query and update their result according to the configured refresh behavior.
+
+## 1.2 Why use materialized views?
+
+Materialized views can:
+- Pre-aggregate high-volume event data.
+- Transform incoming records.
+- Normalize or enrich data during ingestion.
+- Build summary tables for dashboards.
+- Reduce query-time scans.
+- Maintain multiple analytical representations from one source stream.
+
+## 1.3 Basic architecture
+
+```text
+Application / Ingestion
+          |
+          v
+      Source table
+          |
+          | New inserted block
+          v
+ Incremental materialized view
+          |
+          v
+     Target table
+          |
+          v
+ Dashboard / Analytical query
+```
+
+## 1.4 Materialized view versus ordinary view
+
+| Feature | Ordinary view | Incremental materialized view |
+|---|---|---|
+| Stores query result | No | Writes transformed data to a target |
+| Query execution | When queried | On inserted source blocks |
+| Historical backfill | Reads source when queried | Requires explicit backfill |
+| Query-time work | Runs view query | Reads precomputed target |
+| Storage | Usually metadata only | Target data consumes storage |
+
+A refreshable materialized view has a different execution model: it periodically executes its defining query rather than processing only each inserted block.
+
+## 1.5 Common use cases
+
+- Events per minute.
+- Revenue per customer and day.
+- API request counts by endpoint.
+- Website traffic summaries.
+- Device telemetry rollups.
+- Error-rate dashboards.
+- Product metrics.
+- Tenant-level usage reports.
+
+## 1.6 When not to use a materialized view
+
+Avoid creating one automatically for every query. Consider:
+- Whether the query is expensive enough to justify precomputation.
+- Additional insert-time CPU and I/O.
+- Target-table storage growth.
+- Correctness under retries and duplicate data.
+- Backfill requirements.
+- Schema evolution.
+- Whether a projection or a better table key is sufficient.
+
+# 2. Incremental Materialized Views
+
+## 2.1 How incremental views work
+
+An incremental materialized view is associated with a source table. When new data is inserted into the source, ClickHouse executes the view query against the inserted block and writes the result to the target table.
+
+Conceptually:
+
+```text
+INSERT block A ---> MV query ---> Target rows A
+INSERT block B ---> MV query ---> Target rows B
+INSERT block C ---> MV query ---> Target rows C
+```
+
+The view does not ordinarily re-read the entire source table for each insert.
+
+## 2.2 Create a source table
+
+```sql
+CREATE TABLE analytics.events
+(
+    event_time DateTime,
+    tenant_id UInt32,
+    event_type LowCardinality(String),
+    user_id UInt64,
+    amount Decimal(18, 2)
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (tenant_id, event_time, event_type);
+```
+
+## 2.3 Create an aggregate target table
+
+```sql
+CREATE TABLE analytics.events_daily
+(
+    event_date Date,
+    tenant_id UInt32,
+    event_type LowCardinality(String),
+    event_count UInt64,
+    amount_total Decimal(18, 2)
+)
+ENGINE = SummingMergeTree
+PARTITION BY toYYYYMM(event_date)
+ORDER BY (event_date, tenant_id, event_type);
+```
+
+## 2.4 Create an incremental materialized view
+
+```sql
+CREATE MATERIALIZED VIEW analytics.events_daily_mv
+TO analytics.events_daily
+AS
+SELECT
+    toDate(event_time) AS event_date,
+    tenant_id,
+    event_type,
+    count() AS event_count,
+    sum(amount) AS amount_total
+FROM analytics.events
+GROUP BY
+    event_date,
+    tenant_id,
+    event_type;
+```
+
+## 2.5 Insert test data
+
+```sql
+INSERT INTO analytics.events
+VALUES
+    ('2026-12-20 09:00:00', 10, 'page_view', 1001, 0),
+    ('2026-12-20 09:01:00', 10, 'purchase', 1001, 25.00),
+    ('2026-12-20 09:02:00', 10, 'purchase', 1002, 40.00);
+```
+
+The materialized view processes the inserted block and writes aggregate rows into the target.
+
+## 2.6 Query the target correctly
+
+For a `SummingMergeTree` target, do not assume background merges have already combined all rows. Aggregate at query time:
+
+```sql
+SELECT
+    event_date,
+    tenant_id,
+    event_type,
+    sum(event_count) AS event_count,
+    sum(amount_total) AS amount_total
+FROM analytics.events_daily
+GROUP BY
+    event_date,
+    tenant_id,
+    event_type
+ORDER BY
+    event_date,
+    tenant_id,
+    event_type;
+```
+
+## 2.7 Important incremental-view behavior
+
+- Only newly inserted source blocks trigger normal incremental processing.
+- Creating the view does not automatically process old source rows.
+- Inserts into the source table can produce multiple target rows for the same grouping key.
+- Background merges may combine target rows depending on the engine.
+- Query correctness should not depend on a merge having already occurred.
+- Source mutations, deletes and partition drops do not automatically reverse prior target contributions.
+- Insert retries and duplicate ingestion can duplicate aggregates unless the pipeline handles them.
+
+## 2.8 Historical backfill
+
+A common approach is to create the target table, backfill historical data, and then create or enable the materialized view with a controlled boundary.
+
+Example backfill:
+
+```sql
+INSERT INTO analytics.events_daily
+SELECT
+    toDate(event_time) AS event_date,
+    tenant_id,
+    event_type,
+    count() AS event_count,
+    sum(amount) AS amount_total
+FROM analytics.events
+WHERE event_time < toDateTime('2026-12-20 00:00:00')
+GROUP BY
+    event_date,
+    tenant_id,
+    event_type;
+```
+
+The boundary must be coordinated with live ingestion to avoid gaps or double counting. Use an explicit cutover plan, ingestion pause, watermark or other reliable coordination mechanism.
+
+# 3. Refreshable Materialized Views
+
+## 3.1 What is a refreshable materialized view?
+
+A refreshable materialized view periodically executes its defining query and refreshes its stored result. It is useful when the result depends on the current state of multiple tables or when incremental block processing is not suitable.
+
+## 3.2 Incremental versus refreshable
+
+| Feature | Incremental MV | Refreshable MV |
+|---|---|---|
+| Trigger | Source insert blocks | Scheduled refresh |
+| Query input | Newly inserted blocks, subject to query semantics | Full defining query |
+| Typical use | Streaming aggregates and transformations | Periodic complete result recomputation |
+| Cost pattern | Adds work during ingestion | Adds scheduled query workload |
+| Historical data | Requires backfill | Query can read existing source data on refresh |
+| Multi-table logic | Requires careful insert-trigger semantics | Often suitable for complete multi-table recomputation |
+
+## 3.3 Illustrative syntax
+
+Refreshable materialized view syntax and options are version-sensitive. An illustrative form is:
+
+```sql
+CREATE MATERIALIZED VIEW analytics.daily_summary_refresh
+REFRESH EVERY 1 HOUR
+TO analytics.daily_summary_snapshot
+AS
+SELECT
+    toDate(event_time) AS event_date,
+    tenant_id,
+    count() AS events
+FROM analytics.events
+GROUP BY
+    event_date,
+    tenant_id;
+```
+
+Confirm the exact refresh clause, target behavior, execution status and supported options in the release documentation before deployment.
+
+## 3.4 When to use refreshable views
+
+- Periodic complete summaries.
+- Reports combining several source tables.
+- Recalculation where source rows can change.
+- Results where hourly or daily freshness is sufficient.
+- Workloads where full query recomputation is affordable.
+
+## 3.5 Refresh cost
+
+A refreshable view can run a large query repeatedly. Estimate:
+- Source rows scanned.
+- Query duration.
+- Memory use.
+- CPU and disk I/O.
+- Refresh frequency.
+- Target-table replacement or update behavior.
+- Interaction with other scheduled workloads.
+
+## 3.6 Monitoring refreshes
+
+Inspect supported system tables and logs for refresh execution status. First discover available tables:
+
+```sql
+SHOW TABLES FROM system LIKE '%view%';
+SHOW TABLES FROM system LIKE '%refresh%';
+```
+
+Then inspect relevant schemas with `DESCRIBE TABLE`.
+
+# 4. Materialized View Architecture
+
+## 4.1 Components
+
+An incremental materialized view commonly involves:
+1. Source table.
+2. View definition.
+3. Target table.
+4. Insert pipeline.
+5. Background target-table processing.
+6. Query layer reading the target.
+
+A refreshable view involves a scheduled query execution and refresh lifecycle.
+
+## 4.2 Insert path
+
+```text
+Client INSERT
+     |
+     v
+Source table insert
+     |
+     +-------------------+
+     |                   |
+     v                   v
+Source data          MV SELECT
+                         |
+                         v
+                    Target INSERT
+```
+
+The exact internal execution and error behavior should be understood for the configured view and insert settings.
+
+## 4.3 Target table is a design decision
+
+The target engine must match the aggregation semantics:
+- `SummingMergeTree` for additive numeric summaries.
+- `AggregatingMergeTree` for aggregate states.
+- `MergeTree` for append-only transformed rows.
+- Other engines where deduplication or version semantics are explicitly required.
+
+## 4.4 Chained materialized views
+
+A target table can be a source for another materialized view in supported designs. Chaining increases operational complexity:
+- Understand which insert triggers which view.
+- Validate failure and retry behavior.
+- Avoid loops or ambiguous dependencies.
+- Document order and data lineage.
+- Test backfills through the chain.
+- Monitor each stage.
+
+## 4.5 Joins and source-table triggers
+
+For incremental materialized views, the source table in the view definition determines the insert trigger. Changes to a joined table do not automatically reprocess old source rows. A dimension-table update may therefore not update already materialized results.
+
+Design for this explicitly. Possible approaches include:
+- Denormalizing required attributes at ingestion.
+- Reprocessing affected data.
+- Refreshable views.
+- Query-time joins where suitable.
+
+## 4.6 Materialized view failure considerations
+
+Understand whether a source insert can fail when a dependent materialized view fails, and how settings influence that behavior. Do not assume the source and target are always independently committed. Test the actual version, engine and insert settings.
+
+# 5. Target Table Design
+
+## 5.1 Start from the query
+
+Design the target table around:
+- Grouping dimensions.
+- Aggregated measures.
+- Filter columns.
+- Time granularity.
+- Expected query predicates.
+- Data retention.
+- Partition and sorting keys.
+
+## 5.2 Example workload
+
+Requirement: dashboard shows daily event totals by tenant and event type.
+
+Dimensions:
+- `event_date`
+- `tenant_id`
+- `event_type`
+
+Measures:
+- `event_count`
+- `amount_total`
+
+A target table:
+
+```sql
+CREATE TABLE analytics.events_daily
+(
+    event_date Date,
+    tenant_id UInt32,
+    event_type LowCardinality(String),
+    event_count UInt64,
+    amount_total Decimal(18, 2)
+)
+ENGINE = SummingMergeTree
+PARTITION BY toYYYYMM(event_date)
+ORDER BY (tenant_id, event_date, event_type);
+```
+
+## 5.3 Partition key
+
+Choose a partition key that supports lifecycle management and does not create excessive partitions. Monthly partitioning is common for time-series tables, but the correct granularity depends on volume and retention.
+
+## 5.4 ORDER BY key
+
+The sorting key should reflect common filters and grouping access patterns. It is not a unique constraint.
+
+## 5.5 Target-table rules
+
+- Keep dimensions explicit.
+- Use suitable numeric types.
+- Avoid storing unnecessary high-cardinality text.
+- Align partitioning with retention and operational needs.
+- Design for query predicates.
+- Avoid assuming rows are unique.
+- Use aggregation at query time when background merges may not have completed.
+
+## 5.6 Avoid accidental double aggregation
+
+If an aggregate is already materialized, ensure the query layer does not count or sum the same contribution twice. Document whether target rows are raw contributions, merged states or final values.
+
+# 6. AggregatingMergeTree
+
+## 6.1 Purpose
+
+`AggregatingMergeTree` stores aggregate states and merges states for rows with matching sorting keys during background merges.
+
+It is useful for complex aggregate functions that cannot be safely represented by simple numeric sums.
+
+## 6.2 Aggregate state columns
+
+Use the `AggregateFunction` data type for stored states.
+
+Example:
+
+```sql
+CREATE TABLE analytics.user_daily_agg
+(
+    event_date Date,
+    tenant_id UInt32,
+    users AggregateFunction(uniqExact, UInt64),
+    events AggregateFunction(count)
+)
+ENGINE = AggregatingMergeTree
+PARTITION BY toYYYYMM(event_date)
+ORDER BY (event_date, tenant_id);
+```
+
+## 6.3 Materialized view into AggregatingMergeTree
+
+```sql
+CREATE MATERIALIZED VIEW analytics.user_daily_agg_mv
+TO analytics.user_daily_agg
+AS
+SELECT
+    toDate(event_time) AS event_date,
+    tenant_id,
+    uniqExactState(user_id) AS users,
+    countState() AS events
+FROM analytics.events
+GROUP BY
+    event_date,
+    tenant_id;
+```
+
+## 6.4 Query aggregate states
+
+Use merge combinators to combine states at query time:
+
+```sql
+SELECT
+    event_date,
+    tenant_id,
+    uniqExactMerge(users) AS unique_users,
+    countMerge(events) AS event_count
+FROM analytics.user_daily_agg
+GROUP BY
+    event_date,
+    tenant_id
+ORDER BY
+    event_date,
+    tenant_id;
+```
+
+## 6.5 Why merge at query time?
+
+Background merges are asynchronous. Multiple rows with the same key may exist until they are merged. The `...Merge` aggregate functions combine all relevant states at query time and provide correct results without requiring a prior physical merge.
+
+## 6.6 Choosing aggregate functions
+
+Examples:
+- `sumState` / `sumMerge`.
+- `countState` / `countMerge`.
+- `minState` / `minMerge`.
+- `maxState` / `maxMerge`.
+- `avgState` / `avgMerge`.
+- `uniqExactState` / `uniqExactMerge`.
+- Approximate distinct state functions where acceptable.
+
+Exact function availability and combinator support should be checked for the deployed version.
+
+# 7. SummingMergeTree
+
+## 7.1 Purpose
+
+`SummingMergeTree` combines rows with matching sorting keys by summing selected numeric columns during background merges.
+
+## 7.2 Create a table
+
+```sql
+CREATE TABLE analytics.sales_summary
+(
+    sale_date Date,
+    tenant_id UInt32,
+    product_id UInt64,
+    quantity UInt64,
+    revenue Decimal(18, 2)
+)
+ENGINE = SummingMergeTree
+PARTITION BY toYYYYMM(sale_date)
+ORDER BY (sale_date, tenant_id, product_id);
+```
+
+## 7.3 Insert rows
+
+```sql
+INSERT INTO analytics.sales_summary VALUES
+    ('2026-12-20', 10, 501, 2, 100.00),
+    ('2026-12-20', 10, 501, 3, 150.00),
+    ('2026-12-20', 10, 502, 1, 80.00);
+```
+
+## 7.4 Query safely
+
+```sql
+SELECT
+    sale_date,
+    tenant_id,
+    product_id,
+    sum(quantity) AS quantity,
+    sum(revenue) AS revenue
+FROM analytics.sales_summary
+GROUP BY
+    sale_date,
+    tenant_id,
+    product_id;
+```
+
+## 7.5 Important behavior
+
+- Summation occurs during background merges.
+- Rows with matching sorting keys may exist separately before merges.
+- Query-time aggregation is still needed for reliable results.
+- Only appropriate numeric columns are summed.
+- Non-numeric dimensions are part of the key or otherwise retained according to engine behavior.
+- It does not provide a unique-key upsert guarantee.
+
+## 7.6 When to choose SummingMergeTree
+
+Use it when the measures are additive and can be represented as numeric totals. Do not use it for averages or distinct counts by simply summing already computed averages or distinct counts.
+
+For averages, retain sum and count, or use aggregate states. For distinct counts, use suitable aggregate states.
+
+# 8. Aggregate Functions
+
+## 8.1 Common aggregate functions
+
+| Function | Purpose |
+|---|---|
+| `count()` | Count rows |
+| `sum(x)` | Sum values |
+| `avg(x)` | Average |
+| `min(x)` | Minimum |
+| `max(x)` | Maximum |
+| `uniq(x)` | Approximate distinct count |
+| `uniqExact(x)` | Exact distinct count |
+| `quantile(p)(x)` | Approximate quantile |
+| `quantileExact(p)(x)` | Exact quantile |
+| `argMax(value, key)` | Value associated with maximum key |
+| `argMin(value, key)` | Value associated with minimum key |
+
+## 8.2 Aggregation example
+
+```sql
+SELECT
+    tenant_id,
+    count() AS events,
+    sum(amount) AS total_amount,
+    avg(amount) AS average_amount,
+    min(amount) AS minimum_amount,
+    max(amount) AS maximum_amount
+FROM analytics.events
+GROUP BY tenant_id;
+```
+
+## 8.3 Exact versus approximate
+
+Exact aggregation may require more CPU and memory. Approximate algorithms can be useful for large analytical workloads when an error tolerance is acceptable.
+
+Document the accuracy requirements of the metric before selecting an approximate function.
+
+## 8.4 Averages are not additive
+
+Incorrect pattern:
+
+```sql
+SELECT sum(daily_average)
+FROM analytics.daily_average;
+```
+
+Correct approach: store sum and count, then divide:
+
+```sql
+SELECT
+    sum(amount_sum) / sum(row_count) AS average_amount
+FROM analytics.daily_totals;
+```
+
+Or store and merge a suitable average aggregate state.
+
+## 8.5 Distinct counts are not additive
+
+Adding daily unique-user counts does not produce the monthly unique-user count because a user may appear on multiple days. Use an appropriate state or recompute at the required grouping level.
+
+# 9. AggregateFunction Data Type
+
+## 9.1 Purpose
+
+`AggregateFunction` stores an intermediate state produced by an aggregate function. It is commonly used with `AggregatingMergeTree`.
+
+## 9.2 Type structure
+
+Illustrative type forms:
+
+```sql
+AggregateFunction(sum, UInt64)
+AggregateFunction(count)
+AggregateFunction(uniqExact, UInt64)
+AggregateFunction(avg, Float64)
+```
+
+The function and argument types must match the state functions used to insert data.
+
+## 9.3 Create a state table
+
+```sql
+CREATE TABLE analytics.hourly_states
+(
+    hour DateTime,
+    tenant_id UInt32,
+    event_count AggregateFunction(count),
+    revenue_sum AggregateFunction(sum, Decimal(18, 2))
+)
+ENGINE = AggregatingMergeTree
+ORDER BY (hour, tenant_id);
+```
+
+## 9.4 Insert states
+
+```sql
+INSERT INTO analytics.hourly_states
+SELECT
+    toStartOfHour(event_time) AS hour,
+    tenant_id,
+    countState() AS event_count,
+    sumState(amount) AS revenue_sum
+FROM analytics.events
+GROUP BY
+    hour,
+    tenant_id;
+```
+
+## 9.5 Read states
+
+```sql
+SELECT
+    hour,
+    tenant_id,
+    countMerge(event_count) AS events,
+    sumMerge(revenue_sum) AS revenue
+FROM analytics.hourly_states
+GROUP BY
+    hour,
+    tenant_id;
+```
+
+## 9.6 State compatibility
+
+The state type must correspond to the same aggregate function and argument types. Treat aggregate-state columns as typed internal representations, not ordinary numeric values.
+
+# 10. SimpleAggregateFunction
+
+## 10.1 Purpose
+
+`SimpleAggregateFunction` stores a value for aggregate functions whose result can be further aggregated using the same function over stored values.
+
+It can be simpler and more compact than a full `AggregateFunction` state for supported functions.
+
+## 10.2 Example
+
+```sql
+CREATE TABLE analytics.daily_simple_totals
+(
+    event_date Date,
+    tenant_id UInt32,
+    event_count SimpleAggregateFunction(sum, UInt64),
+    amount_total SimpleAggregateFunction(sum, Decimal(18, 2)),
+    min_event_time SimpleAggregateFunction(min, DateTime),
+    max_event_time SimpleAggregateFunction(max, DateTime)
+)
+ENGINE = AggregatingMergeTree
+ORDER BY (event_date, tenant_id);
+```
+
+## 10.3 Insert values
+
+```sql
+INSERT INTO analytics.daily_simple_totals
+SELECT
+    toDate(event_time) AS event_date,
+    tenant_id,
+    count() AS event_count,
+    sum(amount) AS amount_total,
+    min(event_time) AS min_event_time,
+    max(event_time) AS max_event_time
+FROM analytics.events
+GROUP BY
+    event_date,
+    tenant_id;
+```
+
+## 10.4 Query values
+
+```sql
+SELECT
+    event_date,
+    tenant_id,
+    sum(event_count) AS events,
+    sum(amount_total) AS amount,
+    min(min_event_time) AS first_event,
+    max(max_event_time) AS last_event
+FROM analytics.daily_simple_totals
+GROUP BY
+    event_date,
+    tenant_id;
+```
+
+## 10.5 When to use
+
+Use it for supported aggregates where storing the final intermediate value is sufficient. Use `AggregateFunction` when the aggregate needs a richer state, such as distinct counting or quantile computation.
+
+Check supported functions and type restrictions in the installed version.
+
+# 11. State and Merge Combinators
+
+Aggregate combinators extend aggregate functions with additional behavior.
+
+## 11.1 State combinator
+
+`State` returns an aggregate state instead of the final scalar result.
+
+Examples:
+
+```sql
+countState()
+sumState(amount)
+avgState(amount)
+uniqExactState(user_id)
+```
+
+## 11.2 Merge combinator
+
+`Merge` combines stored aggregate states and returns a final value.
+
+Examples:
+
+```sql
+countMerge(event_count)
+sumMerge(revenue_sum)
+avgMerge(avg_state)
+uniqExactMerge(user_state)
+```
+
+## 11.3 MergeState combinator
+
+`MergeState` combines aggregate states and returns a state, rather than finalizing the result. This is useful for multi-stage aggregation pipelines.
+
+Illustrative example:
+
+```sql
+SELECT
+    tenant_id,
+    uniqExactMergeState(user_state) AS combined_user_state
+FROM analytics.user_state_parts
+GROUP BY tenant_id;
+```
+
+The output type remains an aggregate state compatible with the relevant target column.
+
+## 11.4 Other combinators
+
+Depending on the function and version, combinators can include:
+- `If`
+- `Array`
+- `ForEach`
+- `OrNull`
+- `OrDefault`
+- `Distinct`
+- `Resample`
+
+Examples:
+
+```sql
+countIf(event_type = 'purchase')
+sumIf(amount, event_type = 'purchase')
+uniqExactIf(user_id, event_type = 'purchase')
+```
+
+## 11.5 State and final-value distinction
+
+Do not insert a finalized scalar into an `AggregateFunction` state column. Use the matching `...State` function to create the state and the matching `...Merge` function to read it.
+
+# 12. Pre-Aggregation Techniques
+
+## 12.1 Why pre-aggregate?
+
+Pre-aggregation reduces repeated scans and computations by storing summaries at a useful granularity.
+
+## 12.2 Choose the grain
+
+Examples:
+- Per minute and endpoint.
+- Per hour and tenant.
+- Per day and product.
+- Per month and region.
+
+The chosen grain determines which future queries can be answered accurately without returning to raw data.
+
+## 12.3 Multi-level aggregation
+
+```text
+Raw events
+    |
+    v
+Minute summary
+    |
+    v
+Hourly summary
+    |
+    v
+Daily report
+```
+
+Each stage must preserve enough information for the next stage. Do not roll up non-additive metrics by summing final values.
+
+## 12.4 Store components for averages
+
+Instead of storing only average:
+
+```sql
+CREATE TABLE analytics.daily_amount_components
+(
+    event_date Date,
+    tenant_id UInt32,
+    amount_sum Decimal(18, 2),
+    row_count UInt64
+)
+ENGINE = SummingMergeTree
+ORDER BY (event_date, tenant_id);
+```
+
+Calculate the average at query time:
+
+```sql
+SELECT
+    tenant_id,
+    sum(amount_sum) / nullIf(sum(row_count), 0) AS average_amount
+FROM analytics.daily_amount_components
+GROUP BY tenant_id;
+```
+
+## 12.5 Distinct counts
+
+Use aggregate states for distinct counts when summaries must be rolled up across time or dimensions:
+
+```sql
+uniqExactState(user_id)
+```
+
+Then merge states at the required level:
+
+```sql
+uniqExactMerge(user_state)
+```
+
+Choose exact or approximate algorithms based on accuracy, memory and performance requirements.
+
+## 12.6 Pre-aggregation design questions
+
+- What is the grain?
+- Which dimensions must remain available?
+- Which measures are additive?
+- Which measures require aggregate states?
+- How are late-arriving events handled?
+- How are corrections and deletes represented?
+- How will historical data be backfilled?
+- How are duplicate inserts handled?
+- What is the retention period for raw and aggregate data?
+
+# 13. Real-Time Analytics
+
+## 13.1 Architecture
+
+```text
+Event producers
+      |
+      v
+Ingestion layer
+      |
+      v
+Raw MergeTree table
+      |
+      v
+Incremental materialized view
+      |
+      v
+Aggregated target table
+      |
+      v
+API / Dashboard
+```
+
+## 13.2 Example API request metrics
+
+Source table:
+
+```sql
+CREATE TABLE observability.api_events
+(
+    event_time DateTime,
+    service LowCardinality(String),
+    endpoint LowCardinality(String),
+    status_code UInt16,
+    duration_ms UInt32
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (service, event_time, endpoint);
+```
+
+Target table:
+
+```sql
+CREATE TABLE observability.api_minute_summary
+(
+    minute DateTime,
+    service LowCardinality(String),
+    endpoint LowCardinality(String),
+    requests UInt64,
+    errors UInt64,
+    duration_sum UInt64,
+    duration_max UInt32
+)
+ENGINE = SummingMergeTree
+PARTITION BY toYYYYMM(minute)
+ORDER BY (service, minute, endpoint);
+```
+
+Incremental view:
+
+```sql
+CREATE MATERIALIZED VIEW observability.api_minute_summary_mv
+TO observability.api_minute_summary
+AS
+SELECT
+    toStartOfMinute(event_time) AS minute,
+    service,
+    endpoint,
+    count() AS requests,
+    countIf(status_code >= 500) AS errors,
+    sum(duration_ms) AS duration_sum,
+    max(duration_ms) AS duration_max
+FROM observability.api_events
+GROUP BY
+    minute,
+    service,
+    endpoint;
+```
+
+Query:
+
+```sql
+SELECT
+    minute,
+    service,
+    endpoint,
+    sum(requests) AS requests,
+    sum(errors) AS errors,
+    sum(duration_sum) / nullIf(sum(requests), 0) AS average_duration_ms,
+    max(duration_max) AS maximum_duration_ms
+FROM observability.api_minute_summary
+WHERE minute >= now() - INTERVAL 1 HOUR
+GROUP BY
+    minute,
+    service,
+    endpoint
+ORDER BY minute;
+```
+
+## 13.3 Latency percentiles
+
+For percentile metrics, use aggregate states rather than trying to average per-block percentiles.
+
+Illustrative target:
+
+```sql
+CREATE TABLE observability.api_latency_states
+(
+    minute DateTime,
+    service LowCardinality(String),
+    latency_state AggregateFunction(quantileTDigest(0.95), UInt32)
+)
+ENGINE = AggregatingMergeTree
+ORDER BY (minute, service);
+```
+
+Materialized view:
+
+```sql
+CREATE MATERIALIZED VIEW observability.api_latency_mv
+TO observability.api_latency_states
+AS
+SELECT
+    toStartOfMinute(event_time) AS minute,
+    service,
+    quantileTDigestState(0.95)(duration_ms) AS latency_state
+FROM observability.api_events
+GROUP BY
+    minute,
+    service;
+```
+
+Query:
+
+```sql
+SELECT
+    minute,
+    service,
+    quantileTDigestMerge(0.95)(latency_state) AS p95_duration_ms
+FROM observability.api_latency_states
+GROUP BY
+    minute,
+    service
+ORDER BY minute;
+```
+
+Verify the aggregate-state type and combinator syntax supported by the deployed release.
+
+## 13.4 Late-arriving data
+
+A late event can update an older time bucket. Incremental views process the inserted block, so the target receives a contribution for that older bucket. Query-time aggregation must combine it with existing contributions.
+
+## 13.5 Duplicate ingestion
+
+If the same event is inserted twice, an incremental view generally processes both inserts. Deduplication in the source table does not necessarily reverse a previously written target contribution. Design idempotency and correction workflows explicitly.
+
+# 14. Materialized View Performance
+
+## 14.1 Performance cost locations
+
+Materialized views add work to ingestion:
+- Execute the view SELECT.
+- Aggregate or transform inserted blocks.
+- Write target data.
+- Maintain target parts and indexes.
+- Consume CPU, memory and disk I/O.
+
+Refreshable views add scheduled query workload.
+
+## 14.2 Performance factors
+
+- Number of views attached to a source.
+- Complexity of the view SELECT.
+- Join and dictionary operations.
+- Group cardinality.
+- Aggregate-state size.
+- Insert block size and frequency.
+- Target table partitioning and sorting.
+- Target part creation rate.
+- Merge throughput.
+- Concurrent refresh jobs.
+
+## 14.3 Measure insert latency
+
+Compare controlled insert tests with and without the materialized view in a non-production environment. Keep data volume, block size, concurrency and hardware conditions consistent.
+
+## 14.4 Monitor target parts
+
+```sql
+SELECT
+    database,
+    table,
+    count() AS active_parts,
+    sum(rows) AS rows,
+    formatReadableSize(sum(bytes_on_disk)) AS size
+FROM system.parts
+WHERE active
+  AND database = 'analytics'
+GROUP BY database, table
+ORDER BY active_parts DESC;
+```
+
+## 14.5 Monitor merges
+
+```sql
+SELECT
+    database,
+    table,
+    elapsed,
+    progress,
+    num_parts,
+    memory_usage
+FROM system.merges
+ORDER BY elapsed DESC;
+```
+
+## 14.6 Query target performance
+
+Use `EXPLAIN` and query logs to inspect target queries. Confirm that filters align with the target sorting key and partition design.
+
+## 14.7 Avoid over-aggregation
+
+Very high-cardinality grouping dimensions can produce nearly as many rows as the raw data. This increases target storage and insert-time work without delivering much reduction.
+
+## 14.8 Performance tuning checklist
+
+- Reduce unnecessary views.
+- Simplify view expressions.
+- Choose useful grouping dimensions.
+- Select appropriate aggregate states.
+- Batch source inserts sensibly.
+- Design target partition and sorting keys.
+- Monitor target part growth.
+- Test late and duplicate event behavior.
+- Measure end-to-end ingestion latency.
+- Keep refresh frequency aligned with business freshness needs.
+
+# 15. Materialized View Troubleshooting
+
+## 15.1 View does not receive expected data
+
+Check:
+- Is the correct source table used?
+- Was the insert made into that source table?
+- Is the view attached and enabled?
+- Did the insert fail?
+- Did a dependent view fail?
+- Are filters excluding the rows?
+- Is the target table correct?
+- Are database and cluster names correct?
+
+Inspect definitions:
+
+```sql
+SHOW CREATE TABLE analytics.events_daily_mv;
+SHOW CREATE TABLE analytics.events_daily;
+```
+
+## 15.2 Historical data missing
+
+Cause: an incremental materialized view created after historical inserts does not automatically process existing rows.
+
+Remediation:
+1. Plan a backfill.
+2. Define a safe time or ingestion boundary.
+3. Avoid overlap or gaps with live ingestion.
+4. Insert grouped historical data into the target.
+5. Validate counts and aggregates.
+
+## 15.3 Duplicate aggregate results
+
+Possible causes:
+- Source data inserted more than once.
+- Backfill overlapped live view processing.
+- A retry repeated a successful insert.
+- Multiple views write to the same target.
+- A chained view processed data unexpectedly.
+
+Remediation:
+- Identify source and target lineage.
+- Compare event IDs or business keys.
+- Review insert retry behavior.
+- Rebuild affected target partitions if necessary.
+- Implement a reliable deduplication or correction design.
+
+## 15.4 Incorrect totals after source DELETE or UPDATE
+
+Incremental materialized views do not automatically retract earlier contributions when source rows are changed or deleted.
+
+Remediation options depend on the data model:
+- Rebuild affected target partitions.
+- Recompute affected time ranges.
+- Use versioned or correction events.
+- Use refreshable views for full recomputation when appropriate.
+- Preserve raw data for reconciliation.
+
+## 15.5 Target rows appear duplicated
+
+This may be normal before background merges. Query using the correct aggregation functions and `GROUP BY` rather than assuming one physical row per logical key.
+
+## 15.6 Incorrect averages
+
+Cause: averaging precomputed averages or summing average values.
+
+Fix: retain sum and count, or use a proper average aggregate state.
+
+## 15.7 Incorrect distinct counts
+
+Cause: summing distinct counts from separate blocks or time buckets.
+
+Fix: store and merge distinct aggregate states, or compute distinct values from raw data.
+
+## 15.8 Materialized view slows ingestion
+
+Investigate:
+- View query complexity.
+- Number of views.
+- Join cost.
+- Target part growth.
+- Merge pressure.
+- Group cardinality.
+- Insert block size.
+- CPU and disk throughput.
+
+Optimize the view or reduce unnecessary precomputation. Do not simply increase resource settings without measuring the bottleneck.
+
+## 15.9 Target table grows unexpectedly
+
+Check:
+- Duplicate source events.
+- High-cardinality dimensions.
+- Excessively granular time buckets.
+- Multiple view paths.
+- Target partition count.
+- Merge backlog.
+- Data retention and TTL design.
+
+## 15.10 Refreshable view does not refresh
+
+Check:
+- Version support.
+- Refresh definition and interval.
+- Scheduler and execution status.
+- Query errors.
+- Source availability.
+- Target conflicts.
+- Resource constraints.
+- Server logs and relevant system tables.
+
+## 15.11 Troubleshooting workflow
+
+```text
+Unexpected result or failure
+          |
+          v
+Inspect MV and target definitions
+          |
+          v
+Verify source inserts and filters
+          |
+          v
+Check target data and aggregate semantics
+          |
+          v
+Review logs, query history and merges
+          |
+          v
+Identify backfill / retry / correction issue
+          |
+          v
+Rebuild or repair affected scope safely
+          |
+          v
+Validate against source data
+```
+
+---
+
+# Practical DBA Labs
+
+Perform these labs using disposable tables and controlled data.
+
+## Lab 1 – Create a source table
+
+Create a MergeTree event table with event time, tenant, event type, user and amount.
+
+**Expected outcome:** Understand source-table design for an incremental view.
+
+## Lab 2 – Create a SummingMergeTree target
+
+Create a target table with daily count and amount measures.
+
+**Expected outcome:** Design a numeric aggregate target.
+
+## Lab 3 – Create an incremental materialized view
+
+Create a view that groups inserted events by day, tenant and event type.
+
+**Expected outcome:** Transform inserted source blocks into aggregate rows.
+
+## Lab 4 – Insert multiple blocks
+
+Insert data in separate statements and inspect the target after each insert.
+
+**Expected outcome:** Observe that multiple contributions can exist for the same grouping key.
+
+## Lab 5 – Query the SummingMergeTree target
+
+Use `GROUP BY` and `sum()` to calculate final results.
+
+**Expected outcome:** Avoid relying on background merges for query correctness.
+
+## Lab 6 – Backfill historical rows
+
+Create a controlled historical backfill query and coordinate its boundary with live inserts.
+
+**Expected outcome:** Backfill data without missing or double-counting rows.
+
+## Lab 7 – Create an AggregatingMergeTree table
+
+Store `countState()` and `uniqExactState(user_id)` values.
+
+**Expected outcome:** Understand aggregate-state storage.
+
+## Lab 8 – Query aggregate states
+
+Use `countMerge()` and `uniqExactMerge()` to return final values.
+
+**Expected outcome:** Correctly combine partial aggregate states.
+
+## Lab 9 – Compare exact and approximate distinct counts
+
+Test `uniqExact` and an approximate distinct-count function on a representative lab dataset.
+
+**Expected outcome:** Compare accuracy, CPU and memory requirements.
+
+## Lab 10 – Store average components
+
+Store sum and count in a SummingMergeTree table and calculate the weighted average at query time.
+
+**Expected outcome:** Avoid averaging averages.
+
+## Lab 11 – Test a SimpleAggregateFunction column
+
+Create supported `SimpleAggregateFunction` columns and query them with their corresponding aggregate functions.
+
+**Expected outcome:** Understand when simple aggregate values are sufficient.
+
+## Lab 12 – Test aggregate combinators
+
+Practice `State`, `Merge`, `MergeState` and conditional combinators.
+
+**Expected outcome:** Understand the lifecycle of aggregate states.
+
+## Lab 13 – Build an API metrics summary
+
+Create a minute-level materialized view for request counts, errors and latency components.
+
+**Expected outcome:** Build a real-time operational dashboard data source.
+
+## Lab 14 – Test late-arriving events
+
+Insert an event whose timestamp belongs to an earlier bucket.
+
+**Expected outcome:** Confirm that the older target bucket receives an additional contribution.
+
+## Lab 15 – Test duplicate ingestion
+
+Insert the same logical event twice and compare source and aggregate results.
+
+**Expected outcome:** Understand why incremental views do not automatically guarantee idempotency.
+
+## Lab 16 – Benchmark insert overhead
+
+Compare insert throughput with and without a materialized view under controlled conditions.
+
+**Expected outcome:** Quantify materialized view ingestion cost.
+
+## Lab 17 – Investigate target part growth
+
+Inspect `system.parts` and `system.merges` for the target table.
+
+**Expected outcome:** Identify merge pressure and excessive part creation.
+
+## Lab 18 – Design a correction workflow
+
+Simulate a bad source event and design a safe target rebuild or correction strategy.
+
+**Expected outcome:** Understand why source mutations do not automatically reverse materialized aggregates.
+
+## Lab 19 – Test a refreshable materialized view
+
+On a version that supports it, configure a refresh interval and observe execution and target results.
+
+**Expected outcome:** Compare periodic recomputation with insert-triggered incremental processing.
+
+## Lab 20 – Build an MV runbook
+
+Document view definition, source, target, refresh behavior, backfill boundary, retry behavior, validation query and recovery procedure.
+
+**Expected outcome:** Produce an operationally maintainable materialized view design.
+
+---
+
+# Production Materialized View Checklist
+
+## Design
+
+- [ ] Business query and freshness objective documented.
+- [ ] Incremental or refreshable behavior selected deliberately.
+- [ ] Source table and trigger behavior understood.
+- [ ] Target table engine selected for aggregate semantics.
+- [ ] Grouping grain and dimensions documented.
+- [ ] Partition and sorting keys reviewed.
+- [ ] Exact and approximate metrics distinguished.
+- [ ] Late-arriving data behavior defined.
+- [ ] Duplicate and retry behavior defined.
+- [ ] Correction and deletion strategy documented.
+
+## Deployment
+
+- [ ] Target table created and validated.
+- [ ] Historical backfill boundary defined.
+- [ ] Live ingestion coordination tested.
+- [ ] Materialized view definition reviewed.
+- [ ] Insert error behavior tested.
+- [ ] Permissions and ownership verified.
+- [ ] Rollback and rebuild plan documented.
+
+## Operations
+
+- [ ] Source insert latency monitored.
+- [ ] Target row and part growth monitored.
+- [ ] Merge backlog monitored.
+- [ ] Refresh execution monitored where applicable.
+- [ ] Query performance measured.
+- [ ] Storage retention reviewed.
+- [ ] Data reconciliation scheduled.
+- [ ] Schema changes tested against dependent views.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What is a ClickHouse materialized view?
+
+It is a database object that stores transformed or aggregated query results in a target table or refreshes a result periodically, depending on the materialized view type.
+
+## 2. What is an incremental materialized view?
+
+It processes newly inserted blocks from its source table and writes transformed results into a target table.
+
+## 3. Does an incremental materialized view process existing rows when created?
+
+No. Historical data requires an explicit backfill or another supported recomputation method.
+
+## 4. What is a refreshable materialized view?
+
+It periodically executes its defining query to refresh a stored result, subject to version and configuration support.
+
+## 5. What is the main difference between incremental and refreshable views?
+
+Incremental views react to new inserted blocks; refreshable views execute a scheduled query over their defined source data.
+
+## 6. Why does a materialized view need a target table?
+
+The target stores the transformed or aggregated result that downstream queries can read efficiently.
+
+## 7. What is `AggregatingMergeTree`?
+
+A MergeTree engine designed to store and merge aggregate states for rows with matching sorting keys.
+
+## 8. What is `SummingMergeTree`?
+
+A MergeTree engine that sums suitable numeric columns for rows with matching sorting keys during background merges.
+
+## 9. Does SummingMergeTree guarantee one physical row per key immediately?
+
+No. Merges are asynchronous. Query-time aggregation should be used for reliable results.
+
+## 10. What is the `AggregateFunction` data type?
+
+It stores an intermediate state of a specified aggregate function and argument type.
+
+## 11. What is `SimpleAggregateFunction`?
+
+It stores a value for supported aggregate functions where the stored result can be further combined using the same aggregation operation.
+
+## 12. What does `State` do?
+
+It returns an intermediate aggregate state rather than a finalized scalar result.
+
+## 13. What does `Merge` do?
+
+It combines aggregate states and returns the final aggregate value.
+
+## 14. What does `MergeState` do?
+
+It combines aggregate states and returns another aggregate state, enabling multi-stage aggregation.
+
+## 15. Why are averages not additive?
+
+An average does not preserve the number of observations. Store sum and count or an average state to calculate a correct weighted average.
+
+## 16. Why are distinct counts not additive?
+
+The same entity may appear in multiple groups. Summing per-group distinct counts can count the same entity multiple times.
+
+## 17. How can a materialized view reduce query latency?
+
+It performs expensive transformation or aggregation during ingestion or scheduled refresh so queries read a smaller precomputed dataset.
+
+## 18. What is the main cost of an incremental materialized view?
+
+It adds processing and target writes to the source insert path, consuming CPU, memory, disk I/O and storage.
+
+## 19. What happens when source data is deleted?
+
+Previously materialized contributions are not automatically retracted in the general incremental-view model. The target requires a designed correction or rebuild process.
+
+## 20. How do you backfill a materialized view?
+
+Insert a grouped historical query result into the target using a coordinated time or ingestion boundary to avoid gaps and double counting.
+
+## 21. What causes duplicate aggregate rows?
+
+Multiple insert blocks, duplicate source events, retries, overlapping backfills or multiple materialized view paths can create multiple target contributions.
+
+## 22. Is having multiple rows for one grouping key always an error?
+
+No. MergeTree-based targets can contain multiple contributions until background merges. Query with the correct aggregate functions.
+
+## 23. When should you use a refreshable materialized view?
+
+When periodic complete recomputation is appropriate, especially for multi-table results or data that can change outside the source insert stream.
+
+## 24. Why can a materialized view slow ingestion?
+
+The view query and target writes add work to the insert path, and target merges can compete for resources.
+
+## 25. How do you troubleshoot a missing materialized view result?
+
+Check the source insert, view definition, filters, target table, errors and whether historical backfill was required.
+
+## 26. How do you handle late-arriving events?
+
+The incremental view processes the late event when inserted and contributes it to its event-time group. Query-time aggregation combines it with existing contributions.
+
+## 27. What is a chained materialized view?
+
+A pipeline in which a materialized view's target table feeds another materialized view. It requires careful lineage, error and backfill management.
+
+## 28. Why is a join to a dimension table risky in an incremental view?
+
+Changes to the joined table do not automatically reprocess historical source rows. Materialized results can retain old dimension values.
+
+## 29. How do you choose the target table sorting key?
+
+Choose it around common filter and grouping dimensions, considering cardinality and data distribution.
+
+## 30. What should a production materialized view runbook contain?
+
+Source and target definitions, engine semantics, freshness, backfill boundary, retry and duplicate behavior, correction procedure, monitoring and validation queries.
+
+---
+
+# Knowledge Assessment
+
+You should be able to:
+
+- [ ] Explain incremental and refreshable materialized views.
+- [ ] Describe materialized view insert-trigger behavior.
+- [ ] Design source and target tables.
+- [ ] Build a SummingMergeTree aggregate pipeline.
+- [ ] Build an AggregatingMergeTree aggregate-state pipeline.
+- [ ] Use AggregateFunction and SimpleAggregateFunction.
+- [ ] Apply State, Merge and MergeState combinators.
+- [ ] Design correct averages and distinct-count summaries.
+- [ ] Build minute-level real-time analytics.
+- [ ] Backfill historical data safely.
+- [ ] Handle duplicate and late-arriving events.
+- [ ] Measure ingestion and query performance.
+- [ ] Troubleshoot missing or incorrect aggregates.
+- [ ] Document a production correction and rebuild procedure.
+
+# Recommended Learning Sequence
+
+1. Understand ordinary views and materialized view concepts.
+2. Learn incremental insert-trigger behavior.
+3. Create a source table and target table.
+4. Build a basic count and sum materialized view.
+5. Learn SummingMergeTree query semantics.
+6. Learn AggregateFunction and AggregatingMergeTree.
+7. Practice State, Merge and MergeState.
+8. Compare SimpleAggregateFunction with AggregateFunction.
+9. Design correct averages, percentiles and distinct counts.
+10. Build real-time API or event summaries.
+11. Backfill historical data with a safe boundary.
+12. Test late events, duplicate inserts and corrections.
+13. Explore refreshable materialized views on a supported release.
+14. Benchmark insert overhead and target-table performance.
+15. Build monitoring and troubleshooting runbooks.
+
+# Official Documentation
+
+Use documentation matching your installed ClickHouse version:
+
+- [ClickHouse Documentation](https://clickhouse.com/docs)
+- [CREATE VIEW](https://clickhouse.com/docs/sql-reference/statements/create/view)
+- [Materialized Views](https://clickhouse.com/docs/materialized-view)
+- [Incremental Materialized Views](https://clickhouse.com/docs/materialized-view/incremental-materialized-view)
+- [Refreshable Materialized Views](https://clickhouse.com/docs/materialized-view/refreshable-materialized-view)
+- [AggregatingMergeTree](https://clickhouse.com/docs/engines/table-engines/mergetree-family/aggregatingmergetree)
+- [SummingMergeTree](https://clickhouse.com/docs/engines/table-engines/mergetree-family/summingmergetree)
+- [AggregateFunction Data Type](https://clickhouse.com/docs/sql-reference/data-types/aggregatefunction)
+- [SimpleAggregateFunction Data Type](https://clickhouse.com/docs/sql-reference/data-types/simpleaggregatefunction)
+- [Aggregate Function Combinators](https://clickhouse.com/docs/sql-reference/aggregate-functions/combinators)
+
+---
+
+**Module 15 complete – Materialized Views and Data Aggregation.**
+
+Next recommended module: **Module 16 – ClickHouse Kafka and Streaming Integration**, covering Kafka and Redpanda integration, Kafka table engines, consumer groups, ingestion pipelines, delivery semantics, deduplication, schema evolution, monitoring and streaming troubleshooting.

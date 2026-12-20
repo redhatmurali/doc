@@ -1,0 +1,376 @@
+---
+title: Module 11.6 – Vector Database Administration and Performance
+description: Operate vector databases, manage capacity, benchmark retrieval, apply reranking and troubleshoot performance.
+sidebar_position: 6
+---
+
+# Vector Database Administration and Performance
+
+## 1. Learning objectives
+
+- Understand the main components of vector database architecture.
+- Plan storage and memory capacity.
+- Operate collections, indexes and data lifecycle.
+- Benchmark search quality and performance.
+- Apply metadata filtering, hybrid retrieval and reranking.
+- Monitor and troubleshoot production workloads.
+
+## 2. Vector database architecture
+
+A typical vector retrieval architecture includes:
+
+```text
+Application
+    |
+    v
+Embedding service
+    |
+    v
+Vector database API
+    |
+    +---- Metadata and source records
+    |
+    +---- Vector storage
+    |
+    +---- Vector index
+    |
+    +---- Query and filter execution
+    |
+    v
+Candidate results
+    |
+    v
+Reranker (optional)
+    |
+    v
+Application response / RAG context
+```
+
+Real systems may separate ingestion, query, storage, indexing and coordination services. Understand the architecture of the chosen product before designing deployment and recovery.
+
+## 3. Ingestion pipeline operations
+
+A reliable ingestion pipeline should:
+
+1. Read source content.
+2. Validate source identity and access rights.
+3. Clean and split content into chunks.
+4. Generate embeddings with a recorded model version.
+5. Validate vector dimension and numeric values.
+6. Write vectors and metadata.
+7. Record processing status.
+8. Retry transient failures safely.
+9. Detect duplicates and source changes.
+10. Support deletion and reprocessing.
+
+Use idempotent writes where possible. A retry should not create uncontrolled duplicate records.
+
+## 4. Chunking and data lifecycle
+
+Documents are often divided into chunks before embedding. Chunk size and overlap influence retrieval quality, token cost and storage.
+
+Avoid choosing chunk sizes only by habit. Test:
+
+- Short and long chunks.
+- Different overlap values.
+- Heading-aware or section-aware splitting.
+- Table and code handling.
+- Metadata inheritance.
+- Source citation accuracy.
+
+When a source document changes, determine which chunks must be regenerated. Use stable identifiers and content hashes to avoid unnecessary re-embedding.
+
+## 5. Capacity planning
+
+Raw vector storage is only one part of total capacity.
+
+For float32 vectors:
+
+```text
+raw vector bytes = vector count × dimensions × 4
+```
+
+Example for 5 million vectors with 768 dimensions:
+
+```text
+5,000,000 × 768 × 4
+= 15,360,000,000 bytes
+```
+
+This is approximately 15.36 GB decimal, before indexes, metadata, replicas, WAL/logs, temporary build space and filesystem overhead.
+
+Capacity planning must include:
+
+- Vector data.
+- Metadata and payload.
+- Index structures.
+- Replication factor.
+- Write-ahead logs or equivalent durability data.
+- Compaction and background work.
+- Backup storage.
+- Growth and recovery headroom.
+
+Measure actual disk and RAM consumption in a representative test environment.
+
+## 6. Query performance
+
+Measure at least:
+
+- Queries per second.
+- p50 latency.
+- p95 latency.
+- p99 latency.
+- Recall@k.
+- CPU and memory.
+- Disk I/O.
+- Cache hit behaviour.
+- Filter selectivity.
+- Concurrent query performance.
+
+Averages can hide slow requests. Use tail latency to understand user-facing performance.
+
+## 7. Reranking
+
+Vector search often returns a candidate set. A reranker then scores those candidates more carefully against the query.
+
+Typical flow:
+
+1. Retrieve perhaps 20–100 candidate passages.
+2. Pass query and candidates to a reranking model.
+3. Receive relevance scores or a new order.
+4. Return the best few passages to the application.
+
+Reranking can improve relevance but adds compute cost and latency. Evaluate it against a retrieval-only baseline.
+
+### Cohere Rerank
+
+Cohere provides reranking models and APIs. Exact model names, API parameters and availability may change.
+
+Conceptual Python example:
+
+```python
+import cohere
+
+client = cohere.ClientV2(api_key="YOUR_API_KEY")
+
+response = client.rerank(
+    model="YOUR_SUPPORTED_RERANK_MODEL",
+    query="How does PostgreSQL recover after a crash?",
+    documents=[
+        "PostgreSQL uses WAL to support crash recovery.",
+        "Linux systemd manages services.",
+        "A backup can be used for database recovery."
+    ],
+    top_n=2
+)
+
+for result in response.results:
+    print(result.index, result.relevance_score)
+```
+
+Use a secret manager or environment variable for credentials. Do not commit API keys to source control. Confirm the current SDK and API version before running the example.
+
+## 8. Hybrid search and rank fusion
+
+Hybrid search combines lexical and vector candidate retrieval. A simple method is Reciprocal Rank Fusion (RRF):
+
+```text
+RRF score(d) = sum(1 / (k + rank_i(d)))
+```
+
+Here, `rank_i(d)` is the rank of document `d` in a result list, and `k` is a smoothing constant.
+
+RRF combines rankings without directly adding incomparable raw scores. It is a useful baseline, but should still be evaluated against relevance labels.
+
+## 9. Metadata filtering and security
+
+Metadata filters may represent:
+
+- Tenant ID.
+- Document category.
+- Language.
+- Publication date.
+- Access classification.
+- User or group permissions.
+- Source system.
+
+Security rules:
+
+- Enforce authorization in trusted application or database layers.
+- Never assume a user-provided filter is sufficient authorization.
+- Test that cross-tenant results cannot leak.
+- Apply deletion and retention requirements consistently.
+- Protect API keys and administrative endpoints.
+- Audit privileged changes.
+
+A fast query that returns unauthorized content is a security failure.
+
+## 10. Monitoring and alerting
+
+Create dashboards and alerts for:
+
+| Area | Useful indicators |
+|---|---|
+| Availability | API health, node status, failed requests |
+| Query | QPS, p50/p95/p99, timeout rate |
+| Search quality | Offline recall and relevance test results |
+| Resources | CPU, RAM, disk, network |
+| Index | Size, build duration, status, memory |
+| Ingestion | Queue depth, failures, processing delay |
+| Replication | Replica health and lag |
+| Storage | Growth rate, free capacity, compaction |
+| Security | Authentication failures and admin actions |
+
+Search quality is not fully measured by infrastructure metrics. Maintain an offline relevance evaluation suite.
+
+## 11. Backup, restore and disaster recovery
+
+Document the product-specific backup mechanism. Test:
+
+1. Snapshot or backup creation.
+2. Backup integrity.
+3. Restore into an isolated environment.
+4. Collection/index availability after restore.
+5. Rebuild time where indexes must be recreated.
+6. Metadata and source consistency.
+7. Application reconnection.
+8. Retrieval quality after recovery.
+
+Define RPO and RTO with the application owner. A vector index may be rebuildable, but the underlying source documents, metadata and model configuration must remain available.
+
+## 12. Upgrade and model migration
+
+Separate database upgrades from embedding model migrations.
+
+For database upgrades:
+
+- Read compatibility notes.
+- Test backup and restore.
+- Validate index compatibility.
+- Benchmark critical queries.
+- Plan rollback and maintenance windows.
+
+For model migrations:
+
+1. Create a new model/version identifier.
+2. Generate new embeddings separately.
+3. Validate dimensions and metadata.
+4. Build a new collection or vector column/index as appropriate.
+5. Compare retrieval quality.
+6. Switch traffic gradually.
+7. Retain rollback capability.
+8. Remove old vectors only after acceptance.
+
+Do not mix vectors from incompatible models in one search space.
+
+## 13. Performance troubleshooting
+
+| Symptom | Possible causes | Investigation |
+|---|---|---|
+| High query latency | Too many candidates, weak index, resource pressure | Profile query and inspect p95/p99 |
+| Poor recall | Search effort too low, poor model, compression | Compare against exact search |
+| High RAM | Large index, high dimension, replicas | Measure index and resident memory |
+| Slow ingestion | Embedding bottleneck, small batches, index updates | Profile each pipeline stage |
+| Disk growth | Index overhead, replicas, retained versions | Inspect data and index growth |
+| Filtered queries slow | Low filter selectivity or unsuitable index | Benchmark filter-aware approaches |
+| Results from wrong tenant | Authorization/filter bug | Run negative isolation tests |
+| Reranking too slow | Too many candidates or remote model latency | Reduce candidate count and benchmark |
+
+## 14. Production benchmark template
+
+Record the following for every test:
+
+```text
+Platform and version:
+Deployment topology:
+CPU and RAM:
+Storage type:
+Embedding model and version:
+Vector dimension:
+Distance metric:
+Number of vectors:
+Metadata size:
+Index type and parameters:
+Number of test queries:
+Concurrent clients:
+Ingestion throughput:
+Index build duration:
+Index size:
+Recall@10:
+p50 latency:
+p95 latency:
+p99 latency:
+CPU utilisation:
+Memory utilisation:
+Disk utilisation:
+Notes:
+```
+
+Keep the dataset and query set fixed when comparing configurations.
+
+## 15. Integrated practical project
+
+Build a technical-document search system using PostgreSQL + pgvector or a dedicated vector database.
+
+Requirements:
+
+1. Collect 500–1,000 technical documents or passages.
+2. Assign stable document and chunk IDs.
+3. Generate embeddings with one documented model.
+4. Store source metadata and access scope.
+5. Implement vector search.
+6. Add metadata filtering.
+7. Add keyword retrieval.
+8. Combine results using rank fusion.
+9. Test a reranker.
+10. Build a benchmark with at least 50 queries.
+11. Measure recall@10 and p95 latency.
+12. Test backup and restore.
+13. Document model migration.
+14. Create an operational dashboard and runbook.
+
+Deliverables:
+
+- Architecture diagram.
+- Database schema.
+- Ingestion script.
+- Search API or CLI.
+- Benchmark report.
+- Backup and recovery runbook.
+- Security test results.
+
+## 16. Knowledge check
+
+1. What are the major components in a vector retrieval architecture?
+2. Why is idempotency important in ingestion?
+3. How does chunking affect retrieval?
+4. How do you estimate raw float32 vector storage?
+5. Why are p95 and p99 latency important?
+6. What does a reranker do?
+7. How does RRF combine rankings?
+8. Why are metadata filters not automatically authorization controls?
+9. What should be included in a vector database restore test?
+10. Why should model migration be separate from database upgrade?
+
+## 17. Lesson checklist
+
+- [ ] Explain vector database architecture.
+- [ ] Design an idempotent ingestion pipeline.
+- [ ] Plan vector and index capacity.
+- [ ] Measure p50, p95 and p99 latency.
+- [ ] Evaluate recall@k.
+- [ ] Implement hybrid retrieval and reranking.
+- [ ] Enforce tenant isolation.
+- [ ] Monitor ingestion, query and storage health.
+- [ ] Test backup and restore.
+- [ ] Document upgrade and model migration.
+
+## 18. References
+
+- [pgvector](https://github.com/pgvector/pgvector)
+- [Qdrant documentation](https://qdrant.tech/documentation/)
+- [Milvus documentation](https://milvus.io/docs)
+- [Weaviate documentation](https://weaviate.io/developers/weaviate)
+- [ClickHouse documentation](https://clickhouse.com/docs)
+- [Cohere rerank documentation](https://docs.cohere.com/docs/rerank)
+- [Sentence Transformers](https://www.sbert.net/)

@@ -1,0 +1,357 @@
+---
+title: Module 12.4 – Retrieval and Query Engineering
+description: Implement semantic and hybrid retrieval, metadata filters, query transformation, expansion and multi-query search.
+sidebar_position: 4
+---
+
+# Retrieval and Query Engineering
+
+## 1. Learning objectives
+
+- Understand retrieval in a RAG system.
+- Implement semantic and lexical retrieval.
+- Apply metadata filtering safely.
+- Transform ambiguous queries.
+- Use query expansion and multi-query retrieval.
+- Understand candidate retrieval and result fusion.
+
+## 2. What is retrieval?
+
+Retrieval is the process of finding candidate passages that may help answer a user question.
+
+A retriever receives a query and searches one or more indexes. It returns candidate records, usually with content, metadata and relevance information.
+
+The retriever's job is not necessarily to produce the final answer. It provides evidence for later context assembly and generation.
+
+## 3. Semantic retrieval
+
+Semantic retrieval converts the query into a vector and finds nearby document vectors.
+
+Typical sequence:
+
+1. Encode the user question.
+2. Search the vector index.
+3. Apply filters.
+4. Return top-k candidates.
+5. Optionally rerank.
+
+The query embedding procedure must match the document embedding model's requirements.
+
+## 4. Keyword retrieval
+
+Keyword retrieval searches terms and lexical patterns. Examples include:
+
+- PostgreSQL full-text search.
+- Elasticsearch.
+- OpenSearch.
+- BM25-based search.
+
+Keyword retrieval is useful for:
+
+- Exact error messages.
+- Product names.
+- SQL identifiers.
+- File paths.
+- Version numbers.
+- Configuration parameters.
+- Command-line options.
+
+Dense retrieval may find semantically related passages but can miss exact strings. Lexical search helps cover that gap.
+
+## 5. Hybrid retrieval
+
+Hybrid retrieval combines dense vector search and lexical search.
+
+Possible architecture:
+
+```text
+                 User query
+                     |
+          +----------+----------+
+          |                     |
+          v                     v
+     Vector search         Keyword search
+          |                     |
+          v                     v
+     Dense candidates      Lexical candidates
+          |                     |
+          +----------+----------+
+                     |
+                     v
+             Rank fusion / merge
+                     |
+                     v
+               Reranking
+                     |
+                     v
+               Final context
+```
+
+The two result sets may use different score scales. Do not simply add raw scores unless they have been calibrated.
+
+## 6. Metadata filtering
+
+Metadata filtering restricts retrieval to records matching conditions.
+
+Examples:
+
+- Tenant ID.
+- Document type.
+- Language.
+- Department.
+- Publication date.
+- Access classification.
+- Product version.
+
+Example conceptual filter:
+
+```json
+{
+  "tenant_id": 10,
+  "document_type": "technical_manual",
+  "language": "en"
+}
+```
+
+This is illustrative data, not a universal API request format.
+
+Authorization must be enforced by trusted server-side logic. A caller must not be able to remove security filters or request another tenant's records.
+
+## 7. Query transformation
+
+A user query may be incomplete, conversational or ambiguous.
+
+Query transformation rewrites the request into a form that is easier to retrieve.
+
+Example:
+
+```text
+Original:
+"How do I fix it?"
+
+Conversation context:
+The user is discussing PostgreSQL replication lag.
+
+Transformed:
+"How can I diagnose and reduce PostgreSQL streaming replication lag?"
+```
+
+Use conversation context only when it is available, relevant and permitted. Avoid inventing technical details during rewriting.
+
+## 8. Query rewriting
+
+A query rewriter can:
+
+- Resolve references from recent conversation.
+- Expand abbreviations.
+- Correct obvious spelling errors.
+- Identify product and version names.
+- Convert a broad question into focused sub-questions.
+- Preserve exact identifiers and error messages.
+
+For operational troubleshooting, do not rewrite away exact error text, version numbers or command options.
+
+## 9. Query expansion
+
+Query expansion creates related terms or alternate formulations to improve retrieval coverage.
+
+Example:
+
+```text
+Original:
+"Postgres failover"
+
+Expanded terms:
+"PostgreSQL standby promotion"
+"PostgreSQL high availability failover"
+"PostgreSQL replica promotion"
+```
+
+Expansion can increase recall but may also retrieve irrelevant content. Limit the number of variants and evaluate the results.
+
+## 10. Multi-query retrieval
+
+Multi-query retrieval generates several alternative queries, retrieves candidates for each and merges the result sets.
+
+Example:
+
+```text
+User question:
+"How can I restore PostgreSQL after disk failure?"
+
+Query A:
+"PostgreSQL disaster recovery after storage failure"
+
+Query B:
+"Restore PostgreSQL from base backup and WAL archive"
+
+Query C:
+"PostgreSQL recovery procedure after data directory loss"
+```
+
+The application can deduplicate candidate chunks by stable ID and then rerank them.
+
+## 11. Multi-query pseudocode
+
+```python
+def multi_query_search(question, retriever, llm):
+    variants = llm.generate_query_variants(
+        question,
+        count=3
+    )
+
+    results = []
+    for query in [question, *variants]:
+        results.extend(retriever.search(query, limit=10))
+
+    unique = {}
+    for item in results:
+        unique[item.id] = item
+
+    return list(unique.values())
+```
+
+This is conceptual pseudocode. Add timeouts, limits, authorization filters and failure handling in production. Ensure every query uses the same user access scope.
+
+## 12. Rank fusion
+
+A common fusion technique is Reciprocal Rank Fusion (RRF):
+
+```text
+RRF(d) = Σ 1 / (k + rank_i(d))
+```
+
+Each retrieval method contributes according to the document's rank in its result list. This avoids assuming that raw vector and lexical scores are directly comparable.
+
+RRF is a baseline, not a universal best method. Compare it with calibrated score fusion and learned reranking.
+
+## 13. Elasticsearch and OpenSearch
+
+Elasticsearch and OpenSearch provide search capabilities that can support lexical and vector retrieval workflows.
+
+Investigate:
+
+- Text analyzers and tokenization.
+- Inverted indexes.
+- BM25.
+- Dense vector fields.
+- Approximate k-nearest-neighbour search.
+- Filters.
+- Hybrid search and score combination.
+- Index lifecycle and shard management.
+- Security and tenant isolation.
+
+Exact vector field types, query syntax and hybrid features depend on product and version. Follow the documentation for the deployed release.
+
+## 14. LangChain retrieval concepts
+
+LangChain offers retriever abstractions and integrations for vector stores and other search systems.
+
+Study:
+
+- Vector store retrievers.
+- Search parameters.
+- Metadata filters.
+- Multi-query retrievers.
+- Contextual compression.
+- Retriever composition.
+
+API names can change between releases. Use version-matched documentation and avoid copying examples from incompatible LangChain generations.
+
+## 15. LlamaIndex retrieval concepts
+
+LlamaIndex provides retrieval components and query-engine patterns.
+
+Study:
+
+- Vector index retrieval.
+- Keyword and hybrid retrieval.
+- Metadata filters.
+- Query transformations.
+- Recursive retrieval.
+- Node postprocessors.
+- Reranking integration.
+
+Choose the retrieval architecture based on the data and evaluation results, not framework preference alone.
+
+## 16. Retrieval evaluation
+
+Create a test set:
+
+```text
+query_id
+query
+expected_relevant_chunk_ids
+tenant_id
+filters
+```
+
+Measure:
+
+- Recall@k.
+- Precision@k.
+- MRR.
+- NDCG.
+- Retrieval latency.
+- Filter correctness.
+- Duplicate rate.
+
+A retrieval test should verify both relevance and authorization boundaries.
+
+## 17. Practical lab
+
+Create 30 technical questions with expected source chunks.
+
+Compare:
+
+1. Dense vector retrieval.
+2. Keyword retrieval.
+3. Hybrid retrieval.
+4. Query expansion.
+5. Multi-query retrieval.
+
+For each method record recall@5, recall@10, p95 latency and duplicate rate. Include exact technical questions such as SQL syntax and error-message searches.
+
+## 18. Troubleshooting
+
+| Symptom | Possible cause | Action |
+|---|---|---|
+| Exact error message not found | Dense search alone | Add lexical search |
+| Too many irrelevant results | Expansion too broad | Reduce variants |
+| Cross-tenant results | Filter not enforced | Apply server-side authorization |
+| Duplicate chunks | Multiple queries return same record | Deduplicate by stable ID |
+| High latency | Too many parallel searches | Bound query count and concurrency |
+| Good recall but poor ranking | Candidate ordering weak | Add reranking |
+| Query meaning changed | Over-aggressive rewriting | Preserve identifiers and user intent |
+
+## 19. Knowledge check
+
+1. What is semantic retrieval?
+2. Why is keyword retrieval still important?
+3. What is hybrid search?
+4. Why should raw vector and BM25 scores not be added blindly?
+5. What is metadata filtering?
+6. What is query transformation?
+7. How does query expansion work?
+8. What is multi-query retrieval?
+9. What is Reciprocal Rank Fusion?
+10. Why should exact error messages be preserved?
+
+## 20. Lesson checklist
+
+- [ ] Implement semantic retrieval.
+- [ ] Explain lexical search and BM25.
+- [ ] Combine dense and lexical candidates.
+- [ ] Apply metadata filters securely.
+- [ ] Transform and expand queries.
+- [ ] Implement multi-query retrieval.
+- [ ] Deduplicate candidates.
+- [ ] Evaluate retrieval relevance and latency.
+
+## 21. References
+
+- [LangChain retrievers](https://python.langchain.com/docs/concepts/retrievers/)
+- [LlamaIndex documentation](https://docs.llamaindex.ai/)
+- [Elasticsearch vector search](https://www.elastic.co/docs/solutions/search/vector)
+- [OpenSearch vector search](https://docs.opensearch.org/latest/vector-search/)
+- [Qdrant search](https://qdrant.tech/documentation/concepts/search/)

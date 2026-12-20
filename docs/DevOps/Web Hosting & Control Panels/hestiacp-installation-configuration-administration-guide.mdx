@@ -1,0 +1,852 @@
+---
+title: "HestiaCP – Installation, Configuration and Administration"
+description: "Practical Linux administrator reference for deploying, configuring, securing and maintaining Hestia Control Panel."
+sidebar_position: 5
+---
+
+# HestiaCP – Installation, Configuration and Administration
+
+Hestia Control Panel (HestiaCP) is an open-source Linux hosting control panel. It provides a web interface and command-line tools to manage web domains, mail accounts, DNS zones, databases, SSL certificates, users and server services.
+
+HestiaCP is a separate project and control panel. It is not cPanel, DirectAdmin or Control Web Panel (CWP). Its installation process, supported operating systems, service layout, configuration templates and command-line tools are different.
+
+This guide is written for Linux administrators who want to deploy and operate HestiaCP in a lab or production hosting environment. Always check the current official documentation before installing, upgrading or changing panel-managed services.
+
+> **Important:** HestiaCP must be installed on a fresh supported operating-system installation. The installer configures system services and firewall rules. Do not install it over an existing production web, database, DNS or mail server, or over another hosting control panel.
+
+## 1. HestiaCP architecture
+
+### 1.1 Main components
+
+| Component | Purpose |
+|---|---|
+| Hestia Control Panel | Central hosting administration interface |
+| Hestia command-line tools | User, domain, database, mail, DNS and server administration |
+| Nginx | Front-end web server and static content delivery |
+| Apache | Backend web server in the default Nginx + Apache configuration |
+| PHP-FPM | PHP application execution |
+| MariaDB / MySQL | Relational database service |
+| Exim | SMTP mail transfer |
+| Dovecot | IMAP and POP3 mailbox access |
+| BIND | Authoritative DNS service, if enabled |
+| vsftpd / ProFTPD | FTP service, depending on installation choices |
+| iptables / ipset | Firewall and IP set management |
+| Fail2Ban | Brute-force and repeated authentication-failure protection |
+| ClamAV | Antivirus scanning, if installed |
+| SpamAssassin | Mail spam filtering, if installed |
+| Roundcube | Webmail interface, if installed |
+| Let's Encrypt | TLS certificate issuance and renewal |
+
+Hestia's available services depend on installation flags and the installed release. Do not assume optional services are enabled.
+
+### 1.2 Hestia user roles
+
+Hestia provides an administrator account and hosting users. The administrator creates and manages users, packages, server settings and services. Hosting users manage their assigned domains, websites, databases, mail accounts, DNS zones and other permitted resources.
+
+Hestia is designed around a server-level administrator and user accounts; do not assume its roles and reseller model are identical to cPanel or DirectAdmin.
+
+## 2. Supported operating systems and architecture
+
+The current official documentation lists:
+
+| Operating system | Supported releases |
+|---|---|
+| Debian | 12 and 13 |
+| Ubuntu LTS | 22.04, 24.04 and 26.04 |
+
+Supported architectures:
+
+- AMD64 / x86_64
+- ARM64 / aarch64
+
+Not supported:
+
+- 32-bit operating systems.
+- ARMv7 / 32-bit ARM.
+- Non-LTS Ubuntu releases.
+- AlmaLinux and Rocky Linux are not listed as supported Hestia operating systems.
+
+**Recommended deployment:** use the latest Debian release listed as supported by the current Hestia documentation, or a supported Ubuntu LTS release. Verify OS support before provisioning.
+
+Official references:
+
+- [Hestia getting started](https://hestiacp.com/docs/introduction/getting-started)
+- [Hestia documentation](https://hestiacp.com/docs/)
+
+## 3. Hardware requirements and capacity planning
+
+The official getting-started documentation currently lists these baseline requirements:
+
+| Resource | Minimum | Recommended |
+|---|---:|---:|
+| CPU | 1 core, 64-bit | 4 cores |
+| RAM | 1 GB without ClamAV and SpamAssassin | 4 GB |
+| Disk | 10 GB HDD | 40 GB SSD |
+
+These are installation requirements, not guaranteed production capacity. Antivirus, spam filtering, PHP concurrency, databases, mailboxes and backups need additional resources.
+
+Practical planning examples:
+
+| Workload | Example starting capacity |
+|---|---|
+| Lab / evaluation | 2 vCPU, 2–4 GB RAM |
+| Small hosting | 4 vCPU, 8 GB RAM |
+| Busy shared hosting | 8–16 vCPU, 16–32 GB RAM or more |
+| Database-heavy hosting | Additional RAM and NVMe storage |
+| Mail-heavy hosting | Extra disk space and I/O capacity |
+
+Benchmark representative websites and database workloads before estimating the number of hosting accounts per server.
+
+### 3.1 Storage planning
+
+Plan for:
+
+- Operating system and Hestia packages.
+- Website files and user home directories.
+- Database files.
+- Mailboxes and mail queues.
+- Logs and temporary files.
+- Backup staging and retention.
+
+Use SSD/NVMe for production hosting where possible. Monitor free space and inode usage. Keep backup copies on separate infrastructure.
+
+## 4. Network, hostname and DNS preparation
+
+Before installation, prepare:
+
+- A static public IP address.
+- A fully qualified server hostname.
+- DNS A record for the hostname.
+- Correct default gateway and routing.
+- Reverse DNS (PTR) control if sending mail.
+- Provider console or rescue access.
+- Required firewall and provider-level port access.
+
+### 4.1 Set a dedicated hostname
+
+Use a hostname such as `server1.example.com`. It should not be the same as a customer website domain.
+
+```bash
+hostnamectl set-hostname server1.example.com
+hostnamectl status
+hostname -f
+```
+
+Create a matching DNS A record. Configure the PTR record with the IP address provider.
+
+### 4.2 Check system health
+
+```bash
+cat /etc/os-release
+uname -m
+hostname -f
+ip address
+ip route
+df -h
+df -i
+free -h
+timedatectl
+```
+
+Confirm the system uses a supported 64-bit architecture and OS release.
+
+## 5. Prepare a clean Debian or Ubuntu server
+
+1. Provision a minimal installation of a supported Debian or Ubuntu LTS release.
+2. Do not pre-install Apache, Nginx, MySQL/MariaDB, Exim, Postfix, Dovecot or another control panel.
+3. Configure the static IP and hostname.
+4. Confirm DNS resolution and outbound HTTPS connectivity.
+5. Update packages.
+6. Reboot if a new kernel was installed.
+7. Confirm root SSH access.
+8. Take a provider snapshot if available.
+
+### 5.1 Update the operating system
+
+On Debian or Ubuntu:
+
+```bash
+apt update
+apt -y upgrade
+reboot
+```
+
+After reconnecting:
+
+```bash
+uptime
+uname -r
+hostname -f
+```
+
+Do not continue until the system is healthy and network access is stable.
+
+### 5.2 Firewall warning
+
+Hestia installs and manages an iptables-based firewall configuration. The installer may refuse to proceed when conflicting firewall tools or services are present.
+
+Do not blindly flush firewall rules or disable a provider firewall. Review the official prerequisites and make sure you have console access before changing firewall management.
+
+## 6. Install HestiaCP
+
+### 6.1 Download the official installer
+
+Log in as root over SSH, then download the current release installer:
+
+```bash
+wget https://raw.githubusercontent.com/hestiacp/hestiacp/release/install/hst-install.sh
+```
+
+If the download fails due to certificate validation, install the CA certificates package:
+
+```bash
+apt-get update
+apt-get install -y ca-certificates
+```
+
+### 6.2 Run the interactive installer
+
+```bash
+bash hst-install.sh
+```
+
+Follow the prompts to select the hostname, email address, administrator credentials and installation options.
+
+The installer must run as root. Keep the SSH session stable until it completes.
+
+### 6.3 Review installer options
+
+The installer supports custom installation flags. Always check the options supported by the downloaded script:
+
+```bash
+bash hst-install.sh -h
+```
+
+Common options documented by Hestia include:
+
+| Option | Function |
+|---|---|
+| `--apache` | Install Apache |
+| `--phpfpm` | Install PHP-FPM |
+| `--multiphp` | Install additional PHP versions |
+| `--vsftpd` | Install vsftpd |
+| `--proftpd` | Install ProFTPD |
+| `--named` | Install BIND DNS |
+| `--mysql` | Install MariaDB |
+| `--mysql8` | Install MySQL 8 |
+| `--postgresql` | Install PostgreSQL |
+| `--exim` | Install Exim |
+| `--dovecot` | Install Dovecot |
+| `--clamav` | Install ClamAV |
+| `--spamassassin` | Install SpamAssassin |
+| `--iptables` | Install iptables firewall integration |
+| `--fail2ban` | Install Fail2Ban |
+| `--api` | Activate the API |
+| `--port` | Change the panel backend port |
+| `--hostname` | Set the server hostname |
+| `--email` | Set administrator email |
+| `--username` | Set administrator username |
+| `--password` | Set administrator password |
+| `--interactive` | Enable or disable interactive installation |
+
+The complete option list can change. Use the local installer's `-h` output as the source of truth.
+
+### 6.4 Example custom installation
+
+The following is an illustrative configuration, not a universal recommendation. It installs Nginx with PHP-FPM, MariaDB, Exim, Dovecot, FTP, iptables and Fail2Ban, while omitting Apache, BIND, ClamAV and SpamAssassin. It requests additional PHP versions.
+
+```bash
+bash hst-install.sh \
+  --interactive no \
+  --hostname server1.example.com \
+  --email admin@example.com \
+  --username admin \
+  --password 'REPLACE_WITH_A_LONG_UNIQUE_PASSWORD' \
+  --apache no \
+  --named no \
+  --clamav no \
+  --spamassassin no \
+  --multiphp '8.3,8.4'
+```
+
+Review the current installer's options before using a custom command. Do not put real passwords into shell history or shared scripts. Prefer the interactive installer or a secure secret-handling method for production.
+
+### 6.5 Complete installation
+
+After installation:
+
+1. Read the installer output.
+2. Record the panel URL and administrator credentials securely.
+3. Reboot if instructed by the installer.
+4. Verify SSH connectivity.
+5. Verify panel access.
+6. Confirm installed services and firewall behaviour.
+
+## 7. First login and panel access
+
+The default Hestia panel backend port is `8083`.
+
+Access the panel using:
+
+```text
+https://server1.example.com:8083
+```
+
+or, before hostname SSL is configured:
+
+```text
+https://SERVER_PUBLIC_IP:8083
+```
+
+Use the administrator credentials configured during installation. Protect the panel with a valid certificate and restrict administrative access by source IP or VPN where practical.
+
+### 7.1 Initial configuration
+
+After first login:
+
+1. Confirm server hostname and IP.
+2. Review server and service status.
+3. Set administrator contact information.
+4. Configure DNS or external DNS.
+5. Review web and PHP configuration.
+6. Configure database services.
+7. Configure mail services if required.
+8. Configure SSL.
+9. Create a hosting package.
+10. Create a test user and domain.
+11. Configure backups and monitoring.
+
+## 8. Hestia command-line administration
+
+Hestia provides command-line tools for automation and administration. Common command families include:
+
+```bash
+v-list-sys-info
+v-list-sys-services
+v-list-users
+v-list-web-domains
+v-list-dns-domains
+v-list-mail-domains
+v-list-databases
+```
+
+These commands list system information and objects. Exact command availability and arguments depend on the installed version.
+
+Hestia's command-line tools are generally located under:
+
+```text
+/usr/local/hestia/bin/
+```
+
+Inspect the installed help and command documentation before using commands that create, modify or delete objects.
+
+### 8.1 Configuration locations
+
+Hestia-managed configuration and templates are commonly stored under:
+
+```text
+/usr/local/hestia/
+```
+
+Do not edit generated web server, mail or DNS configuration files without understanding Hestia's template and rebuild process. Changes to generated files can be overwritten when Hestia regenerates configuration.
+
+## 9. Web server architecture
+
+### 9.1 Default Nginx + Apache design
+
+The standard Hestia configuration uses Nginx as a front-end web server and Apache as a backend, with PHP-FPM handling PHP execution.
+
+Typical request flow:
+
+```text
+Internet client
+      |
+      v
+    Nginx
+      |
+      +---- Static content
+      |
+      v
+    Apache
+      |
+      v
+   PHP-FPM
+      |
+      v
+   Application
+```
+
+This arrangement allows Nginx to serve static files efficiently while Apache provides compatibility for applications that rely on `.htaccess` rules.
+
+### 9.2 Nginx-only configuration
+
+Hestia supports installation choices that omit Apache. In that case, verify how rewrite rules, PHP-FPM integration and per-domain configuration are managed. Apache `.htaccess` files are not processed by Nginx.
+
+Do not switch a production server from Nginx + Apache to Nginx-only without testing every hosted application.
+
+### 9.3 Web domain configuration
+
+For each domain, verify:
+
+- Domain and aliases.
+- Document root.
+- Web server template.
+- PHP version and handler.
+- SSL status.
+- Redirect behaviour.
+- Logs.
+- DNS records.
+
+Use Hestia's supported templates and configuration mechanisms.
+
+## 10. PHP and MultiPHP
+
+Hestia supports PHP-FPM and can install multiple PHP versions using the installer or supported management tools.
+
+The installer supports a comma-separated list for `--multiphp`, for example:
+
+```bash
+--multiphp '8.3,8.4'
+```
+
+Check which PHP versions are supported by your Hestia release and OS.
+
+For each website:
+
+1. Choose a PHP version supported by the application.
+2. Select the appropriate PHP-FPM version.
+3. Enable only required extensions.
+4. Configure memory and execution limits.
+5. Configure upload limits.
+6. Enable OPcache where appropriate.
+7. Keep runtimes patched.
+8. Test the application after changing PHP versions.
+
+Common PHP extensions include:
+
+- `mysqli` and `pdo_mysql`
+- `curl`
+- `mbstring`
+- `xml`
+- `zip`
+- `gd` or `imagick`
+- `intl`
+- `opcache`
+- `fileinfo`
+- `openssl`
+
+### 10.1 PHP-FPM tuning
+
+Tune PHP-FPM based on measured memory use and request concurrency. Review:
+
+- Process manager mode.
+- Maximum children.
+- Start and spare server counts.
+- Request timeout.
+- Slow request logging.
+- Pool-specific user and group.
+
+Too many PHP workers can exhaust RAM and cause swapping.
+
+## 11. Database services
+
+Hestia supports MariaDB/MySQL and optional PostgreSQL installation. The installer help identifies separate options for MariaDB, MySQL 8 and PostgreSQL.
+
+Choose the database service during installation or follow the official supported procedure for adding services later.
+
+### 11.1 Database practices
+
+- Use a separate database per application.
+- Create dedicated database users.
+- Grant only required privileges.
+- Keep database listeners private unless remote access is necessary.
+- Restrict remote access by firewall.
+- Monitor connections, slow queries and disk usage.
+- Back up databases independently.
+- Test database restores.
+
+### 11.2 PostgreSQL
+
+If PostgreSQL is selected, verify the supported installation and integration procedure for the current Hestia release. Do not assume that every MySQL-oriented Hestia feature applies to PostgreSQL.
+
+## 12. DNS and BIND
+
+Hestia can install and manage BIND DNS. DNS clustering capabilities are also listed in the project documentation.
+
+### 12.1 Hosting DNS on Hestia
+
+1. Choose nameserver hostnames.
+2. Create A/AAAA records for nameservers.
+3. Register glue records at the registrar where required.
+4. Enable and configure the DNS service.
+5. Create a test zone.
+6. Verify authoritative responses over UDP and TCP.
+7. Confirm external delegation before moving production domains.
+
+For production, use an independent secondary DNS server or supported DNS clustering. Two nameserver names on one server do not provide independent redundancy.
+
+### 12.2 External DNS
+
+If DNS is hosted elsewhere, create and maintain:
+
+- A and AAAA records.
+- MX records.
+- SPF.
+- DKIM.
+- DMARC.
+- Records for the panel and mail hostnames.
+
+Do not change registrar delegation until the destination records are ready.
+
+## 13. Email services: Exim and Dovecot
+
+The standard Hestia mail stack uses Exim for SMTP transfer and Dovecot for IMAP/POP3 mailbox access. Optional components include SpamAssassin, ClamAV, Sieve and Roundcube.
+
+| Component | Purpose |
+|---|---|
+| Exim | SMTP mail transfer |
+| Dovecot | IMAP / POP3 |
+| Sieve | Mail filtering rules |
+| SpamAssassin | Spam filtering |
+| ClamAV | Antivirus scanning |
+| Roundcube | Webmail |
+
+These optional services consume additional RAM and CPU. On small servers, consider omitting antivirus and spam filtering during installation and evaluate resource use before enabling them.
+
+### 13.1 Mail DNS records
+
+| Record | Purpose |
+|---|---|
+| MX | Mail exchanger |
+| A / AAAA | Mail hostname resolution |
+| PTR | Reverse DNS, controlled by IP provider |
+| SPF | Authorised sending sources |
+| DKIM | Cryptographic domain signing |
+| DMARC | SPF/DKIM alignment policy and reporting |
+
+Publish one valid SPF record per domain. Start DMARC with a monitoring policy while identifying all legitimate senders.
+
+### 13.2 Mail security and deliverability
+
+- Configure PTR with the IP provider.
+- Enable DKIM signing.
+- Publish SPF and DMARC.
+- Use TLS for mailbox and submission connections.
+- Monitor Exim queue and delivery failures.
+- Apply account sending limits.
+- Investigate compromised accounts.
+- Monitor sending IP reputation.
+- Do not send unsolicited bulk email.
+
+## 14. FTP services
+
+The installer supports vsftpd and ProFTPD options. Select only the FTP service you need.
+
+Operational recommendations:
+
+- Prefer SFTP over FTP when possible.
+- If FTP is required, use explicit FTPS where supported.
+- Configure passive port ranges deliberately.
+- Restrict FTP access by account and directory.
+- Avoid anonymous write access.
+- Monitor authentication failures.
+- Verify firewall and provider rules for passive connections.
+
+Do not enable multiple FTP daemons on the same ports.
+
+## 15. SSL and Let's Encrypt
+
+Hestia supports Let's Encrypt certificates, including wildcard certificates when DNS validation and the required setup are available.
+
+For each website:
+
+1. Confirm DNS points to the correct server.
+2. Confirm required HTTP or DNS validation is possible.
+3. Enable SSL in the domain settings.
+4. Enable the appropriate certificate option.
+5. Verify all required hostnames are covered.
+6. Confirm renewal is configured.
+7. Monitor renewal failures and certificate expiry.
+
+Test HTTPS:
+
+```bash
+curl -I https://example.com
+```
+
+Also inspect certificate expiry and chain validity. A successful HTTPS response alone does not prove the certificate is correctly configured.
+
+## 16. User accounts and hosting packages
+
+Create hosting packages to define account limits and permissions. Then create separate users for customers or isolated website groups.
+
+Review available package limits for:
+
+- Disk space.
+- Bandwidth.
+- Web domains.
+- DNS domains.
+- Mail domains and accounts.
+- Databases.
+- Cron jobs.
+- Other resources supported by the installed release.
+
+Operational practices:
+
+- Use separate accounts for separate customers.
+- Apply least privilege.
+- Avoid shared credentials.
+- Keep customer access separate from administrator access.
+- Test account isolation before production.
+
+## 17. Firewall and Fail2Ban
+
+Hestia integrates firewall management using iptables and related components, and uses Fail2Ban for intrusion prevention and repeated authentication-failure handling. The project also lists ipset for IP lists.
+
+### 17.1 Common ports
+
+The exact firewall requirements depend on enabled services and configuration.
+
+| Port | Protocol | Typical purpose |
+|---|---|---|
+| 22 | TCP | SSH |
+| 8083 | TCP | Hestia panel |
+| 80 | TCP | HTTP |
+| 443 | TCP | HTTPS |
+| 53 | TCP/UDP | DNS, if enabled |
+| 25 | TCP | SMTP server-to-server |
+| 465 / 587 | TCP | Mail submission |
+| 110 / 995 | TCP | POP3 / POP3S, if enabled |
+| 143 / 993 | TCP | IMAP / IMAPS |
+| 21 | TCP | FTP control, if enabled |
+| Passive FTP range | TCP | FTP data, if enabled |
+
+Do not open every port automatically. Enable only services you use and confirm the exact configured FTP passive range.
+
+### 17.2 Firewall safety
+
+- Keep provider console access available.
+- Restrict SSH and panel access by source IP where practical.
+- Do not run competing firewall managers.
+- Test changes from a second SSH session.
+- Confirm required mail, DNS and FTP ports before enforcing rules.
+
+## 18. Backups and disaster recovery
+
+Hestia provides account backup and restore capabilities. Configure a backup policy that covers:
+
+- Website files.
+- Databases.
+- Mail data.
+- DNS and domain configuration.
+- User/account metadata.
+
+Store backups off-server where possible. Restrict access and encrypt sensitive data.
+
+Example retention policy:
+
+| Backup type | Example retention |
+|---|---|
+| Daily | 7 days |
+| Weekly | 4 weeks |
+| Monthly | 3–6 months |
+
+Adjust retention to storage capacity and recovery objectives.
+
+### 18.1 Restore testing
+
+1. Select a representative account backup.
+2. Restore it to an isolated test server or account.
+3. Verify website files and ownership.
+4. Verify database contents.
+5. Verify mail data if included.
+6. Test application functionality.
+7. Record recovery duration and issues.
+8. Update the recovery procedure.
+
+A successful backup job does not prove that the backup is restorable.
+
+## 19. Updates and maintenance
+
+New Hestia installations enable automatic updates by default, according to the project documentation. Update settings can be managed in the panel under Server Settings and Updates.
+
+Manual package update procedure documented by Hestia:
+
+```bash
+apt-get update
+apt-get upgrade
+```
+
+Before a production update:
+
+1. Review release notes and known issues.
+2. Confirm recent backups.
+3. Schedule a maintenance window for significant changes.
+4. Apply updates.
+5. Check service status.
+6. Test hosted websites, mail and DNS.
+7. Monitor logs.
+8. Keep a recovery plan.
+
+Do not use operating-system upgrades as a substitute for Hestia's supported migration or upgrade instructions.
+
+## 20. Monitoring and Linux diagnostics
+
+Monitor:
+
+- CPU load and saturation.
+- RAM and swap.
+- Disk capacity and inode usage.
+- Disk latency and I/O wait.
+- Network throughput and errors.
+- Nginx and Apache health.
+- PHP-FPM workers and slow requests.
+- Database availability and slow queries.
+- Exim queue and delivery failures.
+- Dovecot availability.
+- DNS health.
+- SSL expiry.
+- Backup success.
+- Authentication failures.
+
+Useful Linux commands:
+
+```bash
+uptime
+free -h
+df -h
+df -i
+top
+ps aux --sort=-%mem | head
+ss -tulpn
+systemctl --failed
+journalctl -p warning -b
+```
+
+Hestia service and object-listing commands:
+
+```bash
+v-list-sys-info
+v-list-sys-services
+v-list-users
+v-list-web-domains
+v-list-mail-domains
+v-list-databases
+```
+
+Confirm command availability and syntax on the installed release before automating operations.
+
+## 21. Troubleshooting
+
+### 21.1 Installer refuses to continue
+
+- Confirm a supported Debian or Ubuntu LTS release.
+- Confirm 64-bit architecture.
+- Confirm fresh OS installation.
+- Check conflicting packages and services.
+- Check root access.
+- Check DNS and outbound HTTPS connectivity.
+- Review installer output before retrying.
+
+### 21.2 Panel is inaccessible
+
+- Verify server reachability.
+- Confirm TCP port 8083 is permitted.
+- Check Hestia service status.
+- Check firewall and provider filtering.
+- Verify hostname and panel TLS.
+- Use provider console access if SSH is unavailable.
+
+### 21.3 Website returns HTTP 500
+
+- Review Nginx and Apache logs.
+- Review the domain's PHP-FPM logs.
+- Verify PHP version and extensions.
+- Check application logs.
+- Check ownership and permissions.
+- Check PHP worker and memory limits.
+- Roll back the last change if it caused the issue.
+
+### 21.4 Email is not delivered
+
+- Verify MX, SPF, DKIM, DMARC and PTR.
+- Check Exim and Dovecot status.
+- Inspect mail queue and logs.
+- Check remote SMTP responses and rate limits.
+- Verify outbound port 25 availability.
+- Check sending IP reputation.
+- Investigate compromised accounts.
+
+### 21.5 DNS does not resolve
+
+- Verify authoritative nameservers.
+- Check glue records and registrar delegation.
+- Confirm zone records.
+- Test UDP and TCP DNS.
+- Check firewall rules.
+- Allow for resolver caching and TTL.
+
+### 21.6 SSL issuance fails
+
+- Verify DNS records.
+- Check that validation traffic reaches the server.
+- Confirm required ports are open.
+- Check certificate rate limits and logs.
+- Verify all requested names resolve to the intended service.
+
+### 21.7 Disk usage is high
+
+- Check account quotas and inode usage.
+- Identify large logs, mailboxes, backups and temporary files.
+- Review database growth.
+- Confirm backup retention.
+- Do not delete active database or system files without understanding their role.
+
+## 22. Production readiness checklist
+
+- [ ] Supported Debian or Ubuntu LTS release installed.
+- [ ] 64-bit AMD64 or ARM64 architecture confirmed.
+- [ ] Fresh OS installation completed.
+- [ ] Static IP and hostname configured.
+- [ ] DNS A record and PTR plan completed.
+- [ ] Root SSH access verified.
+- [ ] OS updated.
+- [ ] Provider console or recovery access available.
+- [ ] Hestia installed from official installer.
+- [ ] Admin panel access secured with HTTPS.
+- [ ] Web server and PHP-FPM tested.
+- [ ] Database service secured.
+- [ ] DNS or external DNS configured.
+- [ ] Exim/Dovecot and mail authentication configured, if used.
+- [ ] SSL issuance and renewal tested.
+- [ ] Firewall and Fail2Ban reviewed.
+- [ ] Hosting packages and user limits defined.
+- [ ] Off-server backups configured.
+- [ ] Restore test completed.
+- [ ] Monitoring and alerting enabled.
+- [ ] Update and maintenance process documented.
+- [ ] Recovery procedure documented.
+
+## 23. Recommended operating practices
+
+1. Use only supported Debian or Ubuntu LTS releases.
+2. Install on a clean server.
+3. Keep the panel and operating system updated.
+4. Use Hestia-supported commands and templates.
+5. Avoid unmanaged edits to generated configuration.
+6. Store backups off-server and test restores.
+7. Monitor resource consumption per account.
+8. Restrict SSH and panel access.
+9. Separate DNS, mail or database infrastructure when scale or availability requires it.
+10. Document all service and firewall changes.
+
+## 24. Official documentation and references
+
+- [HestiaCP official website](https://hestiacp.com/)
+- [Getting started and installation](https://hestiacp.com/docs/introduction/getting-started)
+- [Official documentation](https://hestiacp.com/docs/)
+- [Installation script generator](https://hestiacp.com/install.html)
+- [Official GitHub repository](https://github.com/hestiacp/hestiacp)
+- [Hestia community forum](https://forum.hestiacp.com/)
+
+Always verify supported OS releases, installer flags, service versions, firewall behaviour and upgrade procedures against the official documentation for the HestiaCP release you are deploying.

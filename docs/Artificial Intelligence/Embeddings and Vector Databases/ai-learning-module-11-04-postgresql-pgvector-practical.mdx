@@ -1,0 +1,287 @@
+---
+title: Module 11.4 – PostgreSQL and pgvector
+description: Install and operate pgvector, store embeddings, build vector indexes and implement filtered and hybrid search.
+sidebar_position: 4
+---
+
+# PostgreSQL and pgvector
+
+## 1. Learning objectives
+
+- Understand pgvector's role in PostgreSQL.
+- Enable the extension and create vector tables.
+- Insert and query embeddings.
+- Build HNSW and IVFFlat indexes.
+- Combine vector search with metadata filters.
+- Inspect and tune vector queries as a DBA.
+
+## 2. What is pgvector?
+
+pgvector is a PostgreSQL extension that adds a vector data type and vector similarity search capabilities. It lets applications keep relational data, metadata and embeddings in PostgreSQL.
+
+It is useful when an application already relies on PostgreSQL and needs vector retrieval alongside relational queries, transactions and familiar administration.
+
+Verify the extension version, PostgreSQL version and available index features before deploying.
+
+## 3. Install and enable
+
+Install the pgvector package appropriate for your PostgreSQL distribution and major version. Package names vary by operating system and repository.
+
+After installation, connect to the target database:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+
+SELECT extname, extversion
+FROM pg_extension
+WHERE extname = 'vector';
+```
+
+If the extension is unavailable, check the server package installation and PostgreSQL extension directory. Installing a package on the client machine alone does not install it on the database server.
+
+## 4. Create a document table
+
+This example uses 384 dimensions to match the illustrative model in the previous lesson. The dimension must match the actual model output.
+
+```sql
+CREATE TABLE documents (
+    id           bigserial PRIMARY KEY,
+    tenant_id    bigint NOT NULL,
+    title        text NOT NULL,
+    content      text NOT NULL,
+    source_uri   text,
+    embedding    vector(384) NOT NULL,
+    created_at   timestamptz NOT NULL DEFAULT now()
+);
+```
+
+A production schema may also include content hashes, model identifiers, chunk numbers, access-control metadata and embedding version information.
+
+## 5. Insert a vector
+
+```sql
+INSERT INTO documents (
+    tenant_id,
+    title,
+    content,
+    source_uri,
+    embedding
+)
+VALUES (
+    10,
+    'PostgreSQL backup guide',
+    'This document describes database backup and recovery.',
+    'https://example.invalid/postgres-backup',
+    '[0.12,0.03,-0.08]'::vector
+);
+```
+
+The vector above has only three values and is intentionally not valid for the table's 384-dimensional column. Replace it with a real 384-dimensional embedding before executing the insert. This illustrates why dimension validation matters.
+
+A safer application workflow generates the embedding and checks its length before sending it to PostgreSQL.
+
+## 6. Similarity operators
+
+Common pgvector operators include:
+
+| Operator | Meaning |
+|---|---|
+| `<->` | L2 distance |
+| `<=>` | Cosine distance |
+| `<#>` | Negative inner product |
+
+For cosine similarity, lower cosine distance means a closer match.
+
+Example query using a correctly sized parameter:
+
+```sql
+SELECT
+    id,
+    title,
+    embedding <=> $1::vector AS cosine_distance
+FROM documents
+WHERE tenant_id = $2
+ORDER BY embedding <=> $1::vector
+LIMIT 10;
+```
+
+Use parameter binding in the application rather than concatenating untrusted query text.
+
+## 7. Create an HNSW index
+
+```sql
+CREATE INDEX documents_embedding_hnsw
+ON documents
+USING hnsw (embedding vector_cosine_ops)
+WITH (m = 16, ef_construction = 64);
+```
+
+The operator class must match the intended distance metric. Check pgvector documentation for supported types and options in your installed version.
+
+Set search effort for a session:
+
+```sql
+SET hnsw.ef_search = 100;
+```
+
+Higher search effort can improve recall while increasing latency.
+
+## 8. Create an IVFFlat index
+
+```sql
+CREATE INDEX documents_embedding_ivfflat
+ON documents
+USING ivfflat (embedding vector_cosine_ops)
+WITH (lists = 100);
+```
+
+IVFFlat uses lists and probes. The appropriate number of lists depends on collection size and distribution. Create the index after loading representative data and benchmark different settings.
+
+```sql
+SET ivfflat.probes = 10;
+```
+
+## 9. Metadata filtering
+
+Metadata filters restrict results to records that the caller is allowed to see or that match a business condition.
+
+Example:
+
+```sql
+SELECT id, title
+FROM documents
+WHERE tenant_id = 10
+  AND created_at >= now() - interval '90 days'
+ORDER BY embedding <=> $1::vector
+LIMIT 10;
+```
+
+For multi-tenant systems, enforce tenant and access-control filters in trusted server-side code or database policies. Do not rely on the client to supply a correct tenant identifier.
+
+A vector index may not fully solve a query with highly selective filters. Test plans and consider partitioning, conventional indexes or separate tenant strategies.
+
+## 10. Hybrid search
+
+Hybrid search combines lexical retrieval and vector retrieval.
+
+PostgreSQL full-text search can supply the lexical side:
+
+```sql
+SELECT
+    id,
+    title,
+    ts_rank(
+        to_tsvector('english', content),
+        plainto_tsquery('english', $2)
+    ) AS text_rank
+FROM documents
+WHERE to_tsvector('english', content)
+      @@ plainto_tsquery('english', $2)
+ORDER BY text_rank DESC
+LIMIT 20;
+```
+
+A hybrid application can retrieve candidates from both lexical and vector search, then combine or rerank them. One common approach is Reciprocal Rank Fusion (RRF), which combines ranks rather than assuming scores from different systems share the same scale.
+
+## 11. Database administration
+
+Monitor:
+
+- Table and index size.
+- Query latency and execution plans.
+- CPU and memory use during index builds.
+- Disk capacity and growth.
+- Insert/update/delete rates.
+- Autovacuum and dead tuples.
+- Replication lag and backup completion.
+- Extension version and upgrade compatibility.
+
+Useful inspection queries:
+
+```sql
+SELECT
+    indexrelname,
+    idx_scan,
+    idx_tup_read,
+    idx_tup_fetch
+FROM pg_stat_user_indexes
+WHERE relname = 'documents';
+```
+
+```sql
+SELECT
+    pg_size_pretty(pg_relation_size('documents')) AS table_size,
+    pg_size_pretty(pg_indexes_size('documents')) AS indexes_size;
+```
+
+Use `EXPLAIN (ANALYZE, BUFFERS)` on representative queries. Be aware that `ANALYZE` executes the query.
+
+## 12. Backup and recovery considerations
+
+Treat embeddings as data that must be backed up unless they can be reliably regenerated and the regeneration cost and source availability are acceptable.
+
+Document:
+
+- Whether vectors are included in database backups.
+- Whether source documents are stored elsewhere.
+- Model and version identifiers.
+- How to rebuild vector indexes.
+- Recovery objectives for the application.
+- How to validate retrieval after restore.
+
+Indexes can often be rebuilt from table data, but index recreation consumes time and resources. Test recovery procedures rather than assuming the index will be immediately available.
+
+## 13. Practical lab
+
+1. Install pgvector in a test PostgreSQL instance.
+2. Create a table with a vector column.
+3. Generate at least 1,000 embeddings using one model.
+4. Insert document metadata and vectors.
+5. Run exact similarity search.
+6. Create an HNSW index.
+7. Compare plans and latency.
+8. Add a tenant filter.
+9. Add full-text retrieval.
+10. Test backup and restore.
+
+Record PostgreSQL version, pgvector version, dataset size, dimensions, index size and p95 latency.
+
+## 14. Troubleshooting
+
+| Problem | Likely area to investigate |
+|---|---|
+| `type "vector" does not exist` | Extension not installed or enabled in this database |
+| Dimension mismatch | Model output differs from column dimension |
+| Index not used | Query shape, operator class, planner cost or dataset size |
+| Slow filtered search | Filter selectivity and index strategy |
+| Poor recall | Search parameters, model quality or metric |
+| High memory during build | Index configuration and available memory |
+| Unexpected results | Model/version mismatch or wrong distance interpretation |
+
+## 15. Knowledge check
+
+1. What does pgvector add to PostgreSQL?
+2. Why must vector dimensions match?
+3. What is the difference between `<->` and `<=>`?
+4. Why does the operator class matter?
+5. What is metadata filtering?
+6. How can full-text search complement vector search?
+7. Which PostgreSQL statistics help inspect index usage?
+8. Why should index rebuild time be part of recovery planning?
+
+## 16. Lesson checklist
+
+- [ ] Enable pgvector.
+- [ ] Create a vector column.
+- [ ] Insert model-generated embeddings.
+- [ ] Run similarity queries.
+- [ ] Build HNSW and IVFFlat indexes.
+- [ ] Apply trusted metadata filters.
+- [ ] Implement a hybrid retrieval approach.
+- [ ] Inspect plans, size and index usage.
+
+## 17. References
+
+- [pgvector project and README](https://github.com/pgvector/pgvector)
+- [PostgreSQL documentation](https://www.postgresql.org/docs/)
+- [PostgreSQL full-text search](https://www.postgresql.org/docs/current/textsearch.html)

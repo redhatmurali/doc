@@ -1,0 +1,1786 @@
+---
+title: Module 14 – Connection Pooling and Load Balancing
+description: Practical MySQL and MariaDB DBA reference for connection architecture, pooling, ProxySQL, MySQL Router, MaxScale, HAProxy, read/write splitting, replica routing and load balancing.
+sidebar_position: 14
+---
+
+# Module 14 – Connection Pooling and Load Balancing
+
+## Module objectives
+
+This module explains how applications connect to MySQL and MariaDB, how connection pools and database proxies manage sessions, and how read/write routing and load balancing are implemented in production.
+
+After completing this module, you should be able to:
+
+- Understand database connection architecture and lifecycle.
+- Calculate and manage connection limits.
+- Explain client-side and proxy-based connection pooling.
+- Understand ProxySQL, MySQL Router, MariaDB MaxScale and HAProxy.
+- Design read/write splitting and read-replica routing.
+- Understand query routing and load-balancing algorithms.
+- Monitor connection utilization and pool behavior.
+- Tune connection pools for throughput, latency and resource efficiency.
+- Design a resilient application-to-database connection path.
+
+> **Product distinction:** ProxySQL, MySQL Router, MariaDB MaxScale and HAProxy are not interchangeable. They provide different levels of database awareness, routing, failover integration and connection management. Select a tool based on the topology and operational requirements.
+
+> **Version note:** Configuration syntax and capabilities change across product releases. Validate all examples against the installed ProxySQL, MySQL Router, MaxScale, HAProxy and database versions. Treat configuration snippets as starting points, not drop-in production files.
+
+# 1. Connection Architecture
+
+## 1.1 What is a database connection?
+
+A database connection is a communication session between a client and the database server. It carries authentication, session state, SQL statements, results and transaction operations.
+
+A connection typically involves:
+1. DNS or service-name resolution.
+2. TCP connection establishment.
+3. Optional TLS negotiation.
+4. Database protocol handshake.
+5. Authentication.
+6. Session initialization.
+7. SQL execution.
+8. Result transfer.
+9. Session reuse or disconnect.
+
+## 1.2 Direct connection architecture
+
+```text
+Application
+    |
+    | TCP / TLS
+    v
+MySQL or MariaDB
+    |
+    v
+Storage Engine
+```
+
+In a direct architecture, each application connection reaches a database server directly.
+
+Advantages:
+- Simple architecture.
+- No additional proxy hop.
+- Straightforward troubleshooting.
+
+Limitations:
+- Every application connection consumes server resources.
+- Application instances can collectively create too many connections.
+- Read/write routing is generally application-managed.
+- Database endpoint changes may require application configuration changes.
+
+## 1.3 Connection through a proxy
+
+```text
+Application Instances
+        |
+        | Client Connections
+        v
+Database Proxy / Router
+        |
+        +----------+----------+
+        |          |          |
+        v          v          v
+      DB-1       DB-2       DB-3
+     Primary    Replica    Replica
+```
+
+A proxy can centralize endpoint management, connection handling, routing and selected health checks.
+
+## 1.4 Client connection versus backend connection
+
+A proxy may maintain:
+- Frontend connections from applications.
+- Backend connections from the proxy to database servers.
+
+These are separate resource populations. The number of frontend sessions does not necessarily equal the number of backend database sessions.
+
+## 1.5 Session state
+
+Database sessions may retain:
+- Current database.
+- Transaction state.
+- Autocommit setting.
+- Session variables.
+- Temporary tables.
+- Prepared statements.
+- User variables.
+- Locks.
+- Character-set settings.
+
+A pool or proxy must preserve session semantics. Multiplexing is not safe for every session or transaction.
+
+## 1.6 Connection lifecycle
+
+```text
+Client Request
+      |
+      v
+Acquire Connection
+      |
+      v
+Authenticate / Initialize
+      |
+      v
+Execute SQL
+      |
+      v
+Commit or Rollback
+      |
+      v
+Reset / Return to Pool
+      |
+      v
+Reuse or Close
+```
+
+The application must return connections safely and ensure transactions are completed.
+
+## 1.7 Persistent connections
+
+Persistent connections reduce repeated TCP and authentication overhead. However, they can retain resources and session state. Configure connection lifetime and idle behavior deliberately.
+
+# 2. Connection Limits
+
+## 2.1 Why connection limits matter
+
+Each database connection can consume memory, thread resources, file descriptors and other server resources.
+
+Too many connections can cause:
+- Memory pressure.
+- Context-switching overhead.
+- Increased concurrency and lock contention.
+- Connection rejection.
+- Application timeouts.
+- Reduced throughput.
+
+## 2.2 Inspect the connection limit
+
+```sql
+SHOW VARIABLES LIKE 'max_connections';
+```
+
+## 2.3 Inspect current usage
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Threads_connected';
+SHOW GLOBAL STATUS LIKE 'Threads_running';
+SHOW GLOBAL STATUS LIKE 'Max_used_connections';
+SHOW GLOBAL STATUS LIKE 'Connection_errors_max_connections';
+```
+
+The last variable is not available in every release. Verify status-variable availability.
+
+## 2.4 Understand the metrics
+
+| Metric | Meaning |
+|---|---|
+| `max_connections` | Configured maximum simultaneous client connections |
+| `Threads_connected` | Current connected sessions |
+| `Threads_running` | Threads not sleeping |
+| `Max_used_connections` | Highest simultaneous connection count since startup |
+| `Connections` | Connection attempts since startup |
+| `Aborted_connects` | Failed connection attempts |
+
+Do not confuse connected sessions with actively executing queries.
+
+## 2.5 Connection capacity planning
+
+Estimate application-side demand:
+
+```text
+Potential application connections =
+    application instances × pool maximum per instance
+```
+
+Example:
+
+```text
+Application instances = 8
+Pool maximum per instance = 20
+
+Potential frontend application connections = 160
+```
+
+If each application instance connects directly to the database, the database must accommodate the combined total plus administrative, monitoring, replication and other connections.
+
+## 2.6 Include operational reserve
+
+Reserve capacity for:
+- DBA access.
+- Monitoring.
+- Backup tools.
+- Replication.
+- Deployment operations.
+- Incident response.
+
+Do not allocate the entire configured limit to application pools.
+
+## 2.7 Raising max_connections
+
+A higher connection limit is not automatically a performance improvement.
+
+Before increasing it, review:
+- Available RAM.
+- Per-connection memory behavior.
+- Query concurrency.
+- Thread scheduling.
+- Application pool configuration.
+- Database workload.
+- File descriptor limits.
+
+Some memory is allocated per connection or per operation. Large global limits can create resource risk.
+
+## 2.8 Configuration example
+
+```ini
+[mysqld]
+max_connections = 300
+```
+
+This is an illustrative value only. Derive the value from measured workload and memory capacity.
+
+# 3. Connection Pooling Fundamentals
+
+## 3.1 What is connection pooling?
+
+Connection pooling reuses established database connections instead of opening a new connection for every application request.
+
+## 3.2 Without pooling
+
+```text
+Request 1 -> Open -> Authenticate -> Query -> Close
+Request 2 -> Open -> Authenticate -> Query -> Close
+Request 3 -> Open -> Authenticate -> Query -> Close
+```
+
+Repeated connection establishment adds latency and overhead.
+
+## 3.3 With pooling
+
+```text
+Application Requests
+        |
+        v
+    Pool Manager
+        |
+        +---- Connection 1
+        +---- Connection 2
+        +---- Connection 3
+        |
+        v
+    Database Server
+```
+
+A request borrows a connection, performs work and returns it to the pool.
+
+## 3.4 Pool terminology
+
+| Term | Meaning |
+|---|---|
+| Minimum pool size | Minimum number of maintained connections, if supported |
+| Maximum pool size | Maximum connections managed by the pool |
+| Idle connection | Available connection not currently assigned to a request |
+| Active connection | Connection currently checked out |
+| Waiter | Request waiting to acquire a connection |
+| Acquire timeout | Maximum wait to obtain a connection |
+| Idle timeout | Time before an idle connection may be closed |
+| Max lifetime | Maximum connection age |
+| Validation | Check that a connection is usable |
+| Reset | Restore safe session state before reuse |
+
+## 3.5 Pool sizing
+
+Pool size depends on:
+- Concurrent database work.
+- Query duration.
+- Application request rate.
+- Database CPU and storage capacity.
+- Lock contention.
+- Number of application instances.
+- Whether the pool is client-side or proxy-side.
+
+A larger pool can increase database concurrency without increasing throughput.
+
+## 3.6 Pool wait time
+
+Monitor how long requests wait to acquire a connection. A pool can be saturated even when the database still has spare connection capacity.
+
+## 3.7 Connection lifetime
+
+Use appropriate connection lifetime and idle timeout values to:
+- Recycle stale connections.
+- Handle network interruptions.
+- Avoid excessive connection churn.
+- Coordinate with database, proxy and firewall timeout policies.
+
+## 3.8 Connection validation
+
+A pool may validate connections before use or periodically. Excessive validation queries can add overhead. Choose validation behavior appropriate to the driver and failure model.
+
+## 3.9 Transaction safety
+
+Always:
+- Commit successful transactions.
+- Roll back failed transactions.
+- Return connections in a clean state.
+- Avoid returning a connection while a transaction is active.
+- Understand how session variables and temporary objects affect reuse.
+
+## 3.10 Client-side pooling versus proxy pooling
+
+Client-side pools manage connections within each application process. Proxy pooling can share backend connections across frontend clients where session semantics permit.
+
+They solve related but different problems and may be used together.
+
+# 4. ProxySQL
+
+## 4.1 What is ProxySQL?
+
+ProxySQL is a high-performance database proxy commonly used with MySQL-compatible servers. It provides connection handling, query routing, hostgroup management, monitoring and query rules.
+
+## 4.2 Typical architecture
+
+```text
+Applications
+     |
+     v
+ProxySQL
+     |
+     +-------------------+
+     |                   |
+     v                   v
+Writer Hostgroup    Reader Hostgroup
+     |                   |
+     v                   +---- Replica 1
+   Primary               +---- Replica 2
+```
+
+## 4.3 Main concepts
+
+- Frontend users.
+- Backend servers.
+- Hostgroups.
+- Query rules.
+- Connection pools.
+- Monitor user.
+- Runtime configuration.
+- Disk-persisted configuration.
+
+## 4.4 ProxySQL admin interface
+
+ProxySQL commonly provides an administrative interface, often listening on port 6032, while client traffic commonly uses port 6033. Ports can be changed.
+
+Example:
+
+```bash
+mysql -h 127.0.0.1 -P 6032 -u admin -p
+```
+
+Use the configured administrative credentials. Do not expose the admin interface publicly.
+
+## 4.5 Inspect backend servers
+
+```sql
+SELECT hostgroup_id, hostname, port, status, weight
+FROM mysql_servers;
+```
+
+## 4.6 Add backend servers
+
+Illustrative example:
+
+```sql
+INSERT INTO mysql_servers
+(hostgroup_id, hostname, port)
+VALUES
+(10, '10.20.30.10', 3306),
+(20, '10.20.30.11', 3306),
+(20, '10.20.30.12', 3306);
+```
+
+Here, hostgroup 10 is intended for the writer and hostgroup 20 for readers. Actual topology and monitoring rules must be configured.
+
+## 4.7 Load configuration into runtime
+
+ProxySQL commonly separates configuration tables, runtime configuration and disk persistence.
+
+Typical workflow:
+
+```sql
+LOAD MYSQL SERVERS TO RUNTIME;
+SAVE MYSQL SERVERS TO DISK;
+```
+
+Apply the corresponding commands for users and query rules when changed. Confirm the command syntax for the installed version.
+
+## 4.8 Query rules
+
+Query rules can route statements to hostgroups based on matching conditions.
+
+Illustrative rule:
+
+```sql
+INSERT INTO mysql_query_rules
+(rule_id, active, match_pattern, destination_hostgroup, apply)
+VALUES
+(100, 1, '^SELECT', 20, 1);
+```
+
+This is only a simplified demonstration. Broad SELECT routing can send transaction-dependent or session-dependent reads to a replica incorrectly.
+
+## 4.9 Transaction-aware routing
+
+A robust policy must consider:
+- Transactions.
+- Autocommit.
+- Session variables.
+- Temporary tables.
+- User variables.
+- Prepared statements.
+- Stored procedures.
+- Read-after-write consistency.
+- Locking reads.
+
+Do not route every statement solely by its first SQL keyword.
+
+## 4.10 Monitor ProxySQL
+
+Useful runtime tables include:
+- `stats_mysql_connection_pool`
+- `stats_mysql_query_digest`
+- `stats_mysql_processlist`
+- `stats_mysql_global`
+
+Example:
+
+```sql
+SELECT *
+FROM stats_mysql_connection_pool;
+```
+
+Review connection usage, free connections, errors and backend status.
+
+## 4.11 ProxySQL operational considerations
+
+- Protect the admin interface.
+- Use separate frontend and backend credentials.
+- Secure proxy-to-database connections with TLS where required.
+- Persist configuration.
+- Monitor proxy resource usage.
+- Test failover and routing behavior.
+- Keep proxy versions supported.
+
+# 5. MySQL Router
+
+## 5.1 What is MySQL Router?
+
+MySQL Router is a lightweight middleware component designed to route client connections to MySQL servers. It is commonly deployed with MySQL InnoDB Cluster and other supported topologies.
+
+## 5.2 Common routing roles
+
+A typical InnoDB Cluster deployment may expose:
+- Read/write routing to the primary.
+- Read-only routing to secondary members.
+
+Router ports depend on configuration.
+
+## 5.3 Architecture
+
+```text
+Applications
+     |
+     v
+MySQL Router
+     |
+     +---------------------+
+     |                     |
+     v                     v
+Read/Write Endpoint    Read-Only Endpoint
+     |                     |
+     v                     v
+Cluster Primary       Eligible Secondaries
+```
+
+## 5.4 Bootstrap with InnoDB Cluster
+
+MySQL Router can be bootstrapped against a supported InnoDB Cluster metadata configuration.
+
+Illustrative command:
+
+```bash
+mysqlrouter --bootstrap clusteradmin@cluster-seed.example.internal:3306
+```
+
+The bootstrap process prompts for credentials and generates configuration. Use an appropriately privileged bootstrap account and follow the version-specific documentation.
+
+## 5.5 Inspect configuration
+
+A generated configuration commonly includes routing sections with:
+- Bind address.
+- Bind port.
+- Routing strategy.
+- Metadata cache configuration.
+- Destination cluster or metadata cache.
+
+Do not assume generated port values.
+
+## 5.6 Routing behavior
+
+Router can use cluster metadata and topology state to select eligible destinations. It is not a general SQL query-rule engine like ProxySQL.
+
+## 5.7 Health and failover
+
+When integrated with a supported cluster, Router can update routing based on topology metadata. Applications must still handle disconnects and retry safe operations.
+
+## 5.8 Router limitations
+
+MySQL Router does not replace:
+- MySQL InnoDB Cluster.
+- Database replication.
+- Backup and recovery.
+- Application transaction design.
+- SQL-level authorization.
+
+It routes connections; it does not make an unsafe read-after-write operation consistent by itself.
+
+# 6. MaxScale – MariaDB
+
+## 6.1 What is MariaDB MaxScale?
+
+MariaDB MaxScale is a database proxy that provides routing, monitoring, filtering and high-availability capabilities for supported MariaDB and MySQL-compatible environments.
+
+Feature availability depends on MaxScale release and licensing.
+
+## 6.2 Common components
+
+- Services.
+- Listeners.
+- Servers.
+- Monitors.
+- Routers.
+- Filters.
+- Users and credentials.
+
+## 6.3 Architecture
+
+```text
+Applications
+     |
+     v
+MariaDB MaxScale
+     |
+     +-------------------+
+     |                   |
+     v                   v
+Read/Write Service   Read Connection Service
+     |                   |
+     v                   v
+   Primary              Replicas
+```
+
+## 6.4 Configuration concepts
+
+A MaxScale configuration typically defines:
+- Database servers.
+- A replication or Galera monitor.
+- A router service.
+- A listener.
+- Authentication and credentials.
+
+## 6.5 Illustrative configuration
+
+The following is conceptual and must be adapted to the installed MaxScale version:
+
+```ini
+[db-primary]
+type=server
+address=10.20.30.10
+port=3306
+protocol=MariaDBBackend
+
+[db-replica-1]
+type=server
+address=10.20.30.11
+port=3306
+protocol=MariaDBBackend
+
+[replication-monitor]
+type=monitor
+module=mariadbmon
+servers=db-primary,db-replica-1
+user=maxscale_monitor
+password=REPLACE_WITH_SECRET
+
+[readwrite-service]
+type=service
+router=readwritesplit
+servers=db-primary,db-replica-1
+user=maxscale_service
+password=REPLACE_WITH_SECRET
+
+[readwrite-listener]
+type=listener
+service=readwrite-service
+protocol=MariaDBClient
+port=4006
+```
+
+Exact module names, protocol values, user requirements and configuration syntax may differ by release. Use secure secret handling supported by the deployment.
+
+## 6.6 Read/write split router
+
+MaxScale's read/write split functionality can route reads and writes according to its routing policy and session handling.
+
+Test:
+- Transaction boundaries.
+- Session state.
+- Read-after-write behavior.
+- Prepared statements.
+- Stored procedures.
+- Failover behavior.
+
+## 6.7 Monitor configuration
+
+The monitor requires a dedicated account with the documented monitoring privileges. Do not use a global database administrator account for routine monitoring.
+
+## 6.8 Operational considerations
+
+- Protect the MaxScale admin interface.
+- Restrict listener exposure.
+- Secure backend connections.
+- Monitor service and server state.
+- Test failover.
+- Understand edition and feature licensing.
+- Keep configuration in controlled version management without secrets.
+
+# 7. HAProxy
+
+## 7.1 What is HAProxy?
+
+HAProxy is a general-purpose TCP and HTTP load balancer and proxy. It can distribute TCP connections to MySQL or MariaDB backends using health checks and balancing algorithms.
+
+HAProxy is not inherently a SQL-aware query router.
+
+## 7.2 TCP proxy architecture
+
+```text
+Applications
+     |
+     v
+HAProxy TCP Listener
+     |
+     +------------+------------+
+     |            |            |
+     v            v            v
+  DB Node 1    DB Node 2    DB Node 3
+```
+
+## 7.3 Basic TCP configuration
+
+Illustrative HAProxy configuration:
+
+```haproxy
+frontend mysql_frontend
+    bind 10.20.30.20:3306
+    mode tcp
+    default_backend mysql_backend
+
+backend mysql_backend
+    mode tcp
+    balance leastconn
+    option tcp-check
+    server db1 10.20.30.10:3306 check
+    server db2 10.20.30.11:3306 check
+```
+
+This is a generic TCP example, not a safe primary/replica write-routing design. Do not balance writes across independent database servers.
+
+## 7.4 Primary-only backend
+
+For a primary endpoint, configure only the currently valid writer or integrate a reliable external mechanism that updates backend eligibility after role changes.
+
+A TCP port check alone does not establish that a server is the correct writable primary.
+
+## 7.5 Health checks
+
+HAProxy can check whether a TCP endpoint accepts connections. More advanced database role checks require additional integration or an external health-check mechanism.
+
+## 7.6 Load-balancing algorithms
+
+Common algorithms include:
+- Round robin.
+- Least connections.
+- Static round robin.
+- Source hashing.
+- Other supported algorithms depending on HAProxy version.
+
+Choose based on connection duration, workload distribution and session requirements.
+
+## 7.7 HAProxy limitations
+
+HAProxy TCP mode does not parse SQL semantics. It cannot safely decide that one SELECT is replica-safe and another must use the primary based only on database transaction semantics.
+
+# 8. Read/Write Splitting
+
+## 8.1 What is read/write splitting?
+
+Read/write splitting routes write operations to a writable primary and eligible read operations to replicas.
+
+## 8.2 Typical architecture
+
+```text
+                Application
+                     |
+                     v
+               SQL Proxy
+                 /     \
+                /       \
+             Writes     Reads
+               |          |
+               v          v
+            Primary    Read Replicas
+```
+
+## 8.3 Benefits
+
+- Offloads eligible read workload.
+- Can increase aggregate read capacity.
+- Separates writer and reader endpoints.
+- Centralizes some routing policy.
+
+## 8.4 Risks
+
+- Replication lag.
+- Read-after-write inconsistency.
+- Transaction state.
+- Session variables.
+- Locking reads.
+- Stored procedures.
+- Temporary tables.
+- Query classification errors.
+
+## 8.5 Read-after-write consistency
+
+Example:
+1. Application inserts a row on the primary.
+2. Application immediately queries a replica.
+3. The replica has not applied the transaction yet.
+4. The query returns stale or missing data.
+
+Possible strategies:
+- Route dependent reads to the primary.
+- Use a consistency-aware routing policy.
+- Wait for an appropriate replication position where supported.
+- Use application-level consistency tokens.
+- Design workflows to tolerate eventual consistency.
+
+## 8.6 Transaction pinning
+
+Once a transaction starts, statements must remain on the same backend session and server as required by transaction semantics.
+
+A proxy must not move statements from an active transaction to another server.
+
+## 8.7 Safe read candidates
+
+Some simple, independent SELECT statements may be candidates for replica routing. However, SQL text alone does not always reveal whether a read is safe to move.
+
+## 8.8 Writes
+
+INSERT, UPDATE, DELETE and DDL generally require writer routing in a conventional primary/replica topology. Stored procedures and statements with side effects need careful treatment.
+
+# 9. Read Replica Routing
+
+## 9.1 What is read-replica routing?
+
+Read-replica routing distributes eligible reads among replicas based on health, policy, load and application consistency requirements.
+
+## 9.2 Replica eligibility
+
+Before routing reads, verify:
+- Replica is online.
+- Replication receiver and applier are healthy.
+- Replica is sufficiently current for the workload.
+- Replica is not in a maintenance state.
+- Required schemas and data are available.
+- Resource capacity is adequate.
+
+## 9.3 Replica lag
+
+Lag can cause stale reads. Monitor replication state and position progress, not only one lag number.
+
+## 9.4 Weighted routing
+
+A proxy may assign different weights to replicas based on capacity.
+
+Example concept:
+
+```text
+Replica A: weight 3
+Replica B: weight 1
+```
+
+The first replica may receive a larger share of eligible traffic, depending on the proxy's algorithm.
+
+## 9.5 Read routing policies
+
+Possible policies:
+- Round robin.
+- Least connections.
+- Weighted distribution.
+- Application-selected endpoint.
+- Session-consistent routing.
+- Lag-aware routing where supported.
+
+## 9.6 Do not route all SELECT statements blindly
+
+SELECT statements may:
+- Lock rows.
+- Depend on temporary tables.
+- Read session variables.
+- Call stored procedures with side effects.
+- Depend on a preceding write.
+- Require read-after-write consistency.
+
+Use tested routing rules.
+
+## 9.7 Replica overload
+
+Monitor per-replica:
+- CPU.
+- Memory.
+- Disk I/O.
+- Active sessions.
+- Query latency.
+- Replication apply workload.
+- Connection count.
+
+Uneven traffic distribution can overload one replica while others remain underutilized.
+
+# 10. Connection Management
+
+## 10.1 Connection management responsibilities
+
+Manage:
+- Connection creation.
+- Authentication.
+- Pool acquisition.
+- Idle handling.
+- Validation.
+- Session reset.
+- Timeouts.
+- Reconnection.
+- Graceful shutdown.
+
+## 10.2 Server timeouts
+
+Inspect relevant settings:
+
+```sql
+SHOW VARIABLES LIKE 'wait_timeout';
+SHOW VARIABLES LIKE 'interactive_timeout';
+SHOW VARIABLES LIKE 'connect_timeout';
+SHOW VARIABLES LIKE 'net_read_timeout';
+SHOW VARIABLES LIKE 'net_write_timeout';
+```
+
+Names and defaults can differ.
+
+## 10.3 Proxy and application timeouts
+
+Coordinate:
+- Application acquisition timeout.
+- Application connection lifetime.
+- Proxy frontend timeout.
+- Proxy backend idle timeout.
+- Database idle timeout.
+- Firewall/NAT idle timeout.
+- TCP keepalive.
+
+A mismatch can cause the application to reuse a connection that the proxy, firewall or server has already closed.
+
+## 10.4 Reconnection strategy
+
+Applications should:
+- Detect broken connections.
+- Reconnect with bounded retry.
+- Use exponential backoff and jitter where appropriate.
+- Avoid retrying non-idempotent writes without transaction outcome checks.
+- Reinitialize session state.
+- Avoid retry storms during outages.
+
+## 10.5 Graceful draining
+
+During proxy or database maintenance:
+1. Stop assigning new work to the target.
+2. Allow safe in-flight work to complete.
+3. Handle long-running sessions.
+4. Redirect new connections.
+5. Confirm the node is drained.
+6. Perform maintenance.
+7. Reintroduce the node after health verification.
+
+## 10.6 Session reset
+
+When a pooled connection is reused, ensure it does not carry unsafe state from a previous borrower.
+
+Review driver and proxy support for:
+- Reset connection.
+- Rollback on return.
+- Autocommit restoration.
+- Session variable cleanup.
+- Prepared statement cleanup.
+
+# 11. Query Routing
+
+## 11.1 What is query routing?
+
+Query routing chooses a database backend for a statement or session based on policy, query characteristics, topology and consistency requirements.
+
+## 11.2 Routing layers
+
+Routing may happen at:
+- Application code.
+- Database driver.
+- Proxy.
+- Service discovery layer.
+- Infrastructure load balancer.
+
+Each layer has different visibility into SQL and session state.
+
+## 11.3 Routing by operation type
+
+A simple conceptual policy:
+
+| Operation | Typical destination |
+|---|---|
+| INSERT | Primary |
+| UPDATE | Primary |
+| DELETE | Primary |
+| DDL | Primary or designated writer |
+| Independent SELECT | Eligible replica |
+| Locking SELECT | Primary in common topologies |
+| Read-after-write SELECT | Primary or consistency-aware destination |
+
+Actual policy must account for transactions, stored procedures and product behavior.
+
+## 11.4 Query rules
+
+A SQL-aware proxy may support rules based on:
+- SQL patterns.
+- User.
+- Schema.
+- Client address.
+- Query attributes.
+- Transaction state.
+- Destination hostgroup.
+
+Rules must be ordered and tested carefully.
+
+## 11.5 Query classification risks
+
+Naive regular expressions may misclassify:
+- Comments.
+- CTEs.
+- Stored procedure calls.
+- Multi-statement requests.
+- SELECT statements with side effects.
+- Locking reads.
+- Session-dependent statements.
+
+## 11.6 Routing tests
+
+Test:
+- Read-only SELECT.
+- INSERT followed by SELECT.
+- Transaction with multiple statements.
+- SELECT FOR UPDATE.
+- Temporary table use.
+- Prepared statements.
+- Stored procedures.
+- DDL.
+- Backend failover.
+
+## 11.7 Query routing observability
+
+Record:
+- Rule matched.
+- Selected hostgroup or backend.
+- Query latency.
+- Backend errors.
+- Retry behavior.
+- Routing fallback.
+- Replica lag at routing time where available.
+
+# 12. Load Balancing
+
+## 12.1 What is load balancing?
+
+Load balancing distributes client connections or requests across multiple eligible backend servers.
+
+## 12.2 Common algorithms
+
+### Round robin
+
+Distributes new connections sequentially across eligible servers.
+
+### Least connections
+
+Prefers the server with fewer active connections.
+
+### Weighted balancing
+
+Assigns different traffic shares based on configured weights.
+
+### Source hashing
+
+Maps a client source identity to a backend, which can provide a degree of affinity but may distribute unevenly.
+
+## 12.3 Connection balancing versus query balancing
+
+Connection-level balancing chooses a backend when a connection is established. Query-level balancing can choose a backend for individual statements if the proxy supports safe multiplexing and routing.
+
+These are not equivalent.
+
+## 12.4 Long-lived connections
+
+With long-lived connections, round-robin connection distribution may not reflect actual query load. A server can receive fewer connections but still process heavier queries.
+
+## 12.5 Health checks
+
+A backend should be eligible only when it is healthy for the intended role.
+
+For database systems, health may include:
+- TCP reachability.
+- Database responsiveness.
+- Read-only or writable role.
+- Replication state.
+- Replication lag.
+- Maintenance state.
+- Application-specific readiness.
+
+## 12.6 Avoid balancing writes across replicas
+
+In a conventional single-primary replication topology, do not distribute writes to read replicas. Use a topology designed for multi-writer operation if that is an explicit requirement.
+
+## 12.7 Failover versus load balancing
+
+Load balancing distributes work across eligible nodes. Failover changes the destination after a failure or role transition.
+
+A load balancer does not automatically provide safe database promotion, fencing or data consistency.
+
+## 12.8 High availability considerations
+
+Plan for:
+- Proxy redundancy.
+- Virtual IP or DNS strategy.
+- Health-check correctness.
+- Database role detection.
+- Split-brain prevention.
+- Client retry behavior.
+- Session interruption.
+- Operational failback.
+
+# 13. Connection Monitoring
+
+## 13.1 Database-side monitoring
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Threads_connected';
+SHOW GLOBAL STATUS LIKE 'Threads_running';
+SHOW GLOBAL STATUS LIKE 'Max_used_connections';
+SHOW GLOBAL STATUS LIKE 'Connections';
+SHOW GLOBAL STATUS LIKE 'Aborted_connects';
+```
+
+## 13.2 Process list
+
+```sql
+SHOW FULL PROCESSLIST;
+```
+
+Review active and sleeping sessions, user, host, state and time.
+
+## 13.3 Group sessions by user and host
+
+```sql
+SELECT
+    USER,
+    SUBSTRING_INDEX(HOST, ':', 1) AS client_host,
+    COMMAND,
+    COUNT(*) AS sessions
+FROM information_schema.PROCESSLIST
+GROUP BY USER, client_host, COMMAND
+ORDER BY sessions DESC;
+```
+
+Column names and visibility vary by version.
+
+## 13.4 Pool-side monitoring
+
+Track:
+- Total pool connections.
+- Active connections.
+- Idle connections.
+- Pending acquisition requests.
+- Pool wait time.
+- Acquisition timeouts.
+- Connection creation rate.
+- Connection validation failures.
+- Connection lifetime.
+- Connection errors.
+
+## 13.5 ProxySQL monitoring
+
+Review:
+
+```sql
+SELECT *
+FROM stats_mysql_connection_pool;
+```
+
+Also inspect query digest and process-list statistics where appropriate.
+
+## 13.6 HAProxy monitoring
+
+Use the configured HAProxy statistics endpoint or socket with restricted access. Monitor frontend sessions, backend status, queue length, errors and server health.
+
+## 13.7 MySQL Router monitoring
+
+Monitor process availability, routing ports, logs, metadata-cache state and application connection errors. Use the supported Router diagnostics for the deployed version.
+
+## 13.8 MaxScale monitoring
+
+Monitor services, listeners, server states, monitor state, routing statistics and logs through supported MaxScale interfaces.
+
+## 13.9 Alert examples
+
+Potential alerts:
+- Connection usage near configured capacity for a sustained interval.
+- Connection acquisition timeout rate increasing.
+- Pool wait time above application objective.
+- Backend unavailable.
+- Proxy listener unavailable.
+- Replica lag above policy.
+- Authentication failures increasing.
+- Backend connection errors increasing.
+
+Use workload-specific thresholds and duration windows.
+
+# 14. Pool Performance Optimization
+
+## 14.1 Main tuning objective
+
+Optimize application response time and database throughput while keeping connection usage, memory and concurrency within safe limits.
+
+## 14.2 Pool sizing
+
+A pool that is too small can create application-side waiting. A pool that is too large can overload the database.
+
+Measure:
+- Request concurrency.
+- Database query duration.
+- Pool wait time.
+- Active connections.
+- Database CPU and I/O.
+- Lock contention.
+- Throughput.
+
+Increase pool size only when evidence shows that the pool is the limiting factor and the database can handle more concurrent work.
+
+## 14.3 Little's Law as a planning aid
+
+A useful queueing relationship is:
+
+```text
+Concurrency = Throughput × Average time in system
+```
+
+For example, if database work completes at 80 operations per second and average database time is 0.05 seconds:
+
+```text
+Estimated in-flight database operations
+= 80 × 0.05
+= 4
+```
+
+This is a simplified estimate. Real systems have latency distributions, bursts, multiple statements per request and resource contention.
+
+## 14.4 Avoid excessive concurrency
+
+Too many concurrent queries can cause:
+- CPU scheduling overhead.
+- Lock contention.
+- Buffer-pool pressure.
+- Storage queue growth.
+- Increased tail latency.
+
+Pool size should be measured, not selected solely from application thread count.
+
+## 14.5 Acquisition timeout
+
+Set an acquisition timeout that:
+- Allows normal short bursts.
+- Fails fast enough to protect the application.
+- Fits within the end-to-end request deadline.
+
+Do not let requests wait indefinitely for a connection.
+
+## 14.6 Idle and lifetime tuning
+
+Coordinate pool idle timeout and maximum lifetime with:
+- Database timeouts.
+- Proxy timeouts.
+- Firewall idle timeouts.
+- Network device behavior.
+- Credential rotation.
+- Maintenance windows.
+
+## 14.7 Connection warm-up
+
+Creating all connections at startup can produce a connection storm. Use controlled pool initialization and ramp-up for large application fleets.
+
+## 14.8 Retry storms
+
+During database failure, unbounded retries can overload a recovering service. Use:
+- Exponential backoff.
+- Random jitter.
+- Bounded attempts.
+- Circuit breakers where appropriate.
+- Request deadlines.
+- Idempotency controls.
+
+## 14.9 Proxy sizing
+
+Monitor proxy:
+- CPU.
+- Memory.
+- File descriptors.
+- Frontend connections.
+- Backend connections.
+- Queues.
+- Network throughput.
+- TLS handshake rate.
+- Query-rule processing.
+
+A proxy can become the bottleneck even when database servers have capacity.
+
+## 14.10 Benchmark changes
+
+For each tuning change:
+1. Record baseline.
+2. Change one relevant parameter.
+3. Run representative workload.
+4. Measure throughput and latency percentiles.
+5. Check database and proxy resources.
+6. Verify errors and consistency.
+7. Keep or roll back based on evidence.
+
+---
+
+# Reference Architecture Patterns
+
+## Pattern A – Small application with direct connections
+
+```text
+Application
+    |
+    v
+MySQL Primary
+```
+
+Appropriate when connection demand is modest and direct connection management is sufficient.
+
+## Pattern B – Application-side connection pool
+
+```text
+Application Instances
+    |
+    v
+Connection Pools
+    |
+    v
+MySQL Primary
+```
+
+Useful for reducing repeated connection establishment and controlling per-instance connection demand.
+
+## Pattern C – ProxySQL with primary and replicas
+
+```text
+Applications
+    |
+    v
+ProxySQL
+    |
+    +---- Writer Hostgroup ---- Primary
+    |
+    +---- Reader Hostgroup --- Replica 1
+                          \--- Replica 2
+```
+
+Useful when SQL-aware routing, hostgroups and query rules are required.
+
+## Pattern D – MySQL InnoDB Cluster with Router
+
+```text
+Applications
+    |
+    v
+MySQL Router
+    |
+    v
+MySQL InnoDB Cluster
+    |
+    +---- Primary
+    +---- Secondary
+    +---- Secondary
+```
+
+Useful for supported MySQL cluster routing patterns.
+
+## Pattern E – MariaDB replication with MaxScale
+
+```text
+Applications
+    |
+    v
+MariaDB MaxScale
+    |
+    +---- Primary
+    +---- Replica 1
+    +---- Replica 2
+```
+
+Useful for MariaDB-aware routing and monitoring in supported topologies.
+
+## Pattern F – HAProxy TCP endpoint
+
+```text
+Applications
+    |
+    v
+HAProxy
+    |
+    v
+Role-appropriate Database Backend
+```
+
+Useful for TCP endpoint distribution and health checking. Database role awareness requires additional integration.
+
+---
+
+# Practical DBA Labs
+
+Use a non-production environment. Do not introduce routing or failover changes directly into production without a tested rollback plan.
+
+## Lab 1 – Inspect connection architecture
+
+Connect directly to a test server and document the connection path, port, TLS status and authentication method.
+
+**Expected outcome:** A connection architecture diagram.
+
+## Lab 2 – Review connection limits
+
+Inspect `max_connections`, `Threads_connected` and `Max_used_connections`.
+
+**Expected outcome:** A connection utilization baseline.
+
+## Lab 3 – Estimate application connection demand
+
+Calculate total potential connections from application instance count and per-instance pool limits.
+
+**Expected outcome:** A connection capacity worksheet.
+
+## Lab 4 – Implement an application connection pool
+
+Configure a test application pool with bounded minimum and maximum sizes.
+
+**Expected outcome:** Reused connections and measurable pool statistics.
+
+## Lab 5 – Test pool acquisition timeout
+
+Use controlled concurrency to exhaust the test pool.
+
+**Expected outcome:** Understand waiters, acquisition latency and timeout behavior.
+
+## Lab 6 – Test stale connection handling
+
+Simulate an idle connection being closed by a test server or proxy timeout.
+
+**Expected outcome:** Verify validation and reconnect behavior.
+
+## Lab 7 – Install ProxySQL in a lab
+
+Deploy ProxySQL and configure one test backend.
+
+**Expected outcome:** Application connects through ProxySQL.
+
+## Lab 8 – Configure ProxySQL hostgroups
+
+Create separate writer and reader hostgroups in a lab topology.
+
+**Expected outcome:** Verified backend registration and health state.
+
+## Lab 9 – Test ProxySQL query rules
+
+Create carefully scoped test rules and verify routing with proxy statistics.
+
+**Expected outcome:** A documented routing-rule test.
+
+## Lab 10 – Test ProxySQL transaction behavior
+
+Test a transaction, temporary table and read-after-write workflow.
+
+**Expected outcome:** Identify unsafe routing cases.
+
+## Lab 11 – Bootstrap MySQL Router
+
+Bootstrap Router against a supported test InnoDB Cluster.
+
+**Expected outcome:** Generated routing configuration and working endpoints.
+
+## Lab 12 – Test Router endpoint behavior
+
+Connect to read/write and read-only endpoints and verify backend selection.
+
+**Expected outcome:** Confirmed Router routing behavior.
+
+## Lab 13 – Deploy MariaDB MaxScale
+
+Configure test servers, monitor, service and listener using the installed version's supported syntax.
+
+**Expected outcome:** Application access through MaxScale.
+
+## Lab 14 – Test MaxScale read/write splitting
+
+Run controlled read and write statements and inspect routing behavior.
+
+**Expected outcome:** Verified routing with transaction considerations documented.
+
+## Lab 15 – Configure HAProxy TCP mode
+
+Create a TCP frontend and backend for a test database endpoint.
+
+**Expected outcome:** Working TCP proxy path.
+
+## Lab 16 – Test HAProxy health checks
+
+Stop or isolate a lab backend and observe health-check behavior.
+
+**Expected outcome:** Confirm backend state changes and client behavior.
+
+## Lab 17 – Compare balancing algorithms
+
+Test round robin and least-connections behavior using controlled connection durations.
+
+**Expected outcome:** Understand connection distribution differences.
+
+## Lab 18 – Test replica routing
+
+Generate test writes and independent reads. Observe replica state and lag.
+
+**Expected outcome:** A read-routing consistency test.
+
+## Lab 19 – Monitor connection pools
+
+Collect active, idle, waiting and timeout metrics from an application pool.
+
+**Expected outcome:** A pool monitoring dashboard.
+
+## Lab 20 – Tune pool size
+
+Change pool size incrementally under a repeatable workload.
+
+**Expected outcome:** Compare throughput, p95/p99 latency and database resource usage.
+
+## Lab 21 – Simulate a connection storm
+
+Restart a test application fleet or ramp up clients in a controlled manner.
+
+**Expected outcome:** Identify connection establishment spikes and recovery behavior.
+
+## Lab 22 – Test proxy maintenance and draining
+
+Remove a lab backend from service, allow in-flight work to finish and reintroduce it.
+
+**Expected outcome:** A documented maintenance procedure.
+
+---
+
+# Production DBA Checklist
+
+## Connection capacity
+
+- [ ] `max_connections` is based on measured demand.
+- [ ] Administrative and monitoring capacity is reserved.
+- [ ] Application pool totals are calculated across all instances.
+- [ ] Connection usage and maximum observed usage are monitored.
+- [ ] Memory impact of high connection limits is understood.
+- [ ] Connection errors are alerted.
+
+## Application pools
+
+- [ ] Pool maximum is bounded.
+- [ ] Pool acquisition timeout is configured.
+- [ ] Idle timeout and lifetime are coordinated with infrastructure.
+- [ ] Connections are returned in a clean state.
+- [ ] Transactions are committed or rolled back.
+- [ ] Stale connection handling is tested.
+- [ ] Retry behavior is bounded.
+
+## Proxies and routers
+
+- [ ] Proxy admin interfaces are restricted.
+- [ ] Backend credentials are protected.
+- [ ] TLS is configured where required.
+- [ ] Configuration is persisted and version-controlled securely.
+- [ ] Proxy resources are monitored.
+- [ ] High availability of the proxy layer is planned.
+- [ ] Failover and maintenance behavior are tested.
+
+## Routing and replicas
+
+- [ ] Writes go to the correct writer.
+- [ ] Read routing is transaction-aware.
+- [ ] Read-after-write consistency is addressed.
+- [ ] Replica health and lag are monitored.
+- [ ] Locking reads are routed safely.
+- [ ] Session state is handled correctly.
+- [ ] Stored procedures and prepared statements are tested.
+
+## Load balancing
+
+- [ ] Balancing algorithm matches workload.
+- [ ] Long-lived connections are considered.
+- [ ] Health checks validate the intended database role.
+- [ ] A TCP check is not mistaken for writer-role validation.
+- [ ] Failover and failback are documented.
+- [ ] Split-brain prevention is handled by the database topology.
+
+## Monitoring and performance
+
+- [ ] Frontend and backend connection counts are monitored separately.
+- [ ] Pool wait time is tracked.
+- [ ] Connection acquisition errors are tracked.
+- [ ] Query latency and throughput are measured.
+- [ ] Proxy queues and backend health are monitored.
+- [ ] Tuning changes are benchmarked and reversible.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What is a database connection?
+
+It is a client-server communication session used for authentication, session state, SQL execution and result transfer.
+
+## 2. What is the difference between a frontend and backend connection?
+
+A frontend connection is from an application to a proxy. A backend connection is from the proxy to a database server.
+
+## 3. What does max_connections control?
+
+It controls the configured maximum number of simultaneous client connections accepted by the database, subject to product-specific reserved or administrative connection behavior.
+
+## 4. Does a connected thread mean a query is running?
+
+No. A session may be sleeping or idle. `Threads_running` and process state provide additional context.
+
+## 5. Why can too many connections reduce performance?
+
+They increase memory use, scheduling overhead and concurrency, which can increase contention and latency.
+
+## 6. What is connection pooling?
+
+It reuses established connections so applications do not repeatedly create and authenticate new database sessions.
+
+## 7. What is the difference between active and idle pool connections?
+
+Active connections are checked out for work. Idle connections are available for reuse.
+
+## 8. What is pool acquisition timeout?
+
+It is the maximum time a request waits to obtain a connection from the pool.
+
+## 9. Should pool size equal application thread count?
+
+Not automatically. Pool size should be based on measured database concurrency, query duration, throughput and resource capacity.
+
+## 10. Can a larger connection pool improve performance?
+
+Only when the pool is the bottleneck and the database can handle additional concurrency. Otherwise, it can make performance worse.
+
+## 11. What is ProxySQL?
+
+A MySQL-compatible database proxy that provides connection handling, hostgroups, query rules, monitoring and routing.
+
+## 12. What is a ProxySQL hostgroup?
+
+A logical group of backend database servers used as a routing destination.
+
+## 13. What is a ProxySQL query rule?
+
+A rule that matches configured query or session characteristics and can select a destination hostgroup or apply other routing behavior.
+
+## 14. Why should SELECT routing not rely only on a regular expression?
+
+A SELECT may depend on transaction state, temporary tables, session variables, locking or a preceding write.
+
+## 15. What is MySQL Router?
+
+A lightweight MySQL routing component commonly used with InnoDB Cluster to expose read/write and read-only connection endpoints.
+
+## 16. Is MySQL Router a general SQL query-rule engine?
+
+No. It primarily routes connections using supported topology and routing configuration; it is not equivalent to ProxySQL's SQL query-rule capabilities.
+
+## 17. What is MariaDB MaxScale?
+
+A MariaDB database proxy that provides routing, monitoring, filters and supported high-availability features.
+
+## 18. What is HAProxy?
+
+A general-purpose load balancer and proxy that can distribute TCP connections to database endpoints.
+
+## 19. Is HAProxy SQL-aware in TCP mode?
+
+No. TCP mode forwards connections and does not interpret SQL transaction semantics.
+
+## 20. What is read/write splitting?
+
+Sending writes to the primary and eligible reads to replicas.
+
+## 21. What is read-after-write inconsistency?
+
+A read routed to a lagging replica may not yet see a write that was committed on the primary.
+
+## 22. How can read-after-write consistency be handled?
+
+Route dependent reads to the primary, use a consistency-aware policy, or use an appropriate replication-position wait or application consistency mechanism.
+
+## 23. What is transaction pinning?
+
+Keeping all statements in a transaction on the same backend session and database server as required for transaction correctness.
+
+## 24. Why should SELECT FOR UPDATE usually go to the primary?
+
+It is a locking read that must operate against the authoritative writable transaction context in a conventional primary/replica design.
+
+## 25. What is replica lag?
+
+The delay between a transaction being committed on the source and being applied or visible on a replica.
+
+## 26. What is least-connections balancing?
+
+A strategy that prefers the backend with fewer active connections.
+
+## 27. Is round-robin connection distribution equal to query-load distribution?
+
+No. Long-lived connections and different query costs can cause uneven work even when connection counts appear balanced.
+
+## 28. What is the difference between load balancing and failover?
+
+Load balancing distributes work among eligible backends. Failover changes service to a surviving or promoted backend after a failure.
+
+## 29. Why is a TCP health check insufficient for primary selection?
+
+A replica can accept TCP connections while remaining read-only. Role-aware health checking is required for writer selection.
+
+## 30. What should be monitored in a connection pool?
+
+Active and idle connections, waiters, acquisition latency, timeouts, connection creation rate and validation failures.
+
+## 31. Why coordinate timeout settings across application, proxy and database?
+
+Mismatched idle or lifetime settings can cause one layer to close a connection while another layer still considers it reusable.
+
+## 32. What is a connection storm?
+
+A sudden large increase in connection creation, often after an application restart or service recovery.
+
+## 33. How can retry storms be prevented?
+
+Use bounded retries, exponential backoff, jitter, request deadlines and circuit breakers where appropriate.
+
+## 34. What is graceful connection draining?
+
+Stopping new work from reaching a target while allowing safe in-flight operations to finish before maintenance or removal.
+
+## 35. Can a proxy replace database replication?
+
+No. A proxy routes connections or queries; replication maintains data copies between database servers.
+
+## 36. Can a proxy replace backups?
+
+No. Routing and failover do not provide historical recovery or protection against logical corruption.
+
+## 37. Why should proxy configuration be persisted?
+
+Runtime changes may be lost after restart if they are not saved using the proxy's supported persistence mechanism.
+
+## 38. What is the risk of routing writes to multiple replicas?
+
+In a conventional single-primary topology, replicas are not independent writers. Doing so can cause errors or data divergence.
+
+## 39. How should pool size be tuned?
+
+Change it incrementally under a representative workload while measuring throughput, tail latency, pool wait time and database resource utilization.
+
+## 40. What is the key principle of connection architecture design?
+
+Control connection concurrency, preserve session and transaction correctness, route only eligible work, and monitor every layer from application pool to database backend.
+
+---
+
+# Recommended Learning Sequence
+
+1. Understand direct and proxy-based connection architecture.
+2. Learn connection limits and capacity planning.
+3. Implement application-side pooling.
+4. Study ProxySQL architecture and query rules.
+5. Study MySQL Router with InnoDB Cluster.
+6. Study MariaDB MaxScale and read/write splitting.
+7. Learn HAProxy TCP load balancing and health checks.
+8. Design replica routing and consistency policies.
+9. Monitor connections and pool behavior.
+10. Benchmark and optimize pool and proxy settings.
+
+# Official Documentation and References
+
+## MySQL
+
+- [MySQL Reference Manual](https://dev.mysql.com/doc/refman/en/)
+- [Server System Variables](https://dev.mysql.com/doc/refman/en/server-system-variables.html)
+- [Server Status Variables](https://dev.mysql.com/doc/refman/en/server-status-variables.html)
+- [MySQL Router Documentation](https://dev.mysql.com/doc/mysql-router/en/)
+- [InnoDB Cluster](https://dev.mysql.com/doc/mysql-shell/en/innodb-cluster.html)
+- [Replication](https://dev.mysql.com/doc/refman/en/replication.html)
+
+## MariaDB
+
+- [MariaDB Server Documentation](https://mariadb.com/docs/server/)
+- [MariaDB MaxScale Documentation](https://mariadb.com/docs/maxscale/)
+- [MariaDB Replication](https://mariadb.com/docs/server/ha-and-performance/standard-replication/)
+
+## ProxySQL
+
+- [ProxySQL Documentation](https://proxysql.com/documentation/)
+- [ProxySQL GitHub](https://github.com/sysown/proxysql)
+
+## HAProxy
+
+- [HAProxy Documentation](https://www.haproxy.org/documentation/)
+- [HAProxy Configuration Manual](https://docs.haproxy.org/)
+
+## Connection pooling and drivers
+
+- [Connector/J Documentation](https://dev.mysql.com/doc/connector-j/en/)
+- [MySQL Connector/Python](https://dev.mysql.com/doc/connector-python/en/)
+- [HikariCP Documentation](https://github.com/brettwooldridge/HikariCP)
+
+---
+
+**Module 14 complete – Connection Pooling and Load Balancing.**
+
+Next recommended module: **Module 15 – Advanced Administration and Automation**, covering scheduled events, stored programs, partition administration, operational automation, upgrades and enterprise DBA workflows.

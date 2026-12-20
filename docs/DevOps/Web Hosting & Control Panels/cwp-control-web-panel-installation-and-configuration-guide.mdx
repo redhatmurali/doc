@@ -1,0 +1,771 @@
+---
+title: "Control Web Panel (CWP) – Installation and Configuration"
+description: "A practical Linux administrator guide to installing, configuring, securing and operating Control Web Panel hosting."
+sidebar_position: 4
+---
+
+# Control Web Panel (CWP) – Installation and Configuration
+
+Control Web Panel (CWP) is an independent Linux hosting control panel. It is not cPanel, DirectAdmin, Plesk or HestiaCP. CWP provides an administrator interface and customer-facing hosting interface for managing websites, PHP, databases, email, DNS, SSL certificates, accounts and server services.
+
+This guide follows the current CWP product and installation documentation. CWP changes its supported operating systems, software versions and feature availability over time. Verify the live documentation before installing or upgrading a production server.
+
+> **Critical installation warning:** CWP requires a clean, minimal operating-system installation and a static public IP. CWP does not provide an uninstaller. Removing it requires reinstalling the operating system. Do not install it on a server that already contains production websites, mailboxes, databases or another control panel.
+
+## 1. Understand CWP
+
+### 1.1 CWP components
+
+| Component | Role |
+|---|---|
+| CWP Admin Panel | Server-wide administration and service management |
+| CWP User Panel | Hosting customer management |
+| CWPpro | Paid edition that unlocks additional features |
+| CWP Secure Kernel | Optional/plan-dependent security and account-isolation capability |
+| CWP services | Web, PHP, database, DNS, mail, SSL and backup management |
+| CWP migration tools | Account migration from supported control panels and CWP servers |
+
+CWP has its own menus, scripts, service integration and configuration approach. Do not apply cPanel WHM commands, DirectAdmin CustomBuild commands or configuration paths to CWP unless CWP documentation explicitly instructs you to do so.
+
+### 1.2 Hosting stack
+
+The current CWP product supports a configurable stack that can include:
+
+- Apache
+- Nginx
+- Varnish
+- LiteSpeed Enterprise (requires its own licence)
+- PHP versions and PHP-FPM
+- LSPHP / LSAPI and LSAPI-Cache options
+- MySQL / MariaDB
+- PostgreSQL and MongoDB options
+- Postfix and Dovecot
+- Roundcube webmail
+- DNS service
+- Let's Encrypt / AutoSSL
+- phpMyAdmin
+- WordPress Manager and script installer
+
+Not every option is enabled by default or available in every edition and OS release. Confirm feature availability in your CWP version.
+
+## 2. Supported operating systems
+
+CWP is designed for the RHEL family of Linux distributions on x86-64. It is not an Ubuntu, Debian or ARM control panel.
+
+The official installation and supported-systems pages have slightly different levels of detail. For a new deployment, prefer an OS explicitly tested and recommended in the current supported-systems matrix.
+
+| OS family / release | Guidance |
+|---|---|
+| AlmaLinux 10 | Listed by CWP as tested and recommended for new servers |
+| AlmaLinux 9 | Tested and recommended |
+| AlmaLinux 8 | Tested; check lifecycle and current support status |
+| Rocky Linux 9 | Tested |
+| Rocky Linux 10 / 8 | Listed in installation guidance; verify current tested status before production |
+| CentOS 7 / EL7 | Legacy; do not select for a new production deployment |
+| Other RHEL-compatible distributions | Installer acceptance does not necessarily mean officially tested support |
+
+**Recommended approach:** use a current AlmaLinux release explicitly listed as tested by CWP. Check the [supported systems page](https://control-webpanel.com/supported-systems) and [installation guide](https://control-webpanel.com/installation-instructions) on the day you build the server.
+
+CWP does not support Ubuntu, Debian or ARM according to its supported-systems page.
+
+## 3. Hardware and server planning
+
+CWP's installation documentation specifies at least 2 GB RAM on a 64-bit OS and recommends 4 GB or more. These are installation-level requirements, not a sensible target for every shared-hosting workload.
+
+Practical planning examples:
+
+| Workload | Example starting point |
+|---|---|
+| Lab / evaluation | 2–4 vCPU, 4–8 GB RAM |
+| Small hosting server | 4–8 vCPU, 8–16 GB RAM |
+| Busy shared hosting | 8–16 vCPU, 16–32 GB RAM or more |
+| Database-heavy hosting | Additional RAM and fast SSD/NVMe |
+| Mail-heavy hosting | Extra storage and I/O capacity for mailboxes and queues |
+
+Capacity depends on concurrent PHP workers, database workload, traffic, mail volume, backup windows and account isolation. Benchmark with realistic workloads.
+
+### 3.1 Storage planning
+
+Plan for:
+
+- Operating system and CWP files.
+- Customer home directories and website files.
+- MySQL/MariaDB data.
+- Mailboxes and mail queues.
+- Logs and temporary files.
+- Backup staging and local retention, if used.
+
+Use SSD or NVMe for active hosting workloads where possible. Monitor both filesystem capacity and inode consumption. Keep backup copies off the hosting server.
+
+## 4. Network and hostname preparation
+
+CWP requires a static public IP. Dynamic, sticky and internal-only IP addresses are not supported by the official installation instructions.
+
+Prepare the following before installation:
+
+- Static public IPv4 address.
+- Subnet mask and default gateway.
+- Unique server FQDN.
+- DNS A record for the hostname.
+- Reverse DNS (PTR) control if sending email.
+- Provider console or rescue access.
+- Firewall and provider-level port access.
+
+### 4.1 Choose a unique hostname
+
+Use a hostname that is not the same as a domain hosted on the server.
+
+Example:
+
+```bash
+hostnamectl set-hostname srv1.example.com
+hostnamectl status
+hostname -f
+```
+
+Create the matching DNS A record. Configure PTR through the IP provider; it is not normally controlled by adding a record in the hosting DNS zone.
+
+### 4.2 Verify the server
+
+```bash
+cat /etc/os-release
+uname -m
+hostname -f
+ip address
+ip route
+df -h
+df -i
+free -h
+timedatectl
+```
+
+Confirm the machine is x86-64 and the selected OS is supported by the current CWP release.
+
+## 5. Prepare a clean operating system
+
+1. Provision a minimal installation of a supported AlmaLinux or Rocky Linux release.
+2. Do not pre-install another hosting panel.
+3. Do not manually configure Apache, Nginx, PHP, MariaDB, Postfix or Dovecot before CWP installation.
+4. Configure the static IP, gateway and hostname.
+5. Confirm outbound DNS and HTTPS connectivity.
+6. Update the OS.
+7. Reboot into the updated kernel.
+8. Take a provider snapshot if available.
+
+CWP's installer installs and configures its hosting stack. Pre-existing service configurations can cause conflicts.
+
+### 5.1 Update AlmaLinux / Rocky Linux
+
+```bash
+dnf -y update
+reboot
+```
+
+After reconnecting:
+
+```bash
+uptime
+uname -r
+hostname -f
+```
+
+Use the package manager appropriate to the OS release. Do not use legacy CentOS 7 repository-repair commands on current AlmaLinux systems.
+
+## 6. Install Control Web Panel
+
+### 6.1 Official installer
+
+The current CWP installation guide documents a common installer for supported EL8, EL9 and EL10 systems. It detects the operating system.
+
+Run as root on the fresh server:
+
+```bash
+cd /usr/local/src
+curl -Lo cwp-latest https://centos-webpanel.com/cwp-latest
+sh cwp-latest
+```
+
+Use the installer command published on the official CWP installation page if it changes. Verify the source and TLS connection before execution.
+
+### 6.2 Installation log
+
+CWP documents the full installation log at:
+
+```bash
+/var/log/cwp-install.log
+```
+
+Inspect it if installation reports errors:
+
+```bash
+tail -n 100 /var/log/cwp-install.log
+```
+
+Do not run multiple installer processes at the same time. If installation fails, identify the first meaningful error and resolve it before retrying.
+
+### 6.3 Reboot after installation
+
+The current installation guide instructs administrators to reboot after installation:
+
+```bash
+reboot
+```
+
+Wait for the server to return, then verify SSH and panel connectivity.
+
+## 7. First login to the CWP Admin Panel
+
+The current CWP installation documentation gives the Admin Panel URL in this form:
+
+```text
+http://SERVER-IP:2030/
+```
+
+Log in using the `root` account and the server's root password, as described in the installation documentation. Replace `SERVER-IP` with the actual public IP.
+
+Immediately after login:
+
+1. Set the administrator contact email.
+2. Confirm the hostname and server IP.
+3. Configure the shared IP.
+4. Create the hosting package.
+5. Configure nameservers or external DNS.
+6. Review web server and PHP settings.
+7. Review database and mail services.
+8. Configure SSL for panel and hosted domains.
+9. Configure backups and notifications.
+10. Restrict administrative access.
+
+Do not leave the panel exposed over plain HTTP for routine administration. Configure and verify secure access using the current CWP-supported panel SSL procedure.
+
+## 8. Understand the CWP Admin and User Panels
+
+### 8.1 Admin Panel
+
+The administrator manages the server and hosting platform:
+
+- Server information and health.
+- IP addresses.
+- Hosting packages.
+- User accounts.
+- Web server and PHP versions.
+- Database services.
+- Mail services.
+- DNS and nameservers.
+- SSL certificates.
+- Backups.
+- Security and firewall.
+- Service status and logs.
+
+Menu names can change between CWP releases.
+
+### 8.2 User Panel
+
+A hosting customer uses the User Panel for account-level tasks such as:
+
+- Domain and subdomain management.
+- Website files and FTP.
+- Databases and database users.
+- Email accounts and forwarding.
+- DNS records, where permitted.
+- SSL management, where enabled.
+- Application installation and WordPress management.
+- Backups, subject to administrator policy.
+
+Create a test user account and validate the complete customer workflow before selling hosting.
+
+## 9. Configure IP addresses and nameservers
+
+### 9.1 Shared IP
+
+CWP's installation guide asks the administrator to configure the shared IP after the first login.
+
+Confirm:
+
+- The IP is assigned to the server interface.
+- The provider's gateway and routing are correct.
+- The IP is selected in the CWP configuration.
+- The IP is used consistently in DNS and virtual hosts.
+
+For additional IPs, confirm provider routing and CWP's documented IP configuration procedure.
+
+### 9.2 Nameserver design
+
+If CWP will host authoritative DNS:
+
+1. Choose nameserver hostnames, such as `ns1.example.com` and `ns2.example.com`.
+2. Create A records for the nameserver hostnames.
+3. Register glue records at the registrar where required.
+4. Configure the nameservers in CWP.
+5. Create a test DNS zone.
+6. Verify authoritative responses over UDP and TCP.
+7. Confirm external delegation before moving production domains.
+
+For production, use a separate secondary DNS server or a supported DNS-cluster design. Two nameserver names on one server do not provide infrastructure redundancy.
+
+### 9.3 External DNS
+
+If DNS is hosted externally, create and maintain:
+
+- A / AAAA records.
+- MX records.
+- SPF.
+- DKIM.
+- DMARC.
+- Records for the server hostname and mail hostnames.
+
+Keep external DNS aligned with the actual service IPs.
+
+## 10. Web server stack
+
+CWP supports several web server arrangements. Choose a stack based on application compatibility, performance and operational skill. Do not assume that all combinations are active by default.
+
+### 10.1 Apache
+
+Apache is included in the standard installation described by CWP's current installation documentation.
+
+Review:
+
+- Virtual host configuration.
+- MPM and worker model.
+- KeepAlive and timeout settings.
+- PHP handler integration.
+- TLS configuration.
+- Access and error logs.
+- Compression and caching.
+
+### 10.2 Nginx
+
+CWP supports Nginx as a web server and as a reverse proxy in supported configurations.
+
+Review:
+
+- Listener ports.
+- Upstream backend.
+- Proxy headers.
+- Request body and timeout limits.
+- Static file delivery.
+- TLS termination.
+- Access and error logs.
+
+### 10.3 Nginx + Apache
+
+The CWP website describes a configuration where Nginx handles public HTTP/HTTPS traffic and forwards dynamic requests to Apache on an internal backend port. This can preserve Apache `.htaccess` compatibility while using Nginx for static content.
+
+Understand the exact generated port and proxy layout in your installed CWP release. Do not copy port numbers from another server without checking its configuration.
+
+### 10.4 Varnish
+
+CWP lists Varnish as an available option. If enabled:
+
+- Understand the request path and backend.
+- Exclude login, admin, cart and personalised pages.
+- Avoid caching private or authenticated responses.
+- Test purge and bypass behaviour.
+- Monitor hit ratio and backend health.
+
+### 10.5 LiteSpeed Enterprise and LSPHP
+
+CWP lists LiteSpeed Enterprise as an option requiring its own licence. CWP also advertises LSPHP / LSAPI and LSAPI-Cache options. These are not the same thing as a free LiteSpeed Enterprise licence.
+
+Confirm the feature, licence and OS requirements before selecting the stack.
+
+## 11. PHP and PHP-FPM
+
+CWP provides PHP version management. Available PHP versions depend on the OS release and current CWP software repositories.
+
+The current supported-systems page lists PHP 7.4 and newer on EL9/EL10, and a wider range on EL7/EL8. Do not deploy end-of-life PHP versions for new applications.
+
+For each domain:
+
+1. Select an application-compatible PHP version.
+2. Select the supported handler, such as PHP-FPM or LSAPI where available.
+3. Enable only required PHP extensions.
+4. Configure memory and execution limits.
+5. Configure upload limits.
+6. Enable OPcache where appropriate.
+7. Keep runtimes patched.
+8. Test the site after changing the PHP handler.
+
+Common extensions include:
+
+- `mysqli` and `pdo_mysql`
+- `curl`
+- `mbstring`
+- `xml`
+- `zip`
+- `gd` or `imagick`
+- `intl`
+- `opcache`
+- `fileinfo`
+- `openssl`
+
+### 11.1 PHP-FPM tuning
+
+Tune process counts based on measured memory use and concurrency. Monitor:
+
+- Active and idle workers.
+- Maximum children reached.
+- Request latency.
+- Slow request logs.
+- Memory consumption.
+- PHP errors.
+
+Increasing PHP worker counts without RAM calculations can cause swapping and service instability.
+
+## 12. MySQL and MariaDB
+
+The CWP installation documentation describes MariaDB 10.11 as part of the standard package installation. The current supported-systems page also lists MariaDB 11.4 as an available option. Confirm the installed version and supported upgrade path before changing it.
+
+Review:
+
+- Database version and lifecycle.
+- Bind address and network exposure.
+- Root and application credentials.
+- Connection limits.
+- Buffer pool sizing.
+- Slow query logging.
+- Database storage growth.
+- Backup and restore procedures.
+
+Keep database access private unless remote access is required. Restrict remote connections by firewall and use least-privilege database accounts.
+
+### 12.1 Database account practices
+
+- Create a separate database for each application.
+- Create a dedicated database user.
+- Grant only the privileges the application needs.
+- Avoid sharing credentials across customers.
+- Store credentials securely.
+- Test database restores.
+
+CWP also lists PostgreSQL and MongoDB as available database options. Verify how they are installed, managed and supported in your edition before using them for customer workloads.
+
+## 13. Email services
+
+The current CWP product page identifies Postfix, Dovecot and Roundcube as its email stack.
+
+| Component | Purpose |
+|---|---|
+| Postfix | SMTP mail transfer |
+| Dovecot | IMAP / POP3 mailbox access |
+| Roundcube | Webmail interface |
+| Antispam / antivirus | Filtering, depending on installed features |
+| DKIM / SPF | Domain-level sender authentication |
+
+Do not substitute Exim instructions from a different control panel.
+
+### 13.1 Mail DNS records
+
+| Record | Purpose |
+|---|---|
+| MX | Mail exchanger |
+| A / AAAA | Mail hostname resolution |
+| PTR | Reverse DNS, controlled by IP provider |
+| SPF | Authorised sending sources |
+| DKIM | Cryptographic domain signing |
+| DMARC | SPF/DKIM alignment policy and reporting |
+
+Publish one valid SPF record per domain. Start DMARC in monitoring mode while identifying legitimate senders, then move to enforcement when ready.
+
+### 13.2 Mail security and deliverability
+
+- Configure PTR with the IP provider.
+- Enable DKIM signing.
+- Publish SPF and DMARC.
+- Use TLS for mailbox and submission connections.
+- Monitor mail queues and delivery failures.
+- Apply per-account sending limits.
+- Investigate compromised accounts.
+- Monitor IP reputation.
+- Do not send unsolicited bulk email.
+
+## 14. SSL and AutoSSL
+
+CWP advertises SSL and Let's Encrypt integration. Use the certificate-management workflow available in your installed version.
+
+For each domain:
+
+1. Confirm DNS points to the correct server.
+2. Confirm the domain can complete certificate validation.
+3. Issue the certificate.
+4. Verify hostname coverage.
+5. Verify the certificate chain.
+6. Confirm renewal is enabled.
+7. Monitor renewal failures and expiry.
+
+Test a website:
+
+```bash
+curl -I https://example.com
+```
+
+Also inspect certificate expiry and chain validity. A successful HTTPS response alone does not prove the certificate is correctly configured.
+
+## 15. Hosting packages and customer accounts
+
+Create a hosting package before provisioning customer accounts.
+
+Define limits for:
+
+- Disk space.
+- Bandwidth.
+- Domains and subdomains.
+- Email accounts.
+- Databases.
+- FTP accounts.
+- Other resources exposed by the current CWP release.
+
+Then:
+
+1. Create a test package.
+2. Create a test user.
+3. Assign the correct shared or dedicated IP.
+4. Add a domain.
+5. Create a database and mailbox.
+6. Issue SSL.
+7. Test file, DNS and email access.
+8. Confirm that the user cannot access another account's data.
+
+Use separate accounts for separate customers. Avoid giving customers server-level root access.
+
+## 16. WordPress Manager and script installer
+
+CWP advertises a WordPress Manager and a built-in script installer for applications such as WordPress, Joomla and Moodle.
+
+Use these features only after confirming availability in your edition and release.
+
+For WordPress hosting:
+
+- Keep WordPress core, themes and plugins updated.
+- Use a supported PHP version.
+- Enforce HTTPS.
+- Use unique database credentials.
+- Configure backups before updates.
+- Test restore and staging workflows.
+- Monitor file changes and vulnerable components.
+- Avoid granting unnecessary file or database permissions.
+
+## 17. Security hardening
+
+### 17.1 Administrative access
+
+- Use SSH keys where practical.
+- Restrict SSH and CWP panel access by source IP or VPN.
+- Use strong, unique credentials.
+- Protect panel access with HTTPS.
+- Keep provider console access available.
+- Do not share root credentials with customers.
+- Review administrator login history.
+
+### 17.2 Firewall and web application protection
+
+CWP advertises CSF firewall and ModSecurity integration. Availability and setup can depend on the installed CWP release and support plan.
+
+- Enable only required services and ports.
+- Keep firewall rules consistent with the active firewall manager.
+- Use ModSecurity with an appropriate ruleset where supported.
+- Review false positives before enforcing restrictive rules.
+- Monitor blocked requests and authentication failures.
+
+### 17.3 Account isolation
+
+CWP advertises CWP Secure Kernel and per-site isolation capabilities. Check the current plan and documentation for the exact protection included.
+
+Do not assume that a feature is active merely because it appears on the product website. Verify the installed feature status and test isolation safely.
+
+### 17.4 General system security
+
+- Apply OS and CWP updates.
+- Remove unused services.
+- Keep PHP and database software patched.
+- Apply least privilege to files and database users.
+- Avoid `777` permissions.
+- Protect backups and credentials.
+- Monitor outbound mail and suspicious processes.
+- Keep a documented recovery path.
+
+## 18. Backup and recovery
+
+Configure backups for:
+
+- Website files.
+- Databases.
+- Mail data.
+- Account configuration and metadata.
+- Relevant custom configuration.
+
+Store backup copies off-server. Restrict access and encrypt sensitive backups.
+
+Example retention policy:
+
+| Backup type | Example retention |
+|---|---|
+| Daily | 7 days |
+| Weekly | 4 weeks |
+| Monthly | 3–6 months |
+
+Adjust retention to storage capacity and recovery objectives.
+
+### 18.1 Restore testing
+
+1. Select a representative account backup.
+2. Restore it to an isolated test environment.
+3. Verify website files and ownership.
+4. Verify database contents.
+5. Verify mail data if included.
+6. Test application functionality.
+7. Record recovery duration and issues.
+8. Update the recovery procedure.
+
+A successful backup job does not prove that the backup can be restored.
+
+## 19. Monitoring and maintenance
+
+Monitor:
+
+- CPU load and saturation.
+- RAM and swap.
+- Disk capacity and inode usage.
+- Disk latency and I/O wait.
+- Network throughput and errors.
+- CWP panel availability.
+- Apache and Nginx health.
+- PHP-FPM worker utilisation.
+- MariaDB availability and slow queries.
+- Postfix queue and delivery failures.
+- Dovecot health.
+- DNS availability.
+- SSL expiry.
+- Backup success.
+- Authentication failures and suspicious processes.
+
+Useful Linux commands:
+
+```bash
+uptime
+free -h
+df -h
+df -i
+top
+ps aux --sort=-%mem | head
+ss -tulpn
+systemctl --failed
+journalctl -p warning -b
+```
+
+For central monitoring, integrate suitable exporters and collect metrics in Prometheus and Grafana. Validate service names and log paths on the actual CWP release rather than assuming they match another distribution.
+
+## 20. Troubleshooting
+
+### 20.1 Installer fails
+
+- Confirm a fresh supported OS.
+- Confirm static IP and valid FQDN.
+- Check DNS and outbound connectivity.
+- Check free disk space.
+- Review `/var/log/cwp-install.log`.
+- Resolve the first actual error before retrying.
+
+### 20.2 Admin Panel is inaccessible
+
+- Confirm the server is reachable.
+- Check that the panel port is allowed by the firewall and provider.
+- Verify the CWP panel service.
+- Check hostname and certificate configuration.
+- Review system resources and logs.
+- Use provider console access if SSH is unavailable.
+
+### 20.3 Website returns HTTP 500
+
+- Review the domain error log.
+- Check Apache/Nginx and PHP handler status.
+- Verify PHP version and required extensions.
+- Check application logs.
+- Check file ownership and permissions.
+- Check memory and worker limits.
+- Roll back the last change if it caused the issue.
+
+### 20.4 Email is not delivered
+
+- Verify MX, SPF, DKIM, DMARC and PTR.
+- Confirm Postfix and Dovecot status.
+- Inspect mail queue and mail logs.
+- Check remote SMTP responses and rate limits.
+- Verify outbound port 25 availability.
+- Check sending IP reputation.
+- Investigate compromised accounts.
+
+### 20.5 DNS does not resolve
+
+- Verify authoritative nameservers.
+- Check glue records and registrar delegation.
+- Confirm zone records.
+- Test UDP and TCP DNS.
+- Check firewall rules.
+- Allow for resolver caching and TTL.
+
+### 20.6 Disk usage is high
+
+- Check account quotas and inode usage.
+- Identify large logs, mailboxes, backups and temporary files.
+- Review database growth.
+- Confirm backup retention.
+- Do not delete active database or system files without understanding their role.
+
+## 21. Migration from another hosting panel
+
+CWP advertises migration support from other hosting panels, including cPanel, Plesk, DirectAdmin, aaPanel, CyberPanel and HestiaCP.
+
+For a safe migration:
+
+1. Build a new server with a supported clean OS.
+2. Install and configure CWP.
+3. Create a migration plan and inventory.
+4. Back up source accounts.
+5. Migrate a test account first.
+6. Verify files, databases, email, DNS and SSL.
+7. Lower DNS TTL ahead of the final cutover.
+8. Schedule the migration window.
+9. Synchronise final changes.
+10. Switch DNS and monitor traffic and mail delivery.
+11. Keep the source server available until validation is complete.
+
+Do not assume every source-panel feature or custom configuration will migrate identically. Test application behaviour and email authentication after migration.
+
+## 22. Production deployment checklist
+
+- [ ] Fresh minimal supported OS installed.
+- [ ] x86-64 architecture confirmed.
+- [ ] Static public IP configured.
+- [ ] Unique FQDN hostname configured.
+- [ ] DNS A record and PTR plan completed.
+- [ ] OS updated and rebooted.
+- [ ] Provider snapshot or recovery plan prepared.
+- [ ] CWP installed from the official installer.
+- [ ] Installer log reviewed.
+- [ ] Admin Panel access secured with HTTPS.
+- [ ] Shared IP configured.
+- [ ] Hosting package and test account created.
+- [ ] Web server and PHP handler tested.
+- [ ] Database service secured.
+- [ ] DNS or external DNS configured.
+- [ ] Postfix/Dovecot and mail authentication configured, if used.
+- [ ] SSL issuance and renewal tested.
+- [ ] Firewall and ModSecurity reviewed.
+- [ ] Backups stored off-server.
+- [ ] Restore test completed.
+- [ ] Monitoring and alerting enabled.
+- [ ] Migration and recovery procedures documented.
+
+## 23. Official CWP references
+
+- [CWP official website](https://control-webpanel.com/)
+- [Official installation instructions](https://control-webpanel.com/installation-instructions)
+- [Supported systems and software versions](https://control-webpanel.com/supported-systems)
+- [CWP documentation portal](https://docs.control-webpanel.com/)
+- [CWP installation documentation](https://docs.control-webpanel.com/docs/getting-started/installation)
+- [Installing on AlmaLinux / Rocky Linux](https://docs.control-webpanel.com/docs/getting-started/installation/installing-on-almalinux-rocky-linux-10-9-8)
+- [CWP forum](https://forum.centos-webpanel.com/)
+
+Always check the current official documentation for OS support, installer commands, service versions, panel ports, edition requirements and upgrade procedures before making production changes.

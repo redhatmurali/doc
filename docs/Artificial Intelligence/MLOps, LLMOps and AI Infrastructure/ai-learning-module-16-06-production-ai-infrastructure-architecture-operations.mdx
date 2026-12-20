@@ -1,0 +1,555 @@
+---
+title: Module 16.6 – Production AI Infrastructure Architecture and Operations
+description: Bring MLOps, LLMOps, inference, GPU infrastructure and security together in an end-to-end production AI platform.
+sidebar_position: 6
+---
+
+# Production AI Infrastructure Architecture and Operations
+
+## 1. Purpose of this lesson
+
+This lesson connects the previous five lessons into a practical production architecture. It focuses on the responsibilities of an AI platform, infrastructure and operations engineer.
+
+By the end, you should be able to:
+
+- Design an end-to-end AI platform.
+- Separate control plane and data plane responsibilities.
+- Plan compute, storage, networking and model serving.
+- Define operational objectives and runbooks.
+- Plan capacity, cost and disaster recovery.
+- Build a practical deployment and operations lab.
+
+## 2. Reference architecture
+
+```text
+                  Users / Applications
+                          |
+                          v
+                 DNS / Load Balancer
+                          |
+                          v
+                API Gateway / WAF
+                          |
+              +-----------+-----------+
+              |                       |
+              v                       v
+        Frontend / UI             API services
+                                      |
+                 +--------------------+------------------+
+                 |                    |                  |
+                 v                    v                  v
+          Authentication       Conversation API     Job API
+                                      |
+                 +--------------------+------------------+
+                 |                    |                  |
+                 v                    v                  v
+             PostgreSQL             Redis           Event pipeline
+                 |                    |                  |
+                 v                    v                  v
+          Transaction data       Cache / limits      ClickHouse
+
+                      Model serving layer
+                              |
+                  +-----------+-----------+
+                  |                       |
+                  v                       v
+             LLM inference            Embedding service
+                  |                       |
+                  v                       v
+               GPU pool               Retrieval index
+
+          Object storage: models, datasets, documents, checkpoints
+
+       Observability: logs, metrics, traces, evaluation and alerts
+```
+
+This is a logical reference architecture. Components may be combined or omitted in a smaller deployment.
+
+## 3. Control plane and data plane
+
+### Control plane
+
+Manages the platform:
+
+- Model registry.
+- Deployment configuration.
+- Scheduling policy.
+- Identity and access.
+- Model and prompt versions.
+- Quotas.
+- Policy and approvals.
+- Infrastructure configuration.
+
+### Data plane
+
+Processes application workloads:
+
+- Inference requests.
+- Embedding requests.
+- Retrieval.
+- Training jobs.
+- Document processing.
+- Agent tool calls.
+
+Separating these responsibilities can improve governance and operational clarity.
+
+## 4. Environment separation
+
+Use separate environments for:
+
+- Development.
+- Experimentation.
+- Staging.
+- Production.
+
+Separate credentials, storage paths, model registries or namespaces where appropriate.
+
+Do not let experimental jobs access production datasets or production secrets by default.
+
+## 5. Model release lifecycle
+
+A controlled model release may follow:
+
+```text
+Training run
+    |
+    v
+Evaluation report
+    |
+    v
+Registry candidate
+    |
+    v
+Security and compatibility checks
+    |
+    v
+Approval
+    |
+    v
+Staging deployment
+    |
+    v
+Smoke / load / quality tests
+    |
+    v
+Canary or controlled rollout
+    |
+    v
+Production
+    |
+    v
+Monitoring and rollback readiness
+```
+
+Record the model, prompt, dataset, code and runtime versions used by the release.
+
+## 6. Infrastructure capacity planning
+
+Capacity planning begins with workload requirements.
+
+Collect:
+
+- Requests per second.
+- Concurrent requests.
+- Input token distribution.
+- Output token distribution.
+- Target time to first token.
+- Target total latency.
+- Availability objective.
+- Model size and precision.
+- Context length.
+- Peak-to-average traffic.
+- Batch and training demand.
+
+Do not size infrastructure from model parameter count alone.
+
+## 7. GPU capacity planning process
+
+1. Select the model and inference engine.
+2. Estimate model weight memory.
+3. Estimate KV cache for target context and concurrency.
+4. Include runtime and temporary allocations.
+5. Confirm hardware support.
+6. Benchmark representative requests.
+7. Measure throughput and latency.
+8. Test failure and restart behaviour.
+9. Add headroom.
+10. Define scale-out and admission-control rules.
+
+Use actual benchmark results to validate estimates.
+
+## 8. Capacity example
+
+Suppose a service needs to handle concurrent generation requests. Do not translate the expected request count directly into a GPU count.
+
+First measure:
+
+- Tokens per second per GPU.
+- Memory use per active sequence.
+- Average and high-percentile prompt length.
+- Average and high-percentile output length.
+- Queueing delay.
+- GPU utilisation.
+- Provider or engine error rate.
+
+Then calculate capacity with a safety margin and test peak traffic. The correct capacity depends on the selected model, engine and hardware.
+
+## 9. Storage architecture
+
+Use storage according to workload:
+
+| Storage | Primary role |
+|---|---|
+| PostgreSQL | Transactional metadata and application records |
+| Redis | Cache, counters and short-lived state |
+| ClickHouse | Analytics and event queries |
+| Object storage | Datasets, models, checkpoints and files |
+| Local NVMe | Temporary staging and fast model loading |
+| Vector index | Embedding similarity retrieval |
+
+Define lifecycle, backup, replication, encryption and access policies for each.
+
+## 10. Networking
+
+AI infrastructure may need high-bandwidth paths for:
+
+- GPU-to-GPU communication.
+- Distributed training.
+- Model artifact downloads.
+- Dataset reads.
+- Inference traffic.
+- Storage access.
+
+Measure network throughput and latency. Check NIC speed, switch capacity, MTU consistency, routing and congestion. Do not assume a 10 GbE NIC means the entire path operates at 10 GbE.
+
+## 11. Kubernetes platform layout
+
+A Kubernetes-based platform may use node pools:
+
+- General-purpose control and API nodes.
+- GPU inference nodes.
+- GPU training nodes.
+- CPU worker nodes.
+- Storage or data service nodes.
+
+Use labels, taints, tolerations and resource requests to keep workloads on suitable nodes.
+
+Protect cluster control plane access and restrict who can schedule privileged or GPU workloads.
+
+## 12. Workload priority
+
+Example priority classes:
+
+1. Critical online inference.
+2. Interactive embeddings and retrieval.
+3. Background document processing.
+4. Scheduled evaluation.
+5. Model training and fine-tuning.
+6. Experimental workloads.
+
+The exact order depends on business requirements. Use quotas and scheduling policies to prevent low-priority experiments from starving production traffic.
+
+## 13. Reliability objectives
+
+Define service-level indicators (SLIs), service-level objectives (SLOs) and operational alerts.
+
+Examples:
+
+- Availability.
+- Request success rate.
+- p95 and p99 latency.
+- Time to first token.
+- Queue wait time.
+- Job completion rate.
+- Model-serving error rate.
+- Retrieval success.
+- Cost per completed task.
+
+Choose objectives from user needs and business impact. Avoid promising a target before measuring the system.
+
+## 14. Operational runbooks
+
+A runbook should include:
+
+- Symptom and impact.
+- Severity.
+- Initial checks.
+- Commands and dashboards.
+- Safe mitigation.
+- Escalation contact or role.
+- Recovery validation.
+- Evidence to preserve.
+- Follow-up actions.
+
+Keep runbooks version controlled and test them during exercises.
+
+## 15. Runbook: GPU out-of-memory
+
+Initial checks:
+
+```bash
+nvidia-smi
+nvidia-smi pmon
+```
+
+Investigate:
+
+1. Which process is using the GPU?
+2. Did concurrency increase?
+3. Did context length increase?
+4. Did the model or precision change?
+5. Is KV cache growing?
+6. Did a second workload land on the same GPU?
+7. Did a memory leak occur?
+
+Mitigation may include reducing admission, lowering concurrency, moving workloads, restarting an unhealthy worker or rolling back a configuration. Preserve evidence before restarting when possible.
+
+## 16. Runbook: inference latency increase
+
+Check:
+
+- Request volume.
+- Queue depth.
+- Time to first token.
+- Decode speed.
+- Model provider latency.
+- GPU utilisation and memory.
+- CPU preprocessing.
+- Retrieval and database latency.
+- Network errors.
+- Recent model or prompt changes.
+
+Do not immediately add GPUs before locating the bottleneck.
+
+## 17. Runbook: provider outage
+
+If using an external model provider:
+
+1. Confirm the provider status through approved channels.
+2. Check application error rates.
+3. Stop unsafe retry storms.
+4. Apply bounded retry and backoff.
+5. Use an approved fallback only if quality and policy allow.
+6. Inform dependent application owners.
+7. Track cost and request impact.
+8. Restore normal routing after validation.
+
+Fallback models may behave differently. Test compatibility and quality before relying on them.
+
+## 18. Backup and disaster recovery
+
+Back up:
+
+- Model registry metadata.
+- Model artifacts.
+- Training datasets and manifests.
+- Application databases.
+- Prompt versions.
+- Deployment configuration.
+- Evaluation datasets.
+- Important operational documentation.
+
+Define recovery point objective (RPO) and recovery time objective (RTO) with stakeholders. Test restoration and failover rather than relying on backup job success alone.
+
+## 19. Cost management
+
+Track costs by:
+
+- Team.
+- Tenant.
+- Environment.
+- Model.
+- GPU pool.
+- Training run.
+- Feature.
+- Token usage.
+- Storage.
+- Network.
+
+Useful measures include:
+
+- Cost per request.
+- Cost per 1,000 tokens.
+- Cost per successful task.
+- GPU-hour utilisation.
+- Idle GPU cost.
+- Training run cost.
+
+A cheaper model is not automatically cheaper per successful task if it requires more retries or human correction.
+
+## 20. Operational governance
+
+Maintain:
+
+- AI system inventory.
+- Model registry.
+- Prompt registry.
+- Dataset lineage.
+- Ownership.
+- Risk classification.
+- Approval records.
+- Security findings.
+- Evaluation reports.
+- Production change history.
+- Incident records.
+
+Make it possible to identify exactly which model and prompt version served a particular request, subject to privacy and retention policy.
+
+## 21. End-to-end practical project
+
+Build a small production-style AI platform in a lab.
+
+### Phase 1: Foundation
+
+1. Prepare Linux hosts or virtual machines.
+2. Install supported GPU drivers if GPU hardware is available.
+3. Verify GPU visibility.
+4. Prepare Git repository.
+5. Prepare environment configuration.
+6. Deploy PostgreSQL and Redis.
+
+### Phase 2: Model serving
+
+1. Select a model compatible with available hardware.
+2. Select an inference engine.
+3. Deploy a model endpoint.
+4. Configure request limits.
+5. Test health and readiness.
+6. Record latency and memory.
+
+### Phase 3: Application
+
+1. Deploy a FastAPI application.
+2. Add authentication.
+3. Add conversation persistence.
+4. Connect to model serving.
+5. Add rate limiting.
+6. Add structured logging.
+
+### Phase 4: Observability
+
+1. Collect host metrics.
+2. Collect GPU metrics.
+3. Collect API metrics.
+4. Add traces.
+5. Record token usage.
+6. Create latency and error dashboards.
+7. Configure actionable alerts.
+
+### Phase 5: MLOps and LLMOps
+
+1. Track a training experiment.
+2. Register a model version.
+3. Version a prompt.
+4. Create an evaluation dataset.
+5. Run regression evaluation.
+6. Record release approval.
+7. Deploy a controlled model update.
+
+### Phase 6: Security and recovery
+
+1. Test tenant isolation.
+2. Test prompt injection.
+3. Verify artifact permissions.
+4. Test provider failure.
+5. Test GPU OOM handling.
+6. Restore a database backup.
+7. Document rollback.
+
+## 22. Suggested lab inventory
+
+Record the following for each host:
+
+| Item | Record |
+|---|---|
+| Hostname | Server identifier |
+| CPU | Model and core count |
+| RAM | Installed and available |
+| GPU | Model and count |
+| VRAM | Capacity per GPU |
+| Driver | Installed version |
+| CUDA | Toolkit/runtime details |
+| Storage | Type, capacity and throughput |
+| Network | NIC and link speed |
+| OS | Distribution and kernel |
+| Runtime | Container and framework versions |
+
+Keep this inventory updated as infrastructure changes.
+
+## 23. Production readiness review
+
+### Model and application
+
+- [ ] Model and prompt versions recorded.
+- [ ] Evaluation passed.
+- [ ] Input and output schemas validated.
+- [ ] Access control tested.
+- [ ] Fallback behaviour documented.
+
+### Infrastructure
+
+- [ ] GPU and CPU capacity tested.
+- [ ] Storage and network measured.
+- [ ] Resource limits defined.
+- [ ] Scaling policy tested.
+- [ ] Health and readiness configured.
+
+### Operations
+
+- [ ] Metrics, logs and traces available.
+- [ ] Cost and token usage monitored.
+- [ ] Runbooks reviewed.
+- [ ] Backups and restore tested.
+- [ ] Rollback process tested.
+
+### Security and governance
+
+- [ ] Secrets protected.
+- [ ] Artifact provenance recorded.
+- [ ] Prompt injection tests performed.
+- [ ] Data retention defined.
+- [ ] Risk owner assigned.
+- [ ] Applicable compliance reviewed.
+
+## 24. Knowledge check
+
+1. What is the difference between control plane and data plane?
+2. Why separate development and production environments?
+3. What information is needed for GPU capacity planning?
+4. Why is parameter count insufficient for sizing?
+5. What are RPO and RTO?
+6. Why monitor time to first token?
+7. What should a GPU OOM runbook inspect?
+8. Why should provider retries be bounded?
+9. What is cost per successful task?
+10. Why must backups be restored in a test?
+
+## 25. Final module checklist
+
+- [ ] MLOps lifecycle and registry.
+- [ ] Dataset and model versioning.
+- [ ] Training and deployment pipelines.
+- [ ] LLMOps prompt management and evaluation.
+- [ ] Tracing, token, cost and latency monitoring.
+- [ ] RAG and agent observability.
+- [ ] Inference engines and batching.
+- [ ] KV cache and quantized inference.
+- [ ] GPU architecture and CUDA.
+- [ ] VRAM and GPU capacity planning.
+- [ ] NVIDIA monitoring.
+- [ ] Multi-GPU and distributed infrastructure.
+- [ ] Object storage and Kubernetes.
+- [ ] AI workload scheduling.
+- [ ] AI security and prompt injection protection.
+- [ ] Privacy, governance and model risk.
+- [ ] Production runbooks and recovery.
+
+## 26. Further references
+
+- [Kubernetes](https://kubernetes.io/docs/)
+- [NVIDIA CUDA](https://docs.nvidia.com/cuda/)
+- [vLLM](https://docs.vllm.ai/)
+- [MLflow](https://mlflow.org/docs/latest/)
+- [OpenTelemetry](https://opentelemetry.io/docs/)
+- [Prometheus](https://prometheus.io/docs/)
+- [NIST AI RMF](https://www.nist.gov/itl/ai-risk-management-framework)

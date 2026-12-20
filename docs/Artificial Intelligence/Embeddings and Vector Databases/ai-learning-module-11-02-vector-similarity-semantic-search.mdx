@@ -1,0 +1,246 @@
+---
+title: Module 11.2 – Vector Similarity and Semantic Search
+description: Learn vector distance, similarity metrics, normalization and semantic retrieval.
+sidebar_position: 2
+---
+
+# Vector Similarity and Semantic Search
+
+## 1. Learning objectives
+
+- Explain similarity and distance in vector spaces.
+- Understand cosine similarity, Euclidean distance and dot product.
+- Recognise when normalization is important.
+- Build a simple semantic search example.
+- Understand the difference between semantic and keyword search.
+
+## 2. Similarity versus distance
+
+A vector search system compares a query vector with stored vectors.
+
+Two common approaches are:
+
+- **Similarity:** higher scores generally indicate closer matches.
+- **Distance:** lower scores generally indicate closer matches.
+
+Do not assume score direction without checking the database operator or API. Different systems expose different score conventions.
+
+## 3. Cosine similarity
+
+Cosine similarity measures the angle between two vectors:
+
+```text
+cosine_similarity(A, B) =
+(A · B) / (||A|| × ||B||)
+```
+
+It focuses on direction rather than vector magnitude.
+
+For non-zero vectors, the score is mathematically between -1 and 1. In many embedding applications, useful values are often positive, but this depends on the model and data.
+
+Example:
+
+```python
+import numpy as np
+
+a = np.array([1.0, 2.0, 3.0])
+b = np.array([2.0, 4.0, 6.0])
+
+score = np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b))
+print(score)
+```
+
+The vectors point in the same direction, so their cosine similarity is 1.
+
+## 4. Euclidean distance
+
+Euclidean distance measures straight-line distance between two points:
+
+```text
+distance(A, B) = sqrt(sum((A[i] - B[i]) ** 2))
+```
+
+Example:
+
+```python
+import numpy as np
+
+a = np.array([1.0, 2.0])
+b = np.array([4.0, 6.0])
+
+distance = np.linalg.norm(a - b)
+print(distance)  # 5.0
+```
+
+Lower Euclidean distance means the vectors are closer under this metric.
+
+## 5. Dot product similarity
+
+The dot product is:
+
+```text
+A · B = sum(A[i] × B[i])
+```
+
+Example:
+
+```python
+import numpy as np
+
+a = np.array([1.0, 2.0, 3.0])
+b = np.array([4.0, 5.0, 6.0])
+
+print(np.dot(a, b))
+```
+
+Dot product is influenced by both direction and magnitude. If vectors are normalized to unit length, dot product equals cosine similarity.
+
+## 6. Vector normalization
+
+L2 normalization divides a vector by its Euclidean norm:
+
+```python
+import numpy as np
+
+vector = np.array([3.0, 4.0])
+normalized = vector / np.linalg.norm(vector)
+
+print(normalized)
+print(np.linalg.norm(normalized))  # approximately 1
+```
+
+Normalization can make dot-product ranking equivalent to cosine ranking. However, use the model's recommended normalization behaviour and the database index's metric consistently.
+
+Do not normalize blindly when magnitude carries useful meaning or when the model expects unnormalized vectors.
+
+## 7. Metric selection
+
+| Metric | Main characteristic | Operational consideration |
+|---|---|---|
+| Cosine | Compares vector direction | Common for semantic text embeddings |
+| Euclidean / L2 | Measures geometric distance | Sensitive to scale |
+| Dot product / inner product | Includes magnitude and direction | Efficient; normalization changes interpretation |
+
+The best metric depends on the embedding model and its training objective. Evaluate with real queries and relevance labels.
+
+## 8. Semantic search
+
+Semantic search attempts to retrieve content related in meaning rather than only matching exact terms.
+
+Typical pipeline:
+
+1. Receive a user query.
+2. Apply the query encoder or model-specific prompt.
+3. Generate the query embedding.
+4. Search the vector index.
+5. Retrieve candidate records.
+6. Apply metadata filters if required.
+7. Optionally rerank candidates.
+8. Return relevant content and source references.
+
+The query and document encoding processes must be compatible.
+
+## 9. Simple semantic search with Sentence Transformers
+
+```python
+from sentence_transformers import SentenceTransformer
+import numpy as np
+
+documents = [
+    "PostgreSQL replication provides standby database copies.",
+    "WAL records support database recovery.",
+    "Linux uses systemd to manage services.",
+    "Redis stores data in memory."
+]
+
+model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+doc_vectors = model.encode(documents, normalize_embeddings=True)
+
+query = "How can I maintain a standby database?"
+query_vector = model.encode([query], normalize_embeddings=True)[0]
+
+scores = doc_vectors @ query_vector
+ranked = np.argsort(scores)[::-1]
+
+for index in ranked:
+    print(round(float(scores[index]), 4), documents[index])
+```
+
+This example uses normalized vectors and dot product, which is equivalent to cosine similarity for these vectors.
+
+## 10. Semantic search versus keyword search
+
+| Keyword search | Semantic search |
+|---|---|
+| Matches terms and lexical patterns | Matches learned semantic relationships |
+| Excellent for exact identifiers and phrases | Useful when wording varies |
+| Can use inverted indexes | Commonly uses vector indexes |
+| Often easier to explain | May be harder to interpret |
+| Can miss synonyms or paraphrases | Can return conceptually related but incorrect content |
+
+Neither approach replaces the other in every workload. Hybrid search combines lexical and vector retrieval.
+
+## 11. Search quality evaluation
+
+Prepare a test set with:
+
+- Query text.
+- Expected relevant document IDs.
+- Optional graded relevance.
+- Filters and tenant constraints.
+- Expected result count.
+
+Useful metrics include:
+
+- Precision@k: fraction of the top-k results that are relevant.
+- Recall@k: fraction of known relevant results retrieved in the top k.
+- Mean Reciprocal Rank (MRR): rewards placing the first relevant result near the top.
+- Normalized Discounted Cumulative Gain (NDCG): evaluates ranking with graded relevance.
+
+Use the same test set when comparing models, metrics and index settings.
+
+## 12. Practical lab
+
+Create a small dataset of at least 20 documents from your technical notes. Generate embeddings and test queries such as:
+
+- How does PostgreSQL recover after a crash?
+- What is used to monitor Linux services?
+- How can a database replica be maintained?
+
+For each query, record the top five results and decide whether the results are genuinely relevant.
+
+## 13. Troubleshooting
+
+| Symptom | Possible cause | Check |
+|---|---|---|
+| Relevant content is missing | Model or chunking mismatch | Review model and document segmentation |
+| Results seem unrelated | Poor model/domain fit | Evaluate another embedding model |
+| Ranking changes unexpectedly | Metric or normalization changed | Check query and stored vector processing |
+| Search is slow | Large candidate set or weak index | Inspect index and query plan |
+| Exact IDs are missed | Vector search is not lexical search | Add keyword retrieval or filters |
+
+## 14. Knowledge check
+
+1. What does cosine similarity measure?
+2. What does Euclidean distance measure?
+3. How does vector normalization affect dot product?
+4. Why must the query encoder match the document embedding approach?
+5. What is semantic search?
+6. When is keyword search useful?
+7. What is Precision@k?
+8. Why should retrieval be tested with representative queries?
+
+## 15. Lesson checklist
+
+- [ ] Calculate cosine similarity.
+- [ ] Calculate Euclidean distance.
+- [ ] Calculate dot product.
+- [ ] Normalize a vector.
+- [ ] Build a basic semantic search example.
+- [ ] Explain why hybrid retrieval can be useful.
+
+## 16. References
+
+- [NumPy linear algebra](https://numpy.org/doc/stable/reference/routines.linalg.html)
+- [Sentence Transformers](https://www.sbert.net/)
+- [Qdrant similarity search concepts](https://qdrant.tech/documentation/concepts/search/)

@@ -1,0 +1,1671 @@
+---
+title: Module 11 – InnoDB and Transaction Management
+description: Practical MySQL and MariaDB DBA reference covering InnoDB architecture, ACID, transactions, isolation levels, MVCC, undo and redo logs, locking, deadlocks and transaction troubleshooting.
+sidebar_position: 11
+---
+
+# Module 11 – InnoDB and Transaction Management
+
+## Module objectives
+
+This module explains how InnoDB manages transactions, concurrency, consistency and crash recovery in MySQL and MariaDB.
+
+After completing this module, you should be able to:
+
+- Explain InnoDB storage-engine architecture and transaction processing.
+- Apply ACID principles to real database workloads.
+- Manage transactions using `START TRANSACTION`, `COMMIT` and `ROLLBACK`.
+- Understand and compare the four standard isolation levels.
+- Explain MVCC, consistent reads and read views.
+- Understand the roles of undo and redo logs.
+- Identify row, table, gap and next-key locks.
+- Diagnose deadlocks and lock waits.
+- Troubleshoot long-running and blocked transactions.
+- Apply safe transaction-management practices in production.
+
+> **Version note:** MySQL and MariaDB share InnoDB ancestry, but implementation details, system tables, variables, instrumentation and defaults differ by release. Verify commands against the exact server version.
+
+> **Safety:** Perform locking and deadlock demonstrations in a disposable environment. Use separate sessions where indicated. Never terminate sessions or roll back business transactions without understanding their application impact.
+
+# 1. InnoDB Storage Engine Architecture
+
+## 1.1 What is InnoDB?
+
+InnoDB is a transactional storage engine used by MySQL and MariaDB. It supports:
+- ACID transactions.
+- Row-level locking.
+- Multiversion concurrency control (MVCC).
+- Foreign keys.
+- Crash recovery.
+- Redo and undo logging.
+- Consistent reads.
+
+InnoDB is the common default transactional engine in many MySQL and MariaDB installations, but verify the server configuration.
+
+## 1.2 High-level architecture
+
+```text
+                    Client Applications
+                            |
+                            v
+                    MySQL / MariaDB Server
+                            |
+                  SQL Parser and Optimizer
+                            |
+                            v
+                      InnoDB Engine
+                            |
+       +--------------------+--------------------+
+       |                    |                    |
+       v                    v                    v
+   Buffer Pool          Lock Manager       Transaction System
+       |                    |                    |
+       |                    |              +-----+------+
+       |                    |              |            |
+       v                    v              v            v
+ Data and Index         Row / Gap       Undo Log     Read Views
+    Pages                 Locks
+       |
+       +--------------------+
+       |                    |
+       v                    v
+  Redo Log             Tablespaces
+       |
+       v
+ Crash Recovery
+```
+
+This is a conceptual view. Internal components and exact execution paths vary by release.
+
+## 1.3 Major components
+
+### Buffer pool
+
+Caches data and index pages in memory. It reduces physical reads and also holds modified pages before they are flushed.
+
+### Redo log
+
+Records changes needed to reproduce modifications during crash recovery.
+
+### Undo log
+
+Stores information needed to roll back changes and support older consistent-read versions.
+
+### Lock manager
+
+Coordinates concurrent access and enforces isolation requirements.
+
+### Transaction system
+
+Tracks active transactions, read views and transaction-related state.
+
+### Tablespaces
+
+Store table and index data. InnoDB may use system, file-per-table, general, undo and temporary tablespaces depending on configuration and version.
+
+## 1.4 Clustered and secondary indexes
+
+InnoDB organizes table rows around a clustered index, normally the primary key. Secondary index entries include the primary-key value used to locate the clustered record.
+
+A compact, stable primary key can reduce secondary-index storage overhead.
+
+## 1.5 Background processing
+
+InnoDB performs background work such as:
+- Flushing dirty pages.
+- Checkpoint processing.
+- Purging obsolete row versions.
+- Change-buffer processing where supported.
+- Reading and writing pages.
+- Managing internal queues.
+
+## 1.6 Inspect the storage engine
+
+```sql
+SHOW ENGINES;
+```
+
+Inspect a table:
+
+```sql
+SHOW TABLE STATUS LIKE 'orders';
+```
+
+Or:
+
+```sql
+SHOW CREATE TABLE orders\G
+```
+
+Confirm the table's engine rather than assuming it is InnoDB.
+
+## 1.7 Inspect InnoDB status
+
+```sql
+SHOW ENGINE INNODB STATUS\G
+```
+
+This is a valuable diagnostic command for transaction, lock, deadlock, buffer-pool and I/O information. Output sections vary by release.
+
+# 2. ACID Properties
+
+ACID describes four important transaction properties.
+
+## 2.1 Atomicity
+
+A transaction is treated as one logical unit. Its changes are committed together or rolled back.
+
+Example:
+
+```sql
+START TRANSACTION;
+
+UPDATE accounts
+SET balance = balance - 100
+WHERE account_id = 10;
+
+UPDATE accounts
+SET balance = balance + 100
+WHERE account_id = 20;
+
+COMMIT;
+```
+
+If the transfer cannot complete, roll back instead of committing a partial operation.
+
+## 2.2 Consistency
+
+A transaction must preserve defined database rules and constraints when it commits.
+
+Examples:
+- Primary-key uniqueness.
+- Foreign-key integrity.
+- NOT NULL constraints.
+- Check constraints where supported and enforced.
+- Application business rules implemented correctly.
+
+The database cannot automatically guarantee every business rule unless that rule is represented and enforced by the database or application.
+
+## 2.3 Isolation
+
+Concurrent transactions should not interfere in ways prohibited by the selected isolation level.
+
+Isolation controls visibility and locking behavior. It does not mean every transaction executes without waiting.
+
+## 2.4 Durability
+
+After a successful commit, changes should survive a server crash according to the configured durability guarantees and storage behavior.
+
+Redo logging and flush settings are important to durability.
+
+## 2.5 ACID in production
+
+A DBA should review:
+- Transaction boundaries.
+- Autocommit behavior.
+- Isolation requirements.
+- Storage-engine selection.
+- Redo and flush settings.
+- Application retry behavior.
+- Backup and recovery procedures.
+
+# 3. Transaction Management
+
+## 3.1 What is a transaction?
+
+A transaction is a logical unit of database work that can contain one or more SQL statements.
+
+## 3.2 Start a transaction
+
+```sql
+START TRANSACTION;
+```
+
+`BEGIN` is also commonly used:
+
+```sql
+BEGIN;
+```
+
+## 3.3 Autocommit
+
+Inspect:
+
+```sql
+SELECT @@autocommit;
+```
+
+With autocommit enabled, each successful statement that is not part of an explicit transaction is generally committed as its own transaction.
+
+Change the current session:
+
+```sql
+SET SESSION autocommit = 0;
+```
+
+Restore:
+
+```sql
+SET SESSION autocommit = 1;
+```
+
+Be aware that changing autocommit can affect transaction boundaries and application behavior.
+
+## 3.4 Transaction example
+
+```sql
+START TRANSACTION;
+
+UPDATE inventory
+SET quantity = quantity - 2
+WHERE product_id = 501
+  AND quantity >= 2;
+
+SELECT ROW_COUNT();
+
+COMMIT;
+```
+
+The application must check whether the intended row was updated. A transaction can commit successfully even when a conditional update affects zero rows.
+
+## 3.5 Explicit transaction boundaries
+
+A transaction should be:
+- As short as practical.
+- Limited to the required business operation.
+- Committed or rolled back deliberately.
+- Free of unnecessary user interaction or slow network calls while locks are held.
+
+## 3.6 DDL and implicit commits
+
+Many DDL statements cause implicit commits in MySQL and MariaDB. Do not assume that `CREATE`, `ALTER`, `DROP` or other administrative statements can be rolled back as ordinary transactional DML.
+
+Check the exact statement and version documentation.
+
+## 3.7 Savepoints
+
+Savepoints allow partial rollback within a transaction:
+
+```sql
+START TRANSACTION;
+
+UPDATE accounts
+SET balance = balance - 50
+WHERE account_id = 10;
+
+SAVEPOINT after_debit;
+
+UPDATE accounts
+SET balance = balance + 50
+WHERE account_id = 20;
+
+-- Undo changes after the savepoint if needed:
+ROLLBACK TO SAVEPOINT after_debit;
+
+COMMIT;
+```
+
+A savepoint does not commit the transaction. It is not a substitute for a complete transaction design.
+
+# 4. COMMIT and ROLLBACK
+
+## 4.1 COMMIT
+
+`COMMIT` makes the transaction's changes committed.
+
+```sql
+START TRANSACTION;
+
+UPDATE employees
+SET salary = salary + 500
+WHERE employee_id = 100;
+
+COMMIT;
+```
+
+## 4.2 ROLLBACK
+
+`ROLLBACK` cancels uncommitted changes in the current transaction.
+
+```sql
+START TRANSACTION;
+
+DELETE FROM test_orders
+WHERE order_id = 9001;
+
+ROLLBACK;
+```
+
+Use only test data for destructive demonstrations.
+
+## 4.3 Commit behavior
+
+After commit:
+- The transaction is no longer active.
+- Its changes become visible according to isolation rules.
+- Locks held by the transaction are released as part of transaction completion.
+- Durability depends on configured server and storage guarantees.
+
+## 4.4 Rollback behavior
+
+Rollback uses undo information to reverse uncommitted transactional changes. Large rollbacks can take time and generate I/O.
+
+## 4.5 Autocommit and transaction completion
+
+With autocommit enabled, a standalone DML statement is generally its own transaction. Explicit transaction blocks override the one-statement pattern until commit or rollback.
+
+## 4.6 Common mistakes
+
+- Forgetting to commit.
+- Leaving sessions idle inside transactions.
+- Assuming DDL is rollback-safe.
+- Committing before checking business conditions.
+- Retrying a transaction without considering whether the first attempt committed.
+- Performing external API calls while database locks are held.
+
+# 5. Isolation Levels
+
+## 5.1 What is an isolation level?
+
+An isolation level controls how concurrent transactions can observe each other's changes and which concurrency anomalies are permitted.
+
+The standard levels are:
+1. Read Uncommitted.
+2. Read Committed.
+3. Repeatable Read.
+4. Serializable.
+
+MySQL InnoDB commonly defaults to `REPEATABLE READ`; MariaDB defaults and configuration should be checked for the installed release.
+
+## 5.2 Inspect isolation level
+
+MySQL:
+
+```sql
+SELECT @@transaction_isolation;
+```
+
+MariaDB releases commonly expose:
+
+```sql
+SELECT @@tx_isolation;
+```
+
+Variable names differ by release. You can also inspect:
+
+```sql
+SHOW VARIABLES LIKE '%isolation%';
+```
+
+## 5.3 Set session isolation
+
+Example syntax on supported versions:
+
+```sql
+SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED;
+```
+
+Set the next transaction:
+
+```sql
+SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+```
+
+Use the syntax supported by the target server.
+
+## 5.4 Read phenomena
+
+| Phenomenon | Description |
+|---|---|
+| Dirty read | Reading another transaction's uncommitted change |
+| Non-repeatable read | Re-reading a row and seeing a different committed value |
+| Phantom read | Repeating a predicate query and seeing a changed set of matching rows |
+| Lost update | A concurrent update overwrites another logical change without proper coordination |
+
+Actual behavior depends on isolation level, statement type and InnoDB locking/MVCC implementation.
+
+## 5.5 Isolation trade-offs
+
+Higher isolation can reduce some anomalies but may increase locking and waiting. Select isolation based on application correctness requirements, not only performance.
+
+# 6. Read Uncommitted
+
+## 6.1 Overview
+
+Read Uncommitted is the lowest standard isolation level. It can permit dirty reads.
+
+## 6.2 Example
+
+Use two sessions.
+
+**Session A**
+
+```sql
+SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+START TRANSACTION;
+
+SELECT balance
+FROM accounts
+WHERE account_id = 10;
+```
+
+**Session B**
+
+```sql
+START TRANSACTION;
+
+UPDATE accounts
+SET balance = 999
+WHERE account_id = 10;
+
+-- Do not commit yet.
+```
+
+Repeat the SELECT in Session A. Under Read Uncommitted, dirty data may be visible.
+
+**Session B**
+
+```sql
+ROLLBACK;
+```
+
+The value read by Session A may never have been committed.
+
+## 6.3 Risks
+
+- Applications can act on values that are later rolled back.
+- Reports can contain inconsistent values.
+- Financial and inventory calculations can become incorrect.
+
+## 6.4 Practical guidance
+
+Read Uncommitted is rarely suitable for normal transactional application workloads. Confirm whether the business can tolerate dirty reads before considering it.
+
+# 7. Read Committed
+
+## 7.1 Overview
+
+Read Committed prevents dirty reads. Each consistent read generally sees a snapshot established for that statement.
+
+## 7.2 Example
+
+Use two sessions.
+
+**Session A**
+
+```sql
+SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED;
+START TRANSACTION;
+
+SELECT balance
+FROM accounts
+WHERE account_id = 10;
+```
+
+**Session B**
+
+```sql
+START TRANSACTION;
+
+UPDATE accounts
+SET balance = balance + 100
+WHERE account_id = 10;
+
+COMMIT;
+```
+
+**Session A**
+
+```sql
+SELECT balance
+FROM accounts
+WHERE account_id = 10;
+```
+
+The second SELECT can see the newly committed value because Read Committed obtains a fresh consistent-read snapshot for each statement.
+
+## 7.3 Locking behavior
+
+InnoDB generally uses record locks for searches and index scans under Read Committed, with gap locking reduced for ordinary searches. Gap locking can still occur for foreign-key and duplicate-key checks and other internal requirements.
+
+## 7.4 Use cases
+
+- Applications that need committed data but can accept a changing snapshot between statements.
+- Workloads where reducing some gap-lock contention is useful.
+- Systems designed to handle non-repeatable reads.
+
+## 7.5 Considerations
+
+A multi-statement report can observe different committed database states across statements. Use an appropriate transaction design if a consistent multi-statement view is required.
+
+# 8. Repeatable Read
+
+## 8.1 Overview
+
+Repeatable Read provides a stable snapshot for consistent reads within a transaction, with important InnoDB-specific locking behavior for locking reads and writes.
+
+It is commonly the default isolation level in MySQL InnoDB.
+
+## 8.2 Consistent-read example
+
+**Session A**
+
+```sql
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+START TRANSACTION;
+
+SELECT balance
+FROM accounts
+WHERE account_id = 10;
+```
+
+**Session B**
+
+```sql
+UPDATE accounts
+SET balance = balance + 100
+WHERE account_id = 10;
+
+COMMIT;
+```
+
+**Session A**
+
+```sql
+SELECT balance
+FROM accounts
+WHERE account_id = 10;
+
+COMMIT;
+```
+
+The second ordinary consistent SELECT in Session A generally sees the same snapshot as the first SELECT, not Session B's later committed change.
+
+## 8.3 Consistent reads versus locking reads
+
+Ordinary consistent reads use MVCC snapshots. Locking reads such as `SELECT ... FOR UPDATE` and `SELECT ... FOR SHARE` (syntax varies by version) use current data and acquire locks.
+
+Do not assume every SELECT uses the same read behavior.
+
+## 8.4 Gap and next-key locks
+
+Under Repeatable Read, InnoDB commonly uses next-key locking for relevant locking searches and index scans to prevent certain phantom insertions.
+
+Exact locks depend on index access path, predicate, uniqueness and statement type.
+
+## 8.5 Practical guidance
+
+Repeatable Read is useful for many transactional workloads, but long-running transactions can retain old read views and delay purge of obsolete row versions.
+
+# 9. Serializable
+
+## 9.1 Overview
+
+Serializable is the strongest standard isolation level. It aims to make concurrent transactions behave as though they executed serially.
+
+## 9.2 Behavior
+
+In InnoDB, plain SELECT statements under Serializable may be converted into locking reads when autocommit is disabled, depending on server behavior and statement context. This can increase blocking.
+
+## 9.3 Example
+
+```sql
+SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+
+START TRANSACTION;
+
+SELECT *
+FROM inventory
+WHERE product_id = 501;
+
+COMMIT;
+```
+
+Test with concurrent sessions to understand lock behavior.
+
+## 9.4 Trade-offs
+
+- More blocking.
+- Lower concurrency in some workloads.
+- Greater deadlock or lock-wait exposure.
+- Stronger isolation semantics.
+
+## 9.5 Practical guidance
+
+Use Serializable only when the required correctness semantics justify the concurrency cost. Often, a carefully designed transaction with explicit locking can meet the business requirement more efficiently.
+
+# 10. MVCC
+
+## 10.1 What is MVCC?
+
+Multiversion Concurrency Control allows readers to access suitable historical row versions while writers modify current data. It reduces the need for ordinary consistent readers to block writers.
+
+## 10.2 How MVCC works conceptually
+
+InnoDB maintains transaction-related metadata and undo information that can be used to reconstruct older versions of rows for consistent reads.
+
+A read view determines which transaction changes are visible to a consistent read.
+
+## 10.3 Read views
+
+A read view represents the visibility rules for a consistent snapshot. Under Repeatable Read, a transaction's consistent reads generally reuse the same read view after it is established. Under Read Committed, a new read view is generally created for each consistent read statement.
+
+Exact internal details are implementation-specific.
+
+## 10.4 MVCC and locking
+
+MVCC does not eliminate locks.
+
+Locks are still required for:
+- Writes.
+- Locking reads.
+- Constraint enforcement.
+- Certain range and predicate protections.
+- Metadata and other coordination operations.
+
+## 10.5 Long-running transactions
+
+Long-running transactions can:
+- Retain old row versions.
+- Delay purge.
+- Increase undo history.
+- Increase storage and I/O work.
+- Contribute to performance degradation.
+
+## 10.6 Inspect transaction age
+
+Use InnoDB transaction views and status output appropriate to the server version. Example MySQL query:
+
+```sql
+SELECT
+    trx_id,
+    trx_state,
+    trx_started,
+    trx_wait_started,
+    trx_mysql_thread_id,
+    trx_query
+FROM information_schema.innodb_trx
+ORDER BY trx_started;
+```
+
+Column availability and visibility differ by release.
+
+# 11. Undo Logs
+
+## 11.1 Purpose
+
+Undo logs contain information needed to:
+- Roll back uncommitted changes.
+- Reconstruct older row versions for MVCC consistent reads.
+
+## 11.2 Undo and row versions
+
+When a row is changed, undo information can be used to reconstruct a prior version. Consistent readers can follow the version history as required by their read view.
+
+## 11.3 Undo tablespaces
+
+Undo data is stored in InnoDB undo structures and tablespaces. Layout and configuration vary by MySQL/MariaDB release.
+
+## 11.4 Purge
+
+After old versions are no longer needed by active read views or rollback requirements, purge can remove obsolete undo history.
+
+## 11.5 Long transaction impact
+
+An old transaction can prevent purge from discarding versions that may still be needed. This can cause history-list growth and additional work.
+
+## 11.6 Inspect undo-related health
+
+```sql
+SHOW ENGINE INNODB STATUS\G
+```
+
+Review transaction and history-list information where provided. Do not treat a single metric as a diagnosis without checking workload and trends.
+
+## 11.7 Operational cautions
+
+- Do not delete undo files manually.
+- Do not kill sessions without checking transaction impact.
+- Investigate old transactions and application connection leaks.
+- Monitor disk space and purge behavior.
+
+# 12. Redo Logs
+
+## 12.1 Purpose
+
+Redo logs record changes that allow InnoDB to recover modified pages after a crash.
+
+Redo is primarily about durability and crash recovery, not reconstructing old row versions for user rollback.
+
+## 12.2 Redo and dirty pages
+
+A modified page can remain dirty in the buffer pool. Redo logging helps ensure the modification can be recovered even if the data page has not yet been flushed to its final tablespace location.
+
+## 12.3 Write-ahead logging
+
+InnoDB follows write-ahead logging principles: required redo must be made durable before corresponding dirty data pages are written, according to the configured durability rules.
+
+## 12.4 Commit durability
+
+`innodb_flush_log_at_trx_commit` is an important MySQL/MariaDB setting. Common values have different flush and write behaviors, but exact durability implications depend on operating system and storage hardware.
+
+Inspect:
+
+```sql
+SHOW VARIABLES LIKE 'innodb_flush_log_at_trx_commit';
+```
+
+For many durability-sensitive deployments, value `1` is selected so redo is written and flushed at each commit. Any change should be made only after understanding the potential data-loss window.
+
+## 12.5 Binary log coordination
+
+When binary logging is enabled, transaction commit coordinates InnoDB redo and the binary log to support consistency and recovery. Server versions use specific internal commit protocols.
+
+## 12.6 Redo capacity
+
+Inspect version-specific variables:
+
+```sql
+SHOW VARIABLES LIKE 'innodb%log%';
+```
+
+MySQL and MariaDB may expose different redo configuration variables. Never manually remove active redo files.
+
+# 13. Locking Mechanisms
+
+## 13.1 Why locks are needed
+
+Locks coordinate concurrent transactions and protect data consistency.
+
+## 13.2 Common InnoDB lock categories
+
+- Shared (S) record locks.
+- Exclusive (X) record locks.
+- Intention shared (IS) locks.
+- Intention exclusive (IX) locks.
+- Gap locks.
+- Next-key locks.
+- Insert-intention locks.
+- Auto-increment-related locks, depending on mode and version.
+
+## 13.3 Shared lock
+
+A shared lock permits compatible shared access but prevents conflicting exclusive modifications.
+
+Example on supported versions:
+
+```sql
+START TRANSACTION;
+
+SELECT *
+FROM accounts
+WHERE account_id = 10
+FOR SHARE;
+
+COMMIT;
+```
+
+Older MySQL/MariaDB versions may use `LOCK IN SHARE MODE`.
+
+## 13.4 Exclusive lock
+
+An exclusive lock is used for modifying a record and prevents conflicting access.
+
+```sql
+START TRANSACTION;
+
+SELECT *
+FROM accounts
+WHERE account_id = 10
+FOR UPDATE;
+
+UPDATE accounts
+SET balance = balance - 10
+WHERE account_id = 10;
+
+COMMIT;
+```
+
+## 13.5 Intention locks
+
+Intention locks indicate that a transaction intends to acquire row-level locks within a table. They coordinate row locking with table-level locking.
+
+## 13.6 Lock scope
+
+Lock behavior depends on:
+- Isolation level.
+- Statement type.
+- Index selected.
+- Search condition.
+- Unique versus non-unique access.
+- Existing transactions.
+- Foreign-key and duplicate-key checks.
+
+A query that scans more index records than expected can lock more records or ranges than the DBA anticipated.
+
+# 14. Row-Level Locks
+
+## 14.1 What are row-level locks?
+
+InnoDB primarily uses index-record locks to coordinate row access. The exact locked index records depend on the access path.
+
+## 14.2 Example
+
+**Session A**
+
+```sql
+START TRANSACTION;
+
+UPDATE accounts
+SET balance = balance - 100
+WHERE account_id = 10;
+```
+
+Do not commit yet.
+
+**Session B**
+
+```sql
+UPDATE accounts
+SET balance = balance + 50
+WHERE account_id = 10;
+```
+
+Session B waits for Session A to release the conflicting lock.
+
+**Session A**
+
+```sql
+COMMIT;
+```
+
+Session B can then continue.
+
+## 14.3 Indexes and lock footprint
+
+A suitable index can reduce the number of records scanned and locked. A broad scan may increase lock footprint and contention.
+
+## 14.4 Locking reads
+
+```sql
+SELECT *
+FROM inventory
+WHERE product_id = 501
+FOR UPDATE;
+```
+
+This obtains locks for rows found through the locking access path.
+
+## 14.5 Operational guidance
+
+- Keep write transactions short.
+- Update rows in a consistent order.
+- Use selective predicates.
+- Index important update and locking predicates.
+- Avoid waiting for user input inside a transaction.
+
+# 15. Table-Level Locks
+
+## 15.1 InnoDB and table locks
+
+InnoDB supports row-level locking but also uses table-level intention locks. Metadata locks are separate from InnoDB record locks.
+
+Explicit table locks can be requested with `LOCK TABLES`, but their behavior interacts with transactions and autocommit and should be reviewed carefully.
+
+## 15.2 Metadata locks
+
+Metadata locks protect table definitions and coordinate DDL with concurrent access.
+
+A long-running transaction that has used a table can hold metadata locks and block DDL. A pending DDL operation can also cause later sessions to queue.
+
+## 15.3 Inspect metadata locks
+
+MySQL, where the relevant Performance Schema instrumentation is available:
+
+```sql
+SELECT *
+FROM performance_schema.metadata_locks;
+```
+
+MariaDB visibility and instrumentation vary by release.
+
+## 15.4 Identify blocked DDL
+
+Check:
+- Active transactions.
+- Long-running statements.
+- Pending DDL.
+- Metadata lock status.
+- Application sessions waiting on the table.
+
+## 15.5 Avoid unnecessary explicit table locks
+
+Use row-level transaction design where possible. Explicit table locks can reduce concurrency and complicate application behavior.
+
+# 16. Gap Locks
+
+## 16.1 What is a gap lock?
+
+A gap lock locks the gap between index records, or a gap before an index record. It is used to prevent certain inserts into a protected index range.
+
+A gap lock is a purely inhibitive lock: its purpose is to prevent insertion into a gap, not to lock an existing row for ordinary reading.
+
+## 16.2 Example scenario
+
+Assume an indexed column contains values:
+
+```text
+10, 20, 30, 40
+```
+
+A locking range search may protect a gap such as the interval between 20 and 30, depending on the query, index and isolation level.
+
+An insert into the protected gap may wait.
+
+## 16.3 Gap-lock behavior
+
+Gap locking is strongly affected by isolation level and statement type. InnoDB commonly uses less gap locking for ordinary searches under Read Committed, while foreign-key and duplicate-key checks may still require gap-related locking.
+
+## 16.4 Why gap locks matter
+
+They can:
+- Prevent certain phantom inserts.
+- Cause insert waits.
+- Increase contention for range-based workloads.
+- Surprise applications that expect only matching rows to be locked.
+
+## 16.5 Troubleshooting
+
+Inspect the actual execution plan and lock information. The SQL predicate alone is not enough to determine the exact locked range.
+
+# 17. Next-Key Locks
+
+## 17.1 What is a next-key lock?
+
+A next-key lock combines:
+- A lock on an index record.
+- A lock on the gap immediately preceding that record.
+
+It is used by InnoDB to protect ranges in relevant locking operations.
+
+## 17.2 Purpose
+
+Next-key locks help prevent phantom rows in locking range scans under applicable isolation and execution conditions.
+
+## 17.3 Example
+
+```sql
+START TRANSACTION;
+
+SELECT *
+FROM orders
+WHERE order_id BETWEEN 100 AND 200
+FOR UPDATE;
+```
+
+Under Repeatable Read, the engine may take next-key locks over the scanned index range, depending on the access path and exact range boundaries.
+
+## 17.4 Unique index equality
+
+A search using a unique index and a unique equality condition can often lock only the matching record when the record exists. Non-unique and range conditions can require broader locking.
+
+## 17.5 Practical guidance
+
+- Inspect indexes and actual plans.
+- Avoid unnecessarily broad locking ranges.
+- Keep transactions short.
+- Consider isolation-level requirements.
+- Test concurrent insert and update behavior.
+
+# 18. Deadlock Detection
+
+## 18.1 What is a deadlock?
+
+A deadlock occurs when transactions wait on each other in a cycle and none can proceed without one transaction being rolled back.
+
+## 18.2 Example
+
+Assume two rows: account 10 and account 20.
+
+**Session A**
+
+```sql
+START TRANSACTION;
+
+UPDATE accounts
+SET balance = balance - 10
+WHERE account_id = 10;
+```
+
+**Session B**
+
+```sql
+START TRANSACTION;
+
+UPDATE accounts
+SET balance = balance - 20
+WHERE account_id = 20;
+```
+
+Now:
+
+**Session A**
+
+```sql
+UPDATE accounts
+SET balance = balance + 10
+WHERE account_id = 20;
+```
+
+Session A waits for Session B.
+
+**Session B**
+
+```sql
+UPDATE accounts
+SET balance = balance + 20
+WHERE account_id = 10;
+```
+
+Session B waits for Session A. This can create a deadlock. InnoDB detects the cycle and rolls back a victim transaction.
+
+## 18.3 Deadlock detection
+
+InnoDB normally detects deadlocks and chooses a transaction to roll back. The victim is not necessarily the transaction the application considers least important.
+
+## 18.4 Inspect the latest deadlock
+
+```sql
+SHOW ENGINE INNODB STATUS\G
+```
+
+Look for the `LATEST DETECTED DEADLOCK` section.
+
+## 18.5 Record deadlocks in the error log
+
+MySQL and MariaDB provide version-specific settings to include deadlock details in the server error log. Check the relevant variable and release documentation before changing it.
+
+## 18.6 Reduce deadlocks
+
+- Access tables and rows in a consistent order.
+- Keep transactions short.
+- Add indexes to reduce scanned and locked records.
+- Avoid unnecessary range locking.
+- Keep transaction scope small.
+- Handle deadlock errors with safe retries.
+
+## 18.7 Application retry strategy
+
+A deadlock victim's transaction is rolled back. The application should:
+1. Detect the deadlock error.
+2. Retry the complete transaction, not only the last statement.
+3. Use bounded retries.
+4. Add a short randomized backoff where appropriate.
+5. Ensure the operation is safe to retry.
+6. Log repeated failures.
+
+Do not retry indefinitely.
+
+# 19. Lock Wait Management
+
+## 19.1 What is a lock wait?
+
+A transaction waits when it requests a lock that conflicts with a lock held by another transaction.
+
+## 19.2 Lock wait timeout
+
+Inspect:
+
+```sql
+SHOW VARIABLES LIKE 'innodb_lock_wait_timeout';
+```
+
+The timeout controls how long a transaction may wait for certain InnoDB row locks before returning an error. It is not a universal timeout for all database waits.
+
+## 19.3 Deadlock versus lock timeout
+
+| Deadlock | Lock wait timeout |
+|---|---|
+| Cyclic dependency between transactions | A requested lock remains unavailable too long |
+| Detected by deadlock detector | Expires after configured wait |
+| InnoDB selects a victim | Waiting statement or transaction receives timeout error depending on settings |
+| Usually resolved by rollback of victim | Application must handle error and transaction state |
+
+## 19.4 Inspect active transactions
+
+```sql
+SELECT
+    trx_id,
+    trx_state,
+    trx_started,
+    trx_wait_started,
+    trx_mysql_thread_id,
+    trx_query
+FROM information_schema.innodb_trx
+ORDER BY trx_started;
+```
+
+## 19.5 MySQL Performance Schema lock views
+
+Where available:
+
+```sql
+SELECT *
+FROM performance_schema.data_locks;
+```
+
+```sql
+SELECT *
+FROM performance_schema.data_lock_waits;
+```
+
+These tables are not available in all MySQL/MariaDB versions. MariaDB may expose lock information through different Information Schema tables or instrumentation.
+
+## 19.6 Identify blocking sessions
+
+The investigation should connect:
+- Waiting transaction.
+- Requested lock.
+- Blocking transaction.
+- Blocking session/thread ID.
+- Current or last SQL.
+- Transaction start time.
+
+Use the version's supported lock-wait views and `SHOW ENGINE INNODB STATUS`.
+
+## 19.7 Before terminating a session
+
+Confirm:
+- The session is the blocker.
+- The transaction owner or application team has been informed where possible.
+- The rollback size and business impact are understood.
+- The session is not part of a critical operation.
+- The incident is recorded.
+
+`KILL` can cause a rollback that takes considerable time.
+
+# 20. Transaction Troubleshooting
+
+## 20.1 Common transaction problems
+
+| Symptom | Possible cause | Investigation |
+|---|---|---|
+| Queries are blocked | Conflicting row locks | Lock-wait views and InnoDB status |
+| Deadlocks increase | Inconsistent access order | Deadlock report and application flow |
+| Undo history grows | Long-running read view or transaction | Transaction age and purge status |
+| DDL is blocked | Metadata lock held | Metadata-lock instrumentation |
+| Commit is slow | Redo flush, storage latency or group-commit conditions | Redo settings and I/O metrics |
+| Rollback is slow | Large transaction | Transaction size and undo work |
+| Many idle transactions | Application connection or transaction leak | InnoDB transaction list |
+| Insert waits on a range | Gap or next-key locking | Index plan and lock data |
+
+## 20.2 First-response diagnostic commands
+
+```sql
+SHOW FULL PROCESSLIST;
+SHOW ENGINE INNODB STATUS\G
+```
+
+```sql
+SELECT
+    trx_id,
+    trx_state,
+    trx_started,
+    trx_wait_started,
+    trx_mysql_thread_id,
+    trx_query
+FROM information_schema.innodb_trx
+ORDER BY trx_started;
+```
+
+## 20.3 Identify long-running transactions
+
+```sql
+SELECT
+    trx_id,
+    trx_started,
+    TIMESTAMPDIFF(SECOND, trx_started, NOW()) AS age_seconds,
+    trx_state,
+    trx_mysql_thread_id,
+    trx_query
+FROM information_schema.innodb_trx
+ORDER BY trx_started;
+```
+
+The exact available columns vary by release. Use the query as a starting point and validate against the target system.
+
+## 20.4 Transaction troubleshooting workflow
+
+1. Confirm application impact and affected queries.
+2. Capture `SHOW FULL PROCESSLIST`.
+3. Inspect `SHOW ENGINE INNODB STATUS`.
+4. List active InnoDB transactions.
+5. Identify waiting and blocking sessions.
+6. Check transaction age and current SQL.
+7. Review execution plans and indexes.
+8. Determine whether the cause is row, range or metadata locking.
+9. Coordinate any rollback or session termination.
+10. Fix the application or SQL pattern.
+11. Monitor recurrence.
+
+## 20.5 Common root causes
+
+### Long-running transactions
+
+Applications open transactions and leave them idle, retaining locks and old read views.
+
+### Missing indexes
+
+An update or locking query scans many records and creates a larger lock footprint.
+
+### Inconsistent access order
+
+Different application paths update the same tables or rows in different sequences.
+
+### Large batch transactions
+
+A batch modifies too many rows before commit, increasing lock duration and undo work.
+
+### User interaction inside a transaction
+
+The application waits for a user or external service while holding database locks.
+
+### Poor retry handling
+
+Applications do not correctly retry deadlock victims or lock-timeout failures.
+
+## 20.6 Recommended transaction design
+
+- Keep transactions short.
+- Access shared resources in a consistent order.
+- Use selective indexed predicates.
+- Avoid external network calls inside transactions.
+- Commit or roll back on every code path.
+- Use bounded retries for retryable errors.
+- Monitor transaction age.
+- Test concurrency with realistic workloads.
+
+---
+
+# Practical DBA Labs
+
+Use a disposable MySQL or MariaDB environment. Create separate client sessions for concurrency exercises. Do not use production business tables.
+
+## Lab 1 – Inspect InnoDB architecture
+
+Run `SHOW ENGINES`, inspect a test table's DDL and review `SHOW ENGINE INNODB STATUS`.
+
+**Expected outcome:** Identify InnoDB tables and major status sections.
+
+## Lab 2 – Demonstrate ACID atomicity
+
+Create two test accounts and perform a transfer inside a transaction. Roll it back and verify that balances remain unchanged.
+
+**Expected outcome:** Understand atomic rollback.
+
+## Lab 3 – Test COMMIT
+
+Update a test row, commit and verify from another session.
+
+**Expected outcome:** Understand transaction visibility after commit.
+
+## Lab 4 – Test ROLLBACK
+
+Update a test row and roll back. Verify the original value.
+
+**Expected outcome:** Understand undo of uncommitted DML.
+
+## Lab 5 – Compare autocommit
+
+Inspect `@@autocommit`, execute a standalone DML statement and compare with an explicit transaction.
+
+**Expected outcome:** Understand transaction boundaries.
+
+## Lab 6 – Demonstrate Read Uncommitted
+
+Use two sessions to modify an uncommitted row and test visibility under Read Uncommitted.
+
+**Expected outcome:** Observe the possibility of dirty reads.
+
+## Lab 7 – Demonstrate Read Committed
+
+Use two sessions to read, commit a change in the second session, then read again in the first.
+
+**Expected outcome:** Observe statement-level snapshot behavior.
+
+## Lab 8 – Demonstrate Repeatable Read
+
+Repeat the two-session test under Repeatable Read.
+
+**Expected outcome:** Observe stable consistent-read snapshot behavior.
+
+## Lab 9 – Test Serializable
+
+Run a SELECT in a Serializable transaction and test concurrent modifications.
+
+**Expected outcome:** Observe locking and blocking behavior.
+
+## Lab 10 – Explore MVCC
+
+Keep a Repeatable Read transaction open while another session updates and commits a row. Compare consistent and locking reads.
+
+**Expected outcome:** Understand snapshot reads versus current locking reads.
+
+## Lab 11 – Observe undo-related behavior
+
+Inspect active transactions and InnoDB status while a test transaction remains open.
+
+**Expected outcome:** Understand why old transactions matter to version cleanup.
+
+## Lab 12 – Inspect redo configuration
+
+Review redo-related variables and `innodb_flush_log_at_trx_commit`.
+
+**Expected outcome:** Understand redo durability controls without changing production settings.
+
+## Lab 13 – Demonstrate row locking
+
+Update the same primary-key row from two sessions and observe the second session waiting.
+
+**Expected outcome:** Identify a row-level lock wait.
+
+## Lab 14 – Compare indexed and unindexed updates
+
+In a lab table, compare an update using an indexed predicate with one using a non-indexed predicate. Inspect plans and lock behavior.
+
+**Expected outcome:** Understand how access paths affect lock footprint.
+
+## Lab 15 – Observe metadata locking
+
+Keep a transaction open after accessing a test table. From another session, attempt a suitable DDL statement and inspect metadata-lock instrumentation.
+
+**Expected outcome:** Understand why DDL can wait on transactions.
+
+## Lab 16 – Demonstrate gap locking
+
+Under a suitable isolation level and indexed range predicate, run a locking range query and attempt an insert from another session.
+
+**Expected outcome:** Observe insert blocking caused by a protected gap.
+
+## Lab 17 – Demonstrate next-key locking
+
+Use a range locking read under Repeatable Read and test inserts into the protected range.
+
+**Expected outcome:** Understand record-plus-gap protection.
+
+## Lab 18 – Create a deadlock
+
+Use two sessions to lock two test rows in opposite order. Inspect the deadlock report.
+
+**Expected outcome:** Identify the wait cycle and rolled-back victim.
+
+## Lab 19 – Investigate a lock wait timeout
+
+Create a blocking transaction and let another session exceed a controlled test timeout.
+
+**Expected outcome:** Understand timeout behavior and transaction state.
+
+## Lab 20 – Build a transaction troubleshooting runbook
+
+Document how to identify long transactions, blockers, deadlocks, metadata locks and rollback impact.
+
+**Expected outcome:** A repeatable incident procedure.
+
+---
+
+# Production DBA Transaction Checklist
+
+## Transaction design
+
+- [ ] Explicit transaction boundaries are correct.
+- [ ] Transactions are short.
+- [ ] Every code path commits or rolls back.
+- [ ] DDL implicit-commit behavior is understood.
+- [ ] Savepoints are used only where appropriate.
+- [ ] External calls are not made while holding unnecessary locks.
+
+## Isolation and MVCC
+
+- [ ] Required isolation level is documented.
+- [ ] Session and global settings are verified.
+- [ ] Consistent reads and locking reads are distinguished.
+- [ ] Long-running read views are monitored.
+- [ ] Application behavior is tested under concurrency.
+
+## Locking
+
+- [ ] Important predicates use suitable indexes.
+- [ ] Locking ranges are not unnecessarily broad.
+- [ ] Row and metadata locks are distinguished.
+- [ ] Gap and next-key behavior is understood.
+- [ ] Application access order is consistent.
+
+## Deadlocks and waits
+
+- [ ] Deadlock reports are reviewed.
+- [ ] Lock waits are monitored.
+- [ ] Deadlock retries are bounded and safe.
+- [ ] Lock timeout errors are handled.
+- [ ] Blocking-session termination is controlled.
+- [ ] Rollback impact is considered before killing a session.
+
+## Recovery and durability
+
+- [ ] Redo durability settings are documented.
+- [ ] Storage flush guarantees are understood.
+- [ ] Undo and redo files are never manually manipulated.
+- [ ] Backups and recovery procedures are tested.
+- [ ] Transaction behavior is checked after server restart and failover.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What is InnoDB?
+
+InnoDB is a transactional storage engine for MySQL and MariaDB that supports ACID transactions, MVCC, row-level locking, foreign keys and crash recovery.
+
+## 2. What are the ACID properties?
+
+Atomicity, Consistency, Isolation and Durability.
+
+## 3. What is atomicity?
+
+A transaction's changes are committed as a unit or rolled back.
+
+## 4. What is durability?
+
+Committed changes survive a crash according to the configured durability and storage guarantees.
+
+## 5. What is a transaction?
+
+A logical unit of database work containing one or more statements.
+
+## 6. What is autocommit?
+
+A session setting that generally commits each standalone statement as its own transaction when enabled.
+
+## 7. What is the difference between COMMIT and ROLLBACK?
+
+COMMIT makes transaction changes committed; ROLLBACK cancels uncommitted changes.
+
+## 8. What is an isolation level?
+
+A setting that controls visibility and concurrency behavior between transactions.
+
+## 9. What are the four standard isolation levels?
+
+Read Uncommitted, Read Committed, Repeatable Read and Serializable.
+
+## 10. What is a dirty read?
+
+Reading data written by another transaction before that transaction commits.
+
+## 11. What is a non-repeatable read?
+
+Reading the same row twice in a transaction and seeing a different committed value.
+
+## 12. What is a phantom read?
+
+Repeating a predicate query and seeing a different set of matching rows due to concurrent changes.
+
+## 13. What is MVCC?
+
+Multiversion Concurrency Control, which allows suitable readers to access row versions consistent with a read view while concurrent changes occur.
+
+## 14. Does MVCC eliminate locks?
+
+No. Writes, locking reads, constraints and other operations still require locks.
+
+## 15. What is a read view?
+
+A snapshot visibility structure used to determine which transaction versions a consistent read can see.
+
+## 16. What is the difference between undo and redo logs?
+
+Undo supports rollback and older row-version reconstruction. Redo supports crash recovery by recording changes that need to be reapplied.
+
+## 17. Why can long transactions cause problems?
+
+They can retain locks and old read views, delay purge, increase undo history and consume resources.
+
+## 18. What is a row-level lock?
+
+A lock on an index record used to coordinate concurrent access to the corresponding row.
+
+## 19. What is a shared lock?
+
+A lock that allows compatible shared access but conflicts with exclusive modifications.
+
+## 20. What is an exclusive lock?
+
+A lock used to protect a record for modification and prevent conflicting access.
+
+## 21. What is an intention lock?
+
+A table-level lock indicating that a transaction intends to acquire row-level locks within that table.
+
+## 22. What is a gap lock?
+
+A lock on an index gap that prevents certain inserts into that range.
+
+## 23. What is a next-key lock?
+
+A record lock combined with a lock on the gap immediately preceding the record.
+
+## 24. What is a metadata lock?
+
+A lock that protects object metadata and coordinates operations such as DDL with concurrent access.
+
+## 25. What is a deadlock?
+
+A cyclic dependency in which transactions wait for locks held by one another.
+
+## 26. How does InnoDB handle deadlocks?
+
+The deadlock detector identifies the cycle and selects a transaction to roll back so the other transaction can proceed.
+
+## 27. How do you investigate a deadlock?
+
+Use `SHOW ENGINE INNODB STATUS`, inspect the deadlock report and correlate the involved SQL with application transaction flow.
+
+## 28. How can deadlocks be reduced?
+
+Use consistent row-access order, short transactions, selective indexed predicates and safe application retry logic.
+
+## 29. What is a lock wait timeout?
+
+A timeout reached when a transaction waits too long for a conflicting InnoDB lock.
+
+## 30. Is a deadlock the same as a lock wait timeout?
+
+No. A deadlock is a cycle; a lock wait timeout is a wait that exceeds the configured limit.
+
+## 31. Why can an UPDATE block many rows?
+
+Its access path may scan and lock many index records, especially when a selective index is missing.
+
+## 32. Why can DDL wait even when no row lock is visible?
+
+DDL may be waiting for a metadata lock held by a transaction or statement.
+
+## 33. What is the purpose of undo logs in MVCC?
+
+They provide older row versions that can be reconstructed for consistent reads.
+
+## 34. What is the purpose of redo logs?
+
+They support crash recovery by recording changes needed to recover modified data pages.
+
+## 35. What does `innodb_flush_log_at_trx_commit` control?
+
+It controls redo-log write and flush behavior around transaction commits, with durability implications.
+
+## 36. Why should transactions be short?
+
+Short transactions reduce lock duration, contention, undo retention and the impact of failures.
+
+## 37. What is a locking read?
+
+A read such as `SELECT ... FOR UPDATE` that obtains locks rather than relying only on an ordinary consistent-read snapshot.
+
+## 38. Can a SELECT block another transaction?
+
+Yes. Locking reads and some isolation-level behaviors can acquire locks and cause waits.
+
+## 39. What should an application do after a deadlock error?
+
+Retry the complete transaction with bounded retries and ensure the operation is safe to repeat.
+
+## 40. What is your first response to a transaction-related production incident?
+
+Capture process list and InnoDB status, identify active and waiting transactions, determine the blocker and lock type, assess business impact, then apply a controlled resolution.
+
+---
+
+# Recommended Learning Sequence
+
+1. Learn InnoDB architecture and its major components.
+2. Understand ACID and transaction boundaries.
+3. Practice COMMIT, ROLLBACK, autocommit and savepoints.
+4. Compare all four isolation levels using two sessions.
+5. Understand MVCC and read views.
+6. Study undo and redo log responsibilities.
+7. Learn shared, exclusive and intention locks.
+8. Practice row locks and metadata locks.
+9. Understand gap and next-key locks.
+10. Create and diagnose deadlocks.
+11. Investigate lock waits and long-running transactions.
+12. Build a production transaction troubleshooting runbook.
+
+# Official Documentation and References
+
+## MySQL
+
+- [MySQL Reference Manual](https://dev.mysql.com/doc/refman/en/)
+- [InnoDB Introduction](https://dev.mysql.com/doc/refman/en/innodb-introduction.html)
+- [InnoDB Architecture](https://dev.mysql.com/doc/refman/en/innodb-architecture.html)
+- [InnoDB and ACID Model](https://dev.mysql.com/doc/refman/en/mysql-acid.html)
+- [InnoDB Transaction Model](https://dev.mysql.com/doc/refman/en/innodb-transaction-model.html)
+- [InnoDB Locking](https://dev.mysql.com/doc/refman/en/innodb-locking.html)
+- [InnoDB Transaction Isolation Levels](https://dev.mysql.com/doc/refman/en/innodb-transaction-isolation-levels.html)
+- [InnoDB Multi-Versioning](https://dev.mysql.com/doc/refman/en/innodb-multi-versioning.html)
+- [InnoDB Undo Logs](https://dev.mysql.com/doc/refman/en/innodb-undo-logs.html)
+- [InnoDB Redo Log](https://dev.mysql.com/doc/refman/en/innodb-redo-log.html)
+- [Deadlocks in InnoDB](https://dev.mysql.com/doc/refman/en/innodb-deadlocks.html)
+- [InnoDB Standard Monitor](https://dev.mysql.com/doc/refman/en/innodb-standard-monitor.html)
+
+## MariaDB
+
+- [MariaDB Server Documentation](https://mariadb.com/docs/server/)
+- [InnoDB Overview](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/)
+- [Transactions](https://mariadb.com/docs/server/reference/sql-statements/transactions/)
+- [SET TRANSACTION](https://mariadb.com/docs/server/reference/sql-statements/transactions/set-transaction/)
+- [InnoDB Lock Modes](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-lock-modes/)
+- [InnoDB System Variables](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-system-variables/)
+
+---
+
+**Module 11 complete – InnoDB and Transaction Management.**
+
+Next recommended module: **Module 12 – Monitoring and Troubleshooting**, covering server health, status variables, logs, Performance Schema, resource monitoring, alerting and incident diagnosis.

@@ -1,0 +1,1794 @@
+---
+title: Module 15 – Database Maintenance and Upgrades
+description: Practical MySQL and MariaDB DBA reference for routine maintenance, table and index maintenance, statistics, fragmentation, cleanup, upgrades, migrations, validation and rollback planning.
+sidebar_position: 15
+---
+
+# Module 15 – Database Maintenance and Upgrades
+
+## Module objectives
+
+This module covers routine database maintenance and the controlled upgrade or migration of MySQL and MariaDB systems.
+
+After completing this module, you should be able to:
+
+- Build a routine maintenance plan.
+- Maintain tables and indexes safely.
+- Understand `ANALYZE TABLE`, `OPTIMIZE TABLE`, `CHECK TABLE` and `REPAIR TABLE`.
+- Review optimizer statistics and table fragmentation.
+- Clean up database objects and operational data safely.
+- Plan MySQL minor and major version upgrades.
+- Plan MariaDB version upgrades.
+- Assess MySQL-to-MariaDB and MariaDB-to-MySQL migration compatibility.
+- Validate an upgrade or migration.
+- Prepare rollback and recovery plans.
+- Organize production maintenance windows.
+
+> **Important:** Maintenance and upgrade behavior varies by MySQL/MariaDB release, storage engine, operating system, distribution and deployment topology. Always check the documentation for the exact source and target versions. Test the complete procedure on a representative staging environment before production.
+
+> **Product distinction:** MySQL and MariaDB have diverged. Do not assume that a MySQL upgrade procedure applies to MariaDB, or that migration between the products is a simple in-place binary replacement. Treat cross-product migrations as compatibility and data-migration projects.
+
+# 1. Routine Database Maintenance
+
+## 1.1 Purpose of routine maintenance
+
+Routine database maintenance keeps the database reliable, observable, secure and operationally efficient.
+
+Typical activities include:
+
+- Reviewing database health.
+- Checking replication status.
+- Reviewing error logs.
+- Monitoring disk capacity.
+- Reviewing connection and query metrics.
+- Checking backup completion and restore readiness.
+- Reviewing long-running transactions.
+- Monitoring table and index growth.
+- Reviewing schema changes.
+- Removing expired operational data according to retention policy.
+- Applying approved security and maintenance updates.
+
+Maintenance should be based on evidence and a documented schedule. Avoid running disruptive operations merely because they appear on a calendar.
+
+## 1.2 Daily maintenance checks
+
+Example checks:
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Uptime';
+SHOW GLOBAL STATUS LIKE 'Threads_connected';
+SHOW GLOBAL STATUS LIKE 'Threads_running';
+SHOW GLOBAL STATUS LIKE 'Max_used_connections';
+SHOW GLOBAL STATUS LIKE 'Aborted_connects';
+```
+
+Check replication using the command appropriate to the product and version.
+
+MySQL examples:
+
+```sql
+SHOW REPLICA STATUS\G
+```
+
+Older MySQL versions may use:
+
+```sql
+SHOW SLAVE STATUS\G
+```
+
+MariaDB commonly supports:
+
+```sql
+SHOW REPLICA STATUS\G
+```
+
+Older releases may use `SHOW SLAVE STATUS`. Inspect the exact output and terminology for the deployed version.
+
+## 1.3 Weekly maintenance checks
+
+- Review slow query trends.
+- Review top tables by size and growth.
+- Review index usage and query plans.
+- Review backup success and restore tests.
+- Review replication errors and lag.
+- Review failed authentication and error logs.
+- Review disk, inode and filesystem capacity.
+- Review unused or obsolete database objects.
+- Review pending security updates.
+
+## 1.4 Monthly maintenance checks
+
+- Review capacity forecasts.
+- Review database version support lifecycle.
+- Review access and privilege changes.
+- Review backup retention and recovery objectives.
+- Review maintenance runbooks.
+- Review configuration drift.
+- Review storage growth and data-retention compliance.
+- Review upgrade and patch backlog.
+
+## 1.5 Maintenance runbook
+
+A maintenance runbook should record:
+
+1. Purpose and scope.
+2. Affected database instances and applications.
+3. Source and target versions, where relevant.
+4. Expected impact.
+5. Prerequisites.
+6. Backup and recovery evidence.
+7. Execution steps.
+8. Validation steps.
+9. Rollback or recovery decision points.
+10. Owners and communication contacts.
+11. Start, end and approval records.
+
+## 1.6 Maintenance safety
+
+Before any potentially disruptive operation:
+
+- Confirm the target host and database.
+- Verify backup status and recovery feasibility.
+- Check replication and cluster health.
+- Check available disk space.
+- Understand locking and metadata-lock implications.
+- Estimate operation duration.
+- Review application impact.
+- Prepare a tested recovery path.
+
+# 2. Table Maintenance
+
+## 2.1 Table maintenance overview
+
+Table maintenance includes reviewing table health, structure, statistics, storage, growth and engine-specific behavior.
+
+Common activities:
+
+- Inspect table definitions.
+- Review row estimates and data size.
+- Review indexes.
+- Check engine and row format.
+- Review table growth.
+- Investigate corruption reports.
+- Perform engine-appropriate maintenance.
+
+## 2.2 Inspect table definitions
+
+```sql
+SHOW CREATE TABLE appdb.orders\G
+```
+
+Inspect table status:
+
+```sql
+SHOW TABLE STATUS FROM appdb LIKE 'orders'\G
+```
+
+`SHOW TABLE STATUS` values can be estimates, particularly for InnoDB. Do not treat every row count or free-space value as exact.
+
+## 2.3 Inspect tables in a schema
+
+```sql
+SELECT
+    TABLE_SCHEMA,
+    TABLE_NAME,
+    ENGINE,
+    TABLE_ROWS,
+    DATA_LENGTH,
+    INDEX_LENGTH,
+    DATA_FREE
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA = 'appdb'
+ORDER BY DATA_LENGTH + INDEX_LENGTH DESC;
+```
+
+For InnoDB, `TABLE_ROWS` is generally an estimate.
+
+## 2.4 Table maintenance by engine
+
+| Engine | Maintenance considerations |
+|---|---|
+| InnoDB | Transactional engine; statistics, rebuild and tablespace behavior are version-dependent |
+| MyISAM | Supports table repair and check operations; table locking behavior matters |
+| Aria | MariaDB engine with its own maintenance behavior |
+| MEMORY | Data is memory-resident and not durable across restart in the same way as disk tables |
+| CSV | Specialized storage engine with limitations |
+| Other engines | Consult engine-specific documentation |
+
+Do not assume `REPAIR TABLE` is applicable to InnoDB.
+
+## 2.5 Table rebuild impact
+
+Operations that rebuild a table may:
+- Consume significant temporary disk space.
+- Use substantial I/O and CPU.
+- Require metadata locks.
+- Affect replication.
+- Increase redo or binary log activity.
+- Cause application latency.
+
+Check the exact algorithm and locking behavior for the release and operation.
+
+# 3. Index Maintenance
+
+## 3.1 Purpose of index maintenance
+
+Indexes support query access paths, joins, sorting and uniqueness. Index maintenance involves reviewing index design, redundant indexes, index growth and optimizer use.
+
+It does not mean rebuilding every index periodically.
+
+## 3.2 Inspect indexes
+
+```sql
+SHOW INDEX FROM appdb.orders;
+```
+
+Review:
+- Index name.
+- Column sequence.
+- Uniqueness.
+- Cardinality estimate.
+- Index type.
+- Prefix length.
+- Visibility, where supported.
+
+## 3.3 Index design review
+
+Check whether:
+- Query predicates align with index prefixes.
+- Composite index column order is appropriate.
+- Indexes duplicate other indexes.
+- Indexes support joins and ordering.
+- Indexes add excessive write overhead.
+- Unique constraints reflect business requirements.
+
+## 3.4 Index usage review
+
+Performance Schema and sys schema can provide index-usage information in supported versions. Interpret these metrics over a representative observation period.
+
+An index that appears unused during a short observation window may still support monthly, quarterly or rare business workloads.
+
+## 3.5 Rebuilding indexes
+
+InnoDB index rebuilds are generally tied to table rebuild or DDL operations. Do not rebuild indexes without a reason, a measured benefit and an impact assessment.
+
+## 3.6 Safe index maintenance workflow
+
+1. Identify the query or operational issue.
+2. Capture the current execution plan.
+3. Review index definitions and workload.
+4. Test the proposed change on representative data.
+5. Measure query and write performance.
+6. Schedule production DDL.
+7. Validate execution plans and application behavior.
+8. Monitor replication and resource impact.
+
+# 4. ANALYZE TABLE
+
+## 4.1 Purpose
+
+`ANALYZE TABLE` updates table statistics used by the optimizer to estimate row counts and choose execution plans.
+
+It is useful when:
+- Data distribution has changed significantly.
+- Estimates appear inaccurate.
+- Query plans have regressed.
+- A table has undergone substantial data changes.
+- The optimizer needs refreshed statistics.
+
+## 4.2 Basic syntax
+
+```sql
+ANALYZE TABLE appdb.orders;
+```
+
+Multiple tables:
+
+```sql
+ANALYZE TABLE
+    appdb.orders,
+    appdb.order_items,
+    appdb.customers;
+```
+
+## 4.3 InnoDB statistics
+
+InnoDB can use persistent and transient statistics depending on configuration and version. Sampling and automatic recalculation influence estimates.
+
+Inspect relevant settings:
+
+```sql
+SHOW VARIABLES LIKE 'innodb_stats%';
+```
+
+Variable availability and defaults differ by release.
+
+## 4.4 Inspect statistics
+
+```sql
+SHOW INDEX FROM appdb.orders;
+```
+
+Cardinality is an estimate, not a guaranteed exact count.
+
+## 4.5 ANALYZE and query plans
+
+Before and after analysis:
+
+```sql
+EXPLAIN
+SELECT *
+FROM appdb.orders
+WHERE customer_id = 1001;
+```
+
+Compare:
+- Chosen index.
+- Estimated rows.
+- Access type.
+- Join order.
+- Cost and other plan details supported by the release.
+
+## 4.6 Operational considerations
+
+- Test on a production-like dataset.
+- Consider concurrent workload.
+- Monitor query latency.
+- Do not assume every plan change is an improvement.
+- Use the appropriate syntax for partitioned tables if applicable.
+
+# 5. OPTIMIZE TABLE
+
+## 5.1 Purpose
+
+`OPTIMIZE TABLE` requests storage-engine-specific optimization. For InnoDB, it commonly results in a table rebuild or equivalent operation, depending on version and configuration.
+
+It may help reclaim or reorganize space in appropriate circumstances, but it is not a universal routine task.
+
+## 5.2 Basic syntax
+
+```sql
+OPTIMIZE TABLE appdb.orders;
+```
+
+## 5.3 InnoDB behavior
+
+For InnoDB, optimization may rebuild the table and indexes. The exact implementation, online DDL behavior and locking depend on version and table characteristics.
+
+## 5.4 MyISAM behavior
+
+For MyISAM, optimization can reorganize table storage and reclaim unused space after deletions or updates.
+
+## 5.5 Risks and planning
+
+Before running `OPTIMIZE TABLE`, check:
+- Table size.
+- Free disk space.
+- Temporary space requirements.
+- Runtime estimate.
+- Metadata locking.
+- Replication impact.
+- Backup availability.
+- Application traffic.
+- DDL algorithm support.
+
+## 5.6 Avoid blanket optimization
+
+Do not schedule `OPTIMIZE TABLE` across every table without evidence. It can create unnecessary I/O, rebuild work and replication load.
+
+## 5.7 Validation
+
+After optimization:
+- Inspect table status.
+- Compare disk usage.
+- Run representative queries.
+- Review execution plans.
+- Monitor replication.
+- Confirm application health.
+
+# 6. CHECK TABLE
+
+## 6.1 Purpose
+
+`CHECK TABLE` checks table integrity according to storage-engine and product support.
+
+## 6.2 Basic syntax
+
+```sql
+CHECK TABLE appdb.orders;
+```
+
+## 6.3 Check multiple tables
+
+```sql
+CHECK TABLE
+    appdb.orders,
+    appdb.order_items;
+```
+
+## 6.4 Check options
+
+Some releases and engines support options such as `QUICK`, `FAST`, `MEDIUM`, `EXTENDED` or `CHANGED`. Availability and meaning are engine- and version-specific.
+
+Consult the exact version manual before using optional modes.
+
+## 6.5 Operational considerations
+
+- Checks may consume I/O and CPU.
+- Some checks can be lengthy.
+- Behavior differs by storage engine.
+- A successful check does not replace backups.
+- A check result should be interpreted alongside error logs and storage diagnostics.
+
+## 6.6 Corruption response
+
+If corruption is suspected:
+1. Preserve logs and evidence.
+2. Avoid repeated speculative repair attempts.
+3. Verify backup and recovery options.
+4. Check filesystem and hardware health.
+5. Follow engine-specific recovery documentation.
+6. Test recovery on a copy where possible.
+7. Escalate when data integrity is at risk.
+
+# 7. REPAIR TABLE
+
+## 7.1 Purpose
+
+`REPAIR TABLE` is primarily relevant to engines that support repair operations, such as MyISAM and certain MariaDB engines. It is not a general InnoDB repair command.
+
+## 7.2 Basic syntax
+
+```sql
+REPAIR TABLE appdb.legacy_myisam_table;
+```
+
+Use only after confirming the engine and following the vendor's recovery guidance.
+
+## 7.3 Check engine first
+
+```sql
+SHOW TABLE STATUS FROM appdb LIKE 'legacy_myisam_table'\G
+```
+
+Or:
+
+```sql
+SELECT ENGINE
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA = 'appdb'
+  AND TABLE_NAME = 'legacy_myisam_table';
+```
+
+## 7.4 Why REPAIR TABLE is not an InnoDB repair strategy
+
+InnoDB has transaction, redo, undo and crash-recovery mechanisms that differ from MyISAM. For InnoDB corruption, use supported recovery and restore procedures rather than assuming `REPAIR TABLE` will fix it.
+
+## 7.5 Repair precautions
+
+- Take a backup or forensic copy where feasible.
+- Confirm engine and table state.
+- Review disk and hardware health.
+- Plan for table locks and downtime.
+- Preserve error output.
+- Validate data after repair.
+- Compare with a trusted backup if possible.
+
+## 7.6 Do not use repair as a substitute for recovery
+
+A repair operation can fail or may not restore all logical data. For serious corruption, restoring from a known-good backup may be the safer recovery path.
+
+# 8. Database Statistics
+
+## 8.1 What are database statistics?
+
+Statistics describe data distribution and table/index characteristics used by the optimizer to estimate query costs.
+
+They can include:
+- Row estimates.
+- Index cardinality.
+- Histograms, where supported.
+- Column distribution information.
+- Persistent engine statistics.
+
+## 8.2 Inspect table statistics
+
+```sql
+SELECT
+    TABLE_SCHEMA,
+    TABLE_NAME,
+    TABLE_ROWS,
+    AVG_ROW_LENGTH,
+    DATA_LENGTH,
+    INDEX_LENGTH,
+    DATA_FREE
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA = 'appdb';
+```
+
+## 8.3 Inspect index cardinality
+
+```sql
+SHOW INDEX FROM appdb.orders;
+```
+
+Cardinality is an estimate. It can be inaccurate for skewed or frequently changing data.
+
+## 8.4 Histograms
+
+Some MySQL releases support optimizer histograms for selected columns. Syntax and capabilities vary across MySQL and MariaDB versions.
+
+Before using histogram commands, verify support and syntax in the target product's manual.
+
+## 8.5 Statistics and execution plans
+
+When a query plan is unexpectedly poor:
+1. Capture `EXPLAIN`.
+2. Review table and index statistics.
+3. Review predicate selectivity.
+4. Check data skew.
+5. Consider refreshing statistics.
+6. Re-run the query and compare measured performance.
+
+## 8.6 Statistics are not exact data counts
+
+Do not use optimizer estimates for business reporting or exact reconciliation unless the metric is explicitly exact and verified.
+
+# 9. Table Fragmentation
+
+## 9.1 What is fragmentation?
+
+Fragmentation is a broad term describing unused space, page organization or storage inefficiency. Its meaning depends on the storage engine and the metric being observed.
+
+For InnoDB, `DATA_FREE` and tablespace layout do not provide a complete universal measure of fragmentation.
+
+## 9.2 Common causes
+
+- Large numbers of deletes.
+- Variable-length row updates.
+- Page splits.
+- Table rebuild history.
+- Free pages retained within tablespaces.
+- Uneven data distribution.
+
+## 9.3 Inspect table storage metrics
+
+```sql
+SELECT
+    TABLE_NAME,
+    ENGINE,
+    DATA_LENGTH,
+    INDEX_LENGTH,
+    DATA_FREE
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA = 'appdb'
+ORDER BY DATA_FREE DESC;
+```
+
+Interpret the results carefully. Shared tablespaces and engine-specific allocation behavior affect these values.
+
+## 9.4 Fragmentation versus free disk space
+
+Space freed inside an InnoDB tablespace may be reusable by InnoDB without being returned to the operating system.
+
+A table rebuild may create a new file or reorganize storage, but whether disk space is returned depends on tablespace configuration and operation behavior.
+
+## 9.5 When to investigate
+
+Investigate when:
+- Storage growth is unexpected.
+- A table has undergone major deletion or update activity.
+- Tablespace usage differs substantially from logical data estimates.
+- I/O or query performance has degraded.
+- Capacity planning shows unexpected consumption.
+
+## 9.6 Do not optimize based on one metric
+
+Use table size, workload, tablespace layout, file-system usage and measured performance together.
+
+# 10. Database Cleanup
+
+## 10.1 Cleanup objectives
+
+Database cleanup removes obsolete or expired data and unused objects in accordance with business, legal and operational retention requirements.
+
+Cleanup may include:
+- Expired application records.
+- Old audit data, where policy permits.
+- Temporary or staging data.
+- Obsolete tables.
+- Unused indexes after proper validation.
+- Old partitions.
+- Historical job records.
+- Unneeded test objects.
+
+## 10.2 Retention policy first
+
+Before deleting data, confirm:
+- Data owner approval.
+- Retention duration.
+- Legal and regulatory obligations.
+- Backup retention.
+- Downstream dependencies.
+- Reporting requirements.
+- Foreign-key relationships.
+- Replication and CDC consumers.
+
+## 10.3 Batch deletion
+
+Large deletes can create undo, redo, binary log and replication load.
+
+Use controlled batches when appropriate:
+
+```sql
+DELETE FROM appdb.audit_events
+WHERE created_at < '2024-01-01'
+LIMIT 5000;
+```
+
+Repeat under application-aware scheduling and verify progress. This example is illustrative; the correct batch predicate and ordering depend on the table design.
+
+## 10.4 Partition-based retention
+
+For suitable partitioned tables, dropping or exchanging an expired partition may be more efficient than deleting a large volume of rows. Partition operations are DDL and require careful planning.
+
+## 10.5 Clean up binary logs safely
+
+Use supported database commands and configured retention mechanisms. Never delete active binary log files manually from the filesystem.
+
+MySQL and MariaDB have different configuration names and version-specific behavior for binary log expiration. Verify the deployed release.
+
+## 10.6 Remove unused objects
+
+Before dropping a table, index, user or database:
+1. Confirm ownership.
+2. Search application dependencies.
+3. Review scheduled jobs and reports.
+4. Check replication and CDC dependencies.
+5. Take a recoverable backup if required.
+6. Obtain approval.
+7. Execute during the approved window.
+8. Validate application behavior.
+
+## 10.7 Cleanup verification
+
+Record:
+- Rows or partitions removed.
+- Space change.
+- Runtime.
+- Replication impact.
+- Application impact.
+- Retention evidence.
+- Approval and execution details.
+
+# 11. MySQL Minor Version Upgrades
+
+## 11.1 What is a minor version upgrade?
+
+A minor upgrade moves between maintenance releases within a supported release series. The exact versioning and release policy depend on the MySQL generation.
+
+A minor upgrade can include:
+- Bug fixes.
+- Security fixes.
+- Stability improvements.
+- Performance changes.
+- Behavior changes.
+
+Do not assume every minor release is risk-free.
+
+## 11.2 Pre-upgrade checks
+
+Record:
+
+```sql
+SELECT VERSION();
+SHOW VARIABLES LIKE 'version%';
+SHOW VARIABLES LIKE 'sql_mode';
+SHOW VARIABLES LIKE 'character_set_server';
+SHOW VARIABLES LIKE 'collation_server';
+```
+
+Also record:
+- Operating system.
+- Package source.
+- Database configuration.
+- Plugins and components.
+- Replication topology.
+- Backup state.
+- Disk space.
+- Application connector versions.
+
+## 11.3 Upgrade preparation
+
+1. Read release notes.
+2. Check supported upgrade paths.
+3. Review known issues.
+4. Check deprecated and removed features.
+5. Verify plugin and connector compatibility.
+6. Test upgrade on staging.
+7. Run application regression tests.
+8. Verify backup and restore readiness.
+9. Prepare rollback or recovery procedure.
+
+## 11.4 Package upgrade
+
+Use the approved package manager and repository for the installed distribution. Do not mix packages from unrelated repositories or vendors.
+
+Example inspection on Debian/Ubuntu:
+
+```bash
+apt-cache policy mysql-server
+```
+
+Example inspection on RPM-based systems:
+
+```bash
+dnf info mysql-community-server
+```
+
+Package names and repositories vary.
+
+## 11.5 Post-upgrade validation
+
+```sql
+SELECT VERSION();
+SHOW GLOBAL STATUS LIKE 'Uptime';
+SHOW GLOBAL STATUS LIKE 'Threads_connected';
+```
+
+Also validate:
+- Error log.
+- Database startup.
+- Application connectivity.
+- Query plans.
+- Replication.
+- Backup tooling.
+- Monitoring and exporters.
+- Authentication plugins.
+- Scheduled jobs.
+
+# 12. MySQL Major Version Upgrades
+
+## 12.1 What is a major version upgrade?
+
+A major upgrade moves to a new major release series. It can include significant changes to:
+- SQL behavior.
+- Data dictionary.
+- Authentication.
+- Optimizer.
+- Replication.
+- Internal storage structures.
+- Configuration variables.
+- Plugins and components.
+
+## 12.2 Upgrade path
+
+Use only an upgrade path supported by the source and target release documentation. Some upgrades require an intermediate release.
+
+Do not assume a direct jump is supported.
+
+## 12.3 Pre-upgrade assessment
+
+Review:
+- Deprecated syntax and variables.
+- Removed features.
+- Reserved words.
+- SQL mode.
+- Character sets and collations.
+- Authentication compatibility.
+- Storage engines.
+- Partitioning.
+- Plugins and components.
+- Replication topology.
+- Client drivers.
+- Backup and monitoring tools.
+
+## 12.4 Upgrade checker
+
+Where supported, use the vendor-provided upgrade checker or MySQL Shell compatibility utilities for the target version.
+
+Treat checker output as an assessment aid, not a guarantee that the application will work.
+
+## 12.5 In-place upgrade versus logical migration
+
+| Method | Description | Main considerations |
+|---|---|---|
+| In-place upgrade | Upgrade the existing server installation and data | Shorter data-copy process but rollback can be complex |
+| Logical migration | Export and import schema/data | More portable but can take longer and requires careful object handling |
+| Physical migration | Move supported physical backup or data files | Strict version, platform and tool compatibility requirements |
+| Replication-based migration | Synchronize a new environment and perform cutover | Requires compatible replication path and careful consistency control |
+
+## 12.6 Major upgrade procedure
+
+1. Confirm supported source-to-target path.
+2. Review target release notes.
+3. Run compatibility checks.
+4. Inventory schemas, users, roles, plugins and jobs.
+5. Validate backup and restore.
+6. Build staging clone.
+7. Execute upgrade in staging.
+8. Run application and workload tests.
+9. Prepare production change plan.
+10. Stop or control writes as required.
+11. Take final recovery point.
+12. Execute upgrade.
+13. Validate database and applications.
+14. Monitor closely.
+15. Record outcome and close the change.
+
+## 12.7 Post-upgrade checks
+
+- Database starts cleanly.
+- No unexpected upgrade errors.
+- Application authentication succeeds.
+- SQL compatibility is confirmed.
+- Query plans are reviewed.
+- Replication is healthy.
+- Backups work on the new version.
+- Monitoring and alerting work.
+- Scheduled jobs execute.
+- Performance meets agreed objectives.
+
+# 13. MariaDB Version Upgrades
+
+## 13.1 MariaDB upgrade principles
+
+MariaDB has its own release lifecycle, upgrade paths, system tables and upgrade tooling. Do not apply MySQL upgrade procedures without checking MariaDB documentation.
+
+## 13.2 Pre-upgrade inventory
+
+```sql
+SELECT VERSION();
+SHOW VARIABLES LIKE 'datadir';
+SHOW VARIABLES LIKE 'innodb%';
+SHOW PLUGINS;
+```
+
+Inventory:
+- Server version.
+- Package source.
+- Storage engines.
+- Plugins.
+- Replication configuration.
+- Galera components, if used.
+- Authentication plugins.
+- Character sets and collations.
+- Application connectors.
+- Backup tooling.
+
+## 13.3 Upgrade tool
+
+MariaDB installations commonly use `mariadb-upgrade` or the version-appropriate upgrade mechanism to update system tables and check compatibility after server package changes.
+
+Check the documentation for the installed release. Tool names and invocation behavior can vary.
+
+## 13.4 Upgrade workflow
+
+1. Read MariaDB release notes.
+2. Verify supported upgrade path.
+3. Check operating system and package repository compatibility.
+4. Review deprecated and removed variables.
+5. Verify plugins and storage engines.
+6. Take and validate backups.
+7. Test upgrade on staging.
+8. Upgrade packages using the approved repository.
+9. Start the server and run the supported upgrade procedure.
+10. Inspect logs and system table status.
+11. Validate application and replication behavior.
+12. Monitor performance.
+
+## 13.5 Galera considerations
+
+For Galera clusters, follow the vendor's supported rolling-upgrade procedure and compatibility matrix. Do not upgrade nodes in an arbitrary order.
+
+Check:
+- Cluster version compatibility.
+- SST/IST behavior.
+- Donor and joiner state.
+- Quorum.
+- Flow control.
+- Application routing.
+- Rollback feasibility.
+
+## 13.6 Post-upgrade validation
+
+Verify:
+- Server version.
+- System tables.
+- Plugins.
+- Replication or Galera state.
+- Application connectivity.
+- SQL behavior.
+- Backup and restore.
+- Monitoring.
+- Error logs.
+
+# 14. MySQL to MariaDB Migration
+
+## 14.1 Migration overview
+
+MySQL-to-MariaDB migration moves data and application workloads from a MySQL environment to a MariaDB environment.
+
+It should be treated as a migration project, not simply a package replacement.
+
+## 14.2 Compatibility assessment
+
+Review:
+- Source and target versions.
+- SQL syntax and behavior.
+- Data types.
+- JSON usage.
+- Character sets and collations.
+- Authentication plugins.
+- Stored procedures and functions.
+- Triggers and events.
+- Views.
+- Storage engines.
+- Partitioning.
+- Replication and GTID.
+- Backup and restore tools.
+- Client drivers.
+- Monitoring and automation.
+
+## 14.3 Important differences
+
+MySQL and MariaDB have independent development paths. Features with similar names may have different implementation or behavior.
+
+Examples requiring explicit validation:
+- GTID formats and replication behavior.
+- JSON representation and functions.
+- Authentication plugins.
+- System schemas and metadata.
+- Replication configuration.
+- Optimizer behavior.
+- Backup utilities.
+- Encryption and key management.
+- Cluster technologies.
+
+## 14.4 Logical migration
+
+A high-level logical migration can include:
+
+```text
+Source MySQL
+     |
+     v
+Schema and Object Inventory
+     |
+     v
+Logical Export
+     |
+     v
+Compatibility Review / Conversion
+     |
+     v
+Import into MariaDB
+     |
+     v
+Validation and Application Testing
+```
+
+Use dump utilities appropriate to the source version. Do not assume all MySQL dump options are accepted by MariaDB.
+
+## 14.5 Migration object checklist
+
+Include:
+- Databases and tables.
+- Views.
+- Triggers.
+- Stored procedures.
+- Functions.
+- Events.
+- Users and grants.
+- Definers and security context.
+- Character sets and collations.
+- Application configuration.
+- Scheduled jobs.
+- Replication or CDC integrations.
+
+## 14.6 Data validation
+
+Compare:
+- Table counts.
+- Row counts where practical.
+- Key aggregates.
+- Critical business totals.
+- Null and duplicate conditions.
+- Referential relationships.
+- Sampled row checksums.
+- Application query results.
+
+A matching row count alone does not prove that the migration is correct.
+
+## 14.7 Cutover planning
+
+1. Establish a write freeze or synchronization strategy.
+2. Capture final source changes.
+3. Confirm target data is current.
+4. Redirect application traffic.
+5. Run smoke tests.
+6. Monitor errors and business transactions.
+7. Keep source available according to the approved recovery plan.
+
+# 15. MariaDB to MySQL Migration
+
+## 15.1 Migration overview
+
+MariaDB-to-MySQL migration moves data and application workloads from MariaDB to a supported MySQL release.
+
+Compatibility must be assessed in the reverse direction. It is not safe to assume that a feature supported by MariaDB is supported identically by MySQL.
+
+## 15.2 Compatibility areas
+
+Review:
+- MariaDB-specific SQL.
+- Storage engines.
+- Data types.
+- JSON functions and semantics.
+- Authentication.
+- Roles and grants.
+- Sequences.
+- System tables.
+- Plugins.
+- Replication and GTID.
+- Stored routines.
+- Views and definers.
+- Collations.
+- Backup format and utilities.
+
+## 15.3 MariaDB-specific features
+
+Identify MariaDB-specific features and decide whether to:
+- Replace them with MySQL equivalents.
+- Redesign the application.
+- Convert the schema.
+- Retain the source system for workloads that cannot migrate.
+
+Do not assume that an engine or plugin has a direct MySQL equivalent.
+
+## 15.4 Migration approach
+
+A logical export/import is often the clearest cross-product starting point, but the exact method depends on data volume, downtime allowance, object compatibility and synchronization requirements.
+
+Physical data-directory copying across products is not a general migration method.
+
+## 15.5 Application testing
+
+Test:
+- SQL statements.
+- Prepared statements.
+- Stored routines.
+- Authentication.
+- Transaction behavior.
+- Error handling.
+- Character encoding.
+- Time zones.
+- Date and numeric behavior.
+- Performance-sensitive queries.
+
+## 15.6 Cutover and rollback
+
+Keep the original MariaDB environment recoverable until the target MySQL environment has passed agreed validation and business acceptance.
+
+Do not allow uncontrolled writes to both systems during cutover.
+
+# 16. Migration Compatibility
+
+## 16.1 Compatibility matrix
+
+Create a matrix before selecting a migration method.
+
+| Area | Questions to answer |
+|---|---|
+| Server version | Is the source-to-target path supported? |
+| SQL syntax | Are all statements supported? |
+| Data types | Are types and ranges compatible? |
+| Character sets | Can all characters be represented? |
+| Collations | Are comparison and ordering semantics preserved? |
+| JSON | Are storage and function semantics compatible? |
+| Authentication | Can applications authenticate? |
+| Stored programs | Do routines and triggers compile and behave correctly? |
+| Definers | Are security contexts valid on target? |
+| Storage engines | Is the required engine supported? |
+| Replication | Is the planned synchronization path supported? |
+| Backup | Can the chosen tool restore to the target? |
+| Drivers | Are application connectors supported? |
+| Monitoring | Do exporters and dashboards still work? |
+
+## 16.2 Data type validation
+
+Pay special attention to:
+- Integer signedness and range.
+- Decimal precision and scale.
+- Date/time precision.
+- Time zone handling.
+- Binary and text types.
+- ENUM and SET definitions.
+- JSON representation.
+- Generated columns.
+- Spatial types.
+
+## 16.3 Character set and collation validation
+
+Check:
+
+```sql
+SHOW VARIABLES LIKE 'character_set%';
+SHOW VARIABLES LIKE 'collation%';
+```
+
+Review schema and column-level definitions as well. A server default does not reveal every table or column setting.
+
+## 16.4 Definer and privilege validation
+
+Stored objects may reference accounts that do not exist on the target. Review `DEFINER` clauses and security context. Recreate accounts and grants through an approved, least-privilege process.
+
+## 16.5 Replication compatibility
+
+Do not assume MySQL GTID and MariaDB GTID are interchangeable. Verify supported source/replica combinations and migration direction in official documentation.
+
+## 16.6 Compatibility test suite
+
+Build a repeatable suite containing:
+- Schema creation.
+- Insert/update/delete.
+- Joins and subqueries.
+- CTEs and window functions where used.
+- JSON operations.
+- Stored procedures.
+- Triggers and events.
+- Transactions and isolation.
+- Authentication.
+- Application integration tests.
+
+# 17. Upgrade Validation
+
+## 17.1 Validation objectives
+
+Validation proves that the upgraded or migrated database:
+- Starts correctly.
+- Contains expected data.
+- Supports required application behavior.
+- Meets performance objectives.
+- Has healthy replication and backups.
+- Is observable and supportable.
+
+## 17.2 Technical validation
+
+Check:
+
+```sql
+SELECT VERSION();
+SHOW DATABASES;
+SHOW ENGINES;
+SHOW PLUGINS;
+```
+
+Review:
+- Error logs.
+- Server variables.
+- Database and table definitions.
+- Index definitions.
+- Users and grants.
+- Stored objects.
+- Events.
+- Replication.
+- Character sets and collations.
+
+## 17.3 Data validation
+
+Use multiple methods:
+- Schema comparison.
+- Table counts.
+- Row counts.
+- Aggregate totals.
+- Primary-key range checks.
+- Null and duplicate checks.
+- Sampled checksums.
+- Business-level reconciliation.
+
+Example row count:
+
+```sql
+SELECT COUNT(*) FROM appdb.orders;
+```
+
+For large databases, coordinate validation with workload and transaction consistency. `COUNT(*)` may be expensive and must be interpreted in the context of the storage engine and isolation level.
+
+## 17.4 Application validation
+
+Test:
+- Login.
+- Read operations.
+- Write operations.
+- Transactions.
+- Background jobs.
+- Reports.
+- APIs.
+- Batch processing.
+- Error handling.
+- Connection pooling.
+
+## 17.5 Performance validation
+
+Compare before and after:
+- Throughput.
+- p50, p95 and p99 latency.
+- CPU.
+- Memory.
+- Disk I/O.
+- Buffer pool behavior.
+- Query plans.
+- Lock waits.
+- Connection utilization.
+- Replication lag.
+
+Use representative workload, not a single query.
+
+## 17.6 Operational validation
+
+Verify:
+- Backups.
+- Restore procedure.
+- Monitoring.
+- Alerts.
+- Log rotation.
+- Scheduled jobs.
+- Security controls.
+- Certificates.
+- Runbooks.
+- On-call access.
+
+## 17.7 Acceptance criteria
+
+Define objective pass/fail criteria before the change. Examples include:
+- No unresolved critical database errors.
+- Required application tests pass.
+- Data reconciliation meets approved tolerance.
+- Replication is healthy.
+- Backup completes and restore is verified.
+- Performance remains within agreed service objectives.
+
+# 18. Rollback Planning
+
+## 18.1 Why rollback planning matters
+
+A database upgrade may change data files, system tables, metadata and application behavior. Reinstalling an older binary does not necessarily restore the old database state.
+
+Rollback must be designed before the maintenance begins.
+
+## 18.2 Recovery options
+
+Potential recovery strategies:
+- Restore from a pre-upgrade backup.
+- Restore a physical snapshot supported by the platform and database version.
+- Rebuild the old environment and restore data.
+- Switch traffic back to an untouched source system, if no incompatible writes have occurred.
+- Use a tested migration reversal process, where one exists.
+
+## 18.3 Rollback decision points
+
+Define:
+- Maximum acceptable downtime.
+- Data-loss tolerance.
+- Error-rate threshold.
+- Performance threshold.
+- Validation failure conditions.
+- Decision owner.
+- Latest safe rollback time.
+
+## 18.4 Critical warning: downgrade is not rollback
+
+Do not assume that installing an older MySQL or MariaDB version over an upgraded data directory is a supported downgrade method.
+
+Use documented downgrade paths only where explicitly supported. Otherwise, restore a compatible pre-upgrade backup or rebuild the original version and recover data.
+
+## 18.5 Write handling
+
+After cutover, new writes may exist only on the target. Switching traffic back without reconciling these writes can lose or split data.
+
+Plan:
+- Write freeze.
+- Change capture.
+- Reverse synchronization, if supported and tested.
+- Reconciliation.
+- Controlled cutback.
+
+## 18.6 Rollback runbook
+
+1. Stop or control application writes.
+2. Record the failure and current state.
+3. Confirm rollback criteria are met.
+4. Select the approved recovery point.
+5. Restore or activate the old environment.
+6. Validate data and database health.
+7. Redirect application traffic.
+8. Run application smoke tests.
+9. Monitor errors and business transactions.
+10. Communicate status and document the incident.
+
+## 18.7 Rollback rehearsal
+
+A rollback plan is not complete until it has been rehearsed on a representative environment with measured recovery time.
+
+# 19. Production Maintenance Windows
+
+## 19.1 What is a maintenance window?
+
+A maintenance window is an approved period reserved for database work that may affect service availability, performance or data operations.
+
+## 19.2 Select the window
+
+Consider:
+- Business traffic patterns.
+- Time zones.
+- Batch processing.
+- Reporting schedules.
+- Replication topology.
+- Backup windows.
+- Support team availability.
+- Recovery time.
+- External integrations.
+
+## 19.3 Change approval
+
+Document:
+- Business reason.
+- Scope.
+- Risk.
+- Expected downtime.
+- Customer impact.
+- Implementation owner.
+- Approver.
+- Communications plan.
+- Rollback plan.
+
+## 19.4 Pre-maintenance checklist
+
+- [ ] Correct environment and host confirmed.
+- [ ] Change approved.
+- [ ] Application owners informed.
+- [ ] Database health checked.
+- [ ] Replication or cluster health checked.
+- [ ] Backup completed and validated.
+- [ ] Recovery steps tested.
+- [ ] Disk space verified.
+- [ ] Package and configuration sources verified.
+- [ ] Maintenance commands reviewed.
+- [ ] Monitoring active.
+- [ ] Rollback decision criteria agreed.
+
+## 19.5 During maintenance
+
+- Record start time.
+- Follow the approved runbook.
+- Execute one controlled step at a time.
+- Capture command output.
+- Monitor database and host resources.
+- Monitor replication and application health.
+- Pause if unexpected errors occur.
+- Do not improvise destructive steps.
+
+## 19.6 Post-maintenance checklist
+
+- [ ] Database service is healthy.
+- [ ] Correct version is running.
+- [ ] Error log reviewed.
+- [ ] Applications connect successfully.
+- [ ] Critical transactions tested.
+- [ ] Replication is healthy.
+- [ ] Backups and monitoring work.
+- [ ] Performance is acceptable.
+- [ ] Business owner confirms service.
+- [ ] Change record updated.
+
+## 19.7 Maintenance report
+
+Record:
+- Change identifier.
+- Source and target version.
+- Systems affected.
+- Start and finish time.
+- Operations performed.
+- Validation results.
+- Issues and resolutions.
+- Rollback status.
+- Final service status.
+- Follow-up actions.
+
+---
+
+# Practical DBA Labs
+
+Use a non-production environment. Take and verify backups before any operation that may rebuild, modify or remove data.
+
+## Lab 1 – Build a maintenance baseline
+
+Collect server version, uptime, connection status, table sizes and replication state.
+
+**Expected outcome:** A baseline maintenance report.
+
+## Lab 2 – Inspect table definitions
+
+Use `SHOW CREATE TABLE`, `SHOW TABLE STATUS` and `information_schema`.
+
+**Expected outcome:** A table inventory with engine and storage metrics.
+
+## Lab 3 – Review indexes
+
+Inspect indexes on a test workload and identify candidates for design review.
+
+**Expected outcome:** An index review report.
+
+## Lab 4 – Run ANALYZE TABLE
+
+Capture an execution plan, run `ANALYZE TABLE`, then compare estimates and measured query behavior.
+
+**Expected outcome:** Statistics and plan comparison.
+
+## Lab 5 – Evaluate OPTIMIZE TABLE
+
+On a disposable test table, measure disk usage and runtime before and after optimization.
+
+**Expected outcome:** An operation impact report.
+
+## Lab 6 – Run CHECK TABLE
+
+Check suitable test tables and record output and runtime.
+
+**Expected outcome:** A table-integrity check record.
+
+## Lab 7 – Compare engine maintenance behavior
+
+Create test tables using supported engines and document which maintenance commands are applicable.
+
+**Expected outcome:** An engine maintenance compatibility matrix.
+
+## Lab 8 – Review database statistics
+
+Compare `TABLE_ROWS`, index cardinality and exact row counts on a test dataset.
+
+**Expected outcome:** A report explaining estimate differences.
+
+## Lab 9 – Investigate fragmentation indicators
+
+Compare table metrics, tablespace usage and filesystem usage.
+
+**Expected outcome:** A fragmentation investigation note with limitations.
+
+## Lab 10 – Implement retention cleanup
+
+Delete expired test records in controlled batches and monitor transaction and replication impact.
+
+**Expected outcome:** A safe cleanup procedure.
+
+## Lab 11 – Test partition-based cleanup
+
+Create a partitioned test table and evaluate a suitable partition retention operation.
+
+**Expected outcome:** A partition maintenance runbook.
+
+## Lab 12 – Review a MySQL minor release
+
+Read release notes and prepare a pre-upgrade checklist for a supported minor upgrade.
+
+**Expected outcome:** A minor upgrade assessment.
+
+## Lab 13 – Test a MySQL minor upgrade
+
+Upgrade a staging instance using the approved package source and validate application behavior.
+
+**Expected outcome:** A completed test upgrade report.
+
+## Lab 14 – Assess a MySQL major upgrade
+
+Use version-specific compatibility tooling and release notes to identify upgrade blockers.
+
+**Expected outcome:** A major upgrade readiness report.
+
+## Lab 15 – Test a MariaDB upgrade
+
+Upgrade a staging MariaDB instance following the documented path and upgrade procedure.
+
+**Expected outcome:** A MariaDB upgrade validation report.
+
+## Lab 16 – Inventory MySQL-to-MariaDB compatibility
+
+Inventory schema objects, data types, authentication, routines and application dependencies.
+
+**Expected outcome:** A source-to-target compatibility matrix.
+
+## Lab 17 – Inventory MariaDB-to-MySQL compatibility
+
+Identify MariaDB-specific features and plan target equivalents or redesigns.
+
+**Expected outcome:** A reverse migration assessment.
+
+## Lab 18 – Perform a logical migration
+
+Migrate a small test schema using supported dump and import tools.
+
+**Expected outcome:** A migration log and reconciliation report.
+
+## Lab 19 – Validate migrated data
+
+Compare schema definitions, row counts, aggregates and application test results.
+
+**Expected outcome:** A signed-off validation checklist.
+
+## Lab 20 – Rehearse rollback
+
+Perform a test upgrade, introduce a controlled failure condition and restore the pre-upgrade environment.
+
+**Expected outcome:** Measured rollback time and an improved runbook.
+
+## Lab 21 – Conduct a maintenance-window exercise
+
+Simulate approvals, communications, implementation, validation and closure.
+
+**Expected outcome:** A complete maintenance change record.
+
+## Lab 22 – Build an upgrade dashboard
+
+Track database version, uptime, backup status, replication health, capacity and upgrade readiness.
+
+**Expected outcome:** An operational upgrade-readiness dashboard.
+
+---
+
+# Production DBA Checklist
+
+## Routine maintenance
+
+- [ ] Daily, weekly and monthly checks are documented.
+- [ ] Database health and error logs are reviewed.
+- [ ] Replication and cluster health are checked.
+- [ ] Backups and restore readiness are verified.
+- [ ] Capacity and growth are reviewed.
+- [ ] Maintenance records are retained.
+
+## Tables and indexes
+
+- [ ] Table engine and definitions are inventoried.
+- [ ] Index design is reviewed using workload evidence.
+- [ ] Statistics are refreshed when justified.
+- [ ] `OPTIMIZE TABLE` is used only after impact assessment.
+- [ ] `CHECK TABLE` is used with engine-aware expectations.
+- [ ] `REPAIR TABLE` is not treated as an InnoDB repair method.
+- [ ] DDL and rebuild space requirements are assessed.
+
+## Cleanup
+
+- [ ] Retention requirements are approved.
+- [ ] Dependencies are checked before deleting objects.
+- [ ] Large deletes are controlled.
+- [ ] Partition cleanup is considered where appropriate.
+- [ ] Binary logs are purged only through supported mechanisms.
+- [ ] Cleanup results are recorded.
+
+## Upgrades and migrations
+
+- [ ] Source and target versions are recorded.
+- [ ] Supported upgrade path is confirmed.
+- [ ] Release notes and known issues are reviewed.
+- [ ] Plugins, drivers and tools are compatible.
+- [ ] Staging upgrade is completed.
+- [ ] Backups and restore are validated.
+- [ ] Application regression tests pass.
+- [ ] Data and performance validation are complete.
+- [ ] Rollback or recovery is rehearsed.
+
+## Production window
+
+- [ ] Change approval and communications are complete.
+- [ ] Owners and decision makers are available.
+- [ ] Runbook and rollback criteria are clear.
+- [ ] Monitoring is active.
+- [ ] Post-maintenance acceptance is recorded.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What is routine database maintenance?
+
+It is a planned set of checks and operations that maintain database health, capacity, security, recoverability and performance.
+
+## 2. What should a DBA check daily?
+
+Typical checks include database availability, error logs, replication, backup status, connections, disk capacity, long-running queries and alerts.
+
+## 3. Does every table need regular OPTIMIZE TABLE?
+
+No. Run it only when there is a justified engine-specific reason and after assessing rebuild, disk, locking and replication impact.
+
+## 4. What does ANALYZE TABLE do?
+
+It updates optimizer statistics so the optimizer can make better estimates when selecting query plans.
+
+## 5. Is index cardinality exact?
+
+No. It is generally an estimate and should not be treated as an exact distinct-value count.
+
+## 6. What does OPTIMIZE TABLE do?
+
+It requests storage-engine-specific optimization. For InnoDB, it commonly involves a rebuild or equivalent operation, depending on version and configuration.
+
+## 7. What does CHECK TABLE do?
+
+It checks table integrity according to the supported storage-engine and product behavior.
+
+## 8. Can REPAIR TABLE repair InnoDB tables?
+
+It is not a general InnoDB repair method. It is primarily relevant to engines such as MyISAM and certain MariaDB engines.
+
+## 9. How do you investigate table fragmentation?
+
+Review engine-specific table and tablespace metrics, filesystem usage, data growth and workload behavior. Do not rely on one metric alone.
+
+## 10. Does InnoDB always return deleted space to the operating system?
+
+No. Space may become reusable within the tablespace without the file shrinking.
+
+## 11. Why can a large DELETE be disruptive?
+
+It can generate undo, redo and binary log activity, hold locks, increase replication lag and create substantial I/O.
+
+## 12. How can large retention cleanup be performed safely?
+
+Use approved retention rules, controlled batches or suitable partition operations, and monitor application and replication impact.
+
+## 13. What is a minor version upgrade?
+
+It is an upgrade within a maintenance release series, subject to the vendor's versioning and supported upgrade policy.
+
+## 14. Is a minor upgrade risk-free?
+
+No. It may include behavior, optimizer, security or compatibility changes. Test it and review release notes.
+
+## 15. What is a major version upgrade?
+
+It is a move to a new major release series that may change SQL behavior, internal architecture, authentication, plugins and configuration.
+
+## 16. What is the difference between an in-place upgrade and logical migration?
+
+An in-place upgrade updates the existing installation and data. A logical migration exports database objects and data and imports them into a target environment.
+
+## 17. Why should upgrade paths be checked?
+
+Some source-to-target combinations require intermediate releases or have restrictions. An unsupported direct upgrade can fail or leave an unsupported environment.
+
+## 18. What is `mariadb-upgrade`?
+
+It is a MariaDB upgrade utility or mechanism used, where applicable, to update system tables and perform upgrade-related checks after a server upgrade.
+
+## 19. Can MySQL and MariaDB data directories be swapped directly?
+
+No. They are distinct products with diverged internals. Cross-product migration requires a supported, carefully validated migration method.
+
+## 20. What are important MySQL-to-MariaDB compatibility areas?
+
+SQL behavior, JSON, authentication, GTID, replication, stored objects, data types, collations, engines and application connectors.
+
+## 21. What are important MariaDB-to-MySQL compatibility areas?
+
+MariaDB-specific SQL, engines, sequences, authentication, system schemas, plugins, replication and stored-program behavior.
+
+## 22. Are MySQL GTID and MariaDB GTID interchangeable?
+
+No. Their GTID implementations and replication behavior differ. Verify supported topology and migration paths.
+
+## 23. Why are stored object definers important during migration?
+
+A view, trigger, procedure or event may reference an account that does not exist on the target, causing security or execution failures.
+
+## 24. Is matching row count sufficient to validate migration?
+
+No. Validate schema, data aggregates, keys, constraints, application behavior and critical business transactions as well.
+
+## 25. What is upgrade validation?
+
+It is the technical, data, application, performance and operational verification that the upgraded environment meets acceptance criteria.
+
+## 26. Why test backup and restore after an upgrade?
+
+Backup tools, formats, permissions and restore behavior may change. Recovery must be proven for the new environment.
+
+## 27. Is installing an older binary a safe rollback?
+
+No. The upgraded data directory may not be compatible with the older version. Use a documented downgrade path or restore a compatible pre-upgrade recovery point.
+
+## 28. Why is rollback harder after application writes resume?
+
+New writes may exist only on the target. Switching back without reconciling them can lose or split data.
+
+## 29. What should a maintenance window include?
+
+Approval, scope, communications, prerequisites, backup, execution, monitoring, validation, rollback criteria and closure.
+
+## 30. What is the purpose of a staging upgrade?
+
+It tests the procedure, compatibility, duration, application behavior and recovery plan before production.
+
+## 31. What is the risk of upgrading a replication topology without a plan?
+
+Version incompatibility, replication interruption, failover problems and data divergence can occur.
+
+## 32. Why should Galera upgrades follow a documented sequence?
+
+Cluster members must remain compatible and preserve quorum and state transfer behavior during the upgrade.
+
+## 33. What should be checked before OPTIMIZE TABLE?
+
+Engine, table size, available disk, temporary space, locking, runtime, replication impact and backup readiness.
+
+## 34. Why can ANALYZE TABLE change query performance?
+
+Updated statistics can change optimizer estimates and therefore index selection, join order or access path.
+
+## 35. What is a maintenance runbook?
+
+A controlled document containing scope, prerequisites, execution steps, validation, rollback, ownership and communication instructions.
+
+## 36. What is a recovery point?
+
+It is a point in time or backup state to which the database can be restored under the recovery plan.
+
+## 37. What is the difference between rollback and recovery?
+
+Rollback reverses or abandons a change. Recovery restores service and data from a known state; database upgrades often require recovery rather than a simple software downgrade.
+
+## 38. Why should destructive cleanup be approved?
+
+It may affect business retention, legal obligations, reports, integrations, replication and downstream systems.
+
+## 39. How should upgrade success be measured?
+
+By agreed criteria covering data integrity, application behavior, performance, replication, backups, monitoring and service availability.
+
+## 40. What is the most important upgrade principle?
+
+Never make production version changes without a supported path, tested procedure, verified recovery point, clear validation criteria and a rehearsed recovery plan.
+
+---
+
+# Recommended Learning Sequence
+
+1. Establish routine maintenance baselines.
+2. Learn table and index inspection.
+3. Understand statistics and `ANALYZE TABLE`.
+4. Understand engine-specific `OPTIMIZE`, `CHECK` and `REPAIR` behavior.
+5. Investigate tablespace usage and fragmentation.
+6. Design safe retention and cleanup processes.
+7. Plan MySQL minor and major upgrades.
+8. Learn MariaDB upgrade procedures.
+9. Assess cross-product migration compatibility.
+10. Practice validation, rollback and production change management.
+
+# Official Documentation and References
+
+## MySQL
+
+- [MySQL Reference Manual](https://dev.mysql.com/doc/refman/en/)
+- [ANALYZE TABLE](https://dev.mysql.com/doc/refman/en/analyze-table.html)
+- [OPTIMIZE TABLE](https://dev.mysql.com/doc/refman/en/optimize-table.html)
+- [CHECK TABLE](https://dev.mysql.com/doc/refman/en/check-table.html)
+- [REPAIR TABLE](https://dev.mysql.com/doc/refman/en/repair-table.html)
+- [MySQL Upgrade](https://dev.mysql.com/doc/refman/en/upgrading.html)
+- [MySQL Shell Upgrade Checker](https://dev.mysql.com/doc/mysql-shell/en/mysql-shell-utilities-upgrade.html)
+
+## MariaDB
+
+- [MariaDB Server Documentation](https://mariadb.com/docs/server/)
+- [ANALYZE TABLE](https://mariadb.com/docs/server/reference/sql-statements/table-statements/analyze-table/)
+- [OPTIMIZE TABLE](https://mariadb.com/docs/server/reference/sql-statements/table-statements/optimize-table/)
+- [CHECK TABLE](https://mariadb.com/docs/server/reference/sql-statements/table-statements/check-table/)
+- [REPAIR TABLE](https://mariadb.com/docs/server/reference/sql-statements/table-statements/repair-table/)
+- [Upgrading MariaDB](https://mariadb.com/docs/server/server-management/install-and-upgrade-mariadb/upgrading/)
+- [mariadb-upgrade](https://mariadb.com/docs/server/clients-and-utilities/deployment-tools/mariadb-upgrade/)
+
+---
+
+**Module 15 complete – Database Maintenance and Upgrades.**
+
+Next recommended module: **Module 16 – Advanced DBA Operations and Automation**, covering advanced operational workflows, scheduled maintenance, deployment automation and enterprise database administration.

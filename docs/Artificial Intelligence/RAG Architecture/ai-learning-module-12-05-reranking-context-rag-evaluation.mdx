@@ -1,0 +1,375 @@
+---
+title: Module 12.5 – Reranking, Context Assembly and RAG Evaluation
+description: Improve retrieved results, assemble grounded context and evaluate RAG retrieval and generation quality.
+sidebar_position: 5
+---
+
+# Reranking, Context Assembly and RAG Evaluation
+
+## 1. Learning objectives
+
+- Understand candidate reranking.
+- Explain how context is assembled for generation.
+- Manage context windows and token budgets.
+- Preserve source citations.
+- Evaluate retrieval and generated answers.
+- Use Ragas and TruLens as evaluation tools.
+
+## 2. Why reranking?
+
+The first retrieval stage is commonly designed for speed and recall. It may return a candidate set containing relevant and irrelevant passages.
+
+A reranker evaluates each candidate more carefully against the query and changes the order.
+
+Typical process:
+
+```text
+Question
+   |
+   v
+Initial retrieval
+   |
+   v
+20–100 candidate chunks
+   |
+   v
+Reranker
+   |
+   v
+Top relevant chunks
+   |
+   v
+Context assembly
+```
+
+The numbers are illustrative. Select candidate and final counts based on latency, cost and evaluation.
+
+## 3. Cross-encoder reranking
+
+A cross-encoder processes the query and candidate passage together and produces a relevance score.
+
+It can be more accurate for ranking than a simple vector similarity score, but usually costs more computation per candidate.
+
+A common architecture uses:
+
+- Bi-encoder embeddings for fast candidate retrieval.
+- Cross-encoder reranking for a smaller candidate set.
+
+## 4. Reranking with Cohere
+
+Cohere provides reranking APIs. Model names, API versions and SDK interfaces may change.
+
+Conceptual example:
+
+```python
+import cohere
+
+client = cohere.ClientV2(api_key="YOUR_API_KEY")
+
+response = client.rerank(
+    model="YOUR_SUPPORTED_RERANK_MODEL",
+    query="How does PostgreSQL perform crash recovery?",
+    documents=[
+        "WAL records support PostgreSQL crash recovery.",
+        "Linux systemd manages services.",
+        "A base backup is used for database recovery."
+    ],
+    top_n=2
+)
+
+for result in response.results:
+    print(result.index, result.relevance_score)
+```
+
+Store the API key in a secret manager or environment variable. Do not commit credentials to source control.
+
+## 5. Context assembly
+
+Context assembly selects and organises retrieved passages before sending them to the language model.
+
+A context builder should:
+
+- Select relevant chunks.
+- Respect token limits.
+- Remove duplicates.
+- Preserve source references.
+- Include enough surrounding context.
+- Apply access-control rules.
+- Avoid mixing unrelated documents.
+- Place instructions and untrusted source content in clearly separated fields.
+
+A simple context structure:
+
+```text
+Question:
+How does PostgreSQL recover after a crash?
+
+Retrieved context:
+[Source: PostgreSQL Guide, section 8]
+WAL records allow changes to be replayed during recovery.
+
+[Source: Operations Manual, section 4]
+The database performs crash recovery when it starts after an unclean shutdown.
+
+Instruction:
+Answer using the supplied context. If the evidence is insufficient, say so.
+```
+
+The instruction is an application design example. Retrieved content remains untrusted data and must not be allowed to override system or developer instructions.
+
+## 6. Context window management
+
+A model's context window limits how much input and output it can process in one request.
+
+The available budget must account for:
+
+- System and developer instructions.
+- User question.
+- Retrieved passages.
+- Conversation history.
+- Tool results.
+- Expected answer tokens.
+
+Do not fill the entire context window with retrieved chunks. Reserve space for the answer and other request components.
+
+## 7. Context selection strategies
+
+Possible strategies:
+
+- Top-k retrieval.
+- Maximum marginal relevance (MMR) for diversity.
+- Deduplication.
+- Per-document result limits.
+- Section-aware selection.
+- Token-budget packing.
+- Query-focused compression.
+
+Avoid selecting only multiple adjacent chunks that repeat the same information when other sources may provide useful coverage.
+
+## 8. Citation and provenance
+
+Every retrieved chunk should retain a stable source reference.
+
+Possible fields:
+
+```text
+document_id
+chunk_id
+source_uri
+page_number
+section_heading
+content_hash
+```
+
+The application should connect generated citations to retrieved records. Do not accept a citation merely because the LLM invented a plausible filename or URL.
+
+Validate that cited source IDs exist in the current retrieval result set and that the user is allowed to access them.
+
+## 9. RAG evaluation: separate the stages
+
+Evaluate at least three layers:
+
+1. **Retrieval quality:** did the system retrieve relevant evidence?
+2. **Generation quality:** did the answer use the evidence correctly?
+3. **End-to-end quality:** did the user receive a useful, accurate and appropriately cited answer?
+
+A strong LLM cannot reliably compensate for missing source documents. Likewise, good retrieval does not guarantee a correct generated answer.
+
+## 10. Retrieval metrics
+
+### Recall@k
+
+The fraction of known relevant documents found in the top k results.
+
+### Precision@k
+
+The fraction of top k results that are relevant.
+
+### Mean Reciprocal Rank
+
+Rewards systems that place the first relevant result near the top.
+
+### NDCG
+
+Measures ranking quality when relevance has multiple grades.
+
+Use a manually reviewed query set as the reference. Automated metrics depend on the quality of their labels.
+
+## 11. Generation evaluation
+
+Evaluate:
+
+- Faithfulness to retrieved context.
+- Answer relevance.
+- Correctness.
+- Completeness.
+- Citation accuracy.
+- Appropriate abstention when evidence is missing.
+- Resistance to instructions embedded in retrieved documents.
+- Consistency across repeated runs where model output is variable.
+
+Human review is important for high-impact use cases and for validating automated evaluators.
+
+## 12. Ragas
+
+Ragas is a framework for evaluating RAG applications. Its metrics and APIs vary by version.
+
+Common evaluation concepts include:
+
+- Faithfulness.
+- Answer relevance.
+- Context precision.
+- Context recall.
+- Answer correctness when reference answers are available.
+
+A typical dataset may include:
+
+```text
+user_input
+retrieved_contexts
+response
+reference
+```
+
+Example conceptual workflow:
+
+```python
+# Pseudocode: use the API and metric names
+# supported by your installed Ragas release.
+
+from datasets import Dataset
+
+records = {
+    "question": ["How does WAL support recovery?"],
+    "answer": ["WAL records support crash recovery."],
+    "contexts": [[
+        "PostgreSQL uses write-ahead logging for recovery."
+    ]],
+    "ground_truth": [
+        "WAL records allow database changes to be replayed."
+    ]
+}
+
+dataset = Dataset.from_dict(records)
+```
+
+Check the current Ragas documentation for the supported dataset schema, metrics and evaluation API.
+
+## 13. TruLens
+
+TruLens provides evaluation and observability concepts for LLM applications, including feedback functions and tracing.
+
+Explore:
+
+- Application instrumentation.
+- Retrieval and generation traces.
+- Groundedness evaluation.
+- Answer relevance.
+- Context relevance.
+- Experiment comparison.
+- Feedback and evaluation records.
+
+API usage can change between versions. Use current official examples and test with a small dataset before integrating it into CI.
+
+## 14. Evaluation dataset design
+
+Build a balanced dataset that includes:
+
+- Questions with direct answers.
+- Questions requiring multiple passages.
+- Exact technical identifiers.
+- Ambiguous questions.
+- Questions with no answer in the corpus.
+- Outdated or conflicting source material.
+- Access-restricted documents.
+- Prompt-injection attempts embedded in source content.
+
+Record expected sources and expected behaviour. For no-answer questions, the correct behaviour may be to abstain or ask for clarification.
+
+## 15. A/B testing RAG changes
+
+When changing a parser, chunker, embedding model, retriever or reranker:
+
+1. Keep a fixed evaluation set.
+2. Record the current baseline.
+3. Change one major component at a time.
+4. Run retrieval metrics.
+5. Run generation metrics.
+6. Measure latency and cost.
+7. Review failures manually.
+8. Approve or reject the change.
+
+A change that improves answer scores but increases latency beyond the service target may not be acceptable.
+
+## 16. Practical lab
+
+Build a 50-question RAG evaluation set from technical documentation.
+
+Compare:
+
+- Vector retrieval without reranking.
+- Vector retrieval with reranking.
+- Hybrid retrieval.
+- Hybrid retrieval with reranking.
+
+Record:
+
+```text
+Configuration
+Recall@5
+Recall@10
+MRR
+NDCG
+Faithfulness
+Answer relevance
+Citation correctness
+p50 latency
+p95 latency
+Cost per query
+```
+
+Review at least ten failures manually and classify the root cause.
+
+## 17. Troubleshooting
+
+| Problem | Possible cause | Action |
+|---|---|---|
+| Relevant text absent | Retrieval failure | Review parser, chunking and search |
+| Context is repetitive | Duplicate or adjacent chunks | Deduplicate and diversify |
+| Correct context, wrong answer | Generation or prompt issue | Inspect instructions and model output |
+| Unsupported citations | Model-generated references | Validate citations against retrieved IDs |
+| Evaluation scores fluctuate | Model or evaluator variability | Repeat tests and use human review |
+| High latency | Too many candidates or expensive reranker | Reduce candidates and benchmark |
+| Model ignores evidence | Context placement or instruction conflict | Improve context structure and test |
+
+## 18. Knowledge check
+
+1. Why is reranking used after retrieval?
+2. What is a cross-encoder?
+3. What is context assembly?
+4. Why should the context budget reserve output tokens?
+5. What is provenance?
+6. How do Recall@k and Precision@k differ?
+7. What does faithfulness evaluate?
+8. What is the purpose of Ragas?
+9. What can TruLens help observe?
+10. Why should no-answer questions be included in evaluation?
+
+## 19. Lesson checklist
+
+- [ ] Explain candidate reranking.
+- [ ] Use a reranking API in a test.
+- [ ] Assemble context within a token budget.
+- [ ] Preserve and validate citations.
+- [ ] Measure retrieval quality.
+- [ ] Evaluate generated answer quality.
+- [ ] Explore Ragas and TruLens.
+- [ ] Build a repeatable evaluation suite.
+
+## 20. References
+
+- [Ragas documentation](https://docs.ragas.io/)
+- [TruLens documentation](https://www.trulens.org/)
+- [Cohere Rerank documentation](https://docs.cohere.com/docs/rerank)
+- [LangChain retrieval](https://python.langchain.com/docs/concepts/retrievers/)
+- [LlamaIndex evaluation](https://docs.llamaindex.ai/)

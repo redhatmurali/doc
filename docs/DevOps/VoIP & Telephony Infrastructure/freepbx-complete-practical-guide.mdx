@@ -1,0 +1,1434 @@
+---
+title: FreePBX Complete Practical Guide
+description: Practical guide to FreePBX architecture, deployment, extensions, trunks, inbound and outbound routes, IVR, queues, security, monitoring, backup and troubleshooting.
+sidebar_position: 1
+---
+
+# FreePBX Complete Practical Guide
+
+## 1. Introduction to FreePBX
+
+**FreePBX** is a web-based graphical administration platform for configuring and managing an Asterisk-based telephone system. It provides a user interface for common PBX tasks such as creating extensions, configuring trunks, building call routes, managing voicemail, setting up IVRs and administering call queues.
+
+FreePBX uses Asterisk as its telephony engine. The FreePBX interface generates and manages much of the Asterisk configuration, while Asterisk handles call processing and media.
+
+### What FreePBX provides
+
+- Web-based PBX administration.
+- Extension and user management.
+- SIP trunk configuration.
+- Inbound and outbound call routing.
+- IVR and announcements.
+- Ring groups and call queues.
+- Voicemail.
+- Call recording controls.
+- Time conditions and business-hours routing.
+- Conference features.
+- CDR reporting.
+- Module-based functionality and administration.
+
+### FreePBX and Asterisk: the difference
+
+| FreePBX | Asterisk |
+|---|---|
+| PBX administration interface and framework | Telephony engine |
+| Provides GUI workflows and module management | Handles channels, call processing and media |
+| Generates and manages configuration | Executes dialplan and applications |
+| Manages extensions, routes and PBX features through the GUI | Provides PJSIP, RTP, voicemail, queues and other telephony capabilities |
+| Includes web and database components | Can operate without FreePBX |
+
+FreePBX is not a separate replacement for Asterisk. It is a platform built around Asterisk.
+
+## 2. Architecture
+
+A typical FreePBX installation contains several layers:
+
+1. **Web interface** — administration, user-facing features and module management.
+2. **FreePBX framework** — configuration logic and module framework.
+3. **Database** — stores configuration and application data.
+4. **Asterisk** — handles SIP signaling, channels, dialplan execution and media.
+5. **Telephony network** — phones, softphones, SIP providers and other PBXs.
+6. **Supporting services** — web server, PHP runtime, system services and optional external integrations.
+
+### Simplified architecture
+
+```text
+             Administrator
+                   |
+              HTTPS / GUI
+                   |
+          +------------------+
+          |    FreePBX       |
+          | Framework/Modules|
+          +------------------+
+             |          |
+          Database    Config
+                        |
+                   +---------+
+                   | Asterisk|
+                   +---------+
+                    /       \
+               SIP Phones  SIP Trunk
+                    |       |
+                 Internal  PSTN/Carrier
+                  Users
+```
+
+### Typical call flow
+
+```text
+Caller / SIP Phone
+        |
+      SIP
+        |
+     Asterisk
+        |
+  FreePBX-generated
+      Dialplan
+        |
+  Route / IVR / Queue
+        |
+ Extension / Trunk /
+ Voicemail / Conference
+```
+
+## 3. Deployment Planning
+
+Plan the PBX before installation. The number of extensions alone is not enough to size a system.
+
+### Information to collect
+
+- Number of users and extensions.
+- Number of offices and remote users.
+- Expected concurrent calls.
+- Inbound and outbound call volume.
+- SIP provider and trunk type.
+- Required phone models and softphones.
+- IVR menu and language requirements.
+- Ring groups and queue requirements.
+- Recording and retention requirements.
+- Business-hours and holiday schedules.
+- Emergency calling requirements.
+- Network, NAT and firewall design.
+- Backup and recovery objectives.
+- Availability and failover requirements.
+
+### Capacity planning
+
+CPU, memory, storage and network requirements depend on concurrent calls, codec conversion, conferencing, recording, call routing and reporting.
+
+Consider:
+
+- Concurrent RTP streams.
+- Transcoding requirements.
+- Call recording volume.
+- Voicemail storage.
+- CDR database growth.
+- Web administration activity.
+- Number of registered endpoints.
+- Peak call setup rate.
+
+Test the expected workload rather than assuming a fixed number of extensions per CPU core.
+
+### Deployment choices
+
+- FreePBX-supported appliance or distribution.
+- Supported installation on a compatible Linux platform.
+- Virtual machine.
+- Dedicated physical server.
+- Lab installation in a private network.
+
+Container deployment should be considered only when the chosen FreePBX release and its supporting services have a documented, supportable deployment method.
+
+## 4. Version and Platform Compatibility
+
+FreePBX, Asterisk, PHP, Linux, database and module versions are interdependent.
+
+Before installation or upgrade, verify:
+
+- FreePBX release support status.
+- Supported Linux distribution and release.
+- Supported Asterisk versions.
+- Supported PHP version.
+- Database compatibility.
+- Required web server and runtime versions.
+- Module compatibility.
+- Upgrade path from the current release.
+
+Do not install the newest Asterisk, PHP or database version independently and assume it is compatible with an older FreePBX release.
+
+Use the official release documentation and supported installation method for the exact version.
+
+## 5. Preparing the Linux Host
+
+The commands in this guide are operational examples. FreePBX-supported distributions and installation methods may provide their own preparation scripts or appliance images. Follow those instructions first.
+
+### Inspect the system
+
+```bash
+hostnamectl
+uname -a
+free -h
+df -h
+lsblk
+ip address
+ip route
+```
+
+### Network planning
+
+Document:
+
+- PBX private IP address.
+- Public IP address or NAT mapping.
+- DNS name.
+- SIP signaling ports and transports.
+- RTP port range.
+- Administrator access network.
+- Provider signaling and media networks.
+- Remote phone access method.
+- VPN routes where applicable.
+
+Use a stable address and reliable DNS. Ensure system time synchronization is configured.
+
+### Host security
+
+- Use a dedicated management network where possible.
+- Restrict SSH access.
+- Apply supported OS security updates.
+- Use a host firewall.
+- Avoid exposing database services.
+- Keep administrative credentials unique.
+- Back up before changing platform or network configuration.
+
+## 6. Installing FreePBX
+
+FreePBX installation procedures differ by release and supported operating system. Use the official installation guide for the exact release.
+
+### Installation workflow
+
+1. Select a supported FreePBX release.
+2. Select the documented operating system or supported distribution.
+3. Prepare the VM or physical host.
+4. Configure hostname, IP address, DNS and time.
+5. Install FreePBX using the documented method.
+6. Complete first-run web setup.
+7. Create the administrator account.
+8. Configure network and system settings.
+9. Apply supported module updates.
+10. Confirm Asterisk and web services are healthy.
+11. Configure backups before adding production configuration.
+
+### First login
+
+Access the administration interface using the configured HTTPS URL. Complete the initial administrator setup and store the credentials in an approved password manager.
+
+Do not expose a first-run or unconfigured PBX administration interface directly to the public internet.
+
+### Verify services
+
+Service names vary by distribution and release. Inspect the actual services:
+
+```bash
+systemctl --type=service --state=running
+systemctl status asterisk
+```
+
+On systems using the standard Asterisk CLI:
+
+```bash
+sudo asterisk -rvvv
+```
+
+## 7. FreePBX Administration Interface
+
+The FreePBX GUI organizes PBX configuration into modules. Menu names and module availability can differ by release.
+
+Common administration areas include:
+
+- Admin.
+- Applications.
+- Connectivity.
+- Reports.
+- Settings.
+- User Management.
+- Backup and Restore.
+- Module Administration.
+
+### GUI operating practices
+
+- Make one logical change at a time.
+- Use descriptive names.
+- Apply configuration after making changes.
+- Test the affected call flow.
+- Record important changes.
+- Back up before major changes.
+- Avoid direct edits to generated configuration files.
+
+## 8. Module Administration
+
+FreePBX uses modules to provide and extend features.
+
+### Module categories
+
+- Core PBX configuration.
+- Applications and call features.
+- Connectivity and trunk routing.
+- Reporting.
+- User and system administration.
+- Commercial or third-party extensions, where applicable.
+
+### Module management practices
+
+1. Check compatibility with the FreePBX release.
+2. Review module dependencies.
+3. Use the supported module administration process.
+4. Avoid mixing incompatible module versions.
+5. Back up before major module updates.
+6. Review update logs.
+7. Test extensions, routes, IVR and queues after updates.
+
+Do not install a module from an unknown source or use an old module archive without checking its origin and compatibility.
+
+## 9. Extension Planning
+
+An extension represents an internal telephone identity. A PBX can associate an extension with one or more devices, voicemail and user settings depending on the design.
+
+### Example numbering plan
+
+| Range | Purpose |
+|---|---|
+| 1000–1099 | General office |
+| 1100–1199 | Support |
+| 1200–1299 | Sales |
+| 1300–1399 | Accounts |
+| 600–699 | Service feature codes or test destinations, if allocated |
+| 700–799 | Conference or special services, if allocated |
+
+Avoid collisions with built-in feature codes, emergency numbers and provider numbering rules.
+
+### Create an extension in FreePBX
+
+The exact menu labels vary. A common workflow is:
+
+1. Open the extension management area.
+2. Add a new extension.
+3. Select the supported channel driver or extension technology.
+4. Enter the extension number.
+5. Enter a display name.
+6. Configure a strong secret or authentication settings.
+7. Configure voicemail if required.
+8. Review NAT, media and transport settings.
+9. Submit the changes.
+10. Apply configuration.
+11. Register a test phone.
+12. Verify registration and make a test call.
+
+### Extension security
+
+- Use unique, long secrets.
+- Do not use the extension number as the password.
+- Restrict extension permissions.
+- Avoid sharing one SIP account across many people.
+- Disable unused extensions.
+- Review registration locations.
+- Use VPN or secure remote-access methods for remote devices where appropriate.
+
+## 10. SIP and PJSIP
+
+FreePBX supports SIP endpoint configuration through the channel drivers available in the selected release. PJSIP is the preferred channel driver for modern Asterisk deployments.
+
+Older systems may use `chan_sip`; do not assume that its configuration or options apply to PJSIP.
+
+### PJSIP concepts
+
+- Transport.
+- Endpoint.
+- Authentication.
+- Address of Record (AOR).
+- Registration.
+- Identify.
+- Contact.
+
+FreePBX normally manages these objects through its GUI and generated configuration.
+
+### Verify endpoint state
+
+From the Asterisk CLI:
+
+```text
+pjsip show endpoints
+pjsip show contacts
+pjsip show registrations
+pjsip show transports
+```
+
+### SIP registration troubleshooting
+
+Check:
+
+- Extension number and authentication username.
+- SIP secret.
+- PBX address and port.
+- UDP/TCP/TLS transport.
+- DNS resolution.
+- Firewall rules.
+- NAT configuration.
+- Phone clock and firmware.
+- Duplicate registrations or contact limits.
+
+## 11. Provisioning IP Phones and Softphones
+
+FreePBX can be used with compatible desk phones and softphones. Provisioning options depend on the device, FreePBX release and installed modules.
+
+### Information required by a phone
+
+- SIP username or extension.
+- Authentication username.
+- SIP password.
+- Registrar or PBX hostname.
+- SIP port and transport.
+- Codec preferences.
+- DTMF mode.
+- NAT or VPN settings.
+
+### Phone provisioning checklist
+
+1. Confirm that the device is supported.
+2. Use a current device firmware.
+3. Create or assign the extension.
+4. Configure the device through an approved provisioning method.
+5. Set a unique device credential.
+6. Confirm registration.
+7. Test internal calls.
+8. Test hold, transfer and DTMF.
+9. Test audio in both directions.
+10. Record the device and user assignment.
+
+Do not expose provisioning credentials or configuration URLs publicly.
+
+## 12. SIP Trunk Configuration
+
+A SIP trunk connects FreePBX to a telecommunications provider or another PBX.
+
+### Trunk types
+
+- Registration-based.
+- IP-authenticated.
+- Peer-to-peer.
+- Private SIP interconnect.
+
+### Obtain provider details
+
+Ask the provider for:
+
+- SIP server hostname or IP address.
+- Signaling port and transport.
+- Authentication username and password, if used.
+- Source IP ranges for IP authentication.
+- Inbound DID numbers.
+- Outbound caller ID rules.
+- Supported codecs.
+- DTMF requirements.
+- RTP/media address ranges.
+- TLS/SRTP support.
+- Emergency calling procedures.
+- Failover and capacity limits.
+
+### Add a trunk
+
+The typical workflow is:
+
+1. Open the trunk configuration area.
+2. Add a new trunk.
+3. Choose the appropriate trunk technology.
+4. Enter the provider's SIP server details.
+5. Configure authentication or IP matching.
+6. Configure codecs and DTMF as specified by the provider.
+7. Configure outbound caller ID.
+8. Save and apply configuration.
+9. Verify registration if the trunk uses registration.
+10. Test inbound and outbound calls.
+
+### Trunk security
+
+- Restrict IP-authenticated trunks to provider source ranges.
+- Use strong credentials.
+- Avoid anonymous inbound access.
+- Restrict outbound routes.
+- Monitor registration and call failures.
+- Alert on unusual call destinations or volume.
+
+## 13. Outbound Routes
+
+Outbound routes determine how internal users place external calls.
+
+### Route design
+
+A route can use:
+
+- Dial patterns.
+- Trunk selection.
+- Route priority.
+- Caller ID conditions.
+- PIN or authorization controls where supported.
+- Time conditions or other policy logic.
+
+### Example route categories
+
+| Route | Example purpose |
+|---|---|
+| Local | Local geographic destinations |
+| National | Domestic long-distance |
+| International | Approved international destinations |
+| Mobile | Mobile destinations |
+| Emergency | Approved emergency calling route |
+| Backup | Alternate provider trunk |
+
+The actual dial patterns must match the country's numbering plan and provider requirements.
+
+### Configure an outbound route
+
+1. Open outbound routes.
+2. Add a route with a descriptive name.
+3. Define permitted dial patterns.
+4. Select the primary trunk.
+5. Add a secondary trunk only if the failover behavior is understood.
+6. Configure route permissions.
+7. Save and apply.
+8. Test permitted and blocked destinations.
+
+### Prevent toll fraud
+
+- Restrict international calling.
+- Restrict premium-rate destinations.
+- Use separate permissions for sensitive routes.
+- Monitor high-volume and unusual calls.
+- Configure provider spending limits where available.
+- Review failed authentication and call attempts.
+
+## 14. Inbound Routes
+
+Inbound routes map calls from a trunk or DID to an internal destination.
+
+### Possible destinations
+
+- Extension.
+- Ring group.
+- Queue.
+- IVR.
+- Time condition.
+- Announcement.
+- Voicemail.
+- Conference.
+- Custom destination.
+
+### Configure an inbound route
+
+1. Open inbound routes.
+2. Add a route.
+3. Enter the DID or pattern supplied by the provider.
+4. Configure caller ID matching only when required.
+5. Select the destination.
+6. Save and apply.
+7. Call the DID from an external test phone.
+8. Verify the intended destination and caller ID.
+
+### Inbound troubleshooting
+
+- Confirm the provider sends the call to the correct SIP address.
+- Inspect the called number format.
+- Check the trunk's inbound context and identification.
+- Check the inbound route DID pattern.
+- Review Asterisk logs and SIP messages.
+- Verify that the destination exists and is available.
+
+## 15. IVR and Digital Receptionist
+
+An IVR answers calls and gives callers menu options.
+
+### Example menu
+
+```text
+Welcome to Example Company.
+
+Press 1 for Sales.
+Press 2 for Technical Support.
+Press 3 for Accounts.
+Press 0 to speak to the operator.
+```
+
+### IVR configuration workflow
+
+1. Prepare and review the audio prompt.
+2. Open the IVR configuration area.
+3. Create an IVR.
+4. Set the announcement.
+5. Configure valid digit destinations.
+6. Configure invalid-entry behavior.
+7. Configure timeout behavior.
+8. Configure repeat count and timeout length.
+9. Save and apply.
+10. Test all options from an external call.
+
+### IVR best practices
+
+- Keep menus short.
+- Offer a human fallback.
+- Avoid deep menu nesting.
+- Provide clear instructions.
+- Handle invalid and missing input.
+- Test DTMF through the actual carrier.
+- Provide business-hours and after-hours behavior.
+- Avoid announcing confidential information.
+
+## 16. Ring Groups
+
+A ring group calls several extensions according to a selected strategy.
+
+### Common strategies
+
+Depending on release and configuration, strategies may include:
+
+- Ring all.
+- Hunt or sequential.
+- Memory hunt.
+- First available.
+- Other supported distribution modes.
+
+### Use cases
+
+- Reception.
+- Sales team.
+- Management office.
+- Shared support line.
+- On-call team.
+
+### Ring group configuration
+
+- Assign a descriptive number and name.
+- Select member extensions.
+- Select the ring strategy.
+- Set ring time.
+- Configure destination if no answer.
+- Configure caller ID behavior.
+- Save and test.
+
+Test busy, unavailable, unanswered and simultaneous-call behavior.
+
+## 17. Call Queues
+
+Queues distribute incoming calls among agents.
+
+### Queue capabilities
+
+- Agent membership.
+- Ring strategy.
+- Queue announcements.
+- Music on hold.
+- Maximum wait time.
+- Agent pause and unpause.
+- Wrap-up time.
+- Queue timeouts.
+- Queue reporting.
+
+### Queue planning
+
+Define:
+
+- Queue number and name.
+- Agent list.
+- Distribution strategy.
+- Maximum callers.
+- Maximum wait.
+- Announcement schedule.
+- Overflow destination.
+- After-hours destination.
+- Reporting and service-level definitions.
+
+### Queue metrics
+
+- Calls offered.
+- Calls answered.
+- Abandoned calls.
+- Average speed of answer.
+- Average wait.
+- Longest wait.
+- Agent occupancy.
+- Service level.
+- Transfer rate.
+
+Do not compare queue statistics unless the reporting definitions and time windows are consistent.
+
+## 18. Time Conditions and Business Hours
+
+Time conditions route calls differently according to business hours, holidays or other schedules.
+
+### Example policy
+
+| Period | Destination |
+|---|---|
+| Weekdays, business hours | Main IVR |
+| Weekdays, after hours | Closed announcement |
+| Public holidays | Holiday announcement |
+| Emergency maintenance | Temporary service message |
+
+### Configuration workflow
+
+1. Define the time group or schedule.
+2. Define the time condition.
+3. Select the matching destination.
+4. Select the non-matching destination.
+5. Configure holiday exceptions.
+6. Test each time branch.
+7. Document who is authorized to change the schedule.
+
+Check the PBX timezone and daylight-saving behavior.
+
+## 19. Voicemail
+
+Voicemail allows callers to leave messages for users or departments.
+
+### Common settings
+
+- Mailbox PIN.
+- Email address.
+- Busy and unavailable greetings.
+- Message notification.
+- Message retention.
+- Mailbox access.
+- Voicemail-to-email behavior.
+
+### Configuration workflow
+
+1. Enable voicemail on the extension.
+2. Set a unique mailbox PIN.
+3. Configure the user's email address if notifications are required.
+4. Set greetings.
+5. Configure unanswered and busy call destinations.
+6. Test message recording and retrieval.
+7. Confirm retention and backup.
+
+### Security
+
+- Do not use default or predictable PINs.
+- Restrict mailbox access.
+- Protect voicemail files.
+- Review email forwarding and privacy implications.
+- Define retention and deletion policies.
+
+## 20. Announcements and Music on Hold
+
+Announcements can provide information before routing a caller to a destination. Music on hold is used while callers wait.
+
+### Audio preparation
+
+- Use clear speech and suitable recording quality.
+- Normalize volume.
+- Avoid clipping and excessive background noise.
+- Use supported formats and sample rates.
+- Confirm prompts play correctly on actual endpoints.
+- Ensure that music and recorded content are licensed for the intended use.
+
+### Music on hold
+
+Configure music classes and source files using the supported FreePBX module and Asterisk settings. Check storage permissions and test the actual queue and hold behavior.
+
+## 21. Call Recording
+
+Call recording can be used for quality assurance, training and dispute handling, but it must follow applicable consent, privacy and retention requirements.
+
+### Recording design
+
+Decide:
+
+- Which extensions or routes are recorded.
+- Whether recording is automatic or user initiated.
+- Whether a notice or consent is required.
+- Who can access recordings.
+- Where files are stored.
+- How long files are retained.
+- How recordings are deleted.
+- How backups are encrypted.
+
+### Operational controls
+
+- Restrict recording access.
+- Monitor disk usage.
+- Avoid recording sensitive authentication or payment information unless a compliant design is in place.
+- Audit exports and playback.
+- Test recording behavior during transfers and conferences.
+
+## 22. Conference Calling
+
+Conference calling allows multiple participants to join a shared audio bridge.
+
+### Common requirements
+
+- Conference number.
+- Participant authentication or PIN.
+- Moderator controls.
+- Maximum participant count.
+- Entry and exit announcements.
+- Recording policy.
+- Access restrictions.
+
+Use a dedicated conference configuration and test audio quality with the expected participant count.
+
+## 23. Follow Me and Call Forwarding
+
+Follow Me can ring multiple destinations for an extension. Call forwarding redirects calls according to configured rules.
+
+### Common scenarios
+
+- Ring desk phone and mobile softphone.
+- Forward calls when busy.
+- Forward calls when unanswered.
+- Forward calls when unavailable.
+- Forward to voicemail.
+
+### Security considerations
+
+- Restrict forwarding to external destinations.
+- Monitor unusual international forwarding.
+- Avoid allowing callers to manipulate forwarding settings.
+- Document user permissions.
+- Test caller ID and billing behavior.
+
+## 24. NAT, Firewall and Network Design
+
+SIP signaling and RTP media use different network flows. A system can register successfully while having one-way or no audio.
+
+### Network design checklist
+
+- Stable PBX address.
+- Correct public/private address awareness.
+- Correct local network definitions.
+- SIP signaling ports.
+- Configured RTP port range.
+- Firewall rules.
+- Provider signaling and media allowlists.
+- Remote endpoint access method.
+- DNS and TLS certificates.
+- VPN routing where appropriate.
+
+### Common problems
+
+- One-way audio.
+- No audio.
+- Calls dropping after a short period.
+- Registration works only from one network.
+- DTMF not reaching the IVR.
+- SIP requests rejected by the provider.
+
+### Diagnostic commands
+
+```bash
+ip address
+ip route
+ss -lunp
+sudo tcpdump -ni any port 5060
+sudo tcpdump -ni any portrange 10000-20000
+```
+
+The actual SIP port and RTP range depend on configuration. Packet captures may contain sensitive signaling and audio; protect them.
+
+## 25. TLS and SRTP
+
+TLS can protect SIP signaling and SRTP can protect media when the endpoints and provider support compatible configurations.
+
+### Security planning
+
+- Use valid certificates.
+- Confirm certificate names and trust chains.
+- Use supported TLS versions.
+- Configure endpoint and trunk transport consistently.
+- Confirm SRTP negotiation.
+- Restrict insecure transports where feasible.
+- Test remote phones and provider interoperability.
+
+TLS does not automatically encrypt RTP. Validate signaling and media security separately.
+
+## 26. DTMF Configuration
+
+DTMF allows callers to enter digits during a call.
+
+Common methods include:
+
+- RFC 4733 telephone events.
+- SIP INFO.
+- In-band audio tones.
+
+Configure compatible settings across phones, FreePBX, Asterisk and the SIP provider.
+
+Test:
+
+- IVR selection.
+- Voicemail PIN entry.
+- Conference PIN entry.
+- Call transfer.
+- External provider calls.
+
+## 27. Call Detail Records and Reporting
+
+FreePBX commonly provides call reporting based on Asterisk CDR data and configured database components.
+
+### Useful report fields
+
+- Source.
+- Destination.
+- Caller ID.
+- Start time.
+- Answer time.
+- End time.
+- Duration.
+- Disposition.
+- Trunk or route information where available.
+
+### Reporting considerations
+
+- Define how transfers are represented.
+- Understand queue call reporting.
+- Reconcile provider billing where necessary.
+- Restrict access to personal call information.
+- Set retention periods.
+- Back up reporting data.
+- Monitor database growth.
+
+CDR does not necessarily represent every leg of a complex call as one simple record. Understand linked channels and transfer behavior before using reports for billing.
+
+## 28. User Management and Permissions
+
+Separate PBX administration from normal user access.
+
+### Account categories
+
+- Full administrator.
+- Restricted administrator.
+- Department or application manager.
+- End user.
+
+Available roles and permissions depend on the FreePBX release and modules.
+
+### Access practices
+
+- Create individual accounts.
+- Use least privilege.
+- Protect administrator accounts with strong credentials.
+- Remove departed users.
+- Review access regularly.
+- Restrict remote administration.
+- Use secure access methods.
+- Audit important changes.
+
+Do not share a single administrator login among the operations team.
+
+## 29. Backup and Restore
+
+A PBX backup should cover configuration and the data required to restore the business service.
+
+### Backup scope
+
+Depending on the deployment, include:
+
+- FreePBX configuration.
+- Asterisk configuration.
+- Voicemail.
+- Call recordings where required.
+- Sound prompts and custom audio.
+- CDR data.
+- Certificates and keys.
+- Custom scripts and integrations.
+- Relevant system and deployment configuration.
+
+Use the supported FreePBX backup module and verify exactly which data sets it includes.
+
+### Backup practices
+
+- Schedule backups.
+- Encrypt backup storage.
+- Store copies off the PBX host.
+- Restrict backup access.
+- Set retention rules.
+- Monitor backup completion.
+- Test restoration to a separate system.
+- Keep version and dependency information.
+
+### Recovery sequence
+
+1. Prepare a compatible supported platform.
+2. Install the compatible FreePBX release.
+3. Restore using the supported restore process.
+4. Restore external dependencies and certificates as required.
+5. Confirm module compatibility.
+6. Verify Asterisk and web services.
+7. Verify extensions and trunks.
+8. Test inbound and outbound calls.
+9. Test IVR, queues and voicemail.
+10. Verify recordings and CDR data.
+11. Confirm monitoring and backup jobs.
+
+A configuration-only backup may not include all recordings, voicemail or external application data.
+
+## 30. Monitoring and Observability
+
+Monitor the operating system, FreePBX web platform, Asterisk, trunks and call quality.
+
+### Host monitoring
+
+- CPU and memory.
+- Disk capacity and I/O.
+- Network throughput and errors.
+- Service status.
+- System load.
+- Time synchronization.
+- Database health.
+- Web server health.
+
+### PBX monitoring
+
+- Endpoint registration state.
+- Trunk registration and reachability.
+- Active channels.
+- Concurrent calls.
+- Call failures.
+- Queue statistics.
+- CDR ingestion.
+- Recording storage.
+- Backup status.
+- Certificate expiry.
+
+### Asterisk CLI checks
+
+```text
+core show uptime
+core show channels count
+pjsip show endpoints
+pjsip show contacts
+pjsip show registrations
+queue show
+```
+
+### Prometheus and Grafana
+
+Use a maintained exporter or integration that explicitly supports the installed Asterisk release. Verify its authentication and metric definitions.
+
+A practical monitoring design can include:
+
+- Node Exporter for Linux host metrics.
+- Blackbox checks for HTTPS and service availability.
+- A compatible Asterisk metrics exporter or controlled AMI collector.
+- Database exporter for the CDR database.
+- Log collection for Asterisk and web services.
+
+Avoid using raw phone numbers or other personal identifiers as high-cardinality Prometheus labels.
+
+## 31. Security Hardening
+
+A PBX can be abused for toll fraud and can expose sensitive business communications. Treat it as a critical service.
+
+### Network security
+
+- Restrict SIP access to known networks where possible.
+- Restrict RTP to required paths.
+- Protect AMI, ARI and web administration.
+- Use VPN or secure access for remote phones.
+- Disable unused services.
+- Apply firewall rules.
+- Monitor authentication attempts.
+
+### PBX security
+
+- Use unique SIP secrets.
+- Restrict outbound routes.
+- Limit international and premium destinations.
+- Disable unused extensions.
+- Use strong voicemail PINs.
+- Restrict administrative roles.
+- Review module sources and updates.
+- Protect recordings and voicemail.
+- Keep the supported platform patched.
+
+### Toll-fraud controls
+
+- Provider-side destination restrictions.
+- Per-extension calling permissions.
+- Concurrent-call limits where supported.
+- Unusual destination alerts.
+- High call-volume alerts.
+- Spending limits with the provider.
+- Review of after-hours calling.
+- Incident response and credential rotation.
+
+## 32. FreePBX and Custom Asterisk Configuration
+
+FreePBX generates Asterisk configuration. Direct edits to generated files can be overwritten when the GUI applies changes.
+
+### Recommended approach
+
+- Use the FreePBX GUI for supported configuration.
+- Use documented custom include files or supported custom contexts when needed.
+- Keep custom dialplan separate from generated dialplan.
+- Back up before editing.
+- Test changes in a lab.
+- Validate the resulting dialplan in the Asterisk CLI.
+- Document why custom configuration exists.
+
+Do not edit generated files such as the main generated extensions or PJSIP configuration directly unless the official documentation explicitly identifies a safe supported mechanism.
+
+### Custom dialplan considerations
+
+- Use unique context names.
+- Avoid collisions with generated contexts.
+- Avoid broad context includes.
+- Keep outbound permissions explicit.
+- Test reload behavior.
+- Confirm GUI changes do not remove custom functionality.
+
+## 33. Troubleshooting
+
+### Web interface unavailable
+
+Check:
+
+- Host reachability.
+- DNS.
+- HTTPS certificate.
+- Web server service.
+- PHP runtime.
+- Database service.
+- Firewall.
+- Disk space.
+- Application logs.
+
+### Asterisk unavailable
+
+```bash
+systemctl status asterisk
+journalctl -u asterisk -n 200 --no-pager
+```
+
+Check the actual service name and log locations on the installed platform.
+
+### Extension does not register
+
+Check:
+
+- Extension configuration.
+- SIP username and password.
+- PJSIP endpoint and AOR.
+- Transport.
+- Phone network and DNS.
+- Firewall and NAT.
+- Contact limits.
+- SIP trace.
+
+### Trunk is not registering
+
+Check:
+
+- Provider server address.
+- Authentication credentials.
+- Transport and port.
+- DNS.
+- Firewall.
+- Provider source restrictions.
+- Registration expiry and retry.
+- Provider maintenance status.
+
+### Inbound call does not reach the destination
+
+Check:
+
+- Provider DID delivery.
+- Number format.
+- Trunk identification.
+- Inbound route matching.
+- Destination availability.
+- Dialplan context.
+- Asterisk logs.
+
+### Outbound call fails
+
+Check:
+
+- User's route permission.
+- Dial pattern.
+- Number normalization.
+- Selected trunk.
+- Caller ID policy.
+- Provider response.
+- Credit or destination restrictions.
+
+### No audio or one-way audio
+
+Check:
+
+- RTP range and firewall.
+- NAT address configuration.
+- SDP media address.
+- Direct media behavior.
+- Codec negotiation.
+- Provider media IP ranges.
+
+### IVR does not detect digits
+
+Check DTMF mode across the phone, FreePBX, Asterisk and provider. Capture the signaling and RTP event flow where appropriate.
+
+### Calls drop unexpectedly
+
+Check:
+
+- SIP session timers.
+- NAT timeout.
+- Firewall state timeout.
+- Provider call limits.
+- RTP inactivity handling.
+- Network loss.
+- Asterisk logs.
+
+## 34. Upgrades and Maintenance
+
+FreePBX upgrades can involve the framework, modules, Asterisk, PHP, database and operating system. Do not treat them as independent package updates.
+
+### Upgrade checklist
+
+1. Identify current FreePBX and Asterisk versions.
+2. Review official supported upgrade paths.
+3. Check module compatibility.
+4. Read release notes and known issues.
+5. Back up configuration and required data.
+6. Test the upgrade on a restored staging system.
+7. Plan a maintenance window.
+8. Notify users and providers if required.
+9. Perform the documented upgrade.
+10. Verify extensions, trunks, routes and media.
+11. Test IVR, voicemail and queues.
+12. Confirm CDR, recordings and backups.
+13. Document the result.
+
+Do not use an unsupported direct upgrade path.
+
+## 35. High Availability and Scaling
+
+A second FreePBX server alone does not guarantee high availability. A design must account for registrations, active calls, trunks, configuration, voicemail, recordings, databases and external services.
+
+### Design considerations
+
+- Active/standby or multi-node architecture.
+- SIP routing and endpoint registration.
+- Provider failover.
+- Configuration consistency.
+- Database and storage dependencies.
+- Recording and voicemail availability.
+- CDR collection.
+- Network and DNS failover.
+- Monitoring.
+- Recovery objectives.
+
+### Important limitations
+
+- Active calls may be lost during node failure.
+- Endpoints may need to re-register.
+- Provider failover may take time.
+- Shared storage may create a bottleneck.
+- Module and database compatibility must be maintained.
+
+Test failure scenarios instead of relying on a diagram or vendor claim.
+
+## 36. Integration with CRM and Business Applications
+
+FreePBX/Asterisk can integrate with external applications through supported interfaces and carefully designed services.
+
+### Common integrations
+
+- CRM screen-pop.
+- Click-to-call.
+- Customer lookup.
+- Call history.
+- Ticket creation.
+- Agent status.
+- Queue dashboards.
+- Call recording links.
+- Billing and reporting.
+
+### Integration options
+
+- AMI for events and supported management actions.
+- ARI for application-driven call control.
+- AGI/FastAGI for dialplan-linked application logic.
+- CDR/CEL database integration.
+- Webhooks or APIs provided by additional modules.
+
+Protect credentials, validate user input and restrict which application can originate or redirect calls.
+
+## 37. Practical Labs
+
+Use a private lab with test endpoints and approved SIP accounts. Do not test emergency calling or premium destinations using uncontrolled dial patterns.
+
+### Lab 1 — Install FreePBX
+
+- Deploy a supported FreePBX platform.
+- Complete initial setup.
+- Confirm web and Asterisk services.
+- Record the release and module versions.
+
+**Expected result:** The administration interface and Asterisk are operational.
+
+### Lab 2 — Create two extensions
+
+- Create extensions 1001 and 1002.
+- Configure two softphones.
+- Register both endpoints.
+- Verify PJSIP contacts.
+
+**Expected result:** Both phones register successfully.
+
+### Lab 3 — Internal calling
+
+- Call from 1001 to 1002.
+- Test ringing and answer.
+- Test hangup and caller ID.
+- Verify two-way audio.
+
+**Expected result:** Internal calling works reliably.
+
+### Lab 4 — Configure a SIP trunk
+
+- Use an approved test provider.
+- Configure authentication or IP-based access.
+- Verify trunk status.
+- Test an approved inbound and outbound call.
+
+**Expected result:** The PBX can communicate with the provider.
+
+### Lab 5 — Inbound and outbound routes
+
+- Configure an inbound DID route.
+- Configure a restricted outbound route.
+- Test permitted destinations.
+- Confirm unauthorized patterns are rejected.
+
+**Expected result:** Calls follow the intended route policy.
+
+### Lab 6 — Build an IVR
+
+- Record a welcome prompt.
+- Add Sales and Support destinations.
+- Add operator fallback.
+- Test invalid input and timeout.
+
+**Expected result:** All IVR branches work.
+
+### Lab 7 — Configure ring group and queue
+
+- Create a ring group.
+- Create a support queue.
+- Add two test agents.
+- Test call distribution and timeout.
+
+**Expected result:** Calls reach the correct team.
+
+### Lab 8 — Configure voicemail and recording
+
+- Enable voicemail.
+- Set a secure PIN.
+- Test message retrieval.
+- Enable recording for a test route with appropriate notice and access controls.
+
+**Expected result:** Voicemail and recording work under the defined policy.
+
+### Lab 9 — Network troubleshooting
+
+- Capture a test SIP call.
+- Inspect RTP flow.
+- Introduce a controlled firewall issue in the lab.
+- Diagnose the media failure.
+- Restore the correct network policy.
+
+**Expected result:** You can distinguish signaling from media problems.
+
+### Lab 10 — Backup and recovery
+
+- Create a supported FreePBX backup.
+- Restore it to a separate test system.
+- Verify extensions, routes, trunks and voicemail.
+- Test a call and review logs.
+
+**Expected result:** A tested PBX recovery process exists.
+
+## 38. Recommended Learning Sequence
+
+1. Understand FreePBX and Asterisk architecture.
+2. Learn SIP, SDP, RTP and PJSIP basics.
+3. Install a supported FreePBX release.
+4. Create extensions and register phones.
+5. Configure a SIP trunk.
+6. Build inbound and outbound routes.
+7. Configure IVR, ring groups and queues.
+8. Configure voicemail, recordings and conferences.
+9. Understand NAT, firewall, TLS and SRTP.
+10. Configure CDR, reporting and integrations.
+11. Harden the PBX against toll fraud.
+12. Implement monitoring, backup and recovery.
+
+## 39. Quick Reference
+
+| Task | Where or command |
+|---|---|
+| Manage extensions | FreePBX extension administration |
+| Configure trunks | Connectivity / Trunks |
+| Configure inbound routes | Connectivity / Inbound Routes |
+| Configure outbound routes | Connectivity / Outbound Routes |
+| Configure IVR | Applications / IVR |
+| Configure ring groups | Applications / Ring Groups |
+| Configure queues | Applications / Queues |
+| Configure voicemail | Extension settings |
+| Configure backups | Backup and Restore module |
+| Open Asterisk CLI | `asterisk -rvvv` |
+| Show endpoints | `pjsip show endpoints` |
+| Show contacts | `pjsip show contacts` |
+| Show registrations | `pjsip show registrations` |
+| Show channels | `core show channels` |
+| Show queues | `queue show` |
+| Show dialplan | `dialplan show` |
+
+GUI menu labels and module names can vary between releases.
+
+## 40. Official Documentation
+
+Use the official documentation for installation, supported release combinations, module behavior and upgrades.
+
+- [FreePBX official website](https://www.freepbx.org/)
+- [FreePBX wiki and documentation](https://sangomakb.atlassian.net/wiki/spaces/FP/pages/10420261/FreePBX)
+- [FreePBX project repository](https://github.com/FreePBX)
+- [Asterisk official documentation](https://docs.asterisk.org/)
+- [Asterisk PJSIP configuration](https://docs.asterisk.org/Configuration/Channel-Drivers/SIP/Configuring-res_pjsip/)
+- [Asterisk dialplan documentation](https://docs.asterisk.org/Configuration/Dialplan/)
+
+---
+
+## Production Readiness Checklist
+
+- [ ] Selected a supported FreePBX and Asterisk combination.
+- [ ] Verified OS, PHP and database compatibility.
+- [ ] Configured stable IP, DNS and time synchronization.
+- [ ] Created individual administrator accounts.
+- [ ] Protected the administration interface with HTTPS.
+- [ ] Restricted SIP and RTP network access.
+- [ ] Created unique extension credentials.
+- [ ] Configured provider trunks from documented provider details.
+- [ ] Restricted inbound and outbound routes.
+- [ ] Tested IVR, ring groups and queues.
+- [ ] Configured voicemail PINs and retention.
+- [ ] Reviewed recording consent, access and retention.
+- [ ] Tested two-way audio and DTMF.
+- [ ] Configured CDR reporting and access controls.
+- [ ] Implemented toll-fraud monitoring.
+- [ ] Configured host and PBX monitoring.
+- [ ] Created encrypted off-host backups.
+- [ ] Tested restore to a separate system.
+- [ ] Documented upgrade and rollback procedures.
+- [ ] Tested failover and recovery objectives.
+
+**Important:** FreePBX menu labels, module availability, supported operating systems, Asterisk versions, PHP/database requirements and upgrade procedures vary by release. Verify all installation and upgrade steps against the exact supported release. The examples in this guide are practical learning patterns, not a substitute for release-specific documentation, provider instructions or production change approval.

@@ -1,0 +1,354 @@
+---
+title: Module 13.2 – Dataset Preparation and Supervised Fine-Tuning
+description: Prepare, validate and format fine-tuning datasets and configure supervised training with Hugging Face tools.
+sidebar_position: 2
+---
+
+# Dataset Preparation and Supervised Fine-Tuning
+
+## 1. Learning objectives
+
+- Prepare a reliable training dataset.
+- Understand common conversational data formats.
+- Separate training, validation and test data.
+- Detect duplicates, leakage and low-quality examples.
+- Configure an SFT workflow using Hugging Face tools.
+- Track experiments and dataset versions.
+
+## 2. Dataset quality
+
+Fine-tuning quality depends heavily on the training examples.
+
+A useful dataset should be:
+
+- Relevant to the target task.
+- Correct and internally consistent.
+- Diverse enough to cover expected inputs.
+- Free of unnecessary duplicates.
+- Properly licensed and permitted for use.
+- Safe to process and store.
+- Consistent in output style and structure.
+
+A large dataset is not automatically a good dataset.
+
+## 3. Define the task before collecting data
+
+Specify:
+
+- User or system problem.
+- Input schema.
+- Expected output.
+- Constraints.
+- Out-of-scope cases.
+- Safety requirements.
+- Evaluation criteria.
+
+For example, a database incident assistant may convert incident notes into a structured report. Define required sections, allowed uncertainty and escalation behaviour before preparing examples.
+
+## 4. Data sources
+
+Possible sources:
+
+- Human-written examples.
+- Approved internal documentation.
+- Reviewed support conversations.
+- Synthetic examples generated and checked by humans.
+- Public datasets with suitable licences.
+- Existing task-specific records.
+
+Do not assume internal tickets or customer conversations can be used for training. Review privacy, contractual, legal and organisational requirements first.
+
+## 5. Dataset splits
+
+Use separate datasets:
+
+- Training: used to update parameters.
+- Validation: used during development and tuning.
+- Test: held out for final evaluation.
+
+Split by source, customer, time period or document group where appropriate. Randomly splitting near-duplicate records can leak almost identical content into training and test sets.
+
+## 6. Dataset inspection
+
+Check:
+
+- Missing fields.
+- Empty messages.
+- Invalid role names.
+- Malformed JSON.
+- Excessively long sequences.
+- Duplicate examples.
+- Contradictory responses.
+- Sensitive information.
+- Incorrect labels.
+- Unbalanced task categories.
+
+Example Python validation:
+
+```python
+import json
+
+required_roles = {"system", "user", "assistant"}
+
+def validate_record(record):
+    if "messages" not in record:
+        return False
+
+    messages = record["messages"]
+    if not isinstance(messages, list) or not messages:
+        return False
+
+    for message in messages:
+        if message.get("role") not in required_roles:
+            return False
+        if not isinstance(message.get("content"), str):
+            return False
+
+    return True
+
+with open("train.jsonl", encoding="utf-8") as file:
+    for line_number, line in enumerate(file, start=1):
+        record = json.loads(line)
+        if not validate_record(record):
+            print("Invalid record:", line_number)
+```
+
+This is a basic structural check. Add task-specific validation for message ordering, required assistant responses and tool-call formats.
+
+## 7. JSONL format
+
+JSON Lines stores one JSON object per line.
+
+Example:
+
+```json
+{"messages":[{"role":"user","content":"Explain WAL."},{"role":"assistant","content":"WAL records support crash recovery."}]}
+{"messages":[{"role":"user","content":"What is a standby?"},{"role":"assistant","content":"A standby is a secondary database instance that can receive replicated changes."}]}
+```
+
+Benefits:
+
+- Stream-friendly.
+- Easy to inspect.
+- Supported by many data pipelines.
+- Simple to version and validate.
+
+Do not place multiple JSON objects on one line.
+
+## 8. Conversational training format
+
+Many chat models use message structures containing roles and content.
+
+Common roles include:
+
+- `system`: high-level behaviour or policy context in a dataset.
+- `user`: task input.
+- `assistant`: expected model response.
+- Tool-related roles or fields: only when supported by the chosen model and training template.
+
+The actual chat template is model-specific. Use the base model's tokenizer and documented chat template rather than inventing special token strings.
+
+## 9. Training data formatting
+
+A dataset may include:
+
+```json
+{
+  "messages": [
+    {"role": "user", "content": "Create a PostgreSQL health-check checklist."},
+    {"role": "assistant", "content": "1. Check database availability..."}
+  ]
+}
+```
+
+For instruction datasets, a simpler structure may contain:
+
+```json
+{
+  "instruction": "Summarize the incident.",
+  "input": "Database connections increased and latency rose.",
+  "output": "Connection growth coincided with increased latency."
+}
+```
+
+Convert the data into the format expected by the trainer. Do not assume every trainer accepts both structures.
+
+## 10. Tokenization and sequence length
+
+Tokenization converts text into model-specific token IDs.
+
+Sequence length affects:
+
+- GPU memory.
+- Training throughput.
+- Truncation.
+- Padding.
+- Context coverage.
+
+Inspect token lengths before training. If many examples exceed the configured maximum, determine whether to split, summarize or exclude them. Avoid silently truncating required instructions or answers.
+
+## 11. Hugging Face Datasets
+
+Install:
+
+```bash
+pip install datasets
+```
+
+Load JSONL:
+
+```python
+from datasets import load_dataset
+
+dataset = load_dataset(
+    "json",
+    data_files={
+        "train": "train.jsonl",
+        "validation": "validation.jsonl"
+    }
+)
+
+print(dataset)
+print(dataset["train"][0])
+```
+
+Use dataset transformations to filter invalid records and prepare fields. Preserve a reproducible version of the original source data.
+
+## 12. Supervised fine-tuning with TRL
+
+TRL provides training tools for transformer language models, including supervised fine-tuning. APIs evolve, so verify the installed version's documentation.
+
+A conceptual configuration:
+
+```python
+from trl import SFTConfig
+
+training_args = SFTConfig(
+    output_dir="./sft-output",
+    num_train_epochs=2,
+    per_device_train_batch_size=1,
+    gradient_accumulation_steps=8,
+    learning_rate=2e-5,
+    logging_steps=10,
+    save_steps=100,
+    eval_strategy="steps",
+    eval_steps=100,
+    max_length=2048,
+    report_to="none"
+)
+```
+
+Argument names can vary by TRL version. Confirm the current signature before running.
+
+## 13. Training configuration
+
+Important settings:
+
+| Setting | Purpose |
+|---|---|
+| Learning rate | Controls parameter update size |
+| Epochs | Number of dataset passes |
+| Batch size | Examples per device step |
+| Gradient accumulation | Combines gradients across microbatches |
+| Weight decay | Regularisation |
+| Warmup | Gradual learning-rate increase |
+| Scheduler | Changes learning rate during training |
+| Max sequence length | Limits token sequence size |
+| Evaluation interval | Controls validation frequency |
+| Checkpoint interval | Controls save frequency |
+
+Start with a small pilot run. Do not change many settings at once when diagnosing a training problem.
+
+## 14. Training data governance
+
+Maintain:
+
+- Dataset version.
+- Source and licence.
+- Collection date.
+- Cleaning procedure.
+- Deduplication method.
+- Split strategy.
+- Annotation instructions.
+- Reviewer identity or process.
+- Known limitations.
+- Sensitive-data handling.
+
+A model checkpoint without dataset provenance is difficult to reproduce or audit.
+
+## 15. Experiment tracking
+
+Track:
+
+- Model and tokenizer revision.
+- Dataset version.
+- Training configuration.
+- Hardware.
+- Software versions.
+- Training duration.
+- Loss curves.
+- Validation metrics.
+- Checkpoint identifier.
+- Random seed.
+- Evaluation results.
+
+Weights & Biases can record runs, metrics and configuration. Avoid uploading confidential prompts or datasets unless approved.
+
+## 16. Practical lab
+
+Prepare a small dataset of 100–300 examples for a narrow task.
+
+1. Write task guidelines.
+2. Create JSONL examples.
+3. Validate JSON and message roles.
+4. Remove duplicates.
+5. Split train, validation and test.
+6. Inspect token-length distribution.
+7. Load using Hugging Face Datasets.
+8. Run a short SFT pilot.
+9. Save configuration and checkpoint.
+10. Evaluate on held-out examples.
+
+## 17. Troubleshooting
+
+| Problem | Likely cause | Action |
+|---|---|---|
+| JSON parsing error | Invalid line or quoting | Validate each JSONL record |
+| Training loss becomes NaN | Bad data, precision or learning rate | Inspect data and reduce instability |
+| GPU out of memory | Long sequences or large batch | Reduce microbatch and sequence length |
+| Model outputs truncated | Sequence limit too small | Inspect token lengths and labels |
+| Validation looks unusually strong | Data leakage | Rebuild split by source/group |
+| Model learns inconsistent style | Conflicting examples | Review annotation guidelines |
+| Training cannot resume | Missing or incomplete checkpoint state | Save trainer and optimizer state |
+
+## 18. Knowledge check
+
+1. Why is dataset quality important?
+2. What is JSONL?
+3. Why are train, validation and test sets separate?
+4. What is data leakage?
+5. What is a chat template?
+6. Why should token lengths be inspected?
+7. What does gradient accumulation do?
+8. Why record dataset versions?
+9. What should be included in an experiment record?
+10. Why should confidential data be handled carefully in tracking systems?
+
+## 19. Lesson checklist
+
+- [ ] Define a fine-tuning task.
+- [ ] Prepare JSONL examples.
+- [ ] Validate message roles and content.
+- [ ] Remove duplicates and leakage.
+- [ ] Split datasets correctly.
+- [ ] Inspect token lengths.
+- [ ] Load data with Hugging Face Datasets.
+- [ ] Configure an SFT pilot.
+- [ ] Track model, dataset and training settings.
+
+## 20. References
+
+- [Hugging Face Datasets](https://huggingface.co/docs/datasets/)
+- [Hugging Face Transformers](https://huggingface.co/docs/transformers/)
+- [TRL documentation](https://huggingface.co/docs/trl/)
+- [Weights & Biases](https://docs.wandb.ai/)

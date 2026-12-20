@@ -1,0 +1,1615 @@
+---
+title: Module 06 – Storage Engines and Tablespace Management
+description: Practical MySQL and MariaDB DBA guide to storage engines, InnoDB tablespaces, system and file-per-table storage, general and undo tablespaces, temporary storage, redo logs, index storage, capacity planning and troubleshooting.
+sidebar_position: 6
+---
+
+# Module 06 – Storage Engines and Tablespace Management
+
+## Module objectives
+
+This module explains how MySQL and MariaDB store table data and indexes, how storage engines differ, and how DBAs manage InnoDB tablespaces and disk capacity.
+
+After completing this module, you should be able to:
+
+- Explain the storage-engine architecture.
+- Compare InnoDB with MyISAM, MEMORY, CSV, ARCHIVE and BLACKHOLE.
+- Understand MariaDB-specific Aria and MyRocks considerations.
+- Identify the main InnoDB tablespace types.
+- Explain system, file-per-table, general, undo and temporary tablespaces.
+- Understand redo-log storage and management.
+- Relate tables, indexes, pages and tablespaces.
+- Estimate database capacity and growth.
+- Monitor filesystem and tablespace consumption.
+- Troubleshoot common storage and disk-space problems safely.
+
+> **Important product/version note:** Storage-engine availability, maturity, defaults, plugin packaging, configuration variables and tablespace behavior vary across MySQL and MariaDB releases. MyRocks, Aria, ARCHIVE and other engines may require specific builds or plugins. Verify engine availability with `SHOW ENGINES` and use documentation for the exact version.
+
+> **Operational safety:** Never manually delete, rename, truncate or move InnoDB data, undo or redo files while the server is running. Do not copy individual live tablespace files as a substitute for a supported backup. Use documented SQL, backup and migration procedures.
+
+# 1. Storage Engine Fundamentals
+
+## 1.1 What is a storage engine?
+
+A storage engine is the component responsible for how a table's data and indexes are stored and accessed. It implements engine-level behavior such as:
+- Row and index storage.
+- Data-page organization.
+- Locking and concurrency.
+- Transaction support.
+- Crash recovery.
+- Caching and I/O.
+- Compression and other storage features.
+
+The SQL server layer handles client connections, SQL parsing, optimization and execution coordination. The storage engine performs physical data operations.
+
+## 1.2 Pluggable storage-engine architecture
+
+MySQL and MariaDB use a storage-engine interface. Different tables in the same server can use different engines, subject to product and version support.
+
+```text
++---------------------------------------+
+|             Client / SQL             |
++-------------------+-------------------+
+                    |
++-------------------v-------------------+
+| Server Layer                         |
+| Parser / Optimizer / Execution       |
++-------------------+-------------------+
+                    |
+             Storage Engine API
+                    |
+     +--------------+----------------+
+     |              |                |
++----v----+    +----v----+      +----v----+
+| InnoDB  |    | MyISAM  |      | MEMORY  |
++---------+    +---------+      +---------+
+     |
++----v----------------------------------+
+| Tablespaces / Pages / Indexes / Files |
++---------------------------------------+
+```
+
+## 1.3 List available engines
+
+```sql
+SHOW ENGINES;
+```
+
+Important columns include:
+- `Engine`
+- `Support`
+- `Comment`
+- `Transactions`
+- `XA`
+- `Savepoints`
+
+Support values and output can vary by version.
+
+## 1.4 Identify table engines
+
+```sql
+SELECT TABLE_SCHEMA,
+       TABLE_NAME,
+       ENGINE
+FROM information_schema.TABLES
+WHERE TABLE_TYPE = 'BASE TABLE'
+ORDER BY TABLE_SCHEMA, TABLE_NAME;
+```
+
+## 1.5 Default storage engine
+
+```sql
+SHOW VARIABLES LIKE 'default_storage_engine';
+```
+
+Do not rely on the default when a production table requires a particular engine. State the engine explicitly in important DDL.
+
+## 1.6 Select an engine
+
+```sql
+CREATE TABLE engine_test (
+    id BIGINT NOT NULL,
+    description VARCHAR(100),
+    PRIMARY KEY (id)
+) ENGINE=InnoDB;
+```
+
+## 1.7 Engine selection criteria
+
+Evaluate:
+- Transaction and rollback requirements.
+- Crash recovery.
+- Row-level versus table-level locking.
+- Foreign-key support.
+- Workload read/write profile.
+- Index and data size.
+- Durability requirements.
+- Replication and backup compatibility.
+- Operational support and vendor lifecycle.
+
+## 1.8 Engine conversion
+
+A table can sometimes be converted:
+
+```sql
+ALTER TABLE engine_test ENGINE=InnoDB;
+```
+
+This can rebuild the table, consume substantial I/O and temporary space, and acquire locks depending on the operation and version. Test the exact conversion method and plan a rollback.
+
+# 2. InnoDB
+
+## 2.1 Overview
+
+InnoDB is the standard transactional storage engine in common MySQL and MariaDB deployments. It provides:
+- ACID transactions.
+- MVCC.
+- Row-level locking.
+- Foreign-key constraints.
+- Crash recovery.
+- Clustered primary-key indexes.
+- Secondary indexes.
+- Buffer-pool caching.
+- Redo and undo logging.
+
+## 2.2 InnoDB architecture
+
+```text
++------------------------------------------------+
+|                    InnoDB                      |
+|                                                |
+|  Buffer Pool       Transaction and Locking     |
+|  Redo Log          Undo Information            |
+|  Doublewrite       Purge and Background I/O    |
+|                                                |
+|  Tablespaces / Pages / B-tree Indexes          |
++--------------------------+---------------------+
+                           |
+                    Filesystem / Storage
+```
+
+## 2.3 Clustered index
+
+InnoDB stores table rows in the leaf pages of the clustered index. The clustered index is normally the primary key.
+
+If no primary key exists, InnoDB selects an appropriate unique non-null index where possible; otherwise it creates an internal hidden row identifier.
+
+## 2.4 Secondary indexes
+
+Secondary-index records include the secondary key columns and the primary-key columns needed to locate the clustered record.
+
+A secondary-index lookup may therefore require an additional clustered-index lookup unless the query can be satisfied by the secondary index alone.
+
+## 2.5 Transaction and recovery features
+
+InnoDB uses:
+- Redo logs to support recovery of logged changes.
+- Undo information for rollback and older row versions.
+- Buffer-pool pages for caching.
+- Background flushing and purge.
+- Locking and MVCC for concurrency.
+
+## 2.6 Inspect InnoDB
+
+```sql
+SHOW VARIABLES LIKE 'innodb%';
+SHOW ENGINE INNODB STATUS\G
+```
+
+## 2.7 Typical InnoDB use cases
+
+- OLTP applications.
+- Financial and transactional systems.
+- Applications requiring referential integrity.
+- Concurrent read/write workloads.
+- Workloads requiring crash recovery.
+
+# 3. MyISAM
+
+## 3.1 Overview
+
+MyISAM is a non-transactional storage engine historically used in MySQL. It uses table-level locking for many operations and does not provide InnoDB-style transactions or foreign-key enforcement.
+
+Its availability and role differ between MySQL and MariaDB releases.
+
+## 3.2 File layout
+
+Traditional MyISAM tables commonly use:
+- `.MYD` for table data.
+- `.MYI` for indexes.
+- `.frm` for table definitions in older server releases.
+
+Modern MySQL data-dictionary behavior means the old `.frm` description should not be generalized to all current releases. MariaDB and MySQL file layouts also differ by version.
+
+## 3.3 Characteristics
+
+- Non-transactional.
+- Table-level locking.
+- No InnoDB-style MVCC.
+- No InnoDB foreign-key enforcement.
+- Different crash-recovery characteristics.
+- Can be suitable for selected read-heavy or legacy workloads.
+
+## 3.4 Create a MyISAM table
+
+Where the engine is available:
+
+```sql
+CREATE TABLE legacy_lookup (
+    lookup_id INT NOT NULL,
+    lookup_value VARCHAR(100),
+    PRIMARY KEY (lookup_id)
+) ENGINE=MyISAM;
+```
+
+## 3.5 Inspect engine availability
+
+```sql
+SHOW ENGINES;
+```
+
+## 3.6 Operational cautions
+
+Do not choose MyISAM for a new transactional application simply because a benchmark shows fast reads. Consider locking, recovery, backup consistency and concurrency requirements.
+
+# 4. MEMORY
+
+## 4.1 Overview
+
+The MEMORY engine stores table data in memory. It can provide fast access for suitable transient or intermediate workloads, but its data is not durable across server restart in the same way as InnoDB data.
+
+Table definitions may persist while rows are lost after restart.
+
+## 4.2 Characteristics
+
+- In-memory data storage.
+- Non-transactional behavior.
+- Table-level locking characteristics.
+- Data lost on server restart.
+- Memory limits and row format restrictions.
+- Index types and capabilities vary by release.
+
+## 4.3 Create a MEMORY table
+
+```sql
+CREATE TABLE session_cache (
+    cache_id BIGINT NOT NULL,
+    cache_value VARCHAR(200),
+    PRIMARY KEY (cache_id)
+) ENGINE=MEMORY;
+```
+
+## 4.4 Inspect MEMORY limits
+
+```sql
+SHOW VARIABLES LIKE 'max_heap_table_size';
+SHOW VARIABLES LIKE 'tmp_table_size';
+```
+
+These settings do not mean every internal temporary table uses MEMORY. Internal temporary-table behavior is version-dependent.
+
+## 4.5 Use cases
+
+- Small transient lookup tables.
+- Session or application caches that can be rebuilt.
+- Temporary in-memory structures with controlled size.
+
+## 4.6 Risks
+
+- Memory pressure.
+- Data loss after restart.
+- Table-size constraints.
+- Contention.
+- Application assumptions that cached data is durable.
+
+Do not use MEMORY for authoritative business records.
+
+# 5. CSV
+
+## 5.1 Overview
+
+The CSV engine stores table data in comma-separated value form and can be useful for limited interchange or simple file-oriented workflows.
+
+It does not provide InnoDB transaction semantics and has significant feature limitations.
+
+## 5.2 Create a CSV table
+
+Where available:
+
+```sql
+CREATE TABLE csv_import (
+    id INT NOT NULL,
+    item_name VARCHAR(100)
+) ENGINE=CSV;
+```
+
+## 5.3 Characteristics
+
+- File-oriented row representation.
+- Limited indexing capabilities.
+- No InnoDB transactions.
+- Not intended as a general high-performance OLTP engine.
+- CSV formatting and supported data types have restrictions.
+
+## 5.4 Use cases
+
+- Controlled data interchange.
+- Small staging datasets.
+- Specific legacy integration workflows.
+
+## 5.5 Operational cautions
+
+Do not directly edit active engine-managed files unless the exact engine documentation explicitly permits a controlled procedure. Validate encoding, delimiters, escaping and data consistency.
+
+# 6. ARCHIVE
+
+## 6.1 Overview
+
+ARCHIVE is designed for compressed storage of inserted data and selected retrieval patterns. It has limited indexing and update capabilities compared with InnoDB.
+
+Availability and support vary by product and release.
+
+## 6.2 Characteristics
+
+- Compression-oriented storage.
+- Intended for append-oriented workloads.
+- Limited index support.
+- Not a transactional replacement for InnoDB.
+- Query and update behavior restricted compared with general-purpose engines.
+
+## 6.3 Create an ARCHIVE table
+
+Where supported:
+
+```sql
+CREATE TABLE event_archive (
+    event_id BIGINT NOT NULL,
+    event_time DATETIME NOT NULL,
+    event_text TEXT
+) ENGINE=ARCHIVE;
+```
+
+## 6.4 Use cases
+
+Potential uses include selected append-oriented historical data where engine limitations are acceptable.
+
+## 6.5 DBA considerations
+
+Benchmark compression, insert throughput, query latency and operational tooling. A specialized engine does not replace a retention policy or a tested backup.
+
+# 7. BLACKHOLE
+
+## 7.1 Overview
+
+BLACKHOLE accepts writes but does not store table rows. Reads return no stored rows.
+
+It is a specialized engine sometimes used in replication and testing designs.
+
+## 7.2 Create a BLACKHOLE table
+
+Where available:
+
+```sql
+CREATE TABLE event_sink (
+    event_id BIGINT NOT NULL,
+    event_text VARCHAR(200)
+) ENGINE=BLACKHOLE;
+```
+
+## 7.3 Characteristics
+
+- Written rows are discarded.
+- No persistent table data.
+- Specialized replication and pipeline use cases.
+- Not suitable for normal data retention.
+
+## 7.4 Use cases
+
+- Selected replication topologies.
+- Testing statement or event flow.
+- Special-purpose data pipelines.
+
+## 7.5 Caution
+
+Do not point a production application at BLACKHOLE when it expects to read back inserted records.
+
+# 8. Aria – MariaDB
+
+## 8.1 Overview
+
+Aria is a MariaDB storage engine developed as a crash-safe alternative for use cases that historically relied on MyISAM. It is used by MariaDB for selected internal and user-table purposes.
+
+Aria is not the same as InnoDB and does not provide equivalent transactional behavior for general application workloads.
+
+## 8.2 Characteristics
+
+- MariaDB-specific engine.
+- Crash-safe design features.
+- Table-level locking behavior in common use.
+- Non-transactional for ordinary Aria tables.
+- Supports engine-specific recovery and storage options.
+
+## 8.3 Create an Aria table
+
+```sql
+CREATE TABLE aria_lookup (
+    lookup_id INT NOT NULL,
+    lookup_value VARCHAR(100),
+    PRIMARY KEY (lookup_id)
+) ENGINE=Aria;
+```
+
+## 8.4 Inspect availability
+
+```sql
+SHOW ENGINES;
+```
+
+## 8.5 Use cases
+
+- MariaDB internal tables in supported configurations.
+- Selected non-transactional workloads.
+- Legacy or specialized table use cases.
+
+## 8.6 DBA considerations
+
+Understand Aria's transaction limitations, recovery procedures, table options and backup behavior. Do not infer InnoDB semantics from its crash-safe features.
+
+# 9. MyRocks – MariaDB
+
+## 9.1 Overview
+
+MyRocks is a storage engine based on RocksDB technology and designed around a log-structured merge-tree (LSM-tree) architecture. MariaDB availability depends on distribution, plugin packaging and release.
+
+It is architecturally different from InnoDB's B-tree-oriented storage design.
+
+## 9.2 LSM-tree fundamentals
+
+An LSM-based engine commonly:
+- Buffers writes in memory.
+- Writes sorted structures to disk.
+- Performs background compaction.
+- Uses multiple storage levels.
+- Trades write-path behavior against read amplification and compaction work.
+
+## 9.3 Characteristics and trade-offs
+
+Potential strengths:
+- Write-optimized workloads.
+- Compression opportunities.
+- Efficient storage in suitable data patterns.
+
+Potential costs:
+- Read amplification.
+- Compaction I/O.
+- Write amplification.
+- Operational complexity.
+- Engine-specific constraints and tuning.
+
+## 9.4 Inspect availability
+
+```sql
+SHOW ENGINES;
+SHOW PLUGINS;
+```
+
+If MyRocks is absent, do not assume it can be enabled with a single generic SQL command. Check the supported MariaDB distribution and plugin installation documentation.
+
+## 9.5 Use cases
+
+Evaluate for workloads with suitable write/read characteristics and a team prepared to operate the engine.
+
+## 9.6 Migration caution
+
+Do not assume an InnoDB-to-MyRocks conversion is a simple online engine switch. Check supported data types, indexes, constraints, replication, backup and restore compatibility, and application behavior.
+
+# 10. InnoDB Tablespace Architecture
+
+## 10.1 What is a tablespace?
+
+An InnoDB tablespace is a logical storage container for pages and internal structures. Tables and indexes are stored in tablespaces according to configuration and DDL.
+
+## 10.2 Major tablespace types
+
+Common concepts include:
+- System tablespace.
+- File-per-table tablespaces.
+- General tablespaces.
+- Undo tablespaces.
+- Temporary tablespace structures.
+
+Exact names, defaults, file layout and supported operations vary across MySQL and MariaDB releases.
+
+## 10.3 Tablespace hierarchy
+
+```text
+InnoDB Instance
+    |
+    +-- System Tablespace
+    |
+    +-- File-per-table Tablespaces
+    |       +-- orders.ibd
+    |       +-- customers.ibd
+    |
+    +-- General Tablespaces
+    |
+    +-- Undo Tablespaces
+    |
+    +-- Temporary Tablespace Structures
+    |
+    +-- Redo Log Files (separate log storage)
+```
+
+Redo logs are not ordinary table tablespaces, but they are critical to InnoDB storage and recovery management.
+
+## 10.4 Tablespace inspection
+
+Where supported:
+
+```sql
+SELECT *
+FROM information_schema.FILES
+WHERE ENGINE = 'InnoDB';
+```
+
+Metadata columns and visibility differ by release. Use the appropriate dictionary and Information Schema views for the target product.
+
+## 10.5 DBA responsibilities
+
+- Map logical objects to physical storage.
+- Monitor allocated and used space.
+- Plan growth and free-space headroom.
+- Understand shared versus per-table files.
+- Avoid direct file manipulation.
+- Include all relevant files in backup and recovery design.
+
+# 11. System Tablespace
+
+## 11.1 Overview
+
+The InnoDB system tablespace is a shared storage area for internal structures and, depending on version and configuration, user data or other shared allocations.
+
+In some deployments it is represented by `ibdata` files. File names and layouts are configurable and release-dependent.
+
+## 11.2 Configuration
+
+A common MySQL variable is:
+
+```sql
+SHOW VARIABLES LIKE 'innodb_data_file_path';
+```
+
+Other related settings and MariaDB behavior must be checked for the exact release.
+
+## 11.3 Why system tablespace can grow
+
+Possible reasons include:
+- Objects stored in the system tablespace.
+- Undo or internal allocations in older or specific configurations.
+- Historical allocation behavior.
+- Tablespace configuration.
+- Workload and version-specific implementation.
+
+Do not assume dropping a table will shrink the system tablespace file.
+
+## 11.4 Can the system tablespace be shrunk?
+
+In many configurations, reclaiming system-tablespace space is not a simple online operation. A controlled logical migration or documented rebuild into a newly initialized instance may be required.
+
+Plan:
+1. Verify exact version and storage layout.
+2. Take and verify backups.
+3. Build a clean target instance.
+4. Restore or migrate using supported methods.
+5. Validate data and applications.
+6. Cut over with rollback planning.
+
+Do not delete or truncate `ibdata` files.
+
+# 12. File-Per-Table Tablespaces
+
+## 12.1 Overview
+
+With file-per-table enabled, an InnoDB table commonly has its own `.ibd` file containing its table and index pages.
+
+## 12.2 Inspect setting
+
+```sql
+SHOW VARIABLES LIKE 'innodb_file_per_table';
+```
+
+Defaults and ability to change the setting vary by release. Existing objects are not automatically moved merely because the setting changes.
+
+## 12.3 Create a table
+
+```sql
+CREATE TABLE orders (
+    order_id BIGINT NOT NULL,
+    order_date DATETIME NOT NULL,
+    amount DECIMAL(12,2) NOT NULL,
+    PRIMARY KEY (order_id),
+    KEY idx_order_date (order_date)
+) ENGINE=InnoDB;
+```
+
+In a typical file-per-table configuration, this table uses an individual tablespace file.
+
+## 12.4 Advantages
+
+- Per-table storage visibility.
+- Easier object-level space reclamation in supported rebuild/drop operations.
+- Easier movement using documented transportable-tablespace workflows.
+- Reduced reliance on a single shared file for all table data.
+
+## 12.5 Limitations
+
+- Each table can create an additional file.
+- Filesystem and inode capacity still matter.
+- Dropping or rebuilding tables can require significant I/O.
+- Physical file size is not the same as live row size.
+
+## 12.6 Reclaiming space
+
+Operations such as table rebuild or recreate can return space to the filesystem for file-per-table tablespaces, subject to engine/version behavior.
+
+Do not manually truncate an `.ibd` file.
+
+# 13. General Tablespaces
+
+## 13.1 Overview
+
+A general tablespace can store multiple InnoDB tables in a shared tablespace. This provides explicit placement and shared allocation.
+
+Availability and supported operations vary by product/version.
+
+## 13.2 Create a general tablespace
+
+Illustrative MySQL-style syntax:
+
+```sql
+CREATE TABLESPACE app_ts
+ADD DATAFILE 'app_ts.ibd'
+ENGINE=InnoDB;
+```
+
+File placement rules, supported paths and exact syntax must be checked for the target release. Do not execute this example without validating the vendor documentation and secure file placement.
+
+## 13.3 Create a table in a general tablespace
+
+Illustrative syntax:
+
+```sql
+CREATE TABLE archive_lookup (
+    id BIGINT NOT NULL,
+    label VARCHAR(100),
+    PRIMARY KEY (id)
+) ENGINE=InnoDB
+TABLESPACE app_ts;
+```
+
+## 13.4 Benefits
+
+- Explicit storage grouping.
+- Shared tablespace allocation.
+- Potential organization by workload or lifecycle.
+
+## 13.5 Trade-offs
+
+- Shared capacity can complicate per-table space reclamation.
+- Object-to-file mapping needs documentation.
+- Moving or dropping objects requires careful planning.
+- Feature support and syntax differ across versions.
+
+## 13.6 DBA practices
+
+Maintain a tablespace inventory with:
+- Tablespace name.
+- Physical file or location.
+- Objects stored.
+- Allocated size.
+- Growth trend.
+- Backup coverage.
+- Operational owner.
+
+# 14. Undo Tablespaces
+
+## 14.1 Purpose
+
+Undo tablespaces store undo information used for transaction rollback and MVCC row-version reconstruction.
+
+## 14.2 Undo and transaction lifecycle
+
+When a transaction modifies rows, undo information supports:
+- Rollback if the transaction aborts.
+- Consistent reads that need older row versions.
+- Recovery handling of incomplete transactions.
+
+## 14.3 Purge
+
+Purge removes obsolete undo information after no active read view requires it. Long-running transactions can delay purge.
+
+## 14.4 Inspect transaction activity
+
+```sql
+SELECT *
+FROM information_schema.innodb_trx;
+```
+
+Inspect engine status:
+
+```sql
+SHOW ENGINE INNODB STATUS\G
+```
+
+## 14.5 Undo configuration
+
+MySQL and MariaDB variables and undo-tablespace management features differ by release. Inspect:
+
+```sql
+SHOW VARIABLES LIKE '%undo%';
+```
+
+Do not assume a variable exists or has the same meaning across products.
+
+## 14.6 Undo growth troubleshooting
+
+Investigate:
+- Long-running transactions.
+- Idle sessions with open transactions.
+- Large updates and deletes.
+- Purge progress.
+- Workload spikes.
+- Undo tablespace configuration and allocation.
+
+Do not remove undo files manually.
+
+# 15. Temporary Tablespaces
+
+## 15.1 Purpose
+
+Temporary storage is used for operations such as sorting, grouping, intermediate result processing and temporary tables. InnoDB may use temporary tablespaces for internal or user-created temporary-table data, depending on product/version.
+
+## 15.2 Internal temporary tables
+
+The server can create internal temporary structures when a query requires operations such as:
+- Sorting.
+- Grouping.
+- Materializing intermediate results.
+- Processing certain joins and subqueries.
+
+Not every internal temporary table is stored in InnoDB, and implementation changes between versions.
+
+## 15.3 User temporary tables
+
+```sql
+CREATE TEMPORARY TABLE temp_customer_ids (
+    customer_id BIGINT PRIMARY KEY
+) ENGINE=InnoDB;
+```
+
+A temporary table is scoped to the session and is automatically removed when the session ends.
+
+## 15.4 Monitor temporary-table activity
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Created_tmp%';
+SHOW VARIABLES LIKE 'tmp_table_size';
+SHOW VARIABLES LIKE 'max_heap_table_size';
+```
+
+Counter meanings and internal temporary-table implementation vary by version.
+
+## 15.5 Temporary storage troubleshooting
+
+Symptoms:
+- Filesystem growth during heavy queries.
+- Large temporary I/O.
+- Query latency spikes.
+- Temporary tablespace expansion.
+
+Investigate query plans, sort and grouping volume, memory settings, temporary paths and available disk space.
+
+Do not delete active temporary tablespace files.
+
+# 16. Redo Log Management
+
+## 16.1 Purpose
+
+InnoDB redo logs record changes required to replay page modifications during crash recovery. Redo is a recovery mechanism, not a user-facing SQL audit log.
+
+## 16.2 Redo and data files
+
+Data pages can be flushed after redo is written according to the write-ahead logging and durability rules. This helps avoid forcing every changed data page to storage at commit time.
+
+## 16.3 Inspect redo-related settings
+
+```sql
+SHOW VARIABLES LIKE 'innodb%log%';
+SHOW VARIABLES LIKE 'innodb_redo_log_capacity';
+SHOW VARIABLES LIKE 'innodb_log_file_size';
+```
+
+The relevant variable depends on product and release. Do not assume both sizing variables are active or equivalent.
+
+## 16.4 Durability settings
+
+```sql
+SHOW VARIABLES LIKE 'innodb_flush_log_at_trx_commit';
+SHOW VARIABLES LIKE 'sync_binlog';
+```
+
+These settings influence commit durability and binary-log synchronization. Understand the impact of values other than the strongest durability settings before changing them.
+
+## 16.5 Redo capacity planning
+
+Consider:
+- Peak redo generation.
+- Write burst duration.
+- Storage throughput.
+- Checkpoint progress.
+- Recovery-time expectations.
+- Product-specific redo sizing controls.
+
+A larger redo capacity can reduce some checkpoint pressure but may increase recovery work and does not fix inadequate storage throughput.
+
+## 16.6 Monitor redo and checkpoints
+
+Use `SHOW ENGINE INNODB STATUS`, Performance Schema and version-specific metrics. Compare time-series deltas rather than relying on one snapshot.
+
+## 16.7 Redo operational safety
+
+- Never delete active redo files.
+- Do not rename redo files manually.
+- Do not copy live redo files as a backup strategy.
+- Follow vendor procedures for redo configuration changes and upgrades.
+
+# 17. Table and Index Storage
+
+## 17.1 InnoDB clustered storage
+
+The clustered index stores the row data in its leaf pages. The primary key therefore influences physical row organization and secondary-index size.
+
+## 17.2 Primary-key design
+
+Prefer a primary key that is:
+- Stable.
+- Narrow where practical.
+- Unique and non-null.
+- Suitable for application access patterns.
+
+A wide primary key increases the size of secondary-index records because the primary-key columns are carried in secondary indexes.
+
+## 17.3 Secondary-index storage
+
+Each secondary index has its own B-tree pages. More indexes can improve read performance but increase:
+- Disk space.
+- Buffer-pool demand.
+- Insert/update/delete work.
+- Redo and undo activity.
+- Backup size and maintenance work.
+
+## 17.4 Page and extent allocation
+
+InnoDB stores records in pages grouped and allocated through extent structures. Internal allocation and free-space behavior depend on tablespace type and page format.
+
+## 17.5 Inspect index metadata
+
+```sql
+SELECT TABLE_SCHEMA,
+       TABLE_NAME,
+       INDEX_NAME,
+       COLUMN_NAME,
+       SEQ_IN_INDEX
+FROM information_schema.STATISTICS
+WHERE TABLE_SCHEMA = 'application_db'
+ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX;
+```
+
+## 17.6 Approximate table and index size
+
+```sql
+SELECT
+    TABLE_NAME,
+    ROUND(DATA_LENGTH / 1024 / 1024, 2) AS data_mb,
+    ROUND(INDEX_LENGTH / 1024 / 1024, 2) AS index_mb
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA = 'application_db'
+  AND TABLE_TYPE = 'BASE TABLE'
+ORDER BY DATA_LENGTH + INDEX_LENGTH DESC;
+```
+
+Values can be estimates and may not match allocated file size.
+
+## 17.7 Row format and compression
+
+InnoDB row formats and compression features vary by release and tablespace configuration. Inspect the actual table definition:
+
+```sql
+SHOW CREATE TABLE application_db.orders\G
+```
+
+Do not change row format or compression settings without measuring CPU, I/O, storage and compatibility effects.
+
+# 18. Storage Capacity Planning
+
+## 18.1 Why capacity planning matters
+
+A database can fail or become unstable when storage runs out. Capacity planning must account for more than the current logical data size.
+
+## 18.2 Capacity components
+
+Estimate:
+- Table data.
+- Indexes.
+- System tablespace.
+- File-per-table and general tablespaces.
+- Undo.
+- Redo.
+- Temporary storage.
+- Binary logs.
+- Relay logs where applicable.
+- Error and audit logs.
+- Backups and staging files.
+- Filesystem metadata and operational headroom.
+
+## 18.3 Growth calculation
+
+A simple estimate:
+
+```text
+Projected data size =
+Current data size + (Average daily growth × Planning days)
+```
+
+A more realistic estimate includes index growth, temporary work, log retention, rebuild overhead and growth variability.
+
+## 18.4 Example
+
+Assume:
+- Current table and index footprint: 500 GB.
+- Average net growth: 4 GB/day.
+- Planning horizon: 180 days.
+
+Estimated logical footprint:
+
+```text
+500 GB + (4 GB × 180) = 1,220 GB
+```
+
+This is not the required disk size. Add headroom for temporary operations, logs, backups, rebuilds, filesystem reserve and growth uncertainty.
+
+## 18.5 Capacity headroom
+
+Set operational thresholds appropriate to the environment. For example:
+- Warning when filesystem use approaches 70%.
+- Critical review near 85%.
+- Emergency response before the filesystem becomes full.
+
+These are illustrative policy values, not universal safe thresholds. A system with rapid growth or large rebuild operations may need much more free space.
+
+## 18.6 Capacity planning worksheet
+
+| Item | Current | Forecast / allowance |
+|---|---:|---:|
+| Table data | Measure | Growth forecast |
+| Indexes | Measure | Index growth |
+| Undo and redo | Measure | Workload allowance |
+| Temporary space | Measure | Peak operation allowance |
+| Binary and relay logs | Measure | Retention allowance |
+| Backup staging | Measure | Backup policy |
+| Rebuild / migration headroom | Estimate | Operational allowance |
+| Free-space reserve | Policy | Risk-based reserve |
+
+## 18.7 Capacity planning practices
+
+- Collect daily or weekly growth.
+- Track largest tables and indexes.
+- Track filesystem and inode capacity.
+- Review log retention.
+- Test rebuild and migration space requirements.
+- Keep backups on appropriately separate storage.
+- Alert before emergency thresholds.
+
+# 19. Disk Space Management
+
+## 19.1 Identify the data directory
+
+```sql
+SHOW VARIABLES LIKE 'datadir';
+```
+
+On Linux:
+
+```bash
+sudo df -hT
+sudo df -i
+```
+
+## 19.2 Find large directories
+
+Use the actual data directory:
+
+```bash
+sudo du -xhd1 /var/lib/mysql 2>/dev/null | sort -h
+```
+
+Do not assume `/var/lib/mysql` is the configured data directory.
+
+## 19.3 Find large files
+
+```bash
+sudo find /var/lib/mysql -xdev -type f -size +1G -printf '%s %p\n' \
+  | sort -n
+```
+
+Review results carefully. This is an inventory command, not a deletion command.
+
+## 19.4 Check mount points
+
+```bash
+findmnt
+lsblk -f
+```
+
+A missing or incorrectly mounted database volume can cause the service to use an unintended filesystem path or fail to start.
+
+## 19.5 Check file ownership and permissions
+
+```bash
+sudo stat /var/lib/mysql
+sudo namei -l /var/lib/mysql
+```
+
+Use the actual data path and service account.
+
+## 19.6 Common sources of disk growth
+
+- Table and index growth.
+- Binary-log retention.
+- Relay logs.
+- Redo and undo allocation.
+- Temporary tablespace activity.
+- Error and audit logs.
+- Backup files.
+- Abandoned staging files.
+- Open-but-deleted log files.
+
+## 19.7 Binary-log management
+
+Inspect:
+
+```sql
+SHOW BINARY LOGS;
+SHOW VARIABLES LIKE 'log_bin';
+SHOW VARIABLES LIKE 'binlog_expire_logs_seconds';
+SHOW VARIABLES LIKE 'expire_logs_days';
+```
+
+Variable names and availability vary. Use supported purge and expiration mechanisms. Never remove active binary-log files manually, especially when replicas or point-in-time recovery depend on them.
+
+## 19.8 Deleted files still consuming space
+
+On Linux, a deleted file can continue consuming disk while a process still has it open.
+
+Inspect:
+
+```bash
+sudo lsof +L1
+```
+
+Restart or signal the responsible process only through a controlled procedure. Do not kill the database process simply to reclaim space.
+
+## 19.9 Emergency disk-full response
+
+1. Confirm the affected filesystem and mount.
+2. Identify the largest consumers.
+3. Check database error logs and service state.
+4. Preserve database files.
+5. Check binary-log and backup retention.
+6. Remove only known disposable files through approved procedures.
+7. Expand storage if required.
+8. Restore safe free-space headroom.
+9. Validate database and replication health.
+
+Never delete `.ibd`, `ibdata`, undo or redo files to resolve a full filesystem.
+
+# 20. Tablespace Troubleshooting
+
+## 20.1 Tablespace file is unexpectedly large
+
+Possible causes:
+- Historical allocation and free space inside the tablespace.
+- Large indexes.
+- Table growth.
+- Shared tablespace usage.
+- Rebuild or bulk-load activity.
+- Undo or temporary allocation.
+
+Investigate:
+- `INFORMATION_SCHEMA.TABLES`.
+- Supported tablespace metadata.
+- Filesystem file size.
+- InnoDB status.
+- Table and index definitions.
+
+A large file does not necessarily mean every byte contains live rows.
+
+## 20.2 Dropped table did not reduce disk usage
+
+Possible causes:
+- Table used the system tablespace.
+- Space is shared or retained.
+- The file is still open or allocated.
+- The object was not stored in a file-per-table tablespace.
+- Metadata and filesystem views differ.
+
+Do not manually remove files. Identify the tablespace type and follow supported reclaim procedures.
+
+## 20.3 InnoDB cannot create a file
+
+Possible causes:
+- Filesystem full.
+- Inode exhaustion.
+- Permission or ownership issue.
+- Read-only mount.
+- Missing mount point.
+- Path or security-policy restriction.
+- Storage device error.
+
+Check:
+
+```bash
+df -hT
+df -i
+findmnt
+namei -l /path/to/database
+```
+
+Review the database error log and operating-system logs.
+
+## 20.4 Tablespace is missing
+
+Possible causes:
+- File accidentally removed.
+- Storage volume not mounted.
+- Incorrect data-directory path.
+- Incomplete restore or migration.
+- Filesystem damage.
+
+Do not create an empty replacement file with the same name. Preserve the data directory and follow vendor recovery or restore procedures.
+
+## 20.5 Temporary tablespace grows rapidly
+
+Investigate:
+- Large sorts and grouping.
+- Query plans.
+- Temporary table counters.
+- Workload concurrency.
+- Temporary directory and filesystem.
+- Version-specific temporary-table settings.
+
+Do not delete active temporary files.
+
+## 20.6 Undo space grows
+
+Investigate:
+- Long-running transactions.
+- Idle transactions.
+- Large DML.
+- Purge progress.
+- History-list behavior.
+- Version-specific undo configuration.
+
+## 20.7 Redo-related pressure
+
+Investigate:
+- Redo generation rate.
+- Checkpoint progress.
+- Dirty-page flushing.
+- Storage latency and throughput.
+- Redo capacity settings.
+- Recent write bursts.
+
+Do not remove or replace redo files manually.
+
+## 20.8 Table engine is unexpected
+
+Inspect:
+
+```sql
+SELECT TABLE_SCHEMA, TABLE_NAME, ENGINE
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA = 'application_db';
+```
+
+Review migrations, defaults and application DDL. Convert only after testing engine compatibility, rebuild cost and rollback.
+
+## 20.9 Engine unavailable
+
+Check:
+
+```sql
+SHOW ENGINES;
+SHOW PLUGINS;
+```
+
+Verify product, version, package and plugin support. Do not copy plugin binaries from another release.
+
+## 20.10 Filesystem full
+
+Prioritize:
+- Confirming the affected mount.
+- Preserving database files.
+- Identifying logs and disposable files.
+- Expanding storage where appropriate.
+- Validating database, replication and backup health.
+
+Do not delete database storage files to make room.
+
+---
+
+# Practical DBA Labs
+
+Use a disposable VM with a separate test schema. Do not experiment with destructive storage operations on production.
+
+## Lab 1 – Inventory storage engines
+
+Run `SHOW ENGINES` and `SHOW PLUGINS`.
+
+**Expected outcome:** Record available engines and their support status.
+
+## Lab 2 – Inventory table engines
+
+Query `INFORMATION_SCHEMA.TABLES` and group tables by engine.
+
+**Expected outcome:** Identify the engine distribution in the instance.
+
+## Lab 3 – Create an InnoDB table
+
+Create a table with a primary key and secondary index. Inspect its DDL.
+
+**Expected outcome:** Understand InnoDB table and index definitions.
+
+## Lab 4 – Test a non-InnoDB engine
+
+If available, create a disposable MyISAM or Aria table and compare its engine metadata.
+
+**Expected outcome:** Identify product-specific engine support.
+
+## Lab 5 – Test MEMORY behavior
+
+Create a small MEMORY table, insert sample rows and inspect its size-related settings. Do not restart a shared server for this exercise.
+
+**Expected outcome:** Understand transient in-memory data behavior.
+
+## Lab 6 – Explore specialized engines
+
+Where available, create disposable CSV, ARCHIVE and BLACKHOLE tables. Compare their capabilities and limitations.
+
+**Expected outcome:** Understand why specialized engines are not general replacements for InnoDB.
+
+## Lab 7 – Investigate MyRocks availability
+
+Check engine and plugin availability in a MariaDB lab environment.
+
+**Expected outcome:** Document distribution and version requirements.
+
+## Lab 8 – Inspect file-per-table configuration
+
+Query `innodb_file_per_table` and inspect a lab table's tablespace metadata.
+
+**Expected outcome:** Understand per-table storage.
+
+## Lab 9 – Compare table metadata with filesystem usage
+
+Compare Information Schema estimates with actual lab data-directory file sizes.
+
+**Expected outcome:** Understand logical versus allocated space.
+
+## Lab 10 – Inspect tablespace metadata
+
+Use the tablespace metadata interfaces supported by the installed release.
+
+**Expected outcome:** Build a tablespace inventory.
+
+## Lab 11 – Review system tablespace configuration
+
+Inspect `innodb_data_file_path` where available and document configured system tablespace files.
+
+**Expected outcome:** Understand shared tablespace configuration.
+
+## Lab 12 – Review general tablespace support
+
+Read the version-matched documentation and, if supported, create a general tablespace in a disposable instance.
+
+**Expected outcome:** Understand shared tablespace use and lifecycle.
+
+## Lab 13 – Observe transaction and undo activity
+
+Open a transaction, perform a small update and inspect transaction metadata and InnoDB status.
+
+**Expected outcome:** Connect active transactions to undo requirements.
+
+## Lab 14 – Observe temporary-table counters
+
+Run controlled queries that use sorting or grouping and compare `Created_tmp%` counters.
+
+**Expected outcome:** Understand temporary operation indicators.
+
+## Lab 15 – Inspect redo settings
+
+Record redo-related variables and durability settings. Do not change production values.
+
+**Expected outcome:** Document version-specific redo configuration.
+
+## Lab 16 – Inspect index footprint
+
+Compare table data and index estimates before and after adding a lab secondary index.
+
+**Expected outcome:** Understand index storage overhead.
+
+## Lab 17 – Build a capacity forecast
+
+Use measured table sizes and an assumed growth rate to calculate a planning horizon and headroom.
+
+**Expected outcome:** Produce a basic capacity forecast.
+
+## Lab 18 – Find large files safely
+
+Use `df`, `du` and `find` to inventory large files without deleting anything.
+
+**Expected outcome:** Identify disk consumers safely.
+
+## Lab 19 – Simulate a disk-capacity alert
+
+In a disposable filesystem or test volume, create a controlled test file and observe monitoring behavior. Remove only the test file you created.
+
+**Expected outcome:** Validate alert thresholds without risking database storage.
+
+## Lab 20 – Write a tablespace incident runbook
+
+Document how to investigate missing tablespaces, unexpected growth, full filesystems and redo/undo pressure.
+
+**Expected outcome:** Produce a safe storage troubleshooting procedure.
+
+---
+
+# Production DBA Checklist
+
+## Storage engines
+
+- [ ] Available engines inventoried.
+- [ ] Engine selection documented per application.
+- [ ] Transaction and recovery requirements confirmed.
+- [ ] Non-transactional engines restricted to approved use cases.
+- [ ] Plugin and version compatibility verified.
+
+## InnoDB tablespaces
+
+- [ ] System tablespace layout documented.
+- [ ] File-per-table setting and existing layout understood.
+- [ ] General tablespaces inventoried where used.
+- [ ] Undo configuration and growth monitored.
+- [ ] Temporary storage monitored.
+- [ ] Redo configuration documented.
+- [ ] No manual data or log file manipulation.
+
+## Table and index storage
+
+- [ ] Primary keys reviewed.
+- [ ] Secondary-index footprint monitored.
+- [ ] Unused or duplicate indexes reviewed carefully.
+- [ ] Table and index growth tracked.
+- [ ] Rebuild space requirements understood.
+- [ ] DDL impact tested.
+
+## Capacity and filesystem
+
+- [ ] Data and index growth forecast maintained.
+- [ ] Filesystem and inode usage monitored.
+- [ ] Binary-log retention controlled.
+- [ ] Backup staging capacity planned.
+- [ ] Temporary and rebuild headroom reserved.
+- [ ] Alert thresholds reflect actual growth rate.
+- [ ] Database files reside on expected mounts.
+
+## Troubleshooting and recovery
+
+- [ ] Error logs reviewed.
+- [ ] Missing files treated as recovery incidents.
+- [ ] Redo and undo files protected.
+- [ ] Disk-full runbook available.
+- [ ] Backups are verified and restore-tested.
+- [ ] Storage changes have rollback plans.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What is a storage engine?
+
+A component that implements table data and index storage, access, locking, transactions and recovery behavior.
+
+## 2. What is the default storage engine in common MySQL deployments?
+
+InnoDB is the default in modern MySQL releases. Verify the actual server setting.
+
+## 3. Why is InnoDB widely used?
+
+It provides transactions, MVCC, row-level locking, foreign keys, crash recovery and mature indexing.
+
+## 4. What is the main difference between InnoDB and MyISAM?
+
+InnoDB supports transactions, MVCC and crash recovery. MyISAM is non-transactional and uses table-level locking for many operations.
+
+## 5. What is the MEMORY engine?
+
+An engine that stores table data in memory, with data generally lost when the server restarts.
+
+## 6. What is the CSV engine used for?
+
+Limited CSV-oriented data interchange and staging scenarios where its feature restrictions are acceptable.
+
+## 7. What is the ARCHIVE engine?
+
+A specialized compression-oriented engine intended for selected append-oriented storage patterns.
+
+## 8. What is the BLACKHOLE engine?
+
+An engine that accepts writes but does not store table rows.
+
+## 9. What is Aria?
+
+A MariaDB storage engine with crash-safe design features, often associated with non-transactional use cases and MariaDB internal tables.
+
+## 10. What is MyRocks?
+
+A MariaDB storage engine based on RocksDB technology and an LSM-tree architecture, where supported by the distribution.
+
+## 11. What is an LSM-tree?
+
+A storage design that buffers writes and organizes sorted data across storage levels, using compaction to manage data.
+
+## 12. What is a tablespace?
+
+A logical InnoDB storage container for pages and database structures.
+
+## 13. What is the system tablespace?
+
+A shared InnoDB tablespace for internal structures and, depending on configuration/version, some user data or other allocations.
+
+## 14. What is file-per-table?
+
+An InnoDB configuration in which each table commonly has its own `.ibd` tablespace file.
+
+## 15. What is a general tablespace?
+
+A shared InnoDB tablespace that can hold multiple tables.
+
+## 16. What is an undo tablespace?
+
+A storage area used for undo information required by rollback and MVCC.
+
+## 17. What is a temporary tablespace?
+
+Temporary storage used by InnoDB for supported temporary-table and internal temporary operations, depending on version.
+
+## 18. What is the purpose of redo logs?
+
+They record changes required for crash recovery and support durable transaction processing.
+
+## 19. Are redo logs the same as binary logs?
+
+No. Redo logs are an InnoDB recovery mechanism. Binary logs record server-level events for replication and point-in-time recovery workflows.
+
+## 20. What is a clustered index?
+
+An InnoDB index whose leaf pages contain the table rows, normally the primary key.
+
+## 21. Why do secondary indexes contain primary-key columns?
+
+They use the primary key to locate the corresponding clustered-index row.
+
+## 22. Why does a wide primary key increase storage?
+
+Primary-key columns are included in secondary-index records, increasing the size of every secondary index.
+
+## 23. Why can adding indexes increase write cost?
+
+Each relevant insert, update or delete may need to maintain additional index structures and generate more I/O and logging.
+
+## 24. Does dropping a table always reduce the system tablespace file size?
+
+No. If the table used shared system tablespace storage, allocated file size may not shrink.
+
+## 25. Can an `.ibd` file be deleted manually?
+
+No. Use supported SQL and documented recovery procedures. Manual deletion can cause data loss and dictionary inconsistency.
+
+## 26. What causes undo tablespace growth?
+
+Long-running transactions, retained read views, heavy DML and purge lag can contribute.
+
+## 27. What causes temporary tablespace growth?
+
+Large sorts, grouping, materialization, temporary tables and workload concurrency can contribute.
+
+## 28. What happens if the filesystem becomes full?
+
+Database writes, logs, temporary operations and service startup can fail. The DBA must identify the affected filesystem and safely restore headroom without deleting database files.
+
+## 29. Why can SQL-reported table size differ from filesystem size?
+
+Metadata can be estimated and does not necessarily include all shared, temporary, undo, redo, log and allocation overhead.
+
+## 30. How do you plan database capacity?
+
+Measure data and index growth, forecast workload, include logs and temporary operations, plan backup and rebuild headroom, and set filesystem alerts.
+
+## 31. What is the difference between logical size and allocated size?
+
+Logical size estimates object data and indexes; allocated size is the physical space reserved or consumed by storage files and filesystem blocks.
+
+## 32. How do you inspect available storage engines?
+
+Use `SHOW ENGINES` and, where relevant, `SHOW PLUGINS`.
+
+## 33. How do you inspect the configured data directory?
+
+Use `SHOW VARIABLES LIKE 'datadir'`.
+
+## 34. What should you check when a tablespace file is missing?
+
+Check mounts, paths, permissions, database logs, backups and restore history. Preserve the data directory and follow vendor recovery procedures.
+
+## 35. What is the safest way to reclaim space from a file-per-table table?
+
+Use a supported table operation or rebuild procedure after assessing locks, temporary space, backup and rollback requirements. Never manipulate the `.ibd` file manually.
+
+---
+
+# Recommended Learning Sequence
+
+1. Understand the server and storage-engine boundary.
+2. Inventory engines available in MySQL and MariaDB.
+3. Study InnoDB architecture and clustered indexes.
+4. Compare MyISAM and MEMORY.
+5. Understand CSV, ARCHIVE and BLACKHOLE use cases.
+6. Learn MariaDB-specific Aria and MyRocks fundamentals.
+7. Understand system and file-per-table tablespaces.
+8. Study general, undo and temporary tablespaces.
+9. Learn redo-log purpose and durability controls.
+10. Understand table and index storage overhead.
+11. Practice capacity forecasting.
+12. Monitor database filesystems and logs.
+13. Diagnose tablespace and disk-space incidents safely.
+
+# Official Documentation and References
+
+## MySQL
+
+- [MySQL Reference Manual](https://dev.mysql.com/doc/refman/en/)
+- [Storage Engines](https://dev.mysql.com/doc/refman/en/storage-engines.html)
+- [InnoDB Introduction](https://dev.mysql.com/doc/refman/en/innodb-introduction.html)
+- [InnoDB Architecture](https://dev.mysql.com/doc/refman/en/innodb-architecture.html)
+- [InnoDB Tablespaces](https://dev.mysql.com/doc/refman/en/innodb-tablespace.html)
+- [File-Per-Table Tablespaces](https://dev.mysql.com/doc/refman/en/innodb-file-per-table-tablespaces.html)
+- [General Tablespaces](https://dev.mysql.com/doc/refman/en/general-tablespaces.html)
+- [Undo Tablespaces](https://dev.mysql.com/doc/refman/en/innodb-undo-tablespaces.html)
+- [Temporary Tablespaces](https://dev.mysql.com/doc/refman/en/innodb-temporary-tablespace.html)
+- [InnoDB Redo Log](https://dev.mysql.com/doc/refman/en/innodb-redo-log.html)
+
+## MariaDB
+
+- [MariaDB Server Documentation](https://mariadb.com/docs/server/)
+- [Storage Engines](https://mariadb.com/docs/server/server-usage/storage-engines/)
+- [InnoDB Overview](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/)
+- [Aria Storage Engine](https://mariadb.com/docs/server/server-usage/storage-engines/aria/)
+- [MyRocks Storage Engine](https://mariadb.com/docs/server/server-usage/storage-engines/myrocks/)
+- [Information Schema](https://mariadb.com/docs/server/reference/system-tables/information-schema/)
+
+---
+
+**Module 06 complete – Storage Engines and Tablespace Management.**
+
+Next recommended module: **Module 07 – Indexing and Query Optimization**, covering B-tree indexes, primary and secondary indexes, composite indexes, selectivity, cardinality, index statistics, EXPLAIN, optimizer behavior and practical query tuning.

@@ -1,0 +1,1681 @@
+---
+title: Module 14 – PostgreSQL Connection Pooling and Load Balancing
+description: Practical PostgreSQL DBA guide to connection architecture, connection limits, pooling concepts, PgBouncer session and transaction modes, pool configuration, HAProxy, read/write routing, replica routing, monitoring and performance tuning.
+sidebar_position: 14
+---
+
+# Module 14 – PostgreSQL Connection Pooling and Load Balancing
+
+## Module objective
+
+This module explains how PostgreSQL handles client connections and how connection pooling and load balancing can improve application scalability, resource utilization and availability.
+
+PostgreSQL uses a backend process for each client connection. Creating and maintaining large numbers of connections can consume memory and operating-system resources. A connection pooler such as PgBouncer can reuse a smaller number of server connections across a larger number of clients.
+
+Load balancing is a separate concern. HAProxy and application routing can distribute connections across PostgreSQL endpoints, but routing must understand primary/standby roles and application consistency requirements.
+
+The goal is to design a safe, observable connection architecture without accidentally sending writes to a standby or sending consistency-sensitive reads to a lagging replica.
+
+**Lab environment:** Use a disposable PostgreSQL primary and, where possible, one standby. Install PgBouncer and HAProxy on separate lab instances or hosts. Do not test failover or routing changes against production endpoints without a controlled plan.
+
+## Learning outcomes
+
+After completing this module, you should be able to:
+
+- Explain PostgreSQL's client/backend connection architecture.
+- Understand connection limits and resource consumption.
+- Explain why connection pooling is used.
+- Install and configure PgBouncer.
+- Compare session, transaction and statement pooling.
+- Configure pool sizes, limits and timeouts.
+- Integrate PgBouncer with HAProxy.
+- Understand read/write routing requirements.
+- Route eligible reads to replicas safely.
+- Monitor pooler and PostgreSQL connection behavior.
+- Tune pooling for throughput, latency and resource limits.
+- Troubleshoot connection saturation and routing problems.
+
+---
+
+## 1. PostgreSQL Connection Architecture
+
+### 1.1 Client/server model
+
+PostgreSQL uses a client/server architecture. Applications connect to the PostgreSQL server over a local socket or TCP/IP connection.
+
+Examples of clients:
+
+- Web applications.
+- API services.
+- Reporting applications.
+- ETL pipelines.
+- Database administration tools.
+- Monitoring systems.
+- Batch jobs.
+
+### 1.2 Backend process model
+
+In the traditional PostgreSQL process model, each accepted client connection is handled by a dedicated server backend process.
+
+A simplified flow:
+
+```text
+Application / Client
+        |
+        | TCP or Unix socket
+        v
+PostgreSQL listener
+        |
+        v
+PostgreSQL backend process
+        |
+        v
+Query execution
+        |
+        v
+Shared buffers / WAL / storage
+```
+
+### 1.3 Why connections consume resources
+
+A connection can consume:
+
+- Backend process memory.
+- Operating-system process resources.
+- Per-session state.
+- Transaction and lock state.
+- Memory for query operations.
+- CPU for scheduling and context switching.
+- File descriptors and network resources.
+
+Memory use is workload-dependent. Do not estimate total server memory as simply `max_connections × work_mem`; `work_mem` is allocated per eligible operation and can be used multiple times within a query.
+
+### 1.4 Connection lifecycle
+
+A typical client connection:
+
+1. Opens a socket.
+2. Establishes the PostgreSQL protocol connection.
+3. Performs authentication.
+4. Selects a database and role.
+5. Executes SQL.
+6. Commits or rolls back transactions.
+7. Remains open for reuse or disconnects.
+
+### 1.5 Direct connections
+
+Without a pooler, every application connection consumes a PostgreSQL backend.
+
+```text
+Application instances
+       | | | | |
+       v v v v v
+   PostgreSQL backends
+```
+
+This can be suitable for small systems or applications with controlled connection counts.
+
+### 1.6 Pooled connections
+
+With a pooler:
+
+```text
+Many application clients
+       | | | | | | | |
+       v v v v v v v v
+       PgBouncer
+       |   |   |
+       v   v   v
+ PostgreSQL server connections
+       |   |   |
+       v   v   v
+     PostgreSQL
+```
+
+Many client connections can share a smaller number of server connections, depending on the pooling mode and workload.
+
+---
+
+## 2. Connection Limits
+
+### 2.1 max_connections
+
+`max_connections` controls the maximum number of concurrent server connections PostgreSQL accepts, subject to reserved connection behavior.
+
+Inspect:
+
+```sql
+SHOW max_connections;
+```
+
+### 2.2 Reserved connection slots
+
+PostgreSQL supports reserved connection slots for privileged roles and, in applicable releases, superuser-reserved slots. Review the parameters available in the installed major version:
+
+```sql
+SHOW superuser_reserved_connections;
+```
+
+Newer releases also provide additional reserved-slot controls. Check `pg_settings` for parameters such as `reserved_connections` where supported.
+
+### 2.3 Current connections
+
+```sql
+SELECT count(*) AS current_connections
+FROM pg_stat_activity;
+```
+
+### 2.4 Connection usage percentage
+
+```sql
+SELECT
+    count(*) AS current_connections,
+    current_setting('max_connections')::int AS max_connections,
+    round(
+        100.0 * count(*) /
+        current_setting('max_connections')::int,
+        2
+    ) AS usage_percent
+FROM pg_stat_activity;
+```
+
+This is a simple utilization indicator. It does not calculate the number of slots available to each role after reserved slots and role-specific limits.
+
+### 2.5 Connections by application
+
+```sql
+SELECT
+    application_name,
+    state,
+    count(*) AS sessions
+FROM pg_stat_activity
+GROUP BY application_name, state
+ORDER BY sessions DESC;
+```
+
+### 2.6 Connections by user and database
+
+```sql
+SELECT
+    usename,
+    datname,
+    count(*) AS sessions
+FROM pg_stat_activity
+GROUP BY usename, datname
+ORDER BY sessions DESC;
+```
+
+### 2.7 Per-role connection limits
+
+```sql
+ALTER ROLE app_login CONNECTION LIMIT 50;
+```
+
+This limits concurrent connections for that role. It is not a replacement for pooling or application-side connection management.
+
+### 2.8 Per-database connection limits
+
+```sql
+ALTER DATABASE appdb CONNECTION LIMIT 100;
+```
+
+This can help protect a database from connection overuse, but role and database limits should be planned together.
+
+### 2.9 Why not simply increase max_connections?
+
+Increasing `max_connections` can increase resource pressure and does not make each query faster.
+
+Before changing it, examine:
+
+- Backend memory.
+- Query concurrency.
+- CPU utilization.
+- Context switching.
+- Lock contention.
+- Application connection leaks.
+- Pool configuration.
+- Reserved administrative access.
+
+---
+
+## 3. Connection Pooling Concepts
+
+### 3.1 What is connection pooling?
+
+Connection pooling reuses established database connections instead of creating a new PostgreSQL backend for every application request.
+
+A pooler accepts client connections and assigns them to a managed set of server connections.
+
+### 3.2 Benefits
+
+- Reduces backend connection churn.
+- Limits PostgreSQL server connection count.
+- Reuses authenticated server connections.
+- Helps applications with many short-lived requests.
+- Can absorb client connection bursts.
+- Provides queueing and connection limits.
+- Can simplify endpoint configuration.
+
+### 3.3 Pooling does not solve every bottleneck
+
+A pooler does not automatically improve:
+
+- Poor SQL execution plans.
+- Missing indexes.
+- Storage latency.
+- CPU-heavy queries.
+- Lock contention.
+- Inefficient application transactions.
+- Replication lag.
+
+Pooling can expose a queue when the database cannot process work quickly enough. Monitor both client wait time and server execution time.
+
+### 3.4 Pooling architecture
+
+```text
+Application workers
+       |
+       v
+Connection pool
+       |
+       v
+Available server connections
+       |
+       v
+PostgreSQL
+```
+
+### 3.5 Pool sizing principles
+
+Pool sizing should account for:
+
+- Number of application instances.
+- Concurrent database work.
+- Query duration.
+- Transaction duration.
+- CPU capacity.
+- Memory capacity.
+- I/O throughput.
+- Lock contention.
+- Read/write workload.
+- Administrative and replication connections.
+
+A smaller pool can improve throughput when excessive concurrency is causing contention. Too small a pool can create queueing and latency.
+
+### 3.6 Pooling and transactions
+
+The application must use transactions correctly. In transaction pooling, a server connection is assigned for the duration of a transaction, not for the entire client session.
+
+Session state that depends on a persistent backend can therefore be unsafe unless the pooler supports and is configured for the required behavior.
+
+### 3.7 Pooling and application drivers
+
+Use the correct pool mode for the application framework and driver. Check behavior for prepared statements, session variables, temporary tables, advisory locks, cursors and session-level settings.
+
+---
+
+## 4. PgBouncer
+
+### 4.1 What is PgBouncer?
+
+PgBouncer is a lightweight PostgreSQL connection pooler. It accepts client connections and manages a pool of server connections to PostgreSQL.
+
+### 4.2 PgBouncer architecture
+
+```text
+Web / API / Worker clients
+          |
+          v
+       PgBouncer
+          |
+    Connection pools
+          |
+          v
+     PostgreSQL
+```
+
+### 4.3 Main configuration files
+
+Common files:
+
+- `pgbouncer.ini`
+- `userlist.txt` or another configured authentication source.
+
+Paths vary by distribution and package.
+
+### 4.4 Install PgBouncer
+
+On Debian/Ubuntu systems, package installation commonly uses:
+
+```bash
+sudo apt update
+sudo apt install pgbouncer
+```
+
+On RHEL-family systems, package availability and repository names depend on the configured repositories:
+
+```bash
+sudo dnf install pgbouncer
+```
+
+Check the installed package version and service name:
+
+```bash
+pgbouncer --version
+systemctl status pgbouncer
+```
+
+### 4.5 Example pgbouncer.ini
+
+Illustrative baseline:
+
+```ini
+[databases]
+appdb = host=127.0.0.1 port=5432 dbname=appdb
+
+[pgbouncer]
+listen_addr = 127.0.0.1
+listen_port = 6432
+
+auth_type = scram-sha-256
+auth_file = /etc/pgbouncer/userlist.txt
+
+pool_mode = transaction
+
+max_client_conn = 1000
+default_pool_size = 30
+min_pool_size = 5
+reserve_pool_size = 10
+reserve_pool_timeout = 3
+
+server_idle_timeout = 600
+client_idle_timeout = 0
+
+admin_users = pgbouncer_admin
+stats_users = pgbouncer_stats
+
+log_connections = 1
+log_disconnections = 1
+log_pooler_errors = 1
+```
+
+This is an example only. Verify the installed PgBouncer version's parameter names, authentication support, file paths and security requirements.
+
+### 4.6 Database mapping
+
+The `[databases]` section maps a client-facing database name to a PostgreSQL server endpoint.
+
+Example:
+
+```ini
+[databases]
+appdb = host=10.20.30.10 port=5432 dbname=appdb
+```
+
+The client connects to PgBouncer's address and port, not directly to the PostgreSQL endpoint.
+
+### 4.7 User authentication
+
+PgBouncer must authenticate clients and establish server connections. The correct configuration depends on the selected `auth_type`, PostgreSQL authentication method, PgBouncer release and how user credentials are obtained.
+
+Do not copy password verifiers into `userlist.txt` without confirming the exact format and compatibility. Secure the authentication file and restrict its permissions.
+
+### 4.8 Start and inspect service
+
+```bash
+sudo systemctl enable --now pgbouncer
+sudo systemctl status pgbouncer
+```
+
+Inspect logs using the distribution's configured log destination:
+
+```bash
+sudo journalctl -u pgbouncer -n 100
+```
+
+### 4.9 Connect through PgBouncer
+
+```bash
+psql -h 127.0.0.1 -p 6432 -U app_login -d appdb
+```
+
+### 4.10 PgBouncer administrative console
+
+Connect to the special `pgbouncer` database using an authorized administrative user:
+
+```bash
+psql -h 127.0.0.1 -p 6432 -U pgbouncer_admin -d pgbouncer
+```
+
+Useful commands:
+
+```sql
+SHOW POOLS;
+SHOW CLIENTS;
+SHOW SERVERS;
+SHOW STATS;
+SHOW DATABASES;
+SHOW USERS;
+SHOW CONFIG;
+```
+
+Administrative commands and available output fields vary by release.
+
+### 4.11 PgBouncer reload
+
+PgBouncer supports reloading configuration through its administrative interface:
+
+```sql
+RELOAD;
+```
+
+Some changes require restart rather than reload. Consult the version-specific PgBouncer documentation.
+
+---
+
+## 5. Session Pooling
+
+### 5.1 What is session pooling?
+
+In session pooling, a server connection is assigned to a client for the lifetime of that client connection.
+
+When the client disconnects, the server connection returns to the pool.
+
+### 5.2 Configuration
+
+```ini
+pool_mode = session
+```
+
+### 5.3 Advantages
+
+- Most session-level PostgreSQL behavior is preserved.
+- Compatible with applications that rely on session state.
+- Simpler migration from direct connections.
+- Supports session-level prepared statements and settings under normal session semantics.
+
+### 5.4 Disadvantages
+
+- A server connection remains occupied while the client session is open.
+- Long-lived idle clients reduce pooling efficiency.
+- Many persistent application connections can still require many server connections.
+
+### 5.5 Suitable workloads
+
+- Legacy applications with session state.
+- Applications that use session-level features.
+- Clients with controlled connection counts.
+- Applications where compatibility is more important than maximum multiplexing.
+
+### 5.6 Session pooling test
+
+1. Connect through PgBouncer.
+2. Set a session variable.
+3. Execute multiple statements.
+4. Observe server connection assignment.
+5. Disconnect the client.
+6. Inspect pool statistics.
+7. Document connection reuse.
+
+---
+
+## 6. Transaction Pooling
+
+### 6.1 What is transaction pooling?
+
+In transaction pooling, PgBouncer assigns a PostgreSQL server connection to a client for the duration of a transaction.
+
+After COMMIT or ROLLBACK, the server connection can be reused by another client.
+
+### 6.2 Configuration
+
+```ini
+pool_mode = transaction
+```
+
+### 6.3 Advantages
+
+- Efficient server connection reuse.
+- Supports many client connections with a smaller server pool.
+- Often suitable for stateless web/API request workloads.
+- Reduces backend connections during idle periods.
+
+### 6.4 Limitations
+
+A client may use a different PostgreSQL backend for its next transaction. Features requiring persistent session state can therefore break or behave unexpectedly.
+
+Review compatibility for:
+
+- Session-level `SET` state.
+- Temporary tables that must persist across transactions.
+- Session advisory locks.
+- SQL `LISTEN` subscriptions.
+- Session-level cursors.
+- Protocol-level prepared statements and driver behavior.
+- Session authorization changes.
+- Application assumptions about backend identity.
+
+PgBouncer versions have added support for some protocol-level prepared statement behavior when configured appropriately. Verify exact support and settings for the deployed version; do not assume all prepared statement patterns are safe.
+
+### 6.5 Transaction pooling best practices
+
+- Keep transactions short.
+- Avoid session-dependent application designs.
+- Use transaction-local settings where appropriate.
+- Test prepared statements with the actual driver.
+- Avoid holding transactions open while waiting for external services.
+- Monitor waiting clients and server pool saturation.
+
+### 6.6 Transaction-local settings
+
+Where appropriate, use transaction-local settings:
+
+```sql
+BEGIN;
+
+SET LOCAL statement_timeout = '5s';
+
+SELECT *
+FROM app.orders
+WHERE order_id = 100;
+
+COMMIT;
+```
+
+Transaction-local settings are reset at transaction end and are generally more compatible with transaction pooling than persistent session settings.
+
+### 6.7 Transaction pooling test
+
+1. Configure transaction mode in the lab.
+2. Open a client connection.
+3. Execute a transaction.
+4. Commit.
+5. Run another transaction.
+6. Observe server assignment using PgBouncer admin views.
+7. Test application features that depend on session state.
+8. Record compatibility findings.
+
+---
+
+## 7. Statement Pooling
+
+### 7.1 What is statement pooling?
+
+Statement pooling assigns a server connection for one statement at a time and releases it after statement completion.
+
+### 7.2 Configuration
+
+```ini
+pool_mode = statement
+```
+
+### 7.3 Advantages
+
+- High potential server-connection reuse.
+- Suitable only for workloads where statements are independent and transaction behavior is compatible.
+- Can reduce server connection occupancy.
+
+### 7.4 Limitations
+
+Statement pooling does not support multi-statement transactions as an application unit. It is highly restrictive for applications that depend on transaction boundaries or session state.
+
+### 7.5 Typical use cases
+
+Use only for simple workloads that do not require multi-statement transactions, session state or other unsupported behavior.
+
+### 7.6 Important note
+
+Statement pooling is not the default choice for most transactional applications. Transaction pooling is more common for stateless web workloads, while session pooling is used when session semantics are required.
+
+---
+
+## 8. Connection Pool Configuration
+
+### 8.1 Important PgBouncer settings
+
+| Setting | Purpose |
+|---|---|
+| `pool_mode` | Session, transaction or statement mode |
+| `max_client_conn` | Maximum client connections |
+| `default_pool_size` | Default server pool size per pool |
+| `min_pool_size` | Minimum server connections maintained for eligible pools |
+| `reserve_pool_size` | Additional server connections available under reserve conditions |
+| `reserve_pool_timeout` | Wait before reserve pool use |
+| `max_db_connections` | Maximum server connections per database |
+| `max_user_connections` | Maximum server connections per user |
+| `server_idle_timeout` | Close idle server connections after configured time |
+| `server_lifetime` | Maximum server connection lifetime |
+| `query_wait_timeout` | Maximum time a client can wait for a server connection |
+| `client_idle_timeout` | Close idle client connections where configured |
+| `idle_transaction_timeout` | Close clients idle in transaction, where supported |
+| `auth_type` | Client authentication method |
+| `auth_file` | Authentication file path |
+
+Settings and availability vary by PgBouncer version.
+
+### 8.2 Pool sizing
+
+A simple starting point should be based on measured database concurrency, not the number of web workers.
+
+For example, an application may accept hundreds of clients while maintaining a much smaller server pool. The correct size depends on query duration, transaction duration and database capacity.
+
+### 8.3 Avoid excessive pools
+
+If many separate pools are created for database/user combinations, total PostgreSQL server connections can exceed expectations.
+
+Estimate the total across:
+
+- PgBouncer instances.
+- Database/user pools.
+- Reserve pools.
+- Direct application connections.
+- Monitoring and administrative connections.
+- Replication and maintenance connections.
+
+### 8.4 Example pool configuration
+
+Illustrative:
+
+```ini
+[pgbouncer]
+pool_mode = transaction
+max_client_conn = 1500
+default_pool_size = 25
+min_pool_size = 5
+reserve_pool_size = 5
+reserve_pool_timeout = 3
+query_wait_timeout = 30
+server_idle_timeout = 300
+```
+
+These values are not universal recommendations. Benchmark and observe queueing, server utilization and application latency.
+
+### 8.5 Per-database limits
+
+```ini
+[databases]
+appdb = host=10.20.30.10 port=5432 dbname=appdb max_db_connections=80
+```
+
+Confirm syntax and precedence against the deployed PgBouncer release.
+
+### 8.6 Connection authentication
+
+Choose an authentication design that is compatible with PostgreSQL SCRAM and PgBouncer. Options can include a securely managed user list or an `auth_query` against PostgreSQL.
+
+For `auth_query` designs:
+
+- Use a dedicated restricted lookup role.
+- Secure the query function and schema.
+- Avoid exposing password verifiers to ordinary application roles.
+- Follow the official PgBouncer recipe for the installed version.
+
+### 8.7 Timeouts
+
+Configure timeouts intentionally:
+
+- Client connection wait.
+- Server connection establishment.
+- Query wait.
+- Idle client.
+- Idle server.
+- Idle transaction.
+- Application statement and lock timeouts.
+
+A timeout should fail predictably and produce actionable logs. Do not set every timeout to an arbitrarily low value.
+
+### 8.8 Pool sizing methodology
+
+1. Measure application concurrency.
+2. Measure average and tail transaction duration.
+3. Measure PostgreSQL CPU and I/O.
+4. Start with a conservative server pool.
+5. Load test with realistic SQL.
+6. Observe `cl_waiting` and `sv_active`.
+7. Increase or decrease pool size in controlled steps.
+8. Track application latency and database resource usage.
+9. Confirm failover and reconnect behavior.
+
+---
+
+## 9. HAProxy Integration
+
+### 9.1 What is HAProxy?
+
+HAProxy is a TCP/HTTP load balancer and proxy. It can distribute client connections across PgBouncer instances or PostgreSQL endpoints.
+
+HAProxy does not automatically understand SQL read/write intent. PostgreSQL primary/standby role awareness requires health checks or an external role-aware mechanism.
+
+### 9.2 Common architecture
+
+```text
+                 Applications
+                      |
+                      v
+                   HAProxy
+                 /         \
+                v           v
+          PgBouncer 1   PgBouncer 2
+                \           /
+                 \         /
+                  v       v
+                 PostgreSQL
+```
+
+This architecture can provide pooler endpoint redundancy. The pooler nodes still need correct database routing and failover configuration.
+
+### 9.3 HAProxy TCP frontend example
+
+Illustrative configuration:
+
+```haproxy
+frontend postgres_pool_frontend
+    bind 10.20.30.20:6432
+    mode tcp
+    default_backend pgbouncer_nodes
+
+backend pgbouncer_nodes
+    mode tcp
+    balance leastconn
+    option tcp-check
+    server pooler1 10.20.30.31:6432 check
+    server pooler2 10.20.30.32:6432 check
+```
+
+This checks TCP availability, not whether a pooler can reach the correct writable PostgreSQL primary.
+
+### 9.4 Health-check design
+
+A TCP check proves only that the port accepts a connection. It does not prove:
+
+- PostgreSQL is writable.
+- The endpoint is the current primary.
+- The database is healthy.
+- The pooler can authenticate.
+- A transaction can complete.
+
+Use a role-aware health check for primary routing. Avoid exposing privileged credentials in HAProxy configuration.
+
+### 9.5 Separate endpoints
+
+A common pattern is to provide separate application endpoints:
+
+- `db-write.internal` for write traffic.
+- `db-read.internal` for eligible read traffic.
+- `db-admin.internal` for controlled administration.
+
+Use DNS, HAProxy or application configuration to direct clients to the appropriate endpoint.
+
+### 9.6 HAProxy and PgBouncer
+
+HAProxy can balance across multiple PgBouncer instances. Avoid blindly balancing connections across different PostgreSQL roles or replication states.
+
+---
+
+## 10. Read/Write Routing
+
+### 10.1 What is read/write routing?
+
+Read/write routing sends modifying operations to the writable primary and eligible read-only operations to one or more standbys.
+
+### 10.2 Why routing matters
+
+PostgreSQL physical standbys are normally read-only. Sending writes to a standby causes errors. Sending consistency-sensitive reads to a lagging standby can return stale results.
+
+### 10.3 Common routing patterns
+
+```text
+Application
+    |
+    +------ Write endpoint ------> Primary
+    |
+    +------ Read endpoint -------> Read replica
+```
+
+### 10.4 SQL classification is not trivial
+
+A statement beginning with `SELECT` is not always safe to route to a replica. Consider:
+
+- Functions with side effects.
+- Volatile functions.
+- Temporary objects.
+- Session state.
+- Explicit transaction blocks.
+- Locking reads such as `SELECT ... FOR UPDATE`.
+- Queries requiring read-after-write consistency.
+- Queries depending on a recently committed transaction.
+
+### 10.5 Routing approaches
+
+- Application-level routing.
+- Framework/database driver support.
+- Separate read and write connection pools.
+- A SQL-aware proxy with documented PostgreSQL support.
+- Explicit service endpoints managed by infrastructure.
+
+PgBouncer is a connection pooler, not a general SQL-aware read/write router. It does not inspect SQL and automatically separate read and write statements in the standard configuration.
+
+### 10.6 Recommended application pattern
+
+Use explicit read and write data sources:
+
+- Write transactions use the primary endpoint.
+- Reads that require strong consistency use the primary.
+- Replica-safe reads use a read endpoint.
+- Application code decides when replica staleness is acceptable.
+
+### 10.7 Read-after-write consistency
+
+After a write, a subsequent read may need to go to the primary or wait until the replica has replayed the relevant WAL position.
+
+Do not assume a read replica is immediately consistent.
+
+### 10.8 Test routing
+
+1. Execute a write through the write endpoint.
+2. Confirm it reaches the primary.
+3. Execute a read through the read endpoint.
+4. Confirm it reaches a standby.
+5. Test a read-after-write sequence.
+6. Observe replication lag.
+7. Test primary failover.
+8. Confirm writes are not routed to a standby.
+
+---
+
+## 11. Read Replica Routing
+
+### 11.1 What is a read replica?
+
+A PostgreSQL standby receives and replays WAL from a primary. A hot standby can accept read-only queries while recovery is active, subject to standby conflict behavior and configuration.
+
+### 11.2 Read replica architecture
+
+```text
+                    Application
+                         |
+               +---------+---------+
+               |                   |
+               v                   v
+           Write pool           Read pool
+               |                   |
+               v                   v
+            Primary ---------> Standby 1
+               |
+               +------------> Standby 2
+```
+
+This is a conceptual topology. Replication may be cascading or use other supported arrangements.
+
+### 11.3 Confirm primary or standby
+
+```sql
+SELECT pg_is_in_recovery();
+```
+
+- `false`: server is not in recovery, normally the writable primary.
+- `true`: server is in recovery, normally a standby.
+
+This is a useful role check, but production health checks should also verify service readiness and expected topology.
+
+### 11.4 Standby read-only behavior
+
+```sql
+SHOW hot_standby;
+```
+
+On a standby, test read access using an application-equivalent role.
+
+### 11.5 Monitor replication state
+
+On the primary:
+
+```sql
+SELECT
+    application_name,
+    client_addr,
+    state,
+    sync_state,
+    sent_lsn,
+    write_lsn,
+    flush_lsn,
+    replay_lsn,
+    pg_wal_lsn_diff(sent_lsn, replay_lsn) AS bytes_behind
+FROM pg_stat_replication;
+```
+
+### 11.6 Monitor standby receiver
+
+On the standby:
+
+```sql
+SELECT *
+FROM pg_stat_wal_receiver;
+```
+
+View availability and columns depend on release.
+
+### 11.7 Replica lag and query consistency
+
+Replica lag can be affected by:
+
+- Network latency.
+- Standby storage performance.
+- WAL generation rate.
+- Long-running standby queries.
+- Recovery conflicts.
+- CPU saturation.
+- Replication configuration.
+
+Set acceptable lag based on application requirements.
+
+### 11.8 Load balancing across replicas
+
+A read endpoint can distribute connections across multiple healthy standbys. Consider:
+
+- Replica lag.
+- Read capacity.
+- Region and network latency.
+- Connection limits.
+- Failover behavior.
+- Query duration.
+- Hot standby conflicts.
+
+A basic TCP load balancer cannot by itself determine whether a standby is sufficiently current for a particular query.
+
+### 11.9 Read replica routing checklist
+
+- [ ] Read-only endpoint is separate from write endpoint.
+- [ ] Standby role is verified.
+- [ ] Replica health is checked.
+- [ ] Lag is monitored.
+- [ ] Stale reads are acceptable for routed workloads.
+- [ ] Read-after-write queries use a consistent path.
+- [ ] Failover behavior is tested.
+- [ ] Application retries are safe.
+
+---
+
+## 12. Connection Monitoring
+
+### 12.1 Monitor PostgreSQL connections
+
+```sql
+SELECT
+    application_name,
+    usename,
+    datname,
+    state,
+    count(*) AS connections
+FROM pg_stat_activity
+GROUP BY application_name, usename, datname, state
+ORDER BY connections DESC;
+```
+
+### 12.2 Monitor PgBouncer pools
+
+From the PgBouncer admin database:
+
+```sql
+SHOW POOLS;
+```
+
+Important fields commonly include:
+
+- `cl_active`: clients linked to server connections.
+- `cl_waiting`: clients waiting for a server connection.
+- `sv_active`: active server connections.
+- `sv_idle`: idle server connections.
+- `maxwait`: longest client wait.
+- `pool_mode`: effective pooling mode.
+
+Field names and exact meanings should be checked against the installed version.
+
+### 12.3 Inspect client connections
+
+```sql
+SHOW CLIENTS;
+```
+
+Review:
+
+- Database.
+- User.
+- Client address.
+- Connection state.
+- Wait duration.
+- Application name where available.
+
+### 12.4 Inspect server connections
+
+```sql
+SHOW SERVERS;
+```
+
+Review:
+
+- Server connection state.
+- Database and user.
+- Connection age.
+- Last activity.
+- Prepared statement or transaction information where exposed.
+
+### 12.5 Inspect pool statistics
+
+```sql
+SHOW STATS;
+```
+
+Common statistics include transaction counts, query counts, bytes transferred and average time measurements. Verify field meanings for the deployed release.
+
+### 12.6 Monitoring signals
+
+Monitor:
+
+- Client connections.
+- Server connections.
+- Waiting clients.
+- Pool saturation.
+- Average and maximum wait.
+- Connection creation and close rates.
+- Query and transaction rates.
+- Pooler errors.
+- PostgreSQL connection count.
+- Primary/standby role.
+- Replication lag.
+
+### 12.7 Pooler and database correlation
+
+A low PostgreSQL connection count does not prove the application is healthy. The pooler may have hundreds of waiting clients.
+
+Always correlate:
+
+- Application connection-pool metrics.
+- PgBouncer metrics.
+- PostgreSQL activity.
+- Query performance.
+- CPU and I/O.
+- Replication health.
+
+---
+
+## 13. Pool Performance Tuning
+
+### 13.1 Tuning objectives
+
+The goal is to balance:
+
+- Client latency.
+- Throughput.
+- Database concurrency.
+- Memory usage.
+- CPU usage.
+- I/O throughput.
+- Queue wait time.
+- Connection stability.
+
+### 13.2 Signs of an undersized pool
+
+- `cl_waiting` remains elevated.
+- `maxwait` increases.
+- Application requests wait for database connections.
+- PostgreSQL has spare capacity.
+- Server pool remains fully busy.
+
+Before increasing pool size, verify that PostgreSQL has actual capacity to execute more work.
+
+### 13.3 Signs of an oversized pool
+
+- PostgreSQL backend count is high.
+- CPU context switching increases.
+- Memory pressure rises.
+- Query latency worsens under concurrency.
+- Lock contention increases.
+- Throughput stops improving as concurrency increases.
+
+### 13.4 Pool size and database capacity
+
+A practical approach:
+
+1. Establish a baseline with direct or existing pooled connections.
+2. Measure normal and peak transaction concurrency.
+3. Begin with a conservative pool size.
+4. Run realistic load tests.
+5. Observe server active connections and waiting clients.
+6. Increase pool size in controlled increments.
+7. Stop when throughput no longer improves or latency/resource pressure rises.
+8. Repeat with representative application workloads.
+
+### 13.5 Transaction duration
+
+Long transactions hold server connections in transaction pooling and reduce the pool's effective capacity.
+
+Reduce transaction duration by:
+
+- Avoiding external API calls inside database transactions.
+- Avoiding user interaction during transactions.
+- Processing large jobs in controlled batches.
+- Committing promptly.
+- Reviewing slow SQL and lock waits.
+
+### 13.6 Query performance first
+
+If the database is saturated by expensive queries, adding pool connections can worsen the situation.
+
+Use `pg_stat_statements`, `EXPLAIN`, wait-event analysis and operating-system metrics to identify the bottleneck.
+
+### 13.7 Pooler timeout tuning
+
+Set:
+
+- Client wait timeout.
+- Server idle timeout.
+- Query wait timeout.
+- Server connection lifetime.
+- Application statement timeout.
+- Lock timeout.
+- Idle transaction timeout.
+
+Make sure application retries are bounded and do not create retry storms.
+
+### 13.8 Pooler high availability
+
+For production:
+
+- Run multiple PgBouncer instances where required.
+- Use HAProxy or another stable endpoint.
+- Monitor pooler health.
+- Test pooler restarts and client reconnection.
+- Avoid a single point of failure in DNS or load-balancer infrastructure.
+- Ensure pooler nodes have secure authentication configuration.
+- Test primary failover and endpoint updates.
+
+### 13.9 Performance test tools
+
+Possible tools:
+
+- `pgbench`
+- Application-native load tests.
+- `psql` scripts for controlled functional tests.
+- Prometheus and Grafana.
+- PgBouncer admin console.
+
+Use realistic SQL and transaction patterns. A synthetic connection-only test is not sufficient to size a production pool.
+
+---
+
+# 14. Practical DBA SQL and Command Reference
+
+## 14.1 PostgreSQL connection count
+
+```sql
+SELECT count(*)
+FROM pg_stat_activity;
+```
+
+## 14.2 Connections by state
+
+```sql
+SELECT
+    state,
+    count(*)
+FROM pg_stat_activity
+GROUP BY state
+ORDER BY count(*) DESC;
+```
+
+## 14.3 Connection usage
+
+```sql
+SELECT
+    count(*) AS current_connections,
+    current_setting('max_connections')::int AS max_connections
+FROM pg_stat_activity;
+```
+
+## 14.4 Long-running transactions
+
+```sql
+SELECT
+    pid,
+    usename,
+    application_name,
+    now() - xact_start AS transaction_age,
+    state,
+    left(query, 250) AS query
+FROM pg_stat_activity
+WHERE xact_start IS NOT NULL
+ORDER BY xact_start;
+```
+
+## 14.5 PostgreSQL server role
+
+```sql
+SELECT pg_is_in_recovery();
+```
+
+## 14.6 Primary replication status
+
+```sql
+SELECT
+    application_name,
+    state,
+    sync_state,
+    sent_lsn,
+    write_lsn,
+    flush_lsn,
+    replay_lsn
+FROM pg_stat_replication;
+```
+
+## 14.7 Standby receiver status
+
+```sql
+SELECT *
+FROM pg_stat_wal_receiver;
+```
+
+## 14.8 PgBouncer administration
+
+```sql
+SHOW POOLS;
+SHOW CLIENTS;
+SHOW SERVERS;
+SHOW STATS;
+SHOW DATABASES;
+SHOW USERS;
+```
+
+## 14.9 PgBouncer service status
+
+```bash
+systemctl status pgbouncer
+```
+
+## 14.10 HAProxy service status
+
+```bash
+systemctl status haproxy
+```
+
+## 14.11 HAProxy configuration validation
+
+```bash
+haproxy -c -f /etc/haproxy/haproxy.cfg
+```
+
+Use the actual configuration path for the installed package.
+
+---
+
+# 15. Practical DBA Labs
+
+Use a disposable PostgreSQL environment. Record pool metrics, database connections and application latency for every test.
+
+## Lab 1 – Understand direct connection architecture
+
+**Objective:** Observe PostgreSQL backend processes.
+
+Tasks:
+
+1. Connect to PostgreSQL from several clients.
+2. Query `pg_stat_activity`.
+3. Record backend PIDs.
+4. Compare client connections with backend processes.
+5. Disconnect clients.
+6. Observe connection cleanup.
+7. Document the direct connection architecture.
+
+**Deliverable:** PostgreSQL connection lifecycle report.
+
+## Lab 2 – Measure connection limits
+
+**Objective:** Understand `max_connections` and role limits.
+
+Tasks:
+
+1. Inspect `max_connections`.
+2. Inspect reserved connection settings available in the version.
+3. Create a test login role with a connection limit.
+4. Open controlled sessions.
+5. Observe connection rejection behavior.
+6. Verify administrative access remains available.
+7. Document resource implications.
+
+**Deliverable:** Connection limit report.
+
+## Lab 3 – Install PgBouncer
+
+**Objective:** Deploy a basic connection pooler.
+
+Tasks:
+
+1. Install PgBouncer.
+2. Inspect service and configuration paths.
+3. Configure a test database mapping.
+4. Configure a test authentication method.
+5. Start the service.
+6. Connect through the PgBouncer port.
+7. Confirm the PostgreSQL backend connection.
+8. Document service logs.
+
+**Deliverable:** PgBouncer installation runbook.
+
+## Lab 4 – Configure session pooling
+
+**Objective:** Understand session-mode behavior.
+
+Tasks:
+
+1. Set `pool_mode = session`.
+2. Restart or reload as required.
+3. Connect through PgBouncer.
+4. Set a session variable.
+5. Execute multiple statements.
+6. Inspect `SHOW POOLS` and `SHOW SERVERS`.
+7. Disconnect and observe server reuse.
+
+**Deliverable:** Session pooling behavior report.
+
+## Lab 5 – Configure transaction pooling
+
+**Objective:** Understand transaction-mode behavior.
+
+Tasks:
+
+1. Set `pool_mode = transaction`.
+2. Connect through PgBouncer.
+3. Run a transaction.
+4. Commit and run another transaction.
+5. Inspect server connection assignment.
+6. Test session-level settings and temporary objects.
+7. Test transaction-local settings.
+8. Document compatible and incompatible features.
+
+**Deliverable:** Transaction pooling compatibility matrix.
+
+## Lab 6 – Evaluate statement pooling
+
+**Objective:** Understand statement-mode limitations.
+
+Tasks:
+
+1. Configure statement pooling in a lab.
+2. Run independent statements.
+3. Test a multi-statement transaction.
+4. Observe rejected or incompatible behavior.
+5. Compare with transaction pooling.
+6. Document suitable workload characteristics.
+
+**Deliverable:** Statement pooling assessment.
+
+## Lab 7 – Tune pool sizes
+
+**Objective:** Find a suitable server pool size.
+
+Tasks:
+
+1. Record the current PostgreSQL connection count.
+2. Configure a conservative pool size.
+3. Run a representative workload.
+4. Record client waiting and server active counts.
+5. Increase pool size in small steps.
+6. Compare throughput, latency, CPU and I/O.
+7. Identify the point where additional connections stop helping.
+
+**Deliverable:** Pool sizing report.
+
+## Lab 8 – Monitor PgBouncer
+
+**Objective:** Use the administrative console.
+
+Tasks:
+
+1. Connect to the `pgbouncer` admin database.
+2. Run `SHOW POOLS`.
+3. Run `SHOW CLIENTS`.
+4. Run `SHOW SERVERS`.
+5. Run `SHOW STATS`.
+6. Generate a client burst.
+7. Observe waiting clients and pool utilization.
+8. Document the findings.
+
+**Deliverable:** PgBouncer monitoring report.
+
+## Lab 9 – Integrate HAProxy with PgBouncer
+
+**Objective:** Provide a stable pooler endpoint.
+
+Tasks:
+
+1. Deploy two lab PgBouncer instances.
+2. Configure an HAProxy TCP frontend.
+3. Add pooler backend servers.
+4. Validate HAProxy configuration.
+5. Test connections through the frontend.
+6. Stop one pooler.
+7. Observe health-check behavior and reconnects.
+8. Document the availability limitations.
+
+**Deliverable:** HAProxy/PgBouncer architecture and failover report.
+
+## Lab 10 – Configure primary and read endpoints
+
+**Objective:** Separate write and read connection paths.
+
+Tasks:
+
+1. Create a primary and standby lab topology.
+2. Configure a write endpoint to the primary.
+3. Configure a read endpoint to the standby.
+4. Verify `pg_is_in_recovery()` on both.
+5. Run a write through the write endpoint.
+6. Run a read through the read endpoint.
+7. Confirm writes are rejected on the standby.
+8. Document routing rules.
+
+**Deliverable:** Read/write routing test report.
+
+## Lab 11 – Test replica lag and read-after-write
+
+**Objective:** Understand replica consistency.
+
+Tasks:
+
+1. Generate write workload on the primary.
+2. Monitor LSN positions.
+3. Read data from the standby.
+4. Observe replay lag.
+5. Test immediate read-after-write behavior.
+6. Compare primary and standby results.
+7. Define which reads require primary consistency.
+
+**Deliverable:** Replica consistency policy.
+
+## Lab 12 – Simulate primary failover
+
+**Objective:** Test routing after a role change.
+
+Tasks:
+
+1. Use a disposable primary/standby topology.
+2. Record current endpoint and role checks.
+3. Perform a controlled failover using the lab's approved method.
+4. Verify the new primary.
+5. Verify write endpoint behavior.
+6. Confirm the former primary is not exposed as a writable endpoint.
+7. Test application reconnection.
+8. Document manual and automated routing dependencies.
+
+**Deliverable:** Failover and endpoint update runbook.
+
+## Lab 13 – Diagnose pool saturation
+
+**Objective:** Troubleshoot waiting clients.
+
+Scenario: Application connections are increasing, and clients are waiting for PostgreSQL server connections.
+
+Tasks:
+
+1. Inspect PgBouncer `SHOW POOLS`.
+2. Inspect PostgreSQL active sessions.
+3. Check long-running transactions.
+4. Check query performance.
+5. Check CPU and I/O.
+6. Determine whether the pool is too small or the database is saturated.
+7. Propose and test a safe adjustment.
+
+**Deliverable:** Pool saturation incident report.
+
+## Lab 14 – Benchmark pooled versus direct connections
+
+**Objective:** Compare connection architectures.
+
+Tasks:
+
+1. Prepare a controlled workload.
+2. Run it with direct PostgreSQL connections.
+3. Run it through PgBouncer session mode.
+4. Run it through transaction mode if compatible.
+5. Compare throughput and tail latency.
+6. Compare PostgreSQL backend count.
+7. Compare CPU and memory.
+8. Document workload-specific results.
+
+**Deliverable:** Pooling benchmark report.
+
+---
+
+# 16. Production Connection Pooling Checklist
+
+## PostgreSQL
+
+- [ ] `max_connections` based on resource capacity.
+- [ ] Reserved administrative slots understood.
+- [ ] Application role connection limits reviewed.
+- [ ] Connection counts monitored by application.
+- [ ] Long-running and idle transactions monitored.
+- [ ] Direct connection paths restricted where appropriate.
+
+## PgBouncer
+
+- [ ] Supported version deployed.
+- [ ] Authentication method verified.
+- [ ] Authentication files protected.
+- [ ] Pool mode compatible with application behavior.
+- [ ] Client and server pool sizes tested.
+- [ ] Per-database and per-user limits reviewed.
+- [ ] Wait and idle timeouts configured.
+- [ ] Admin access restricted.
+- [ ] Pooler logs and metrics monitored.
+- [ ] Restart and failover behavior tested.
+
+## HAProxy and routing
+
+- [ ] HAProxy configuration validated.
+- [ ] Multiple pooler nodes used where required.
+- [ ] Health checks verify the intended service.
+- [ ] Write endpoint reaches the primary.
+- [ ] Read endpoint reaches eligible standbys.
+- [ ] Read replica lag monitored.
+- [ ] Read-after-write requirements documented.
+- [ ] Failover routing tested.
+- [ ] No blind TCP balancing across different PostgreSQL roles.
+
+## Performance and operations
+
+- [ ] Representative workload benchmarked.
+- [ ] Waiting clients monitored.
+- [ ] Server active/idle pool metrics monitored.
+- [ ] PostgreSQL CPU and I/O correlated with pool metrics.
+- [ ] Transaction duration controlled.
+- [ ] Retry behavior bounded.
+- [ ] Capacity and connection budgets documented.
+- [ ] Runbooks and ownership defined.
+
+---
+
+# 17. What You Must Master
+
+Prioritize these DBA capabilities:
+
+1. Understand PostgreSQL backend connection architecture.
+2. Size `max_connections` based on resources.
+3. Explain why connection pooling is needed.
+4. Install and configure PgBouncer.
+5. Understand session, transaction and statement pooling.
+6. Choose pool mode based on application behavior.
+7. Configure pool size, limits and timeouts.
+8. Monitor PgBouncer clients, servers and pools.
+9. Integrate HAProxy with multiple pooler nodes.
+10. Separate write and read endpoints.
+11. Route eligible reads to replicas.
+12. Understand replica lag and read-after-write consistency.
+13. Tune pooling using realistic load tests.
+
+## Suggested study sequence
+
+| Stage | Topics | Suggested effort |
+|---|---|---:|
+| 1 | PostgreSQL connection architecture and limits | 2 days |
+| 2 | Pooling concepts and PgBouncer installation | 2 days |
+| 3 | Session, transaction and statement modes | 3 days |
+| 4 | Pool configuration and sizing | 2 days |
+| 5 | HAProxy integration | 2 days |
+| 6 | Read/write and replica routing | 3 days |
+| 7 | Connection monitoring and performance tuning | 2 days |
+| 8 | Practical labs and failover testing | 3 days |
+
+**Suggested total:** Approximately 19 focused study days, including practical labs.
+
+## Next module
+
+**Module 15 – PostgreSQL Backup and Recovery Operations**
+
+Suggested topics:
+
+1. Backup and recovery strategy review.
+2. Logical backup administration.
+3. Physical backup administration.
+4. pg_dump and pg_restore operations.
+5. pg_basebackup operations.
+6. WAL archiving.
+7. Continuous archiving.
+8. Point-in-Time Recovery.
+9. Backup validation.
+10. Restore testing.
+11. Backup automation.
+12. Retention and repository management.
+13. Disaster recovery.
+14. RPO and RTO planning.
+15. Recovery troubleshooting.
+16. Production backup runbooks.
+
+---
+
+# Official Documentation and References
+
+Use documentation matching the installed PostgreSQL, PgBouncer and HAProxy releases.
+
+- [PostgreSQL Documentation](https://www.postgresql.org/docs/)
+- [PostgreSQL Connection Settings](https://www.postgresql.org/docs/current/runtime-config-connection.html)
+- [PostgreSQL Monitoring Statistics](https://www.postgresql.org/docs/current/monitoring-stats.html)
+- [PostgreSQL Hot Standby](https://www.postgresql.org/docs/current/hot-standby.html)
+- [PostgreSQL Streaming Replication](https://www.postgresql.org/docs/current/warm-standby.html)
+- [PgBouncer Documentation](https://www.pgbouncer.org/)
+- [PgBouncer Configuration](https://www.pgbouncer.org/config.html)
+- [PgBouncer Usage](https://www.pgbouncer.org/usage.html)
+- [HAProxy Documentation](https://www.haproxy.org/documentation.html)
+- [HAProxy Configuration Manual](https://docs.haproxy.org/)
+
+## Version and operational notes
+
+- PgBouncer settings, authentication behavior, prepared statement support and admin output vary by release.
+- Transaction pooling changes session semantics. Test application drivers and all session-dependent features.
+- Statement pooling is highly restrictive and is unsuitable for many transactional applications.
+- PgBouncer does not automatically perform SQL-aware read/write routing.
+- HAProxy TCP checks do not prove that a PostgreSQL backend is the writable primary.
+- Read replicas can lag; route consistency-sensitive reads to the primary or use a tested consistency mechanism.
+- A pooler can reduce backend connection count but cannot fix inefficient SQL or storage bottlenecks.
+- Pool sizing must be based on representative load tests and PostgreSQL resource capacity.
+- Preserve administrative access and test reconnect/failover behavior before production rollout.

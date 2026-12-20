@@ -1,0 +1,3051 @@
+---
+title: Module 02 – Linux Environment for ClickHouse
+description: Practical Linux administration for ClickHouse DBAs covering server fundamentals, filesystem, users, permissions, systemd, storage, LVM, RAID, memory, networking, firewalls, SSH, monitoring, troubleshooting and shell scripting.
+sidebar_position: 2
+---
+
+# Module 02 – Linux Environment for ClickHouse
+
+## Module objectives
+
+ClickHouse is commonly deployed on Linux servers. A DBA must understand the operating system beneath the database because CPU scheduling, memory pressure, storage latency, filesystem capacity, networking and service management directly affect database reliability and performance.
+
+After completing this module, you should be able to:
+
+- Inspect and administer a Linux server.
+- Understand the Linux filesystem and manage users, groups and permissions.
+- Manage processes and systemd services.
+- Inspect disks, filesystems, LVM and RAID.
+- Understand memory, swap and CPU behavior.
+- Configure and troubleshoot Linux networking and firewalls.
+- Administer servers remotely using SSH.
+- Monitor disk I/O and system performance.
+- Troubleshoot common operating-system bottlenecks.
+- Write basic shell scripts for DBA operations.
+
+## 1. Linux Server Fundamentals
+
+### 1.1 What is Linux?
+
+Linux is an open-source operating-system kernel. Linux distributions combine the kernel with system libraries, utilities, package managers, service-management tools and other software to provide a complete operating system.
+
+Common server distributions include:
+
+- Ubuntu Server.
+- Debian.
+- Red Hat Enterprise Linux (RHEL).
+- Rocky Linux.
+- AlmaLinux.
+- SUSE Linux Enterprise Server.
+
+ClickHouse can run on supported Linux distributions. Always check the installation documentation and compatibility requirements for the ClickHouse release you intend to deploy.
+
+### 1.2 Linux server architecture
+
+A simplified Linux server consists of:
+
+```text
++--------------------------------------+
+|          Applications                |
+|       ClickHouse / SSH / Tools       |
++--------------------------------------+
+|       Libraries and Utilities        |
+|       libc / system utilities        |
++--------------------------------------+
+|            Linux Kernel              |
+| Process | Memory | Network | I/O     |
++--------------------------------------+
+|              Hardware                |
+| CPU | RAM | Disks | NIC | Controller |
++--------------------------------------+
+```
+
+The kernel manages:
+
+- Processes and CPU scheduling.
+- Virtual memory.
+- Filesystems and block devices.
+- Network interfaces and protocols.
+- Device drivers.
+- System calls.
+- Security and access boundaries.
+
+### 1.3 Common Linux distributions for ClickHouse
+
+| Distribution | Package management | Service management |
+|---|---|---|
+| Ubuntu Server | APT / dpkg | systemd |
+| Debian | APT / dpkg | systemd |
+| RHEL | DNF / RPM | systemd |
+| Rocky Linux | DNF / RPM | systemd |
+| AlmaLinux | DNF / RPM | systemd |
+| SUSE | Zypper / RPM | systemd |
+
+The exact ClickHouse repository setup and supported operating-system releases are version-dependent.
+
+### 1.4 Identify the operating system
+
+```bash
+cat /etc/os-release
+```
+
+Kernel version:
+
+```bash
+uname -r
+```
+
+Kernel and machine information:
+
+```bash
+uname -a
+```
+
+Architecture:
+
+```bash
+uname -m
+```
+
+Host name:
+
+```bash
+hostnamectl
+```
+
+Uptime:
+
+```bash
+uptime
+```
+
+### 1.5 Check server hardware
+
+CPU details:
+
+```bash
+lscpu
+```
+
+Memory:
+
+```bash
+free -h
+```
+
+Block devices:
+
+```bash
+lsblk
+```
+
+PCI devices:
+
+```bash
+lspci
+```
+
+Network interfaces:
+
+```bash
+ip -br address
+```
+
+Installed memory modules, where supported and permitted:
+
+```bash
+sudo dmidecode --type memory
+```
+
+### 1.6 Package management
+
+Ubuntu/Debian:
+
+```bash
+sudo apt update
+sudo apt upgrade
+sudo apt install curl wget vim htop iotop sysstat lsof
+```
+
+RHEL-family:
+
+```bash
+sudo dnf check-update
+sudo dnf upgrade
+sudo dnf install curl wget vim htop iotop sysstat lsof
+```
+
+Package details:
+
+```bash
+# Debian/Ubuntu
+dpkg -l | grep package-name
+
+# RHEL-family
+rpm -qa | grep package-name
+```
+
+Find which package provides a command:
+
+```bash
+# Debian/Ubuntu, after installing apt-file and updating its index
+apt-file search /path/to/command
+
+# RHEL-family
+dnf provides '*/command'
+```
+
+### 1.7 Important Linux administration commands
+
+| Command | Purpose |
+|---|---|
+| `pwd` | Show current directory |
+| `ls` | List directory contents |
+| `cd` | Change directory |
+| `cp` | Copy files |
+| `mv` | Move or rename files |
+| `rm` | Remove files |
+| `mkdir` | Create directories |
+| `touch` | Create an empty file or update timestamps |
+| `cat` | Display file content |
+| `less` | Page through file content |
+| `grep` | Search text |
+| `find` | Find files and directories |
+| `df` | Show filesystem usage |
+| `du` | Estimate directory/file usage |
+| `ps` | Inspect processes |
+| `top` | Monitor processes |
+| `journalctl` | Read systemd journal |
+| `systemctl` | Manage systemd units |
+
+### 1.8 ClickHouse DBA relevance
+
+Before installing ClickHouse, record:
+
+- Distribution and release.
+- Kernel version.
+- CPU model and topology.
+- RAM capacity.
+- Disk types and mount points.
+- Network interface speed.
+- Filesystem type.
+- Available disk space.
+- Time synchronization status.
+- Service and security policies.
+
+Do not tune the operating system based on generic recommendations alone. Establish a baseline first.
+
+### 1.9 Practical exercise
+
+Run the following and save the output in a server inventory file:
+
+```bash
+{
+    echo "=== OS ==="
+    cat /etc/os-release
+    echo "=== KERNEL ==="
+    uname -a
+    echo "=== CPU ==="
+    lscpu
+    echo "=== MEMORY ==="
+    free -h
+    echo "=== STORAGE ==="
+    lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS
+    echo "=== NETWORK ==="
+    ip -br address
+    echo "=== UPTIME ==="
+    uptime
+} | tee server-inventory.txt
+```
+
+## 2. Filesystem and Directory Structure
+
+### 2.1 Linux filesystem hierarchy
+
+Linux uses a single directory tree rooted at `/`.
+
+Important directories:
+
+| Directory | Purpose |
+|---|---|
+| `/` | Root of the filesystem hierarchy |
+| `/bin` | Essential user commands; may be merged into `/usr/bin` |
+| `/sbin` | Essential system commands; may be merged into `/usr/sbin` |
+| `/boot` | Bootloader and kernel files |
+| `/dev` | Device nodes |
+| `/etc` | System and application configuration |
+| `/home` | User home directories |
+| `/root` | Root user's home |
+| `/lib`, `/lib64` | Essential libraries; may be merged into `/usr` |
+| `/media` | Removable media mount points |
+| `/mnt` | Temporary/manual mount points |
+| `/opt` | Optional third-party application software |
+| `/proc` | Process and kernel information filesystem |
+| `/run` | Runtime state data |
+| `/srv` | Data served by system services |
+| `/sys` | Kernel and device information filesystem |
+| `/tmp` | Temporary files |
+| `/usr` | Userland programs, libraries and shared data |
+| `/var` | Variable data such as logs, caches and spools |
+
+Some directories may be symbolic links or merged directories depending on the distribution.
+
+### 2.2 Persistent vs runtime data
+
+Persistent data should survive reboot. Runtime data is generally recreated during startup.
+
+Examples:
+
+- `/etc`: persistent configuration.
+- `/var/log`: persistent logs, subject to rotation and policy.
+- `/run`: runtime state.
+- `/tmp`: temporary data, with cleanup behavior depending on the distribution.
+- `/proc` and `/sys`: virtual filesystems exposing kernel information.
+
+Do not place production database data in temporary locations.
+
+### 2.3 Filesystem types
+
+Common Linux filesystems include:
+
+- ext4.
+- XFS.
+- Btrfs.
+- ZFS, generally provided through an additional kernel module/userland stack depending on distribution.
+
+For ClickHouse, evaluate filesystem behavior, operational support, durability, capacity, mount options and vendor/project guidance. Do not assume one filesystem is universally best.
+
+### 2.4 Inspect mounted filesystems
+
+```bash
+findmnt
+```
+
+```bash
+df -hT
+```
+
+```bash
+lsblk -f
+```
+
+Show filesystem UUIDs:
+
+```bash
+sudo blkid
+```
+
+Inspect mount configuration:
+
+```bash
+cat /etc/fstab
+```
+
+### 2.5 Directory sizes
+
+```bash
+sudo du -sh /var/*
+```
+
+Find large directories:
+
+```bash
+sudo du -xhd1 /var 2>/dev/null | sort -h
+```
+
+Find large files:
+
+```bash
+sudo find /var -xdev -type f -size +1G -printf '%s %p\n' 2>/dev/null \
+  | sort -n
+```
+
+`du` reports allocated/estimated usage at the filesystem level. Sparse files, hard links, deleted-but-open files and filesystem snapshots can make usage comparisons less straightforward.
+
+### 2.6 ClickHouse data and configuration paths
+
+Common package-based installations use paths such as:
+
+- `/etc/clickhouse-server/` for server configuration.
+- `/var/lib/clickhouse/` for data and server state.
+- `/var/log/clickhouse-server/` for logs.
+
+Paths can be changed through configuration and may differ by installation method. Verify the effective paths on the actual host.
+
+Inspect:
+
+```bash
+sudo ls -ld /etc/clickhouse-server
+sudo ls -ld /var/lib/clickhouse
+sudo ls -ld /var/log/clickhouse-server
+```
+
+### 2.7 Mounting a filesystem
+
+Inspect the device first:
+
+```bash
+lsblk -f
+```
+
+Create a mount point:
+
+```bash
+sudo mkdir -p /data
+```
+
+For a prepared filesystem, mount it using its actual device:
+
+```bash
+sudo mount /dev/DEVICE /data
+```
+
+Replace `/dev/DEVICE` with the verified device. Never format or mount an unknown production device based on an assumed name.
+
+### 2.8 Persistent mounts with UUID
+
+Find UUID:
+
+```bash
+sudo blkid
+```
+
+Edit `/etc/fstab`:
+
+```bash
+sudoedit /etc/fstab
+```
+
+Example entry for an ext4 filesystem:
+
+```fstab
+UUID=REPLACE-WITH-ACTUAL-UUID  /data  ext4  defaults  0  2
+```
+
+For XFS, use `xfs` as the filesystem type.
+
+Validate before rebooting:
+
+```bash
+sudo findmnt --verify
+sudo mount -a
+findmnt /data
+```
+
+Use the correct options for the environment. A bad `/etc/fstab` entry can cause boot delays or recovery-mode startup.
+
+### 2.9 Practical exercise
+
+1. Inspect the filesystem hierarchy.
+2. Run `df -hT`.
+3. Run `lsblk -f`.
+4. Find the five largest directories under `/var`.
+5. Identify where ClickHouse configuration, data and logs are located.
+6. Record free space and filesystem type.
+
+## 3. User and Group Management
+
+### 3.1 Linux users
+
+Linux users provide identities for interactive logins and services.
+
+Common account types:
+
+- Root account.
+- Human administrator accounts.
+- Application service accounts.
+- System accounts.
+- Automation accounts.
+
+A database service should generally run under a dedicated non-root account.
+
+### 3.2 User information files
+
+| File | Purpose |
+|---|---|
+| `/etc/passwd` | User account information |
+| `/etc/shadow` | Password hashes and aging information |
+| `/etc/group` | Group definitions |
+| `/etc/gshadow` | Protected group information |
+
+Do not edit these files manually unless you understand the account database format and recovery implications. Prefer supported administration commands.
+
+### 3.3 Create a user
+
+```bash
+sudo useradd -m -s /bin/bash dbauser
+```
+
+Set password:
+
+```bash
+sudo passwd dbauser
+```
+
+On Debian/Ubuntu, `adduser` is also available as an interactive helper:
+
+```bash
+sudo adduser dbauser
+```
+
+### 3.4 Create a group
+
+```bash
+sudo groupadd dbadmins
+```
+
+Add a user to a supplementary group:
+
+```bash
+sudo usermod -aG dbadmins dbauser
+```
+
+Important: use `-aG` to append supplementary groups. Using `-G` without `-a` can replace the existing supplementary group list.
+
+Check group membership:
+
+```bash
+id dbauser
+groups dbauser
+```
+
+### 3.5 Service accounts
+
+A service account is used to run an application without granting it unnecessary interactive privileges.
+
+Example:
+
+```bash
+sudo useradd \
+  --system \
+  --home-dir /var/lib/example \
+  --shell /usr/sbin/nologin \
+  example-service
+```
+
+ClickHouse package installation commonly creates its own service account. Verify the account rather than creating a conflicting one:
+
+```bash
+getent passwd clickhouse
+getent group clickhouse
+```
+
+### 3.6 User modification
+
+```bash
+sudo usermod -s /bin/bash dbauser
+sudo usermod -L dbauser
+sudo usermod -U dbauser
+```
+
+Locking a password does not necessarily disable every authentication method. Review SSH keys, external identity sources and other login paths when disabling an account.
+
+### 3.7 Delete users
+
+```bash
+sudo userdel dbauser
+```
+
+To remove a user's home directory as well:
+
+```bash
+sudo userdel -r dbauser
+```
+
+Before deletion, verify file ownership, running processes, scheduled jobs and data that must be retained.
+
+### 3.8 Sudo access
+
+Inspect sudo privileges:
+
+```bash
+sudo -l
+```
+
+On many distributions, administrators are members of `sudo` or `wheel`.
+
+Examples:
+
+```bash
+# Ubuntu/Debian
+sudo usermod -aG sudo dbauser
+
+# RHEL-family
+sudo usermod -aG wheel dbauser
+```
+
+Use `visudo` to edit sudo policy safely:
+
+```bash
+sudo visudo
+```
+
+Prefer narrowly scoped commands over unrestricted root access for automation.
+
+### 3.9 ClickHouse DBA relevance
+
+A production access design should separate:
+
+- OS administrators.
+- Database administrators.
+- Monitoring agents.
+- Backup agents.
+- Application service accounts.
+- Deployment automation.
+
+Avoid sharing root credentials or service-account credentials between people and systems.
+
+### 3.10 Practical exercise
+
+Create a test account named `trainingdba`, a group named `dbadmins`, add the account to the group and verify membership.
+
+Do not add a production account to privileged groups without approval.
+
+## 4. File Permissions and Ownership
+
+### 4.1 Linux permission model
+
+Linux file permissions control access for:
+
+- Owner.
+- Group.
+- Others.
+
+Each category has three basic permissions:
+
+- `r`: read.
+- `w`: write.
+- `x`: execute for files, or traverse for directories.
+
+Example:
+
+```text
+-rwxr-x---
+```
+
+Interpretation:
+
+- Owner: read, write and execute.
+- Group: read and execute.
+- Others: no permissions.
+
+### 4.2 View permissions
+
+```bash
+ls -l
+```
+
+Detailed numeric mode:
+
+```bash
+stat filename
+```
+
+### 4.3 Change ownership
+
+```bash
+sudo chown user:group filename
+```
+
+Recursive ownership:
+
+```bash
+sudo chown -R user:group /path
+```
+
+Be extremely careful with recursive ownership changes on database data directories. An incorrect owner or group can prevent ClickHouse from starting or accessing its data.
+
+### 4.4 Change permissions
+
+Symbolic:
+
+```bash
+chmod u+rw file
+chmod g+r file
+chmod o-rwx file
+```
+
+Numeric:
+
+```bash
+chmod 640 file
+chmod 750 directory
+chmod 700 private-directory
+```
+
+Common meanings:
+
+| Mode | Meaning |
+|---|---|
+| `600` | Owner read/write |
+| `640` | Owner read/write, group read |
+| `644` | Owner read/write, others read |
+| `700` | Owner full access |
+| `750` | Owner full access, group read/execute |
+| `755` | Owner full access, others read/execute |
+| `770` | Owner and group full access |
+
+### 4.5 Directory permissions
+
+For directories:
+
+- Read allows listing names.
+- Write allows creating/removing entries, subject to other controls.
+- Execute allows traversing the directory.
+
+A user may need execute permission on every parent directory to access a file.
+
+### 4.6 Special permission bits
+
+#### Setuid
+
+For executable files, setuid can cause the program to run with the file owner's effective identity, subject to system rules.
+
+#### Setgid
+
+On directories, new files can inherit the directory's group on many Linux filesystems.
+
+Example:
+
+```bash
+sudo chmod 2770 /shared/dbadmin
+```
+
+#### Sticky bit
+
+Commonly used on shared temporary directories to restrict who can remove entries.
+
+```bash
+sudo chmod 1777 /shared/tmp
+```
+
+### 4.7 ACLs
+
+Access Control Lists allow more granular permissions.
+
+Inspect:
+
+```bash
+getfacl /data
+```
+
+Grant an ACL:
+
+```bash
+sudo setfacl -m u:dbauser:rx /data
+```
+
+Default ACL:
+
+```bash
+sudo setfacl -d -m g:dbadmins:rwx /shared
+```
+
+ACL behavior depends on filesystem support and mount configuration.
+
+### 4.8 ClickHouse directory permissions
+
+Check the actual service user and ownership:
+
+```bash
+ps -o user,group,pid,cmd -C clickhouse-server
+sudo stat /var/lib/clickhouse
+sudo namei -l /var/lib/clickhouse
+```
+
+Do not use `chmod -R 777` as a troubleshooting shortcut. Diagnose the exact path and required access.
+
+### 4.9 Practical exercise
+
+1. Create a directory `/srv/dbalab`.
+2. Set its owner to a test user.
+3. Set group to `dbadmins`.
+4. Apply mode `2770`.
+5. Create a file and verify inherited group ownership.
+6. Inspect permissions with `stat` and `getfacl`.
+
+## 5. Process Management
+
+### 5.1 What is a process?
+
+A process is a running instance of a program. The Linux kernel assigns each process a process identifier (PID).
+
+A process may have:
+
+- PID.
+- Parent PID.
+- User and group identity.
+- Memory mappings.
+- Open file descriptors.
+- CPU scheduling state.
+- Environment and command line.
+
+### 5.2 View processes
+
+```bash
+ps aux
+```
+
+Tree view:
+
+```bash
+ps -ef --forest
+```
+
+Find ClickHouse:
+
+```bash
+pgrep -a clickhouse
+```
+
+Detailed process information:
+
+```bash
+ps -o pid,ppid,user,%cpu,%mem,stat,etime,cmd -C clickhouse-server
+```
+
+### 5.3 Interactive process monitoring
+
+```bash
+top
+```
+
+If installed:
+
+```bash
+htop
+```
+
+Useful fields:
+
+- PID.
+- User.
+- CPU utilization.
+- Memory utilization.
+- Process state.
+- Runtime.
+- Command.
+
+### 5.4 Signals
+
+Linux processes can receive signals.
+
+| Signal | Number | Purpose |
+|---|---:|---|
+| SIGHUP | 1 | Hangup; application-specific handling |
+| SIGINT | 2 | Interrupt |
+| SIGTERM | 15 | Request graceful termination |
+| SIGKILL | 9 | Force termination |
+| SIGSTOP | 19 on common Linux architectures | Stop process |
+| SIGCONT | 18 on common Linux architectures | Continue process |
+
+Signal numbers can vary across architectures. Prefer signal names.
+
+Send a graceful termination request:
+
+```bash
+sudo kill -TERM PID
+```
+
+Force termination only when necessary:
+
+```bash
+sudo kill -KILL PID
+```
+
+Do not kill ClickHouse processes manually as a normal service-management method. Use systemd and the service's documented shutdown behavior.
+
+### 5.5 Process priority
+
+`nice` influences CPU scheduling priority:
+
+```bash
+nice -n 10 command
+```
+
+Change priority of an existing process:
+
+```bash
+sudo renice 10 -p PID
+```
+
+Negative nice values generally indicate higher scheduling priority and may require privileges.
+
+Changing ClickHouse priority can harm other services or database performance. Do not use it without measurement and a clear operational objective.
+
+### 5.6 CPU affinity
+
+Inspect allowed CPUs:
+
+```bash
+taskset -pc PID
+```
+
+Run a test command with selected CPUs:
+
+```bash
+taskset -c 0-3 command
+```
+
+CPU pinning is an advanced tuning decision. NUMA topology, scheduler behavior, storage and query concurrency must be considered.
+
+### 5.7 Open files and file descriptors
+
+```bash
+lsof -p PID
+```
+
+Count file descriptors:
+
+```bash
+ls /proc/PID/fd | wc -l
+```
+
+System-wide limits:
+
+```bash
+cat /proc/sys/fs/file-max
+```
+
+Per-process limits:
+
+```bash
+cat /proc/PID/limits
+```
+
+ClickHouse may use many files and connections. Monitor actual usage and configured limits rather than blindly increasing them.
+
+### 5.8 Practical exercise
+
+1. Run `sleep 600 &`.
+2. Find its PID using `pgrep`.
+3. Inspect it with `ps`.
+4. View its open descriptors with `lsof`.
+5. Stop it using `kill -TERM`.
+6. Confirm that it exited.
+
+## 6. Systemd and Service Management
+
+### 6.1 What is systemd?
+
+Systemd is a system and service manager used by many modern Linux distributions.
+
+It manages services, sockets, timers, mounts, targets and other units.
+
+ClickHouse package installations commonly provide a systemd service named `clickhouse-server`.
+
+### 6.2 Check service status
+
+```bash
+sudo systemctl status clickhouse-server
+```
+
+Check whether it is enabled:
+
+```bash
+sudo systemctl is-enabled clickhouse-server
+```
+
+Check whether it is active:
+
+```bash
+sudo systemctl is-active clickhouse-server
+```
+
+### 6.3 Start, stop and restart
+
+```bash
+sudo systemctl start clickhouse-server
+sudo systemctl stop clickhouse-server
+sudo systemctl restart clickhouse-server
+```
+
+Reload:
+
+```bash
+sudo systemctl reload clickhouse-server
+```
+
+A service may not support reload, or reload may not apply every configuration change. Check the unit and ClickHouse documentation. Some settings require a restart.
+
+### 6.4 Enable service at boot
+
+```bash
+sudo systemctl enable clickhouse-server
+```
+
+Enable and start:
+
+```bash
+sudo systemctl enable --now clickhouse-server
+```
+
+Disable:
+
+```bash
+sudo systemctl disable clickhouse-server
+```
+
+### 6.5 Inspect unit configuration
+
+```bash
+systemctl cat clickhouse-server
+```
+
+Show effective unit properties:
+
+```bash
+systemctl show clickhouse-server
+```
+
+Show dependencies:
+
+```bash
+systemctl list-dependencies clickhouse-server
+```
+
+### 6.6 Read service logs
+
+```bash
+sudo journalctl -u clickhouse-server
+```
+
+Recent logs:
+
+```bash
+sudo journalctl -u clickhouse-server -n 100
+```
+
+Follow logs:
+
+```bash
+sudo journalctl -u clickhouse-server -f
+```
+
+Logs since boot:
+
+```bash
+sudo journalctl -u clickhouse-server -b
+```
+
+ClickHouse may also write to configured application log files. Inspect both the journal and configured ClickHouse logs.
+
+### 6.7 Service failure troubleshooting
+
+When ClickHouse fails to start:
+
+1. Check service status.
+2. Read journal logs.
+3. Read ClickHouse server logs.
+4. Check configuration syntax.
+5. Check data-directory ownership and permissions.
+6. Check available disk space and inodes.
+7. Check port conflicts.
+8. Check memory and process limits.
+9. Check whether the expected storage mount is present.
+10. Validate recent configuration changes.
+
+Commands:
+
+```bash
+sudo systemctl status clickhouse-server --no-pager
+sudo journalctl -u clickhouse-server -b -n 200 --no-pager
+df -hT
+df -i
+sudo ss -lntp
+```
+
+### 6.8 Systemd resource controls
+
+Systemd supports resource controls such as CPU and memory limits. These settings can constrain a database unexpectedly if applied without understanding the workload.
+
+Inspect:
+
+```bash
+systemctl show clickhouse-server \
+  -p MemoryMax \
+  -p CPUQuotaPerSecUSec \
+  -p TasksMax
+```
+
+Do not apply arbitrary memory limits to ClickHouse. Ensure service limits align with host capacity and ClickHouse settings.
+
+### 6.9 Practical exercise
+
+1. Inspect the ClickHouse service unit.
+2. Check service status.
+3. Read the last 100 journal entries.
+4. Confirm boot enablement.
+5. Identify configured resource limits.
+6. Do not restart a production service as part of this exercise.
+
+## 7. Disk and Filesystem Management
+
+### 7.1 Block storage concepts
+
+Linux block devices may be provided by:
+
+- SATA HDDs.
+- SATA SSDs.
+- NVMe SSDs.
+- SAN LUNs.
+- Cloud block volumes.
+- Virtual disks.
+- RAID logical devices.
+
+ClickHouse performance can be strongly affected by storage latency, throughput, queue depth, filesystem behavior and free capacity.
+
+### 7.2 List block devices
+
+```bash
+lsblk
+```
+
+Detailed output:
+
+```bash
+lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINTS,MODEL,ROTA
+```
+
+Inspect device properties:
+
+```bash
+sudo udevadm info --query=all --name=/dev/DEVICE
+```
+
+### 7.3 Check disk usage
+
+```bash
+df -h
+```
+
+Filesystem types:
+
+```bash
+df -hT
+```
+
+Inode usage:
+
+```bash
+df -i
+```
+
+A filesystem can run out of inodes even when it has free bytes.
+
+### 7.4 Check directory usage
+
+```bash
+sudo du -sh /var/lib/clickhouse
+```
+
+Largest immediate subdirectories:
+
+```bash
+sudo du -xhd1 /var/lib/clickhouse 2>/dev/null | sort -h
+```
+
+Be aware that `du` on a live database directory can consume I/O and may not represent a transactionally consistent database snapshot. Use during suitable operational windows and prefer ClickHouse system metadata for database-level analysis.
+
+### 7.5 Disk health
+
+For supported physical devices and environments:
+
+```bash
+sudo smartctl -a /dev/sdX
+```
+
+NVMe devices:
+
+```bash
+sudo nvme smart-log /dev/nvme0
+```
+
+Device names are examples only. Some RAID controllers, virtual disks and cloud volumes do not expose physical SMART information to the guest.
+
+### 7.6 Mount options
+
+Inspect:
+
+```bash
+findmnt -o TARGET,SOURCE,FSTYPE,OPTIONS
+```
+
+Mount options can affect behavior, but do not apply generic tuning flags without validating filesystem and workload requirements.
+
+### 7.7 Capacity planning for ClickHouse
+
+A simple planning model:
+
+```text
+Required Capacity =
+    Current Data
+  + Expected Growth
+  + Merge / Mutation Working Headroom
+  + Replication or Local Copies
+  + Logs and Temporary Files
+  + Operational Safety Margin
+```
+
+Actual capacity depends on compression, partition lifecycle, replication layout, backup design, merges, mutations and query temporary data.
+
+Do not allocate all available filesystem space to database data. Leave sufficient operational headroom.
+
+### 7.8 Deleted but open files
+
+A process may continue holding a deleted file open, so `df` can show more usage than `du`.
+
+Find deleted-open files:
+
+```bash
+sudo lsof +L1
+```
+
+The space is normally released when the process closes the file descriptor. Do not kill database processes just to release disk space without a safe operational plan.
+
+### 7.9 ClickHouse storage inspection
+
+Query table sizes:
+
+```sql
+SELECT
+    database,
+    table,
+    sum(rows) AS rows,
+    formatReadableSize(sum(bytes_on_disk)) AS disk_size
+FROM system.parts
+WHERE active
+GROUP BY database, table
+ORDER BY sum(bytes_on_disk) DESC;
+```
+
+Inspect active parts:
+
+```sql
+SELECT
+    database,
+    table,
+    partition,
+    name,
+    rows,
+    bytes_on_disk
+FROM system.parts
+WHERE active
+ORDER BY bytes_on_disk DESC
+LIMIT 30;
+```
+
+This measures active MergeTree parts and does not necessarily represent every byte used by the server or filesystem.
+
+### 7.10 Practical exercise
+
+1. Inspect disks with `lsblk`.
+2. Inspect filesystems with `df -hT`.
+3. Check inode usage.
+4. Identify the filesystem containing ClickHouse data.
+5. Compare ClickHouse table-part sizes with filesystem usage.
+6. Document the available capacity and operational headroom.
+
+## 8. LVM and RAID Fundamentals
+
+### 8.1 What is LVM?
+
+Logical Volume Manager (LVM) provides a flexible storage-management layer.
+
+It commonly uses:
+
+- Physical Volumes (PV).
+- Volume Groups (VG).
+- Logical Volumes (LV).
+
+Architecture:
+
+```text
+Physical Disks / Partitions
+            |
+            v
+      Physical Volumes
+            |
+            v
+       Volume Group
+            |
+            v
+      Logical Volumes
+            |
+            v
+       Filesystems
+            |
+            v
+       Mount Points
+```
+
+### 8.2 Inspect LVM
+
+```bash
+sudo pvs
+sudo vgs
+sudo lvs
+```
+
+Detailed information:
+
+```bash
+sudo pvdisplay
+sudo vgdisplay
+sudo lvdisplay
+```
+
+### 8.3 Create an LVM layout in a lab
+
+<text color="secondary" size="sm">Warning: The following operations can destroy data. Use only verified, empty lab disks. Never copy these commands to a production server without a reviewed storage plan.</text>
+
+Assuming `/dev/DEVICE` is a verified empty lab device:
+
+```bash
+sudo pvcreate /dev/DEVICE
+sudo vgcreate vg_clickhouse /dev/DEVICE
+sudo lvcreate -L 100G -n lv_data vg_clickhouse
+```
+
+Create a filesystem only after verifying the new logical volume:
+
+```bash
+lsblk -f
+sudo mkfs.xfs /dev/vg_clickhouse/lv_data
+```
+
+Mount it:
+
+```bash
+sudo mkdir -p /data
+sudo mount /dev/vg_clickhouse/lv_data /data
+```
+
+### 8.4 Extend an LVM logical volume
+
+Inspect free space:
+
+```bash
+sudo vgs
+sudo lvs
+```
+
+Extend a logical volume, using the actual volume name and approved size:
+
+```bash
+sudo lvextend -L +50G /dev/vg_clickhouse/lv_data
+```
+
+Grow the filesystem:
+
+For XFS:
+
+```bash
+sudo xfs_growfs /data
+```
+
+For ext4:
+
+```bash
+sudo resize2fs /dev/vg_clickhouse/lv_data
+```
+
+The filesystem must support the intended operation, and the mount state requirements differ. Verify each step.
+
+### 8.5 What is RAID?
+
+RAID combines multiple physical devices into a logical storage arrangement for performance, redundancy or both.
+
+Common RAID levels:
+
+| RAID | Minimum disks | Main characteristics |
+|---|---:|---|
+| RAID 0 | 2 | Striping; no redundancy |
+| RAID 1 | 2 | Mirroring |
+| RAID 5 | 3 | Single distributed parity |
+| RAID 6 | 4 | Dual distributed parity |
+| RAID 10 | 4 | Mirroring plus striping |
+
+### 8.6 RAID considerations
+
+- RAID is not a backup.
+- RAID does not protect against accidental deletion or logical corruption.
+- Rebuilds can increase storage load and take significant time.
+- Controller and drive failure modes must be considered.
+- RAID 5/6 write behavior and rebuild risk should be evaluated for large disks.
+- SSD endurance and controller cache protection matter.
+- Hardware RAID and Linux software RAID have different operational models.
+
+### 8.7 Inspect Linux software RAID
+
+```bash
+cat /proc/mdstat
+```
+
+If installed:
+
+```bash
+sudo mdadm --detail /dev/md0
+```
+
+Do not assemble, create or modify arrays on a production host without a verified device map and recovery plan.
+
+### 8.8 ClickHouse storage design
+
+For ClickHouse, storage planning should consider:
+
+- Sustained write throughput.
+- Random and sequential read patterns.
+- Merge and mutation I/O.
+- Data volume and retention.
+- Replication.
+- Backup staging.
+- Temporary query files.
+- Failure and rebuild behavior.
+- Disk monitoring and alerting.
+
+RAID level alone does not determine database performance. Benchmark the complete storage path.
+
+### 8.9 Practical exercise
+
+In a lab:
+
+1. Inspect an existing LVM layout.
+2. Identify PV, VG and LV relationships.
+3. Inspect RAID status.
+4. Draw the storage path from physical device to mount point.
+5. Explain how you would expand capacity safely.
+
+## 9. Memory and Swap Management
+
+### 9.1 Linux memory concepts
+
+Linux memory management includes:
+
+- Physical RAM.
+- Virtual address spaces.
+- Page cache.
+- Anonymous memory.
+- Shared memory.
+- Memory-mapped files.
+- Swap.
+- Kernel memory.
+
+Linux uses otherwise available memory for caching. Therefore, low `free` memory alone does not necessarily mean memory pressure.
+
+### 9.2 Check memory
+
+```bash
+free -h
+```
+
+Detailed memory information:
+
+```bash
+cat /proc/meminfo
+```
+
+Important fields include:
+
+- `MemTotal`.
+- `MemAvailable`.
+- `Buffers`.
+- `Cached`.
+- `SwapTotal`.
+- `SwapFree`.
+
+### 9.3 Process memory
+
+```bash
+ps aux --sort=-%mem | head
+```
+
+ClickHouse process:
+
+```bash
+ps -o pid,rss,vsz,%mem,%cpu,cmd -C clickhouse-server
+```
+
+`RSS` is resident memory. `VSZ` is virtual address space. Neither alone represents the full memory cost of a complex service or shared mappings.
+
+### 9.4 Swap
+
+Swap provides backing storage for memory pages that are not currently resident in RAM. It is not a substitute for sufficient physical memory.
+
+Check swap:
+
+```bash
+swapon --show
+free -h
+```
+
+### 9.5 Swappiness
+
+Inspect:
+
+```bash
+sysctl vm.swappiness
+```
+
+`vm.swappiness` influences the kernel's relative preference for reclaiming anonymous memory versus filesystem cache. It is not a direct percentage of RAM that will be swapped.
+
+Do not set a value based on folklore. Measure workload behavior, memory pressure and swap activity.
+
+### 9.6 Inspect memory pressure
+
+```bash
+vmstat 1 10
+```
+
+Look at:
+
+- `si`: swap-in activity.
+- `so`: swap-out activity.
+- `free`: free memory.
+- `wa`: I/O wait.
+- `r`: runnable processes.
+- `b`: blocked processes.
+
+Pressure Stall Information, where available:
+
+```bash
+cat /proc/pressure/memory
+cat /proc/pressure/io
+cat /proc/pressure/cpu
+```
+
+### 9.7 Out-of-memory events
+
+Inspect kernel messages:
+
+```bash
+sudo journalctl -k | grep -i -E 'out of memory|oom|killed process'
+```
+
+Recent kernel messages:
+
+```bash
+sudo dmesg -T | grep -i -E 'out of memory|oom|killed process'
+```
+
+A ClickHouse process killed by the OOM killer requires investigation of query memory, concurrency, server sizing, cgroup limits and other processes.
+
+### 9.8 ClickHouse memory considerations
+
+Memory usage may come from:
+
+- Query execution.
+- Hash joins and aggregations.
+- Sorting.
+- Concurrent queries.
+- Background merges.
+- Caches.
+- Server metadata.
+- Dictionaries and other features.
+- Other applications on the host.
+
+Important operational settings include query and user memory limits, concurrency limits and server-level settings. Exact setting names and behavior should be checked for the installed ClickHouse release.
+
+### 9.9 Practical exercise
+
+1. Run `free -h`.
+2. Inspect `/proc/meminfo`.
+3. Run `vmstat 1 10`.
+4. Inspect swap devices.
+5. Inspect memory-heavy processes.
+6. Review kernel logs for OOM events.
+7. Write a short baseline report.
+
+## 10. Linux Networking Fundamentals
+
+### 10.1 Network basics
+
+A Linux server communicates through network interfaces and the TCP/IP stack.
+
+Important concepts:
+
+- IP address.
+- Subnet and prefix.
+- Default gateway.
+- Routing table.
+- DNS.
+- TCP and UDP.
+- Ports.
+- MTU.
+- Loopback interface.
+- Firewall rules.
+
+### 10.2 View interfaces and addresses
+
+```bash
+ip address
+```
+
+Short form:
+
+```bash
+ip -br address
+```
+
+Link state:
+
+```bash
+ip -br link
+```
+
+### 10.3 Routing
+
+```bash
+ip route
+```
+
+Inspect a route to a destination:
+
+```bash
+ip route get 1.1.1.1
+```
+
+### 10.4 DNS resolution
+
+```bash
+getent hosts example.com
+```
+
+```bash
+resolvectl status
+```
+
+The resolver tool may differ by distribution. Inspect `/etc/resolv.conf` and the active resolver service when diagnosing DNS issues.
+
+### 10.5 Connectivity tests
+
+```bash
+ping -c 4 SERVER_IP
+```
+
+Ping can be blocked by network policy. Failure does not prove that TCP connectivity is unavailable.
+
+Trace route:
+
+```bash
+tracepath SERVER_IP
+```
+
+Or, if installed:
+
+```bash
+traceroute SERVER_IP
+```
+
+### 10.6 TCP and UDP sockets
+
+```bash
+ss -tulpen
+```
+
+Listening TCP ports:
+
+```bash
+ss -lntp
+```
+
+Established connections:
+
+```bash
+ss -ntp state established
+```
+
+### 10.7 ClickHouse network ports
+
+Common default ports include:
+
+| Port | Protocol/interface | Typical purpose |
+|---:|---|---|
+| 9000 | Native TCP | Native client protocol |
+| 8123 | HTTP | HTTP interface |
+| 9009 | Internal/interserver use in common configurations | Interserver communication |
+| 9440 | Native TCP TLS in common configurations | Secure native protocol |
+| 8443 | HTTPS in common configurations | Secure HTTP interface |
+
+These are common defaults, not universal requirements. Actual ports depend on configuration, packaging and deployment mode. Do not expose internal or client ports publicly without a documented security design.
+
+### 10.8 Test ClickHouse connectivity
+
+Native client:
+
+```bash
+clickhouse-client --host SERVER_IP --port 9000
+```
+
+HTTP:
+
+```bash
+curl -sS http://SERVER_IP:8123/ping
+```
+
+Use TLS and authenticated requests in secured production environments. Avoid sending credentials in shell history or process arguments.
+
+### 10.9 Network interface details
+
+```bash
+ip -s link
+```
+
+If installed:
+
+```bash
+sudo ethtool INTERFACE
+```
+
+Inspect MTU:
+
+```bash
+ip link show INTERFACE
+```
+
+### 10.10 Practical exercise
+
+1. Inspect all interfaces.
+2. Identify the default route.
+3. Verify DNS resolution.
+4. Inspect listening ports.
+5. Identify ClickHouse listeners.
+6. Test connectivity from an approved client host.
+
+## 11. Firewall Configuration
+
+### 11.1 Why use a firewall?
+
+A firewall restricts network traffic based on rules. It reduces exposure and helps enforce network boundaries.
+
+A production ClickHouse firewall policy should allow only required source networks and destinations.
+
+### 11.2 UFW on Ubuntu
+
+Check status:
+
+```bash
+sudo ufw status verbose
+```
+
+Allow SSH before enabling UFW on a remote server:
+
+```bash
+sudo ufw allow from ADMIN_NETWORK to any port 22 proto tcp
+```
+
+Allow a ClickHouse client network to reach the native port:
+
+```bash
+sudo ufw allow from CLIENT_NETWORK to any port 9000 proto tcp
+```
+
+Allow HTTP interface only if required:
+
+```bash
+sudo ufw allow from CLIENT_NETWORK to any port 8123 proto tcp
+```
+
+Enable:
+
+```bash
+sudo ufw enable
+```
+
+Do not use placeholder network names literally. Replace them with approved CIDR ranges and confirm an alternate access path before changing a remote firewall.
+
+### 11.3 firewalld on RHEL-family systems
+
+Check:
+
+```bash
+sudo firewall-cmd --state
+sudo firewall-cmd --get-active-zones
+sudo firewall-cmd --list-all
+```
+
+Add a restricted source rule using a real approved source address:
+
+```bash
+sudo firewall-cmd --permanent \
+  --add-rich-rule='rule family="ipv4" source address="CLIENT_CIDR" port port="9000" protocol="tcp" accept'
+```
+
+Reload:
+
+```bash
+sudo firewall-cmd --reload
+```
+
+Verify:
+
+```bash
+sudo firewall-cmd --list-all
+```
+
+### 11.4 nftables
+
+Modern Linux systems may use nftables directly or through a higher-level firewall manager.
+
+Inspect rules:
+
+```bash
+sudo nft list ruleset
+```
+
+Do not mix independent firewall managers without understanding which one owns the active ruleset.
+
+### 11.5 Firewall planning for ClickHouse clusters
+
+A cluster firewall design may need to account for:
+
+- Approved client networks.
+- Application networks.
+- Interserver traffic.
+- Replication coordination.
+- Monitoring systems.
+- Backup systems.
+- Administrative SSH access.
+- DNS and time synchronization.
+
+The required ports depend on the selected topology and enabled features. Build the policy from the actual configuration rather than opening a broad port range.
+
+### 11.6 Practical exercise
+
+Create a firewall plan that:
+
+1. Allows SSH only from an administration network.
+2. Allows ClickHouse client traffic only from approved application networks.
+3. Blocks unnecessary public access.
+4. Documents cluster-internal communication requirements.
+5. Includes a rollback and out-of-band recovery plan.
+
+## 12. SSH and Remote Administration
+
+### 12.1 What is SSH?
+
+Secure Shell (SSH) provides encrypted remote administration and secure communication.
+
+Common uses:
+
+- Remote shell access.
+- Secure file transfer.
+- Port forwarding.
+- Automation.
+- Remote command execution.
+
+### 12.2 Connect to a server
+
+```bash
+ssh username@server.example.com
+```
+
+Specify a port:
+
+```bash
+ssh -p 2222 username@server.example.com
+```
+
+### 12.3 SSH key authentication
+
+Generate an Ed25519 key pair:
+
+```bash
+ssh-keygen -t ed25519 -a 100
+```
+
+Install the public key:
+
+```bash
+ssh-copy-id username@server.example.com
+```
+
+Protect the private key. Never share it or copy it into a repository.
+
+### 12.4 SSH client configuration
+
+Example `~/.ssh/config`:
+
+```sshconfig
+Host clickhouse-lab
+    HostName 192.0.2.10
+    User dbauser
+    Port 22
+    IdentityFile ~/.ssh/id_ed25519
+    IdentitiesOnly yes
+```
+
+Connect:
+
+```bash
+ssh clickhouse-lab
+```
+
+### 12.5 SSH server configuration
+
+Common server configuration:
+
+```text
+/etc/ssh/sshd_config
+```
+
+Inspect effective settings:
+
+```bash
+sudo sshd -T
+```
+
+Before changing SSH configuration:
+
+1. Keep the current administrative session open.
+2. Validate the configuration.
+3. Confirm an alternate login path.
+4. Reload or restart only after validation.
+5. Test a new session before closing the old one.
+
+Validate:
+
+```bash
+sudo sshd -t
+```
+
+Reload:
+
+```bash
+sudo systemctl reload ssh
+```
+
+On some distributions the service is named `sshd`:
+
+```bash
+sudo systemctl reload sshd
+```
+
+### 12.6 Secure administration practices
+
+- Prefer key-based authentication.
+- Use individual accounts.
+- Use least privilege and controlled sudo.
+- Restrict source networks where practical.
+- Keep SSH software patched.
+- Protect private keys with suitable permissions and passphrases.
+- Monitor authentication logs.
+- Use a bastion or controlled management network where appropriate.
+- Do not disable password authentication until key access is verified.
+
+### 12.7 Copy files
+
+```bash
+scp file.txt username@server:/home/username/
+```
+
+Use `rsync` for controlled synchronization:
+
+```bash
+rsync -av --progress ./config/ username@server:/home/username/config/
+```
+
+Be careful with deletion flags such as `--delete`.
+
+### 12.8 SSH port forwarding
+
+Example local forwarding:
+
+```bash
+ssh -L 8123:127.0.0.1:8123 username@server.example.com
+```
+
+The local machine can then access the remote server's HTTP interface through the tunnel, subject to server and authentication configuration.
+
+### 12.9 Practical exercise
+
+1. Generate a test SSH key.
+2. Install the public key on a lab server.
+3. Configure an SSH host alias.
+4. Connect using the alias.
+5. Copy a harmless test file.
+6. Inspect SSH authentication logs.
+
+## 13. CPU and Memory Monitoring
+
+### 13.1 Why CPU monitoring matters
+
+ClickHouse uses CPU for:
+
+- Query execution.
+- Filtering and aggregation.
+- Compression and decompression.
+- Sorting.
+- Background merges.
+- Data ingestion.
+- Distributed query processing.
+
+High CPU usage may be normal during heavy analytics. The DBA must determine whether the CPU is productively busy, saturated or spending time waiting on other resources.
+
+### 13.2 Basic CPU information
+
+```bash
+lscpu
+```
+
+```bash
+nproc
+```
+
+CPU utilization:
+
+```bash
+top
+```
+
+Per-CPU view:
+
+```bash
+mpstat -P ALL 1 5
+```
+
+`mpstat` is provided by the `sysstat` package on many distributions.
+
+### 13.3 Load average
+
+```bash
+uptime
+```
+
+Load average represents the average number of runnable and uninterruptible tasks over time. It is not a direct CPU utilization percentage.
+
+Interpret load relative to:
+
+- CPU count.
+- Runnable task count.
+- I/O wait.
+- Process state.
+- Workload behavior.
+
+### 13.4 CPU pressure and scheduling
+
+```bash
+vmstat 1 10
+```
+
+Important columns:
+
+- `r`: runnable tasks.
+- `b`: tasks blocked, commonly waiting for I/O.
+- `us`: user CPU time.
+- `sy`: system CPU time.
+- `id`: idle CPU time.
+- `wa`: I/O wait.
+- `st`: stolen CPU time in virtualized environments, where reported.
+
+### 13.5 Per-process CPU
+
+```bash
+ps aux --sort=-%cpu | head -20
+```
+
+```bash
+pidstat -u -p ALL 1 5
+```
+
+### 13.6 NUMA awareness
+
+Large multi-socket systems may use Non-Uniform Memory Access (NUMA). Memory access latency and bandwidth can differ depending on which CPU node accesses which memory node.
+
+Inspect:
+
+```bash
+numactl --hardware
+```
+
+Inspect process NUMA distribution:
+
+```bash
+numastat -p PID
+```
+
+Do not apply NUMA pinning without testing. Database process layout, memory allocation and workload concurrency all matter.
+
+### 13.7 ClickHouse query-level monitoring
+
+Use ClickHouse system tables to correlate host CPU with query activity.
+
+```sql
+SELECT
+    query_id,
+    elapsed,
+    read_rows,
+    read_bytes,
+    memory_usage,
+    query
+FROM system.processes
+ORDER BY elapsed DESC;
+```
+
+Query history can help identify expensive statements:
+
+```sql
+SELECT
+    event_time,
+    query_duration_ms,
+    read_rows,
+    read_bytes,
+    memory_usage,
+    query
+FROM system.query_log
+WHERE type = 'QueryFinish'
+ORDER BY query_duration_ms DESC
+LIMIT 20;
+```
+
+### 13.8 Practical exercise
+
+1. Record CPU model and logical CPU count.
+2. Run `mpstat`.
+3. Run `vmstat`.
+4. Identify top CPU-consuming processes.
+5. Execute a test analytical query.
+6. Compare CPU usage with query activity.
+
+## 14. Disk I/O Monitoring
+
+### 14.1 Why disk I/O matters
+
+ClickHouse storage activity includes:
+
+- Reading data parts.
+- Writing inserted data.
+- Background merges.
+- Mutations.
+- Temporary query files.
+- Metadata operations.
+- Replication-related transfers and local writes.
+
+Storage performance must be understood using latency, throughput, queue depth, utilization and workload context.
+
+### 14.2 Install monitoring tools
+
+Ubuntu/Debian:
+
+```bash
+sudo apt install sysstat iotop
+```
+
+RHEL-family:
+
+```bash
+sudo dnf install sysstat iotop
+```
+
+### 14.3 iostat
+
+```bash
+iostat -xz 1 10
+```
+
+Important fields may include:
+
+- `r/s`: read operations per second.
+- `w/s`: write operations per second.
+- `rkB/s`: read throughput.
+- `wkB/s`: write throughput.
+- `await`: average request latency.
+- `aqu-sz`: average queue size.
+- `%util`: reported device utilization.
+
+Interpretation depends on device type, kernel and storage stack. `%util` is not a universal measure of saturation for modern parallel NVMe devices or complex virtual storage.
+
+### 14.4 iotop
+
+```bash
+sudo iotop
+```
+
+Batch mode:
+
+```bash
+sudo iotop -o -b -n 5
+```
+
+### 14.5 Per-process I/O
+
+```bash
+pidstat -d -p ALL 1 5
+```
+
+Inspect process I/O counters:
+
+```bash
+cat /proc/PID/io
+```
+
+### 14.6 Block device statistics
+
+```bash
+cat /proc/diskstats
+```
+
+For readable device information:
+
+```bash
+lsblk -o NAME,TYPE,SIZE,ROTA,MODEL
+```
+
+### 14.7 Filesystem capacity vs I/O performance
+
+A disk can have plenty of free space and still be slow. A disk can also have high throughput while experiencing latency spikes.
+
+Monitor separately:
+
+- Capacity.
+- Inodes.
+- Read/write throughput.
+- IOPS.
+- Latency.
+- Queue depth.
+- Device errors.
+- Filesystem errors.
+- Storage controller health.
+
+### 14.8 ClickHouse correlation
+
+Inspect active merges:
+
+```sql
+SELECT
+    database,
+    table,
+    elapsed,
+    progress,
+    num_parts,
+    source_part_names,
+    result_part_name
+FROM system.merges;
+```
+
+Inspect part count and size:
+
+```sql
+SELECT
+    database,
+    table,
+    count() AS active_parts,
+    sum(rows) AS rows,
+    sum(bytes_on_disk) AS bytes
+FROM system.parts
+WHERE active
+GROUP BY database, table
+ORDER BY active_parts DESC;
+```
+
+Column availability may vary by release. Check `DESCRIBE TABLE system.merges` or the installed version's documentation if a query fails.
+
+### 14.9 Practical exercise
+
+1. Run `iostat -xz 1 10`.
+2. Record read/write throughput and latency.
+3. Run `iotop`.
+4. Identify processes doing the most I/O.
+5. Inspect ClickHouse active merges.
+6. Correlate database activity with operating-system I/O.
+
+## 15. Linux Performance Troubleshooting
+
+### 15.1 Troubleshooting approach
+
+Avoid changing kernel parameters before identifying the bottleneck.
+
+Use a repeatable process:
+
+1. Confirm the symptom.
+2. Identify when it started.
+3. Compare against a known baseline.
+4. Determine whether CPU, memory, disk or network is constrained.
+5. Identify the affected process and workload.
+6. Check recent configuration and deployment changes.
+7. Collect evidence.
+8. Apply one controlled change.
+9. Measure the result.
+10. Document the outcome and rollback method.
+
+### 15.2 CPU bottleneck
+
+Symptoms:
+
+- Sustained high CPU utilization.
+- High runnable task count.
+- Slow query execution.
+- CPU saturation during concurrent workloads.
+
+Commands:
+
+```bash
+uptime
+mpstat -P ALL 1 5
+pidstat -u -p ALL 1 5
+ps aux --sort=-%cpu | head
+```
+
+Investigate:
+
+- Expensive analytical queries.
+- Excessive query concurrency.
+- Background merges.
+- Compression workload.
+- Poorly designed aggregations.
+- CPU throttling in virtualized or container environments.
+
+### 15.3 Memory bottleneck
+
+Symptoms:
+
+- Low available memory.
+- Swap activity.
+- OOM kills.
+- Query failures due to memory limits.
+- Increased latency from memory pressure.
+
+Commands:
+
+```bash
+free -h
+vmstat 1 10
+ps aux --sort=-%mem | head
+sudo journalctl -k | grep -i -E 'oom|out of memory|killed process'
+```
+
+Investigate:
+
+- Concurrent large queries.
+- Hash aggregation and joins.
+- Query-level memory settings.
+- Server memory limits.
+- Other applications on the host.
+- Memory leaks or unexpected growth.
+- cgroup constraints.
+
+### 15.4 Disk bottleneck
+
+Symptoms:
+
+- High read/write latency.
+- Long-running merges.
+- Slow inserts.
+- Query latency during storage contention.
+- Filesystem close to full.
+
+Commands:
+
+```bash
+iostat -xz 1 10
+df -hT
+df -i
+sudo lsof +L1
+```
+
+Investigate:
+
+- Storage device saturation.
+- Merge and mutation pressure.
+- Excessive small inserts.
+- Poor data placement.
+- Cloud volume limits.
+- RAID rebuild activity.
+- Filesystem errors.
+- Low free capacity.
+
+### 15.5 Network bottleneck
+
+Symptoms:
+
+- Slow remote queries.
+- Distributed query delays.
+- Replication lag or queue growth.
+- Client connection failures.
+- Retransmissions or packet loss.
+
+Commands:
+
+```bash
+ip -s link
+ss -s
+ss -ntp
+```
+
+If installed:
+
+```bash
+sar -n DEV 1 5
+sar -n TCP,ETCP 1 5
+```
+
+Investigate:
+
+- Interface errors and drops.
+- Link speed and duplex.
+- DNS.
+- Firewall rules.
+- MTU mismatch.
+- Network congestion.
+- Packet loss.
+- Routing.
+- TLS and connection overhead.
+
+### 15.6 Process and file descriptor bottleneck
+
+Commands:
+
+```bash
+ulimit -a
+cat /proc/PID/limits
+ls /proc/PID/fd | wc -l
+sudo lsof -p PID
+```
+
+Investigate process limits and application configuration together. Do not raise limits indiscriminately.
+
+### 15.7 Filesystem and mount problems
+
+Commands:
+
+```bash
+findmnt
+df -hT
+df -i
+sudo dmesg -T | tail -100
+sudo journalctl -k -n 200
+```
+
+Investigate:
+
+- Read-only remounts.
+- I/O errors.
+- Missing data mounts.
+- Permission problems.
+- Inode exhaustion.
+- Device resets.
+- Storage path changes.
+
+### 15.8 ClickHouse service troubleshooting checklist
+
+```bash
+sudo systemctl status clickhouse-server --no-pager
+sudo journalctl -u clickhouse-server -b -n 200 --no-pager
+df -hT
+df -i
+free -h
+uptime
+ss -lntp
+```
+
+Then inspect ClickHouse:
+
+```sql
+SELECT version();
+
+SELECT *
+FROM system.processes;
+
+SELECT
+    database,
+    table,
+    count() AS active_parts
+FROM system.parts
+WHERE active
+GROUP BY database, table
+ORDER BY active_parts DESC;
+```
+
+### 15.9 Production incident template
+
+Record:
+
+```text
+Incident ID:
+Start time:
+Affected server:
+ClickHouse version:
+Observed symptom:
+Business impact:
+Recent changes:
+CPU findings:
+Memory findings:
+Disk findings:
+Network findings:
+ClickHouse findings:
+Root cause:
+Mitigation:
+Permanent corrective action:
+Validation:
+Rollback:
+Follow-up owner:
+```
+
+### 15.10 Practical exercise
+
+Simulate a harmless resource issue in a lab, such as a CPU-intensive test process or a temporary file consuming disk space.
+
+1. Establish baseline metrics.
+2. Start the test workload.
+3. Observe the system.
+4. Identify the resource affected.
+5. Stop the test workload.
+6. Confirm metrics return to baseline.
+
+Never run destructive disk, memory or process stress tests on production without an approved test plan.
+
+## 16. Shell Scripting Fundamentals
+
+### 16.1 Why shell scripting matters to a DBA
+
+Shell scripts help automate repeatable operating-system tasks, including:
+
+- Server inventory.
+- Service health checks.
+- Disk-space checks.
+- Log collection.
+- Backup orchestration.
+- Configuration validation.
+- Monitoring checks.
+- Scheduled maintenance tasks.
+
+Scripts should be predictable, logged and safe to rerun.
+
+### 16.2 First Bash script
+
+Create:
+
+```bash
+nano hello.sh
+```
+
+Content:
+
+```bash
+#!/usr/bin/env bash
+
+echo "ClickHouse DBA Linux Lab"
+echo "Hostname: $(hostname)"
+echo "Date: $(date)"
+```
+
+Make executable:
+
+```bash
+chmod +x hello.sh
+```
+
+Run:
+
+```bash
+./hello.sh
+```
+
+### 16.3 Variables
+
+```bash
+#!/usr/bin/env bash
+
+HOSTNAME_VALUE="$(hostname)"
+CURRENT_DATE="$(date '+%F %T')"
+
+echo "Host: ${HOSTNAME_VALUE}"
+echo "Date: ${CURRENT_DATE}"
+```
+
+Quote variable expansions unless you deliberately require word splitting or glob expansion.
+
+### 16.4 Positional arguments
+
+```bash
+#!/usr/bin/env bash
+
+SERVER_NAME="${1:-localhost}"
+
+echo "Server: ${SERVER_NAME}"
+```
+
+Run:
+
+```bash
+./check-server.sh clickhouse01
+```
+
+### 16.5 Conditions
+
+```bash
+#!/usr/bin/env bash
+
+if systemctl is-active --quiet clickhouse-server; then
+    echo "ClickHouse is running"
+else
+    echo "ClickHouse is not running"
+    exit 1
+fi
+```
+
+### 16.6 Loops
+
+```bash
+#!/usr/bin/env bash
+
+for path in /etc /var/log /var/lib; do
+    if [[ -d "$path" ]]; then
+        echo "Directory exists: $path"
+    fi
+done
+```
+
+### 16.7 Functions
+
+```bash
+#!/usr/bin/env bash
+
+log() {
+    printf '[%s] %s\n' "$(date '+%F %T')" "$*"
+}
+
+log "Starting Linux DBA check"
+log "Hostname: $(hostname)"
+```
+
+### 16.8 Exit codes
+
+A command normally returns an exit status. Zero generally indicates success; non-zero indicates failure.
+
+```bash
+if command; then
+    echo "Success"
+else
+    echo "Failure"
+    exit 1
+fi
+```
+
+### 16.9 Strict mode
+
+A common starting point:
+
+```bash
+set -Eeuo pipefail
+```
+
+This can make scripts fail earlier, but it is not a substitute for explicit error handling. Some commands intentionally return non-zero status, and pipelines, subshells and traps require careful design.
+
+### 16.10 Script 1 – Server inventory
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+OUTPUT="${1:-server-inventory-$(hostname)-$(date +%F).txt}"
+
+{
+    echo "Server Inventory"
+    echo "Generated: $(date '+%F %T %Z')"
+    echo
+
+    echo "Operating System"
+    cat /etc/os-release
+    echo
+
+    echo "Kernel"
+    uname -a
+    echo
+
+    echo "CPU"
+    lscpu
+    echo
+
+    echo "Memory"
+    free -h
+    echo
+
+    echo "Storage"
+    lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINTS
+    echo
+
+    echo "Filesystem Usage"
+    df -hT
+    echo
+
+    echo "Network"
+    ip -br address
+    ip route
+    echo
+
+    echo "Uptime"
+    uptime
+} > "$OUTPUT"
+
+echo "Inventory saved to: $OUTPUT"
+```
+
+### 16.11 Script 2 – ClickHouse service health check
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SERVICE="clickhouse-server"
+
+if systemctl is-active --quiet "$SERVICE"; then
+    echo "OK: $SERVICE is active"
+else
+    echo "CRITICAL: $SERVICE is not active"
+    systemctl status "$SERVICE" --no-pager || true
+    exit 2
+fi
+```
+
+This checks service state only. It does not prove that SQL queries succeed or that the database is healthy.
+
+### 16.12 Script 3 – Filesystem capacity check
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+MOUNT_POINT="${1:-/var/lib/clickhouse}"
+THRESHOLD="${2:-85}"
+
+if [[ ! "$THRESHOLD" =~ ^[0-9]+$ ]] || (( THRESHOLD < 1 || THRESHOLD > 100 )); then
+    echo "Threshold must be an integer between 1 and 100" >&2
+    exit 2
+fi
+
+if ! findmnt -T "$MOUNT_POINT" >/dev/null 2>&1; then
+    echo "CRITICAL: No mounted filesystem found for $MOUNT_POINT"
+    exit 2
+fi
+
+USAGE="$(df -P "$MOUNT_POINT" | awk 'NR==2 {gsub(/%/, "", $5); print $5}')"
+
+if [[ ! "$USAGE" =~ ^[0-9]+$ ]]; then
+    echo "CRITICAL: Unable to read filesystem usage"
+    exit 2
+fi
+
+echo "Mount: $MOUNT_POINT"
+echo "Usage: ${USAGE}%"
+echo "Threshold: ${THRESHOLD}%"
+
+if (( USAGE >= THRESHOLD )); then
+    echo "WARNING: Filesystem usage is at or above threshold"
+    exit 1
+fi
+
+echo "OK: Filesystem usage is below threshold"
+```
+
+Usage:
+
+```bash
+./check-disk.sh /var/lib/clickhouse 85
+```
+
+This is a basic check. Production monitoring should also consider inodes, read-only mounts, device health and capacity trends.
+
+### 16.13 Script 4 – Collect service diagnostics
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SERVICE="clickhouse-server"
+OUT_DIR="${1:-./clickhouse-diagnostics-$(date +%F-%H%M%S)}"
+
+mkdir -p "$OUT_DIR"
+
+{
+    systemctl status "$SERVICE" --no-pager || true
+} > "$OUT_DIR/service-status.txt" 2>&1
+
+{
+    journalctl -u "$SERVICE" -n 300 --no-pager || true
+} > "$OUT_DIR/service-journal.txt" 2>&1
+
+{
+    df -hT
+    echo
+    df -i
+} > "$OUT_DIR/filesystems.txt" 2>&1
+
+{
+    free -h
+    echo
+    vmstat 1 5
+} > "$OUT_DIR/memory-vmstat.txt" 2>&1
+
+{
+    uptime
+    echo
+    ps aux --sort=-%cpu | head -20
+} > "$OUT_DIR/cpu-processes.txt" 2>&1
+
+{
+    ss -lntup
+} > "$OUT_DIR/listening-ports.txt" 2>&1
+
+echo "Diagnostics saved in $OUT_DIR"
+```
+
+Review the output for secrets or sensitive data before sharing it externally.
+
+### 16.14 Scheduling scripts with cron
+
+Edit the current user's crontab:
+
+```bash
+crontab -e
+```
+
+Example: run an inventory script daily at 01:00:
+
+```cron
+0 1 * * * /usr/local/sbin/server-inventory.sh >> /var/log/server-inventory.log 2>&1
+```
+
+Cron has a limited environment. Use absolute paths, set required environment variables and test scripts under the intended account.
+
+For service-aware scheduling and dependencies, systemd timers may be preferable.
+
+### 16.15 Shell scripting safety
+
+- Quote variables.
+- Validate arguments.
+- Use absolute paths for privileged automation.
+- Avoid parsing human-readable command output when a stable machine-readable interface exists.
+- Check exit statuses.
+- Log meaningful events.
+- Avoid embedding passwords.
+- Restrict script permissions.
+- Use a dedicated service account.
+- Test in a lab.
+- Add timeouts to potentially hanging remote commands.
+- Do not automatically restart or delete database resources without safeguards.
+
+### 16.16 Practical exercise
+
+Write a script that:
+
+1. Checks whether ClickHouse is active.
+2. Checks the filesystem containing the data directory.
+3. Reports memory availability.
+4. Reports load average.
+5. Saves a timestamped report.
+6. Returns a non-zero exit code if the service is down or disk usage exceeds a configured threshold.
+
+## 17. ClickHouse Linux Server Preparation Checklist
+
+Before installing ClickHouse on a new Linux host, verify the following.
+
+### Operating system
+
+- [ ] Supported Linux distribution and release.
+- [ ] Supported CPU architecture.
+- [ ] Kernel version recorded.
+- [ ] Time zone and time synchronization configured.
+- [ ] Package repositories and update policy documented.
+
+### Hardware
+
+- [ ] CPU model and core topology recorded.
+- [ ] RAM capacity recorded.
+- [ ] Storage device type and capacity recorded.
+- [ ] Network interface speed verified.
+- [ ] Hardware and virtual-machine limits understood.
+
+### Storage
+
+- [ ] Data filesystem selected and mounted.
+- [ ] Persistent mount configuration verified.
+- [ ] Ownership and permissions planned.
+- [ ] Free capacity and inode monitoring configured.
+- [ ] Disk health monitoring considered.
+- [ ] Backup storage separated appropriately.
+- [ ] Operational headroom reserved.
+
+### Security
+
+- [ ] Dedicated service account verified.
+- [ ] Administrative accounts are individual.
+- [ ] SSH key access tested.
+- [ ] Firewall allows only required networks.
+- [ ] Unnecessary public listeners are disabled.
+- [ ] Sudo access is controlled.
+- [ ] Secrets are stored securely.
+
+### Monitoring
+
+- [ ] CPU monitoring.
+- [ ] Memory and swap monitoring.
+- [ ] Disk capacity and inode monitoring.
+- [ ] Disk latency and throughput monitoring.
+- [ ] Network errors and throughput monitoring.
+- [ ] Service state and logs.
+- [ ] Alert delivery tested.
+
+## 18. Common Linux Mistakes in Database Environments
+
+1. Running the database as root.
+2. Using `chmod -R 777` to fix permission errors.
+3. Editing `/etc/fstab` without validating it.
+4. Formatting a disk without verifying its identity.
+5. Changing RAID or LVM layout without a recovery plan.
+6. Treating swap as a replacement for RAM.
+7. Setting arbitrary kernel tuning values from unrelated benchmarks.
+8. Enabling a firewall before allowing the active SSH administration path.
+9. Exposing database ports to all public addresses.
+10. Restarting services without inspecting logs.
+11. Killing database processes with SIGKILL as a routine operation.
+12. Ignoring inode exhaustion.
+13. Treating disk utilization as the only storage performance metric.
+14. Ignoring cloud-volume throughput and IOPS limits.
+15. Running stress tests on production without approval.
+16. Writing scripts that silently ignore errors.
+17. Storing credentials in scripts or shell history.
+18. Automatically deleting files from database directories to recover space.
+
+## 19. Interview Questions
+
+1. What is the Linux kernel?
+2. What is the difference between a Linux distribution and the Linux kernel?
+3. What is the purpose of `/etc`, `/var`, `/proc` and `/sys`?
+4. How do you identify the Linux distribution and kernel version?
+5. How do you inspect CPU, memory and storage?
+6. What is the difference between a user and a group?
+7. What is the purpose of a service account?
+8. Explain Linux file permissions.
+9. What is the difference between `chmod` and `chown`?
+10. What is an ACL?
+11. What is a process ID?
+12. What is the difference between SIGTERM and SIGKILL?
+13. What is systemd?
+14. How do you troubleshoot a failed systemd service?
+15. How do you inspect disk and inode usage?
+16. What are LVM physical volumes, volume groups and logical volumes?
+17. What is the difference between RAID 1 and RAID 10?
+18. Is RAID a backup?
+19. What is swap?
+20. What does Linux load average represent?
+21. How do you inspect disk I/O latency?
+22. What is the difference between TCP and UDP?
+23. How do you inspect listening ports?
+24. How do you restrict ClickHouse ports using a firewall?
+25. How do you configure SSH key authentication?
+26. What is the purpose of `iostat`?
+27. How do you investigate an OOM kill?
+28. How do you identify deleted but open files?
+29. What is the purpose of `set -Eeuo pipefail`?
+30. How would you automate a ClickHouse server health report?
+
+## 20. Practical Linux DBA Lab Plan
+
+| Lab | Task | Main tools |
+|---|---|---|
+| 1 | Collect server inventory | `uname`, `lscpu`, `free`, `lsblk` |
+| 2 | Inspect filesystem hierarchy | `findmnt`, `df`, `du` |
+| 3 | Manage users and groups | `useradd`, `groupadd`, `usermod` |
+| 4 | Configure permissions and ACLs | `chmod`, `chown`, `getfacl` |
+| 5 | Inspect processes | `ps`, `top`, `lsof`, `kill` |
+| 6 | Manage a systemd service | `systemctl`, `journalctl` |
+| 7 | Inspect storage | `lsblk`, `blkid`, `smartctl` |
+| 8 | Explore LVM and RAID | `pvs`, `vgs`, `lvs`, `mdadm` |
+| 9 | Monitor memory and swap | `free`, `vmstat`, `swapon` |
+| 10 | Inspect networking | `ip`, `ss`, `getent`, `ethtool` |
+| 11 | Configure a lab firewall | `ufw` or `firewalld` |
+| 12 | Configure SSH key access | `ssh`, `ssh-keygen`, `scp` |
+| 13 | Monitor CPU | `mpstat`, `pidstat`, `top` |
+| 14 | Monitor disk I/O | `iostat`, `iotop` |
+| 15 | Troubleshoot a simulated bottleneck | Linux monitoring tools |
+| 16 | Build DBA automation scripts | Bash, cron or systemd timers |
+
+## 21. Module Completion Checklist
+
+### Linux fundamentals
+
+- [ ] Explain Linux server architecture.
+- [ ] Identify distribution, kernel and hardware.
+- [ ] Use package management commands.
+- [ ] Navigate the filesystem.
+
+### Accounts and permissions
+
+- [ ] Create users and groups.
+- [ ] Understand service accounts.
+- [ ] Configure file ownership and permissions.
+- [ ] Understand ACLs and sudo.
+
+### Processes and services
+
+- [ ] Inspect process status and resource usage.
+- [ ] Understand process signals.
+- [ ] Manage systemd services.
+- [ ] Read service logs.
+
+### Storage and memory
+
+- [ ] Inspect block devices and filesystems.
+- [ ] Understand LVM and RAID concepts.
+- [ ] Check disk space and inodes.
+- [ ] Understand memory and swap.
+- [ ] Identify OOM events.
+
+### Networking and security
+
+- [ ] Inspect IP addresses and routes.
+- [ ] Test DNS and connectivity.
+- [ ] Inspect listening ports.
+- [ ] Apply restricted firewall rules.
+- [ ] Administer SSH safely.
+
+### Monitoring and automation
+
+- [ ] Monitor CPU and memory.
+- [ ] Monitor disk I/O.
+- [ ] Troubleshoot common resource bottlenecks.
+- [ ] Write and test basic Bash scripts.
+- [ ] Collect a repeatable server health report.
+
+## 22. Recommended Learning Sequence
+
+Follow this order:
+
+1. Linux server fundamentals and command-line navigation.
+2. Filesystem hierarchy and mount management.
+3. Users, groups and service accounts.
+4. Permissions, ownership and ACLs.
+5. Process inspection and signals.
+6. Systemd and service logs.
+7. Disk, filesystem and inode management.
+8. LVM and RAID concepts.
+9. Memory, swap and OOM troubleshooting.
+10. Networking, ports and DNS.
+11. Firewall and SSH administration.
+12. CPU and memory monitoring.
+13. Disk I/O monitoring.
+14. Performance troubleshooting.
+15. Bash scripting and automation.
+16. Complete the ClickHouse-oriented server preparation checklist.
+
+## 23. Official Documentation and References
+
+- [Linux kernel documentation](https://docs.kernel.org/)
+- [Ubuntu Server documentation](https://documentation.ubuntu.com/server/)
+- [Debian documentation](https://www.debian.org/doc/)
+- [Red Hat Enterprise Linux documentation](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/)
+- [systemd documentation](https://www.freedesktop.org/software/systemd/man/)
+- [OpenSSH manual pages](https://www.openssh.com/manual.html)
+- [LVM documentation](https://sourceware.org/lvm2/)
+- [mdadm manual](https://man7.org/linux/man-pages/man8/mdadm.8.html)
+- [ClickHouse documentation](https://clickhouse.com/docs)
+- [ClickHouse installation guide](https://clickhouse.com/docs/install)
+
+---
+
+## Module completion outcome
+
+After completing Module 02, you should be able to prepare, inspect and troubleshoot a Linux server that hosts ClickHouse. You should understand the operating-system resources that influence database availability and performance, and be able to collect useful evidence before changing production settings.
+
+**Next module:** Module 03 – ClickHouse Installation and Configuration.

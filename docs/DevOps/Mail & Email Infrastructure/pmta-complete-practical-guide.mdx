@@ -1,0 +1,995 @@
+---
+title: PowerMTA (PMTA) Mail Transfer Agent
+description: Practical administration guide to PowerMTA architecture, installation planning, configuration, SMTP delivery, IP management, monitoring and troubleshooting.
+sidebar_position: 1
+---
+
+# PowerMTA (PMTA) Mail Transfer Agent
+
+## 1. What Is PowerMTA?
+
+PowerMTA (commonly called PMTA) is a commercial Mail Transfer Agent designed for high-volume email delivery. It accepts messages from authorized applications or upstream mail systems, queues them, applies delivery policies and sends SMTP traffic to recipient mail servers.
+
+Typical use cases include:
+
+- Transactional email delivery.
+- Permission-based newsletters and subscriber communications.
+- High-volume application notifications.
+- Multiple sending domains and dedicated IP pools.
+- Delivery routing through different outbound IP addresses.
+- Centralized bounce and delivery-log processing.
+- Integration with campaign platforms and internal mail applications.
+
+PowerMTA is an MTA. It is not, by itself, a mailing-list consent system, campaign-management platform, mailbox server, or guarantee of inbox placement. Responsible sending, recipient permission, suppression management, authentication, content quality and recipient-provider policies remain essential.
+
+**Licensing and documentation:** PowerMTA is commercial software. Obtain the installer, license and version-specific documentation from the authorized vendor or provider. Do not use unofficial binaries, copied license files or configuration directives from an unrelated release.
+
+## 2. High-Level Architecture
+
+```text
+ Campaign Platform / Application
+              |
+       Authenticated SMTP
+              |
+              v
+        PowerMTA Server
+              |
+      Queue / Routing Rules
+              |
+      Domain Delivery Policy
+              |
+       Outbound IP Selection
+              |
+              v
+      Recipient Mail Providers
+              |
+              v
+        Recipient Mailbox
+
+        Delivery and Bounce Logs
+              |
+              v
+       Reporting / Monitoring
+```
+
+### Main responsibilities
+
+| Component | Responsibility |
+| --- | --- |
+| Submission application | Sends authorized messages to PMTA |
+| PMTA SMTP listener | Accepts messages from approved clients |
+| Queue | Holds messages awaiting delivery or retry |
+| Domain policy | Applies destination-specific delivery behavior |
+| Virtual MTA (VMTA) | Defines an outbound sending identity and IP configuration |
+| IP pool | Groups sending IPs for controlled routing |
+| Bounce processing | Captures SMTP failures and delivery status |
+| Logging | Records SMTP sessions and message outcomes |
+| Monitoring | Tracks queue, throughput, errors and service health |
+
+Names and supported features vary by PowerMTA version and license. Verify the exact syntax in the documentation for the installed release.
+
+## 3. Understand the Mail Delivery Flow
+
+1. An application submits an email to PMTA using an authorized SMTP connection.
+2. PMTA validates the SMTP transaction according to its listener and policy configuration.
+3. The message enters the queue.
+4. PMTA determines the recipient domain and delivery route.
+5. The applicable VMTA or IP pool is selected according to configured policy.
+6. PMTA resolves the recipient mail server through DNS.
+7. PMTA opens an SMTP connection and attempts delivery.
+8. A successful remote acceptance is logged as a delivery event.
+9. A temporary failure is retried according to queue and retry policy.
+10. A permanent failure or exhausted retry policy is reported through the configured bounce workflow.
+
+A remote SMTP `250` acceptance means the recipient server accepted the message for processing. It does not prove that the message reached the inbox or was read.
+
+## 4. Important PMTA Concepts
+
+### Virtual MTA (VMTA)
+
+A VMTA is a logical outbound sending identity. It can define characteristics such as:
+
+- Source IP address.
+- HELO/EHLO hostname.
+- Bounce domain or return-path behavior.
+- Delivery settings.
+- TLS and other supported transport policies.
+- Connection and concurrency controls.
+
+A VMTA is not necessarily a separate operating-system process or server.
+
+### IP pool
+
+An IP pool groups one or more sending IPs for routing and traffic distribution. Pool behavior, selection algorithms and supported configuration are version-dependent.
+
+### Domain-specific policy
+
+Delivery policy can be scoped by recipient domain. This is useful when a destination provider applies different connection, concurrency or rate behavior.
+
+### Queue
+
+The queue stores messages that have not completed delivery. Queue monitoring is essential because a growing deferred queue can indicate DNS, network, authentication, reputation, policy or remote-provider problems.
+
+### Bounce
+
+A bounce or delivery-status notification reports that a message could not be delivered or was rejected. Bounce processing must feed a suppression system so that invalid or permanently failing recipients are not repeatedly mailed.
+
+## 5. Deployment Planning
+
+Before installing PMTA, document the purpose and traffic model.
+
+### Infrastructure checklist
+
+- Supported Linux distribution and version.
+- PMTA release and valid commercial license.
+- Hostname and DNS records.
+- Public IP addresses and provider routing.
+- PTR/reverse DNS for each sending IP.
+- Firewall rules and required SMTP ports.
+- TLS certificates where applicable.
+- Disk capacity and queue filesystem monitoring.
+- Log storage and rotation.
+- Monitoring and alerting.
+- Backup and recovery process.
+- Authorized source applications and authentication method.
+
+### Capacity planning
+
+Capacity depends on more than CPU and RAM. Important factors include:
+
+- Number of active sending domains.
+- Number of recipient domains.
+- Number of concurrent SMTP sessions.
+- Remote-provider throttling and response behavior.
+- Message size and attachment volume.
+- DNS latency and resolver health.
+- Queue retention and retry behavior.
+- Network bandwidth and provider limits.
+- Log volume and retention.
+
+Do not calculate capacity from a target message count alone. Test with representative message sizes, recipient-domain mix and approved sending rates.
+
+## 6. Operating System Preparation
+
+Use the Linux distribution and kernel versions supported by the PMTA release and vendor.
+
+Record system information:
+
+```bash
+cat /etc/os-release
+uname -a
+hostnamectl
+ip address
+ip route
+```
+
+Check time synchronization:
+
+```bash
+timedatectl status
+```
+
+Correct time is important for TLS, logs, certificate validation and troubleshooting.
+
+Check DNS resolution:
+
+```bash
+resolvectl status
+dig MX example.net
+dig A mail.example.net
+```
+
+Check disk and inode capacity:
+
+```bash
+df -h
+df -i
+```
+
+Check network listeners:
+
+```bash
+sudo ss -lntup
+```
+
+Avoid applying generic kernel-tuning commands without measuring the host and checking vendor recommendations. PMTA installation and service-account requirements must follow the release-specific instructions.
+
+## 7. Installation and Licensing
+
+PowerMTA installation procedures are vendor- and release-specific. Use the official package and installation guide supplied for your licensed version.
+
+Typical deployment sequence:
+
+1. Confirm the supported operating system.
+2. Obtain the approved PMTA package.
+3. Verify package integrity using the vendor's published method.
+4. Install required operating-system dependencies.
+5. Install PMTA using the vendor's instructions.
+6. Install or activate the valid license as documented.
+7. Review the default configuration and service account.
+8. Configure the listener and outbound delivery.
+9. Validate the configuration with the release-supported validation method.
+10. Start the service and inspect logs.
+11. Test delivery with a controlled, permission-based recipient.
+
+Do not assume a generic `apt install` or `yum install` command exists for PMTA. Do not use an installation package from an untrusted source.
+
+## 8. Configuration File and Change Management
+
+The configuration path and supported directives depend on the release and packaging. Common installations use a configuration file named `config`, but verify the actual service arguments and vendor documentation.
+
+Before editing:
+
+- Identify the active configuration file.
+- Save a timestamped backup.
+- Record the current service state.
+- Check the installed PMTA version.
+- Confirm that each directive is supported by that release.
+
+Example backup after identifying the real path:
+
+```bash
+sudo cp -a /path/to/pmta/config \
+  /path/to/pmta/config.backup.$(date +%F-%H%M%S)
+```
+
+Use a controlled change process:
+
+1. Make one logical change at a time.
+2. Validate configuration syntax using the supported PMTA command or service validation procedure.
+3. Review the diff.
+4. Apply the change using the documented reload or restart method.
+5. Check logs and service status.
+6. Run a controlled test.
+7. Roll back if delivery behavior is unexpected.
+
+Do not assume a Postfix command such as `postfix check` or `postfix reload` applies to PMTA.
+
+## 9. Listener and Submission Design
+
+PMTA can accept SMTP submissions from applications and upstream systems, subject to its configured listeners and access controls.
+
+Separate these traffic types where practical:
+
+- Application submission.
+- Trusted internal relay traffic.
+- Administrative access.
+- Outbound server-to-server SMTP.
+
+A secure submission design should include:
+
+- Binding to the intended interface.
+- Firewall restrictions.
+- Authentication or trusted network controls.
+- Sender and recipient policy.
+- Message-size controls.
+- Abuse monitoring.
+- TLS where required by the client and deployment.
+
+Do not expose an unrestricted submission listener to the public internet. Test from both trusted and untrusted networks to confirm the intended access policy.
+
+## 10. Sending Domains and Identity
+
+Each sending domain should have a documented identity and DNS configuration.
+
+For each domain, verify:
+
+- The visible From domain is authorized for use.
+- SPF includes the legitimate sending infrastructure.
+- DKIM signing is configured through PMTA or an integrated signing component supported by the deployment.
+- DMARC is published and aligned with the actual From domain.
+- Bounce/return-path domain is configured and monitored.
+- Tracking domains, if used, have valid DNS and TLS.
+- Sending IPs have appropriate PTR records and forward-confirmed DNS.
+
+### SPF example
+
+```dns
+example.com. IN TXT "v=spf1 ip4:203.0.113.25 -all"
+```
+
+This is an illustrative record only. The IP belongs to a documentation-only range. Publish one SPF policy per domain and include all authorized senders. Do not copy this record without checking every legitimate sending source.
+
+### DMARC monitoring example
+
+```dns
+_dmarc.example.com. IN TXT "v=DMARC1; p=none; rua=mailto:dmarc@example.com"
+```
+
+Start with a monitoring policy where appropriate, inspect reports and identify all legitimate senders before moving to enforcement.
+
+## 11. PTR and HELO/EHLO Alignment
+
+For every outbound sending IP:
+
+- Configure a PTR record to the intended mail hostname.
+- Ensure that hostname resolves forward to the sending IP.
+- Use a valid and consistent HELO/EHLO identity.
+- Confirm that the hostname is controlled by the sending organization.
+- Avoid unrelated or generic hostnames.
+
+Example relationship:
+
+```text
+Sending IP:     203.0.113.25
+PTR:            mta1.example.com
+A record:       mta1.example.com -> 203.0.113.25
+HELO/EHLO:      mta1.example.com
+```
+
+The example address is documentation-only. Ask the IP provider to configure PTR records; ordinary authoritative DNS changes cannot override provider-controlled reverse DNS.
+
+## 12. Virtual MTA and IP Design
+
+A multi-IP deployment may use separate VMTAs to associate sending identities with specific outbound addresses.
+
+Conceptual layout:
+
+```text
+                 PMTA Host
+                    |
+          +---------+---------+
+          |                   |
+          v                   v
+       VMTA A               VMTA B
+          |                   |
+       IP A                 IP B
+          |                   |
+          v                   v
+   Approved traffic     Approved traffic
+```
+
+For each VMTA, document:
+
+- VMTA name.
+- Source IP.
+- HELO hostname.
+- Sending domain association.
+- DKIM identity.
+- Bounce domain.
+- Intended application or traffic class.
+- Provider and reverse-DNS ownership.
+- Monitoring and alert ownership.
+
+Do not split traffic across IPs merely to evade provider limits or reputation controls. IP separation should represent legitimate, operationally distinct traffic streams.
+
+## 13. IP Pools and Routing
+
+An IP pool can group sending IPs for a defined traffic class. Use the exact pool syntax and selection behavior documented for the installed PMTA version.
+
+A sensible design might separate:
+
+- Transactional notifications.
+- Account and security messages.
+- Permission-based newsletters.
+- Separate brands or independently managed sending domains.
+
+Keep traffic classes distinct when their consent, complaint, volume and operational characteristics differ.
+
+Avoid creating many pools without a clear operational reason. Excessive fragmentation can make monitoring and reputation management harder.
+
+## 14. Delivery Policy by Recipient Domain
+
+Recipient providers can apply different policies and temporary limits. A production system should respond to remote SMTP status codes and provider feedback rather than attempting to force delivery.
+
+For each major recipient domain, monitor:
+
+- SMTP response codes.
+- Temporary deferrals.
+- Permanent rejections.
+- Connection timeouts.
+- Rate-limit responses.
+- TLS failures.
+- Complaint and bounce signals.
+- Delivery latency.
+
+Use conservative, provider-compliant connection and throughput settings. Tune only from observed delivery behavior and documented recipient-provider requirements.
+
+Do not treat a single rate or concurrency value as suitable for all domains. Do not rotate IPs to bypass throttling, blocks or reputation systems.
+
+## 15. Queue and Retry Management
+
+A queue allows temporary failures to be retried. Retry behavior should distinguish temporary errors from permanent failures.
+
+Typical temporary failure causes:
+
+- Remote server is unavailable.
+- DNS lookup fails temporarily.
+- Remote provider defers traffic.
+- Network connection times out.
+- Remote server returns a temporary SMTP status.
+
+Typical permanent failure causes:
+
+- Recipient address does not exist.
+- Domain rejects the recipient permanently.
+- Message violates a permanent recipient policy.
+- Sender or content is rejected with a permanent response.
+
+Operational practices:
+
+- Monitor queue depth and oldest queued message age.
+- Alert on sustained queue growth.
+- Identify repeated destination-specific deferrals.
+- Avoid repeated manual flushes that create unnecessary load.
+- Preserve queue and log evidence during incidents.
+- Apply documented retry and expiration behavior.
+
+Use the PMTA version's supported management interface and commands. Do not delete or edit queue files manually.
+
+## 16. Bounce Processing and Suppression
+
+Bounce handling is a critical part of responsible delivery.
+
+A bounce processor should:
+
+1. Receive delivery-status notifications and relevant SMTP failure events.
+2. Associate the failure with the original recipient and campaign or message.
+3. Classify the response.
+4. Suppress addresses that are invalid or permanently undeliverable.
+5. Record temporary failures for controlled retry or review.
+6. Process unsubscribe requests promptly.
+7. Process complaints and provider feedback.
+8. Preserve an audit trail.
+
+### Common categories
+
+| Category | Typical handling |
+| --- | --- |
+| Hard bounce | Suppress the invalid address |
+| Soft bounce | Apply bounded retry and review repeated failures |
+| Complaint | Suppress immediately and investigate source/consent |
+| Unsubscribe | Suppress according to the user's request |
+| Policy block | Pause or investigate the affected traffic; do not evade |
+| Mailbox full | Apply a controlled retry policy and reassess repeated failures |
+
+Do not classify every `5xx` response identically. Interpret enhanced status codes, provider-specific responses and message context.
+
+### Suppression data
+
+Maintain a central suppression system that can be consulted before every send. It should include:
+
+- Recipient address in normalized form.
+- Suppression reason.
+- Event timestamp.
+- Source or campaign reference.
+- Evidence or provider response where appropriate.
+- Scope of suppression (global, brand, list or purpose).
+- Audit and change history.
+
+Unsubscribe and complaint suppression must not be bypassed by another campaign or sending IP.
+
+## 17. Warm-Up and Reputation Management
+
+IP warm-up is a reputation and operational readiness process, not a method for bypassing recipient-provider controls.
+
+A responsible approach:
+
+- Send only to recipients with valid permission and a clear expectation of the message.
+- Start with a small, stable volume appropriate to the recipient-provider relationship.
+- Increase gradually only when delivery, complaint, bounce and engagement indicators remain healthy.
+- Monitor each IP and sending domain separately.
+- Avoid sudden unexplained traffic spikes.
+- Do not move poor-quality traffic onto a new IP.
+- Pause or reduce traffic when deferrals, complaints or blocks rise.
+- Follow recipient-provider guidance and current sending requirements.
+
+There is no universal safe daily increment. A fixed increase such as a constant number of messages per day is not appropriate for every IP, provider, list, domain or sender. Define thresholds from actual provider responses and the quality of the permission-based audience.
+
+### Warm-up monitoring indicators
+
+- Accepted versus deferred messages.
+- Hard-bounce rate.
+- Complaint rate and feedback-loop signals.
+- Unsubscribe rate.
+- Provider-specific blocks.
+- Delivery latency.
+- Engagement signals where lawfully and reliably measured.
+- DNS authentication and alignment.
+- Reputation dashboards supplied by recipient providers.
+
+Never use purchased, scraped or harvested lists for warm-up. Do not send to inactive or unverified addresses merely to create volume.
+
+## 18. Authentication: SPF, DKIM and DMARC
+
+These mechanisms complement one another.
+
+### SPF
+
+SPF authorizes sending infrastructure for a domain's envelope sender identity. Keep the record within DNS lookup limits and maintain one SPF policy per domain.
+
+### DKIM
+
+DKIM cryptographically signs selected message headers and body content. Use a supported PMTA signing feature or a compatible signing milter/service. Protect private keys and rotate selectors using a planned process.
+
+### DMARC
+
+DMARC checks alignment between the visible From domain and SPF and/or DKIM authenticated identities. Review aggregate reports before enforcing a strict policy.
+
+### Validation checklist
+
+- SPF passes for the intended envelope domain.
+- DKIM signature verifies.
+- DKIM `d=` domain aligns with the visible From domain when intended.
+- DMARC passes.
+- PTR and HELO identities are coherent.
+- TLS is functioning for relevant connections.
+- No unintended sending system is missing from the authentication design.
+
+## 19. TLS and SMTP Transport
+
+Use TLS for client submission and outbound delivery according to your deployment's requirements and PMTA version capabilities.
+
+Review:
+
+- Certificate validity and hostname coverage.
+- Certificate chain.
+- Private-key permissions.
+- TLS protocol and cipher support.
+- STARTTLS negotiation.
+- Remote-provider TLS requirements.
+- Certificate renewal and monitoring.
+
+Test a remote SMTP endpoint:
+
+```bash
+openssl s_client -starttls smtp \
+  -connect mx.example.net:25 \
+  -servername mx.example.net
+```
+
+Test your own submission listener using the correct hostname and port. Port 465 uses implicit TLS; port 587 normally uses STARTTLS.
+
+TLS protects the SMTP transport hop. It does not guarantee end-to-end message encryption or inbox placement.
+
+## 20. Integration with Applications
+
+Applications should submit to a controlled SMTP endpoint rather than managing outbound delivery directly.
+
+Typical integration:
+
+```text
+Website / ERP / CRM / Monitoring
+              |
+       Authenticated SMTP
+              |
+              v
+            PMTA
+              |
+       Delivery and Queue
+              |
+              v
+      Recipient Mail Servers
+```
+
+Application integration checklist:
+
+- Use a dedicated application credential.
+- Restrict the source IP or network.
+- Use TLS when supported and required.
+- Set a valid From address and domain.
+- Handle SMTP errors correctly.
+- Use unique message identifiers where appropriate.
+- Avoid uncontrolled parallel submission.
+- Implement retry logic without duplicating messages.
+- Record application-to-message correlation IDs.
+- Keep unsubscribe and suppression logic upstream of submission.
+
+Do not allow applications to submit arbitrary sender identities unless explicitly authorized.
+
+## 21. HestiaCP and Separate Inbound/Outbound Roles
+
+In a hosting environment, a control panel may manage inbound mail, domains, mailboxes and local mail services. PMTA can be deployed as a separate outbound delivery system when the architecture and vendor-supported integration permit it.
+
+A conceptual separation:
+
+```text
+                    Internet
+                       |
+             +---------+---------+
+             |                   |
+             v                   v
+       Inbound SMTP          Outbound SMTP
+             |                   ^
+             v                   |
+        HestiaCP /            PMTA
+      Postfix or Exim            ^
+             |                   |
+             v                   |
+       Dovecot / Mailbox    Applications / Campaign
+                                Platform
+```
+
+The exact design depends on the control panel, MTA configuration and application requirements.
+
+### Design principles
+
+- Keep inbound MX delivery and outbound bulk/application delivery roles clear.
+- Do not assume HestiaCP automatically supports every PMTA integration.
+- Avoid allowing two MTAs to bind the same IP and port.
+- Configure applications to use the intended outbound submission endpoint.
+- Preserve inbound mail routing and mailbox delivery.
+- Ensure bounce addresses resolve to a system that processes delivery-status notifications.
+- Keep DNS authentication consistent with the actual outbound path.
+- Document which service owns each domain, listener and IP.
+
+### Exim or Postfix interaction
+
+If Exim or Postfix remains responsible for inbound mail, it should not unintentionally send bulk outbound traffic through its default route. Configure the application or a controlled relay path deliberately. Validate routing with test messages and logs from both MTAs.
+
+## 22. Monitoring and Logging
+
+Monitor PMTA using its supported management interface, logs and vendor-documented statistics. The exact log names, fields, management commands and metrics vary by release.
+
+Useful operational indicators:
+
+| Area | Indicators |
+| --- | --- |
+| Service | Process state, uptime and listener availability |
+| Queue | Queue depth, oldest message age, deferred volume |
+| Throughput | Accepted and delivered messages over time |
+| Delivery | SMTP acceptance, deferral and rejection rates |
+| IP | Per-IP traffic and provider response patterns |
+| Domain | Per-recipient-domain delivery behavior |
+| Authentication | Submission failures and unauthorized attempts |
+| DNS | MX lookup failures, PTR and authentication health |
+| TLS | Negotiation failures and certificate expiry |
+| Storage | Queue disk usage, inode usage and log growth |
+| Bounce | Hard bounces, soft bounces, complaints and unsubscribes |
+
+### Linux host checks
+
+```bash
+uptime
+free -h
+df -h
+df -i
+ss -s
+ss -lntp
+ip -s link
+```
+
+### Logs
+
+Find the active PMTA log configuration in the installed configuration and vendor documentation. Then inspect the configured files, for example:
+
+```bash
+sudo tail -f /path/to/pmta/log
+```
+
+Do not assume the example path is correct for your installation.
+
+Centralize logs where practical. Protect message logs because they may contain recipient addresses, IP addresses and other personal data.
+
+## 23. Alerting
+
+Create alerts for conditions that require operator action:
+
+- PMTA service unavailable.
+- Queue grows beyond the normal operating range.
+- Oldest queued message exceeds the service objective.
+- Sustained increase in deferrals.
+- Sudden increase in permanent failures.
+- Disk space or inode threshold reached.
+- SMTP listener unavailable.
+- DNS resolution failures.
+- TLS certificate nearing expiry.
+- Source authentication failures.
+- Unusual outbound volume.
+- Complaint or unsubscribe processing failure.
+
+Use thresholds based on measured baseline behavior. An alert should include the affected IP, domain, time window and representative response codes without exposing unnecessary recipient data.
+
+## 24. Performance and Capacity Operations
+
+Tune only after collecting measurements.
+
+Review:
+
+- CPU and memory usage.
+- Queue filesystem latency and free space.
+- Network throughput and packet loss.
+- DNS resolver performance.
+- Number of concurrent SMTP sessions.
+- Destination-domain response times.
+- Message size distribution.
+- Log write volume.
+- Retry and queue retention behavior.
+
+Do not raise concurrency or rate limits simply to increase throughput. Remote providers may respond with deferrals, blocks or reputation damage.
+
+Use a staging environment to test configuration changes and representative load. Keep the production change reversible.
+
+## 25. Security Hardening
+
+- Install PMTA only from an authorized source.
+- Protect license files and configuration secrets.
+- Restrict administrative access to trusted networks.
+- Use strong submission authentication.
+- Apply firewall restrictions to listeners.
+- Separate application credentials by system or purpose.
+- Restrict outbound sender identities.
+- Protect DKIM private keys.
+- Use TLS where appropriate.
+- Patch the OS and PMTA according to vendor guidance.
+- Monitor failed authentication and unusual traffic.
+- Limit access to message and bounce logs.
+- Encrypt and restrict backups.
+- Maintain unsubscribe, complaint and suppression controls.
+- Investigate compromised accounts immediately.
+
+Never configure an open relay. Never use IP rotation to evade blocks, provider rate limits or reputation enforcement.
+
+## 26. Backup and Recovery
+
+Back up the items required by the actual PMTA installation and its integrations:
+
+- PMTA configuration.
+- License material, according to vendor terms and secure handling rules.
+- DKIM keys and signing configuration.
+- TLS certificate and key material.
+- Bounce-processing configuration and code.
+- Suppression database and audit records.
+- Application submission configuration.
+- Monitoring and alert configuration.
+- DNS records and IP allocation documentation.
+
+Do not assume that copying a live queue directory is a supported backup method. Follow vendor guidance for queue recovery and version compatibility.
+
+### Recovery outline
+
+1. Provision a supported Linux host.
+2. Install the correct PMTA release from the authorized package.
+3. Restore license material using vendor instructions.
+4. Restore configuration and integrations.
+5. Verify IP addresses, routes and PTR records.
+6. Verify DNS and TLS.
+7. Validate configuration using the release-supported method.
+8. Start the service and inspect logs.
+9. Test submission with a controlled recipient.
+10. Verify queue processing and bounce handling.
+11. Confirm suppression data is available.
+12. Re-enable production traffic gradually and monitor.
+
+## 27. Troubleshooting
+
+### PMTA service does not start
+
+- Check service status and system journal.
+- Confirm the active configuration path.
+- Validate configuration with the supported tool.
+- Check file ownership and permissions.
+- Confirm the license is valid and readable.
+- Check for port conflicts.
+- Review disk space and inode availability.
+
+### SMTP submission rejected
+
+- Verify the application is connecting to the correct host and port.
+- Check authentication credentials.
+- Check listener access rules.
+- Confirm the sender domain is permitted.
+- Inspect the SMTP response and PMTA log.
+
+### Outbound connection timeout
+
+- Check routing and firewall rules.
+- Confirm outbound TCP/25 is allowed by the hosting provider.
+- Test DNS resolution for the recipient domain.
+- Check remote MX reachability.
+- Review provider network restrictions.
+
+### Messages remain queued
+
+- Identify affected recipient domains.
+- Inspect temporary SMTP response codes.
+- Check DNS and network availability.
+- Review remote-provider throttling or policy responses.
+- Check queue disk space and PMTA service health.
+- Avoid repeatedly forcing delivery without understanding the cause.
+
+### High bounce rate
+
+- Stop or pause the affected traffic source.
+- Review address acquisition and consent evidence.
+- Check list hygiene and address validation.
+- Classify SMTP failures correctly.
+- Suppress invalid recipients and complaints.
+- Investigate sender-domain and IP reputation.
+- Resume only after the root cause is corrected.
+
+### DKIM or DMARC fails
+
+- Verify the selector and DNS TXT record.
+- Confirm the signing service is active.
+- Check the DKIM signature's `d=` and `s=` values.
+- Verify that messages are not modified after signing.
+- Check SPF and DMARC alignment.
+- Review the receiving provider's authentication results.
+
+### One IP has unusual deferrals
+
+- Review the affected provider and response codes.
+- Check PTR, HELO and authentication.
+- Check whether the IP is listed or has reputation issues.
+- Review recent traffic changes and complaint signals.
+- Follow the provider's remediation process.
+- Do not shift the same problematic traffic to another IP to bypass the restriction.
+
+## 28. Operational Runbook
+
+### Daily review
+
+- Confirm PMTA service health.
+- Review queue depth and oldest queued message.
+- Review delivery and deferral trends.
+- Check major recipient-domain responses.
+- Confirm bounce and suppression processing is running.
+- Review unusual authentication and traffic events.
+- Check disk capacity and log growth.
+
+### Before a configuration change
+
+1. Record the current PMTA version.
+2. Back up the active configuration.
+3. Review the exact release documentation.
+4. Record the current queue and service state.
+5. Make a small, reviewable change.
+6. Validate with the supported method.
+7. Apply using the documented service procedure.
+8. Run a controlled test.
+9. Monitor the affected delivery path.
+10. Roll back if unexpected behavior occurs.
+
+### Incident response
+
+1. Identify whether the incident affects submission, queueing, DNS, network or recipient delivery.
+2. Preserve relevant logs and timestamps.
+3. Identify affected sending IPs and recipient domains.
+4. Stop unauthorized or harmful traffic.
+5. Correct the root cause.
+6. Verify authentication and suppression controls.
+7. Resume traffic cautiously.
+8. Document impact and prevention actions.
+
+## 29. Practical Labs
+
+Use a private lab and authorized test recipients. Do not use purchased, scraped or harvested addresses.
+
+### Lab 1 — Installation planning
+
+- Identify supported OS and PMTA release.
+- Review vendor installation instructions.
+- Document hostname, IP and DNS requirements.
+- Prepare a rollback plan.
+
+### Lab 2 — Install and verify PMTA
+
+- Install the authorized package.
+- Apply the valid license.
+- Confirm service status.
+- Locate the active configuration and logs.
+
+### Lab 3 — Configure a submission source
+
+- Create a restricted application submission path.
+- Configure authentication or approved source restrictions.
+- Test from an authorized application host.
+- Confirm an untrusted host is denied.
+
+### Lab 4 — Configure sending identity
+
+- Set up a test sending domain.
+- Configure the documented outbound identity.
+- Verify HELO and PTR alignment.
+- Check SPF and DKIM results.
+
+### Lab 5 — Configure a VMTA
+
+- Create one test VMTA using release-specific documentation.
+- Associate it with an authorized test IP.
+- Verify the outbound source address.
+- Inspect delivery logs.
+
+### Lab 6 — Test queue behavior
+
+- Send to a controlled test domain.
+- Simulate a temporary failure in the lab.
+- Inspect retry behavior and queue status.
+- Restore service and verify delivery.
+
+### Lab 7 — Process bounces
+
+- Send to controlled invalid test recipients.
+- Capture delivery-status notifications.
+- Classify permanent and temporary failures.
+- Confirm suppression is applied.
+
+### Lab 8 — Monitor delivery
+
+- Collect service and host metrics.
+- Build a dashboard for queue, throughput and deferrals.
+- Configure service and disk alerts.
+- Test alert delivery.
+
+### Lab 9 — Integrate an application
+
+- Configure a test application to submit through PMTA.
+- Use a dedicated credential.
+- Add correlation IDs and error handling.
+- Confirm the application respects suppression.
+
+### Lab 10 — Recovery exercise
+
+- Back up configuration and integration data.
+- Restore to a test host.
+- Verify license and version compatibility.
+- Test submission, delivery, bounce handling and monitoring.
+
+## 30. Production Readiness Checklist
+
+### Platform
+
+- [ ] Supported OS and PMTA version.
+- [ ] Authorized installer and valid license.
+- [ ] Hostname and time synchronization.
+- [ ] Disk, memory and network monitoring.
+- [ ] Configuration backup and rollback plan.
+
+### DNS and identity
+
+- [ ] A/AAAA records correct.
+- [ ] MX records correct for inbound mail.
+- [ ] PTR and forward DNS aligned.
+- [ ] HELO/EHLO identity valid.
+- [ ] SPF published and within lookup limits.
+- [ ] DKIM signing verified.
+- [ ] DMARC reports reviewed.
+- [ ] TLS certificates valid.
+
+### Delivery
+
+- [ ] Submission restricted and authenticated.
+- [ ] VMTA and IP ownership documented.
+- [ ] Recipient-domain policies tested.
+- [ ] Queue and retry behavior understood.
+- [ ] Bounce processing operational.
+- [ ] Unsubscribe and complaint suppression enforced.
+- [ ] Provider deferrals and blocks monitored.
+
+### Security and operations
+
+- [ ] No open relay.
+- [ ] Administrative access restricted.
+- [ ] Secrets and private keys protected.
+- [ ] Logs access-controlled.
+- [ ] Queue and disk alerts enabled.
+- [ ] Incident and recovery runbooks tested.
+- [ ] Sending permission and compliance records maintained.
+
+## 31. Recommended Learning Sequence
+
+1. SMTP fundamentals and MTA architecture.
+2. Linux mail-server operations and DNS.
+3. PMTA installation, licensing and service management.
+4. Configuration structure and validation.
+5. Submission listeners and authentication.
+6. VMTA, IP and sending-domain design.
+7. Queue, retry and delivery-log analysis.
+8. Bounce processing and suppression.
+9. SPF, DKIM, DMARC, PTR and TLS.
+10. Monitoring, security, incident response and recovery.
+
+## 32. Official and Standards References
+
+- PowerMTA product information and vendor resources: https://www.sparkpost.com/powermta/
+- SMTP — RFC 5321: https://www.rfc-editor.org/rfc/rfc5321
+- Message Submission — RFC 6409: https://www.rfc-editor.org/rfc/rfc6409
+- SPF — RFC 7208: https://www.rfc-editor.org/rfc/rfc7208
+- DKIM — RFC 6376: https://www.rfc-editor.org/rfc/rfc6376
+- DMARC — RFC 7489: https://www.rfc-editor.org/rfc/rfc7489
+- TLS for SMTP — RFC 3207: https://www.rfc-editor.org/rfc/rfc3207
+- MTA-STS — RFC 8461: https://www.rfc-editor.org/rfc/rfc8461
+- DANE for SMTP — RFC 7672: https://www.rfc-editor.org/rfc/rfc7672
+
+PowerMTA configuration directives, management commands, log formats and licensing behavior are version-specific. Use the documentation supplied for the exact installed release as the authority before changing a production system.

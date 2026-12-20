@@ -1,0 +1,2110 @@
+---
+title: Module 03 – MySQL and MariaDB Installation and Configuration
+description: Practical DBA guide to installing, configuring, securing and managing MySQL and MariaDB on Ubuntu and AlmaLinux, including repositories, services, data directories, configuration, networking, multiple instances and version lifecycle.
+sidebar_position: 3
+---
+
+# Module 03 – MySQL and MariaDB Installation and Configuration
+
+## Module objectives
+
+This module explains how to install and configure MySQL Server and MariaDB Server on common Linux distributions. It is written for DBAs who need repeatable installation procedures and a clear understanding of the configuration files and service lifecycle.
+
+After completing this module, you should be able to:
+
+- Install MySQL and MariaDB on Ubuntu and AlmaLinux.
+- Understand official package and repository choices.
+- Identify service names and manage database services.
+- Locate configuration files and data directories.
+- Configure the data directory, server parameters, ports and sockets.
+- Understand configuration reload and restart requirements.
+- Plan and operate multiple database instances.
+- Manage database versions and package updates safely.
+- Perform initial security configuration and validation.
+
+> **Important:** MySQL and MariaDB are separate products. They share ancestry and many concepts, but they are not interchangeable in every release, configuration option, replication feature, system table or upgrade path. Never use MySQL packages and MariaDB packages together in one instance unless a documented migration or compatibility procedure explicitly requires it.
+
+> **Version note:** Repository URLs, supported distribution releases, package names, service names, defaults and configuration syntax can change. Confirm the current vendor documentation for the exact OS release and database version before production deployment. Examples below are representative, not a promise that every release uses identical commands.
+
+> **Production warning:** Do not install a database over an existing data directory, change a production data directory, downgrade a database package or replace one database product with the other without a tested backup, compatibility review and recovery plan.
+
+# 1. MySQL Server Installation
+
+## 1.1 MySQL Server overview
+
+MySQL Server is a relational database management system. A typical Linux installation includes:
+- The database server process.
+- Client utilities.
+- Configuration files.
+- Systemd service definition.
+- Data and log directories.
+- Supporting libraries and package metadata.
+
+The server process is commonly named `mysqld`. Client tools include `mysql`, `mysqldump` and other utilities depending on the package set.
+
+## 1.2 Installation planning
+
+Before installing, confirm:
+- Supported Linux distribution and release.
+- Required MySQL major and minor version.
+- CPU, RAM and storage capacity.
+- Filesystem and mount layout.
+- Data, binary-log, backup and log capacity.
+- Network access requirements.
+- Authentication and TLS requirements.
+- Backup and recovery design.
+- Monitoring and patching approach.
+- Whether this is a new host or a replacement/migration.
+
+## 1.3 Check the operating system
+
+```bash
+cat /etc/os-release
+uname -r
+hostnamectl
+```
+
+Check architecture:
+
+```bash
+uname -m
+```
+
+## 1.4 Check for existing MySQL or MariaDB packages
+
+Debian/Ubuntu:
+
+```bash
+dpkg -l | grep -Ei 'mysql|mariadb'
+```
+
+AlmaLinux/RHEL-family:
+
+```bash
+rpm -qa | grep -Ei 'mysql|mariadb'
+```
+
+Check services:
+
+```bash
+systemctl list-unit-files | grep -Ei 'mysql|maria'
+```
+
+Do not remove an existing package merely to make a new installation command work. First establish whether it owns an active database or data directory.
+
+## 1.5 Install using distribution packages
+
+On Ubuntu, the distribution package can be installed using:
+
+```bash
+sudo apt update
+sudo apt install mysql-server
+```
+
+The version available depends on the Ubuntu release and configured repositories. If a specific Oracle MySQL release is required, evaluate the official MySQL APT repository and its supported release matrix.
+
+## 1.6 Verify installation
+
+```bash
+mysql --version
+mysqld --version
+sudo systemctl status mysql --no-pager
+```
+
+Connect locally:
+
+```bash
+sudo mysql
+```
+
+Then inspect:
+
+```sql
+SELECT VERSION();
+SELECT @@version_comment;
+SHOW VARIABLES LIKE 'datadir';
+SHOW VARIABLES LIKE 'port';
+```
+
+## 1.7 Initial service validation
+
+```bash
+sudo systemctl is-enabled mysql
+sudo systemctl is-active mysql
+sudo journalctl -u mysql -n 100 --no-pager
+```
+
+A running systemd unit is not sufficient proof of a healthy database. Also test SQL connectivity and inspect the database error log.
+
+# 2. MariaDB Server Installation
+
+## 2.1 MariaDB Server overview
+
+MariaDB Server is an open-source relational database server that originated as a fork of MySQL. It has its own release lifecycle, features, defaults and administration behavior.
+
+Common server process name:
+
+```text
+mariadbd
+```
+
+Some compatibility tooling or older versions may still expose `mysqld` naming.
+
+## 2.2 Install from Ubuntu repositories
+
+```bash
+sudo apt update
+sudo apt install mariadb-server mariadb-client
+```
+
+The MariaDB version is determined by the configured Ubuntu repositories. For a vendor-supported MariaDB release newer or different from the distribution package, use the official MariaDB repository setup instructions for the exact Ubuntu release.
+
+## 2.3 Verify installation
+
+```bash
+mariadb --version
+mariadbd --version
+sudo systemctl status mariadb --no-pager
+```
+
+Connect locally:
+
+```bash
+sudo mariadb
+```
+
+Check:
+
+```sql
+SELECT VERSION();
+SHOW VARIABLES LIKE 'datadir';
+SHOW VARIABLES LIKE 'port';
+```
+
+## 2.4 MariaDB service validation
+
+```bash
+sudo systemctl is-enabled mariadb
+sudo systemctl is-active mariadb
+sudo journalctl -u mariadb -n 100 --no-pager
+```
+
+## 2.5 Do not assume product equivalence
+
+Before using MySQL-specific instructions on MariaDB or vice versa, verify:
+- Supported configuration variables.
+- Authentication plugins.
+- Replication and GTID behavior.
+- Backup and restore compatibility.
+- Storage engine behavior.
+- SQL syntax and system tables.
+- Upgrade and downgrade support.
+
+# 3. Installation on Ubuntu
+
+## 3.1 Ubuntu package management
+
+Ubuntu uses APT and `dpkg`.
+
+Update package metadata:
+
+```bash
+sudo apt update
+```
+
+Search package availability:
+
+```bash
+apt-cache policy mysql-server
+apt-cache policy mariadb-server
+```
+
+Inspect package details:
+
+```bash
+apt-cache show mysql-server
+```
+
+## 3.2 Install Ubuntu MySQL packages
+
+```bash
+sudo apt update
+sudo apt install mysql-server
+```
+
+Verify:
+
+```bash
+mysql --version
+sudo systemctl status mysql
+```
+
+Depending on the Ubuntu release, the distribution package may be based on a particular upstream MySQL release or a distribution-maintained variant. Check `SELECT VERSION()` and the package metadata.
+
+## 3.3 Install Ubuntu MariaDB packages
+
+```bash
+sudo apt update
+sudo apt install mariadb-server mariadb-client
+```
+
+Verify:
+
+```bash
+mariadb --version
+sudo systemctl status mariadb
+```
+
+## 3.4 Package installation preview
+
+Before installing or changing packages:
+
+```bash
+sudo apt install --simulate mysql-server
+```
+
+Use the package name appropriate to the product.
+
+## 3.5 Review package configuration
+
+List installed packages:
+
+```bash
+dpkg -l | grep -Ei 'mysql|mariadb'
+```
+
+List package files:
+
+```bash
+dpkg -L mysql-server
+```
+
+Replace the package name with the actual installed package.
+
+## 3.6 Ubuntu service names
+
+Common unit names:
+- MySQL: `mysql.service`
+- MariaDB: `mariadb.service`
+
+Confirm locally:
+
+```bash
+systemctl list-unit-files | grep -Ei 'mysql|maria'
+```
+
+## 3.7 Ubuntu configuration locations
+
+Common paths include:
+- `/etc/mysql/my.cnf`
+- `/etc/mysql/mysql.conf.d/mysqld.cnf`
+- `/etc/mysql/mariadb.conf.d/`
+- `/var/lib/mysql`
+
+Exact file layout depends on the product and package version. Use `mysqld --verbose --help` or `mariadbd --verbose --help` and inspect package configuration to understand which files are read.
+
+# 4. Installation on AlmaLinux
+
+## 4.1 AlmaLinux package management
+
+AlmaLinux uses RPM packages and DNF.
+
+Update package metadata:
+
+```bash
+sudo dnf makecache
+```
+
+Search packages:
+
+```bash
+dnf search mysql
+dnf search mariadb
+```
+
+Inspect available versions:
+
+```bash
+dnf info mariadb-server
+```
+
+## 4.2 Install MariaDB from AlmaLinux repositories
+
+The distribution may provide MariaDB packages. A representative installation is:
+
+```bash
+sudo dnf install mariadb-server
+```
+
+Start and enable the service:
+
+```bash
+sudo systemctl enable --now mariadb
+```
+
+Verify:
+
+```bash
+mariadb --version
+sudo systemctl status mariadb --no-pager
+```
+
+The distribution-provided version may not be the latest MariaDB upstream release.
+
+## 4.3 Install Oracle MySQL on AlmaLinux
+
+For Oracle MySQL, use the official MySQL Yum Repository instructions and select a repository configuration that supports the exact AlmaLinux/RHEL-compatible release and required MySQL series.
+
+A typical high-level workflow is:
+
+1. Download the correct repository-release package from the official MySQL download site.
+2. Verify its origin and integrity according to vendor guidance.
+3. Install the repository-release package.
+4. Inspect enabled and disabled MySQL repository channels.
+5. Enable the required MySQL series.
+6. Install the server package.
+7. Start and validate the service.
+
+Repository package filenames and channel-management commands are release-specific. Do not copy an old repository RPM URL from an unrelated tutorial.
+
+After repository setup, package installation commonly uses:
+
+```bash
+sudo dnf install mysql-community-server
+```
+
+Confirm the package name and candidate version using `dnf info` before proceeding.
+
+## 4.4 AlmaLinux configuration and service paths
+
+Common paths may include:
+- `/etc/my.cnf`
+- `/etc/my.cnf.d/`
+- `/var/lib/mysql`
+- `/var/log/`
+
+The exact layout depends on the installed package source and product.
+
+## 4.5 SELinux considerations
+
+AlmaLinux commonly uses SELinux. Check status:
+
+```bash
+getenforce
+sestatus
+```
+
+If moving the data directory or changing service paths, configure the correct SELinux file context using supported policy tools. Do not disable SELinux as a shortcut for database permission problems.
+
+# 5. Installation from Official Packages
+
+## 5.1 Package sources
+
+Database packages may come from:
+- Distribution repositories.
+- Oracle MySQL repositories.
+- MariaDB repositories.
+- Approved internal mirrors.
+- Enterprise subscription repositories.
+
+Choose a source based on support requirements, release lifecycle, security updates and compatibility.
+
+## 5.2 Official MySQL packages
+
+Oracle publishes MySQL Community Server packages and repository information through its official download and documentation sites.
+
+Reference:
+- [MySQL Downloads](https://dev.mysql.com/downloads/)
+- [MySQL APT Repository](https://dev.mysql.com/downloads/repo/apt/)
+- [MySQL Yum Repository](https://dev.mysql.com/downloads/repo/yum/)
+- [MySQL Reference Manual](https://dev.mysql.com/doc/refman/en/)
+
+## 5.3 Official MariaDB packages
+
+MariaDB publishes package repository setup instructions for supported distributions.
+
+Reference:
+- [MariaDB Downloads](https://mariadb.org/download/)
+- [MariaDB Package Repository Setup](https://mariadb.com/docs/server/server-management/install-and-upgrade-mariadb/installing-mariadb/binary-packages/)
+- [MariaDB Server Documentation](https://mariadb.com/docs/server/)
+
+## 5.4 Verify package origin
+
+Ubuntu:
+
+```bash
+apt-cache policy mysql-server
+apt-cache policy mariadb-server
+```
+
+AlmaLinux:
+
+```bash
+dnf repolist --enabled
+dnf info mysql-community-server
+dnf info mariadb-server
+```
+
+Inspect installed package ownership:
+
+```bash
+dpkg -S "$(command -v mysql)" 2>/dev/null || true
+rpm -qf "$(command -v mysql)" 2>/dev/null || true
+```
+
+## 5.5 Package integrity and trust
+
+- Use HTTPS vendor sources.
+- Verify package signatures where provided.
+- Keep repository configuration controlled.
+- Prefer approved mirrors for managed environments.
+- Do not install packages from unknown third-party repositories.
+- Record package versions and repository origin.
+
+# 6. Repository Configuration
+
+## 6.1 Why repositories matter
+
+Repositories define where package managers obtain packages and updates. Incorrect repository configuration can install an unintended major version or mix incompatible packages.
+
+## 6.2 Ubuntu APT repository inspection
+
+```bash
+grep -R --no-filename -E '^(deb |Types:|URIs:|Suites:|Components:)' \
+    /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null
+```
+
+Refresh metadata:
+
+```bash
+sudo apt update
+```
+
+Inspect package candidates:
+
+```bash
+apt-cache policy mysql-server mariadb-server
+```
+
+## 6.3 APT pinning
+
+APT preferences can influence package selection. Use pinning only when the release policy is understood and documented.
+
+Inspect preferences:
+
+```bash
+grep -R . /etc/apt/preferences /etc/apt/preferences.d 2>/dev/null
+```
+
+Avoid ad hoc pinning that silently blocks security updates.
+
+## 6.4 DNF repository inspection
+
+```bash
+dnf repolist --enabled
+dnf repolist --all
+```
+
+Inspect repository files:
+
+```bash
+ls -l /etc/yum.repos.d/
+```
+
+## 6.5 Repository channel selection
+
+For a database vendor repository:
+- Select the intended major release series.
+- Disable unintended series if required by vendor guidance.
+- Confirm the candidate package before installation.
+- Review dependencies and conflicts.
+- Document the repository change.
+
+## 6.6 Avoid mixing products
+
+Do not enable both MySQL and MariaDB repositories and then install packages without understanding conflicts. Package names, file paths, service units and shared client libraries may overlap.
+
+# 7. Database Service Management
+
+## 7.1 Identify installed service
+
+```bash
+systemctl list-unit-files | grep -Ei 'mysql|maria'
+```
+
+## 7.2 Check status
+
+```bash
+sudo systemctl status mysql --no-pager
+sudo systemctl status mariadb --no-pager
+```
+
+One command may report that the unit does not exist. That is expected when the corresponding product is not installed.
+
+## 7.3 Enable at boot
+
+```bash
+sudo systemctl enable mysql
+sudo systemctl enable mariadb
+```
+
+Enable and start the correct service:
+
+```bash
+sudo systemctl enable --now mysql
+```
+
+## 7.4 Check service state
+
+```bash
+systemctl is-active mysql
+systemctl is-enabled mysql
+```
+
+## 7.5 Inspect service definition
+
+```bash
+systemctl cat mysql
+systemctl show mysql
+```
+
+For MariaDB:
+
+```bash
+systemctl cat mariadb
+```
+
+## 7.6 Service dependencies and overrides
+
+Systemd drop-in overrides can customize service behavior. Use them only when required and preserve package defaults.
+
+Inspect drop-ins:
+
+```bash
+systemctl show mysql -p DropInPaths
+```
+
+After changing a unit or drop-in:
+
+```bash
+sudo systemctl daemon-reload
+```
+
+`daemon-reload` reloads systemd unit definitions. It does not reload database server configuration.
+
+# 8. MySQL Directory Structure
+
+## 8.1 Common MySQL paths
+
+A package installation may use:
+
+| Path | Purpose |
+|---|---|
+| `/etc/mysql/` | Configuration directory on many Debian-family systems |
+| `/etc/my.cnf` | Main configuration on some RPM-family installations |
+| `/var/lib/mysql/` | Common data directory |
+| `/var/log/mysql/` | Possible error or other log directory |
+| `/run/mysqld/` | Runtime socket/PID directory on some systems |
+| `/usr/bin/` | Client utilities |
+| `/usr/sbin/` | Server and administration binaries |
+
+These are common patterns, not guaranteed universal paths.
+
+## 8.2 Discover actual paths
+
+From SQL:
+
+```sql
+SHOW VARIABLES WHERE Variable_name IN
+('datadir','socket','pid_file','log_error','basedir','plugin_dir');
+```
+
+From Linux:
+
+```bash
+command -v mysql
+command -v mysqld
+systemctl cat mysql
+```
+
+## 8.3 MySQL data directory contents
+
+Depending on release and configuration, the data directory may contain:
+- System schema files.
+- User databases and tablespaces.
+- InnoDB system and redo files.
+- Undo tablespaces.
+- Binary logs, if configured there.
+- Temporary or runtime-related files.
+
+Do not manually edit, move or delete files inside the data directory while the server is running.
+
+## 8.4 Inspect directory size
+
+```bash
+sudo du -sh /var/lib/mysql
+sudo du -xhd1 /var/lib/mysql 2>/dev/null | sort -h
+```
+
+Use the actual `datadir` path.
+
+# 9. MariaDB Directory Structure
+
+## 9.1 Common MariaDB paths
+
+MariaDB installations may use paths such as:
+
+| Path | Purpose |
+|---|---|
+| `/etc/mysql/` | Configuration directory on Debian-family systems |
+| `/etc/my.cnf` | Main configuration on some RPM-family systems |
+| `/etc/my.cnf.d/` | Configuration fragments on some RPM-family systems |
+| `/var/lib/mysql/` | Common data directory |
+| `/var/log/mariadb/` | Possible log directory |
+| `/run/mariadb/` | Possible runtime directory |
+| `/usr/bin/` | Client utilities |
+| `/usr/sbin/` | Server binary |
+
+Actual locations depend on package source and distribution.
+
+## 9.2 Discover MariaDB paths
+
+```sql
+SHOW VARIABLES WHERE Variable_name IN
+('datadir','socket','pid_file','log_error','basedir','plugin_dir');
+```
+
+Linux inspection:
+
+```bash
+command -v mariadb
+command -v mariadbd
+systemctl cat mariadb
+```
+
+## 9.3 Compare MySQL and MariaDB layouts
+
+The broad directory concepts are similar, but exact files, filenames and internal data formats can differ. Never infer product identity from a directory name alone.
+
+# 10. Data Directory Configuration
+
+## 10.1 What is the data directory?
+
+The data directory stores database-managed persistent files. It is one of the most important paths in a database deployment.
+
+Check current path:
+
+```sql
+SHOW VARIABLES LIKE 'datadir';
+```
+
+## 10.2 Data directory planning
+
+Before selecting a path, consider:
+- Dedicated filesystem or logical volume.
+- Capacity and growth.
+- IOPS and latency.
+- Filesystem support.
+- Backup destination separation.
+- Mount availability during boot.
+- Ownership and permissions.
+- SELinux or AppArmor policy.
+- Recovery and restore process.
+
+Avoid placing production database data on an unmonitored root filesystem.
+
+## 10.3 Example configuration
+
+Illustrative server configuration:
+
+```ini
+[mysqld]
+datadir=/data/mysql
+```
+
+The exact option is supported by common MySQL and MariaDB server releases, but confirm the target product documentation and packaging.
+
+## 10.4 Controlled data-directory migration
+
+A production migration requires a planned procedure. A high-level sequence is:
+
+1. Verify a recoverable backup.
+2. Record current database version and configuration.
+3. Confirm target filesystem and mount options.
+4. Stop the database cleanly.
+5. Copy data using a method appropriate to the database and filesystem.
+6. Preserve ownership, permissions, ACLs and required attributes.
+7. Configure the new `datadir`.
+8. Apply SELinux/AppArmor policy where applicable.
+9. Confirm the mount is available before service startup.
+10. Start the database and inspect logs.
+11. Validate databases, tables, users, replication and application access.
+12. Retain the old copy until acceptance and rollback criteria are met.
+
+Do not copy a live data directory with ordinary `cp` and assume the result is a consistent backup.
+
+## 10.5 Mount dependency
+
+If `/data/mysql` is a separate filesystem, systemd must not start the database against an empty directory before the volume is mounted. Use correct mount configuration and service dependencies, and test boot behavior.
+
+## 10.6 Ownership and access
+
+A common service account is `mysql`, but verify it:
+
+```bash
+id mysql
+stat /data/mysql
+namei -l /data/mysql
+```
+
+Set ownership only after confirming the exact path and service account. Apply security labels where required.
+
+# 11. my.cnf Configuration
+
+## 11.1 What is my.cnf?
+
+`my.cnf` is a commonly used MySQL-family option-file name. It may include settings for clients, server processes and utilities.
+
+Typical sections:
+
+```ini
+[client]
+port=3306
+socket=/run/mysqld/mysqld.sock
+
+[mysqld]
+port=3306
+datadir=/var/lib/mysql
+socket=/run/mysqld/mysqld.sock
+```
+
+Do not assume all sections or settings apply to every binary.
+
+## 11.2 Configuration include files
+
+A main file may include additional directories or files. Inspect the actual file:
+
+```bash
+sudo cat /etc/my.cnf
+sudo cat /etc/mysql/my.cnf
+```
+
+Common directories:
+- `/etc/mysql/conf.d/`
+- `/etc/mysql/mysql.conf.d/`
+- `/etc/mysql/mariadb.conf.d/`
+- `/etc/my.cnf.d/`
+
+Use the directories actually present on the host.
+
+## 11.3 Determine option-file search paths
+
+MySQL:
+
+```bash
+mysqld --verbose --help 2>/dev/null | head -n 40
+```
+
+MariaDB:
+
+```bash
+mariadbd --verbose --help 2>/dev/null | head -n 40
+```
+
+For more complete output, inspect the server help carefully. The command can be expensive in output size but should not start the server.
+
+## 11.4 Configuration precedence
+
+Options can be supplied from multiple files and command-line arguments. Later or higher-precedence values can override earlier values. Verify the effective setting rather than assuming one file controls it.
+
+## 11.5 Validate configuration changes
+
+Before restarting:
+- Check spelling and supported variable names.
+- Confirm values match the installed release.
+- Check option-file section names.
+- Review included files.
+- Preserve a copy of the previous configuration.
+- Plan a rollback.
+- Use a maintenance window if the change can interrupt service.
+
+# 12. mysqld.cnf Configuration
+
+## 12.1 Purpose
+
+On many Ubuntu package installations, `mysqld.cnf` is a server-specific configuration file located under:
+
+```text
+/etc/mysql/mysql.conf.d/mysqld.cnf
+```
+
+The file commonly contains a `[mysqld]` section.
+
+MariaDB may use a different include directory and filename. Do not assume a MySQL path exists on MariaDB systems.
+
+## 12.2 Example server configuration
+
+The following is an illustrative baseline, not a universal production tuning profile:
+
+```ini
+[mysqld]
+user=mysql
+port=3306
+bind-address=127.0.0.1
+datadir=/var/lib/mysql
+socket=/run/mysqld/mysqld.sock
+
+# Keep server logs and operational settings explicit.
+log_error=/var/log/mysql/error.log
+```
+
+The log path must exist and be accessible under the service's security policy. Package defaults may use journald or another log path.
+
+## 12.3 Network binding
+
+`bind-address=127.0.0.1` restricts TCP listening to loopback on common releases. For remote clients, use a deliberate private interface or supported binding configuration and firewall restrictions.
+
+Do not set `0.0.0.0` unless all network controls and exposure requirements have been reviewed.
+
+## 12.4 Avoid copying generic tuning profiles
+
+A configuration from another server may be inappropriate because of differences in:
+- RAM.
+- CPU and NUMA.
+- Storage latency.
+- Workload.
+- Connection concurrency.
+- Database version.
+- Replication topology.
+- Application behavior.
+
+# 13. Server Configuration Parameters
+
+## 13.1 Configuration parameter categories
+
+Common categories include:
+- Paths and files.
+- Connections and networking.
+- InnoDB memory and storage.
+- Logging.
+- Binary logging.
+- Replication.
+- Temporary tables.
+- Timeouts.
+- Security and authentication.
+
+## 13.2 Inspect runtime variables
+
+```sql
+SHOW VARIABLES;
+SHOW VARIABLES LIKE 'max_connections';
+SHOW VARIABLES LIKE 'innodb_buffer_pool_size';
+SHOW VARIABLES LIKE 'log_bin';
+SHOW VARIABLES LIKE 'tmpdir';
+```
+
+## 13.3 Inspect server status
+
+```sql
+SHOW GLOBAL STATUS;
+SHOW GLOBAL STATUS LIKE 'Threads_connected';
+SHOW GLOBAL STATUS LIKE 'Connections';
+SHOW GLOBAL STATUS LIKE 'Uptime';
+```
+
+## 13.4 Example parameters to understand
+
+| Parameter | Purpose | DBA consideration |
+|---|---|---|
+| `datadir` | Database data path | Mount, ownership, recovery |
+| `port` | TCP listener port | Firewall and client configuration |
+| `socket` | Local Unix socket path | Directory permissions and client path |
+| `bind-address` | Network interfaces | Exposure and reachability |
+| `max_connections` | Concurrent client limit | Memory and workload impact |
+| `innodb_buffer_pool_size` | InnoDB cache capacity | RAM budget and workload |
+| `tmpdir` | Temporary-file location | Capacity and I/O performance |
+| `log_error` | Error-log destination | Diagnostics and log rotation |
+| `server_id` | Replication identity in relevant configurations | Unique topology identity |
+| `log_bin` | Binary logging | Recovery, replication and storage |
+
+Support, defaults and dynamic behavior can vary by version and product.
+
+## 13.5 Global and session scope
+
+Some variables can be set globally, some per session and some only at startup. Inspect variable metadata and vendor documentation before changing values.
+
+Examples:
+
+```sql
+SHOW GLOBAL VARIABLES LIKE 'max_connections';
+SHOW SESSION VARIABLES LIKE 'sql_mode';
+```
+
+## 13.6 Dynamic versus startup-only variables
+
+A dynamic variable may be changed at runtime using a supported SQL statement, while a startup-only variable requires a configuration change and restart.
+
+Do not assume `SET GLOBAL` changes persistent configuration. Persist supported changes using the product's documented mechanism or option files.
+
+## 13.7 Memory budgeting
+
+Do not assign nearly all physical RAM to the InnoDB buffer pool without accounting for:
+- Operating system.
+- Connection and per-session memory.
+- Temporary tables.
+- Performance Schema.
+- Replication threads.
+- Backup and monitoring agents.
+- Kernel page cache and other services.
+
+Calculate memory using realistic concurrency and test under load.
+
+# 14. Port and Network Configuration
+
+## 14.1 Default TCP port
+
+MySQL and MariaDB commonly use TCP port `3306`.
+
+Check runtime value:
+
+```sql
+SHOW VARIABLES LIKE 'port';
+SHOW VARIABLES LIKE 'bind_address';
+```
+
+## 14.2 Check listening sockets
+
+```bash
+sudo ss -lntp | grep 3306
+```
+
+## 14.3 Configure port
+
+Illustrative option-file entry:
+
+```ini
+[mysqld]
+port=3306
+```
+
+A custom port can be used, but update clients, monitoring, firewall rules and replication configuration consistently.
+
+## 14.4 Configure bind address
+
+Example loopback-only listener:
+
+```ini
+[mysqld]
+bind-address=127.0.0.1
+```
+
+For a private interface, use the host's actual address and verify that the address exists when the service starts.
+
+## 14.5 Test TCP connectivity
+
+From the database host:
+
+```bash
+nc -vz 127.0.0.1 3306
+```
+
+From an approved client:
+
+```bash
+nc -vz db01.example.internal 3306
+```
+
+Then test an authenticated SQL session. TCP reachability alone does not prove authentication or query health.
+
+## 14.6 Network checklist
+
+- [ ] Correct IP and DNS.
+- [ ] Correct server port.
+- [ ] Correct bind address.
+- [ ] Firewall permits only required sources.
+- [ ] Cloud security rules reviewed, if applicable.
+- [ ] TLS requirements met.
+- [ ] Client connection tested.
+- [ ] Public exposure avoided unless explicitly required and secured.
+
+# 15. Socket Configuration
+
+## 15.1 What is a Unix socket?
+
+A Unix-domain socket is a local inter-process communication endpoint. Local database clients can connect through a socket without using TCP.
+
+## 15.2 Inspect socket path
+
+```sql
+SHOW VARIABLES LIKE 'socket';
+```
+
+Linux:
+
+```bash
+sudo ss -lx | grep -Ei 'mysql|maria'
+```
+
+## 15.3 Configure socket
+
+Illustrative configuration:
+
+```ini
+[mysqld]
+socket=/run/mysqld/mysqld.sock
+
+[client]
+socket=/run/mysqld/mysqld.sock
+```
+
+Server and client socket paths must agree when a local socket connection is intended.
+
+## 15.4 Connect using a socket
+
+```bash
+mysql --protocol=SOCKET --socket=/run/mysqld/mysqld.sock -u admin -p
+```
+
+MariaDB client:
+
+```bash
+mariadb --protocol=SOCKET --socket=/run/mysqld/mysqld.sock -u admin -p
+```
+
+## 15.5 Connect using TCP
+
+```bash
+mysql --protocol=TCP -h 127.0.0.1 -P 3306 -u admin -p
+```
+
+`localhost` may cause clients to choose a Unix socket, while `127.0.0.1` generally selects TCP. Use an explicit protocol when diagnosing connection differences.
+
+## 15.6 Socket troubleshooting
+
+Check:
+- Server process state.
+- Actual socket variable.
+- Socket file existence.
+- Parent directory permissions.
+- Client defaults.
+- Runtime directory creation.
+- AppArmor or SELinux policy.
+
+# 16. Starting and Stopping Database Services
+
+## 16.1 Start service
+
+MySQL:
+
+```bash
+sudo systemctl start mysql
+```
+
+MariaDB:
+
+```bash
+sudo systemctl start mariadb
+```
+
+## 16.2 Stop service
+
+```bash
+sudo systemctl stop mysql
+```
+
+or:
+
+```bash
+sudo systemctl stop mariadb
+```
+
+Use the correct service name.
+
+## 16.3 Restart service
+
+```bash
+sudo systemctl restart mysql
+```
+
+A restart interrupts active database connections. Coordinate with application owners and use a maintenance window.
+
+## 16.4 Enable service at boot
+
+```bash
+sudo systemctl enable mysql
+```
+
+## 16.5 Graceful database shutdown
+
+Systemd stop operations normally invoke the service's configured shutdown handling. Avoid force-killing the database process as a routine technique.
+
+## 16.6 Validate after startup
+
+```bash
+systemctl is-active mysql
+journalctl -u mysql -n 100 --no-pager
+```
+
+Then connect:
+
+```bash
+mysql -e "SELECT VERSION(), NOW();"
+```
+
+Authentication options may need adjustment for the local account.
+
+# 17. Configuration Reloading
+
+## 17.1 Reload versus restart
+
+A reload asks a service to re-read supported configuration without a full stop/start. A restart stops and starts the service.
+
+Not every MySQL or MariaDB setting supports reload. Many server options are startup-only.
+
+## 17.2 Check systemd reload support
+
+```bash
+systemctl show mysql -p CanReload
+systemctl cat mysql
+```
+
+This indicates systemd unit capabilities, not necessarily whether a particular database option is dynamically reloadable.
+
+## 17.3 Dynamic SQL changes
+
+Some variables can be changed at runtime:
+
+```sql
+SET GLOBAL max_connections = 300;
+```
+
+Use only after checking that the variable is dynamic and the value is suitable for the host. This example is illustrative and is not a recommended universal setting.
+
+A runtime change may not survive restart unless persisted through a supported mechanism.
+
+## 17.4 Persisted configuration
+
+Depending on product and version, supported mechanisms may include:
+- Option files.
+- `SET PERSIST` for supported MySQL releases and variables.
+- Product-specific configuration management.
+
+Check product-specific documentation before using persistent SQL configuration features. MySQL and MariaDB support and syntax are not identical.
+
+## 17.5 Configuration change workflow
+
+1. Identify the parameter and desired outcome.
+2. Check product/version support.
+3. Check dynamic or startup-only behavior.
+4. Record current value.
+5. Back up the configuration file.
+6. Apply one controlled change.
+7. Validate configuration syntax where possible.
+8. Reload or restart as required.
+9. Verify runtime value.
+10. Monitor performance and errors.
+11. Record rollback instructions.
+
+# 18. Multiple Database Instances
+
+## 18.1 Why run multiple instances?
+
+Multiple instances on one Linux host may be used for:
+- Development and testing.
+- Application isolation.
+- Version compatibility testing.
+- Separate workloads.
+- Migration validation.
+
+For production, separate hosts or containers/VMs may provide stronger isolation depending on operational requirements.
+
+## 18.2 Required separation
+
+Each instance needs distinct:
+- Data directory.
+- TCP port.
+- Unix socket.
+- PID file.
+- Error log.
+- Server ID where replication uses it.
+- Runtime directory.
+- Configuration file.
+- Service unit or instance definition.
+
+Also plan separate resource budgets and backup paths.
+
+## 18.3 Example instance layout
+
+```text
+/etc/mysql/instance-a.cnf
+/etc/mysql/instance-b.cnf
+
+/data/mysql/instance-a/
+/data/mysql/instance-b/
+
+/run/mysqld/instance-a.sock
+/run/mysqld/instance-b.sock
+
+3306 - Instance A
+3307 - Instance B
+```
+
+This is a conceptual layout. Exact service management and option-file syntax depend on product and packaging.
+
+## 18.4 Example configuration for two instances
+
+Instance A:
+
+```ini
+[mysqld]
+datadir=/data/mysql/instance-a
+port=3306
+socket=/run/mysqld/instance-a.sock
+pid-file=/run/mysqld/instance-a.pid
+log-error=/var/log/mysql/instance-a-error.log
+```
+
+Instance B:
+
+```ini
+[mysqld]
+datadir=/data/mysql/instance-b
+port=3307
+socket=/run/mysqld/instance-b.sock
+pid-file=/run/mysqld/instance-b.pid
+log-error=/var/log/mysql/instance-b-error.log
+```
+
+Each instance must be initialized separately using the correct product/version initialization procedure. Never point two running server processes at the same data directory.
+
+## 18.5 Start with an explicit option file
+
+A server can be started with an explicit option file, for example:
+
+```bash
+mysqld --defaults-file=/etc/mysql/instance-a.cnf
+```
+
+This is a conceptual foreground invocation, not a complete production service definition. Service supervision, user permissions, runtime directories and startup ordering must be designed.
+
+## 18.6 Multiple instance risks
+
+- Memory oversubscription.
+- CPU contention.
+- Disk I/O contention.
+- Port or socket collisions.
+- Incorrect service restart.
+- Backup targeting the wrong instance.
+- Confusing client defaults.
+- Shared log or runtime paths.
+
+## 18.7 Instance-specific client connection
+
+```bash
+mysql --protocol=TCP -h 127.0.0.1 -P 3307 -u admin -p
+```
+
+Use explicit host, port, socket and option-file selection in scripts to avoid connecting to the wrong instance.
+
+# 19. MySQL and MariaDB Version Management
+
+## 19.1 Why version management matters
+
+Version choice affects:
+- Feature availability.
+- Security fixes.
+- Bug fixes.
+- Client compatibility.
+- Replication compatibility.
+- Backup and restore behavior.
+- Upgrade path.
+- Support lifecycle.
+
+## 19.2 Check installed versions
+
+```bash
+mysql --version
+mysqld --version
+mariadb --version
+mariadbd --version
+```
+
+SQL:
+
+```sql
+SELECT VERSION();
+SELECT @@version_comment;
+```
+
+## 19.3 Check package versions
+
+Ubuntu:
+
+```bash
+dpkg -l | grep -Ei 'mysql|mariadb'
+apt-cache policy mysql-server mariadb-server
+```
+
+AlmaLinux:
+
+```bash
+rpm -qa | grep -Ei 'mysql|mariadb'
+dnf info installed mysql-community-server
+dnf info installed mariadb-server
+```
+
+## 19.4 Patch management
+
+A safe database patch workflow:
+1. Identify current version and package origin.
+2. Read release notes and security advisories.
+3. Review supported upgrade path.
+4. Check client, connector and application compatibility.
+5. Verify backup and restore readiness.
+6. Test in staging.
+7. Review replication and HA implications.
+8. Schedule maintenance if needed.
+9. Apply update using the approved package manager.
+10. Validate service, SQL, replication and application behavior.
+
+## 19.5 Avoid blind upgrades
+
+Do not run unattended major-version upgrades on a production database without review. A package update may include database format changes or require an upgrade step.
+
+## 19.6 Downgrades
+
+Database downgrades are often more constrained than upgrades. Do not assume that installing an older package against a newer data directory is safe. Use the vendor's documented downgrade or logical migration procedure.
+
+## 19.7 MySQL versus MariaDB versioning
+
+MySQL and MariaDB have independent release numbers and lifecycle policies. Similar version numbers do not mean equivalent features or compatible data directories.
+
+## 19.8 Version inventory
+
+Maintain a record containing:
+- Product.
+- Exact server version.
+- Package version.
+- Repository origin.
+- OS release.
+- Configuration revision.
+- Upgrade date.
+- Backup reference.
+- Application compatibility notes.
+
+# 20. Initial Security Configuration
+
+## 20.1 Security objectives
+
+Initial hardening should:
+- Remove unnecessary access.
+- Protect administrative credentials.
+- Restrict network exposure.
+- Configure secure authentication.
+- Protect data and configuration files.
+- Enable appropriate logging.
+- Establish backup and recovery.
+- Keep the server patched.
+
+## 20.2 MySQL initial security
+
+Depending on package and release, MySQL installation may provide a secure installation utility:
+
+```bash
+sudo mysql_secure_installation
+```
+
+Check the installed version's documentation for the supported prompts and behavior. Do not assume every release asks the same questions.
+
+Connect locally:
+
+```bash
+sudo mysql
+```
+
+Review accounts:
+
+```sql
+SELECT user, host, plugin
+FROM mysql.user
+ORDER BY user, host;
+```
+
+System table columns can vary by release. Use documented account-management statements rather than editing grant tables directly.
+
+## 20.3 MariaDB initial security
+
+MariaDB commonly provides:
+
+```bash
+sudo mariadb-secure-installation
+```
+
+Some packages may also expose a compatibility command named `mysql_secure_installation`.
+
+Follow the installed version's prompts and documentation. Prompt wording and authentication defaults can change across releases.
+
+## 20.4 Remove anonymous accounts and test objects
+
+Use the vendor's secure installation utility or documented account-management statements. Verify the actual accounts and databases before removing anything.
+
+Do not delete accounts based solely on an assumed default state.
+
+## 20.5 Root account and administrative access
+
+- Understand local socket-based administrative authentication.
+- Avoid sharing the database root account with applications.
+- Create named DBA accounts.
+- Grant only required privileges.
+- Use separate accounts for applications, monitoring, backup and replication.
+- Protect credentials using approved secret-management methods.
+
+## 20.6 Review database accounts
+
+```sql
+SELECT user, host
+FROM mysql.user
+ORDER BY user, host;
+```
+
+This query is commonly supported, but system-table visibility and columns can vary. Prefer supported account-management commands for changes.
+
+## 20.7 Create a named DBA account
+
+Illustrative SQL:
+
+```sql
+CREATE USER 'dba_admin'@'localhost'
+IDENTIFIED BY 'REPLACE_WITH_A_STRONG_SECRET';
+```
+
+Grant only the privileges required for the administrator's role. A full administrative grant is intentionally not included as a default because production privilege requirements vary.
+
+Do not put real passwords into scripts, shell history or shared documents.
+
+## 20.8 Network hardening
+
+- Bind to a private interface or loopback when possible.
+- Restrict TCP 3306 at host and network firewalls.
+- Avoid public database exposure.
+- Use TLS for remote database connections according to policy.
+- Restrict replication and administrative sources.
+- Review cloud security groups if hosted in a cloud.
+
+## 20.9 File security
+
+Check:
+- Data directory ownership.
+- Configuration-file permissions.
+- Backup permissions.
+- Private key and certificate permissions.
+- Log access.
+- SELinux or AppArmor policy.
+
+Example inspection:
+
+```bash
+sudo stat /var/lib/mysql
+sudo stat /etc/mysql/my.cnf
+```
+
+Use the actual paths on the host.
+
+## 20.10 TLS overview
+
+TLS protects data in transit between clients and the database server. Configure server certificates, trusted CA material and client verification according to the product's documentation.
+
+TLS does not replace:
+- Network access control.
+- Strong authentication.
+- Least-privilege authorization.
+- Encryption at rest.
+- Backup protection.
+
+## 20.11 Initial hardening checklist
+
+- [ ] Correct product and supported version installed.
+- [ ] Vendor or approved repository used.
+- [ ] Unnecessary test or anonymous access reviewed.
+- [ ] Named DBA accounts created.
+- [ ] Application accounts use least privilege.
+- [ ] Root/admin access restricted.
+- [ ] Remote access restricted by network policy.
+- [ ] TLS requirements configured.
+- [ ] Data and configuration permissions checked.
+- [ ] Logs and monitoring enabled.
+- [ ] Backup completed and restore procedure tested.
+- [ ] Security update process documented.
+
+---
+
+# Installation and Configuration Validation
+
+Use this sequence after a fresh installation.
+
+## Operating system and package
+
+```bash
+cat /etc/os-release
+uname -r
+```
+
+Ubuntu:
+
+```bash
+dpkg -l | grep -Ei 'mysql|mariadb'
+apt-cache policy mysql-server mariadb-server
+```
+
+AlmaLinux:
+
+```bash
+rpm -qa | grep -Ei 'mysql|mariadb'
+dnf repolist --enabled
+```
+
+## Service
+
+```bash
+systemctl status mysql --no-pager
+systemctl status mariadb --no-pager
+```
+
+## SQL
+
+```sql
+SELECT VERSION();
+SHOW VARIABLES LIKE 'datadir';
+SHOW VARIABLES LIKE 'port';
+SHOW VARIABLES LIKE 'socket';
+SHOW VARIABLES LIKE 'bind_address';
+SHOW VARIABLES LIKE 'log_error';
+```
+
+## Network
+
+```bash
+sudo ss -lntup | grep -E '3306|3307'
+```
+
+## Storage
+
+```bash
+df -hT
+df -i
+findmnt
+```
+
+## Logs
+
+```bash
+sudo journalctl -u mysql -n 100 --no-pager
+sudo journalctl -u mariadb -n 100 --no-pager
+```
+
+Use the correct service and inspect the configured database error log as well.
+
+---
+
+# Troubleshooting Scenarios
+
+## Scenario 1 – Package not found
+
+**Possible causes**
+- Package metadata is stale.
+- Repository is not enabled.
+- OS release is unsupported by the repository.
+- Package name differs.
+- Repository key or metadata configuration is invalid.
+
+**Checks**
+
+```bash
+sudo apt update
+apt-cache policy mysql-server
+dnf repolist --enabled
+dnf search mysql
+```
+
+**Resolution:** Verify the OS release and use the vendor's supported repository instructions. Do not add a random repository to bypass the issue.
+
+## Scenario 2 – Service unit not found
+
+**Possible causes**
+- Server package is not installed.
+- Different product service name.
+- Package installation incomplete.
+
+**Checks**
+
+```bash
+systemctl list-unit-files | grep -Ei 'mysql|maria'
+dpkg -l | grep -Ei 'mysql|mariadb'
+rpm -qa | grep -Ei 'mysql|mariadb'
+```
+
+## Scenario 3 – Database fails after configuration change
+
+**Possible causes**
+- Invalid option.
+- Unsupported parameter.
+- Incorrect section.
+- Typographical error.
+- File permissions or security policy.
+
+**Checks**
+
+```bash
+sudo journalctl -u mysql -n 200 --no-pager
+```
+
+Review the database error log and revert the last controlled change if needed.
+
+## Scenario 4 – Port already in use
+
+Check:
+
+```bash
+sudo ss -lntp | grep ':3306'
+```
+
+Identify the owning process. Do not kill it until you know which application owns the port. Resolve the conflict by correcting the intended service or port design.
+
+## Scenario 5 – Cannot connect using socket
+
+Check the server's socket variable, client defaults, socket file and parent-directory permissions. Compare an explicit socket connection with an explicit TCP connection.
+
+## Scenario 6 – Cannot connect remotely
+
+Check:
+1. Database service is active.
+2. Database listens on the intended interface.
+3. Correct port is configured.
+4. Host firewall permits the source.
+5. Network firewall/security group permits the source.
+6. DNS resolves correctly.
+7. Database account permits the client host.
+8. TLS requirements are satisfied.
+
+## Scenario 7 – Permission denied on data directory
+
+Check:
+
+```bash
+id mysql
+namei -l /var/lib/mysql
+stat /var/lib/mysql
+```
+
+Also inspect SELinux or AppArmor. Do not solve the issue with broad recursive permission changes.
+
+## Scenario 8 – Service starts against an empty data directory
+
+A missing or late-mounted data volume can cause a service to see an empty path. Stop and investigate before initializing anything. Confirm mount state and data location; do not initialize a replacement directory over the intended production data.
+
+## Scenario 9 – Wrong database version installed
+
+Inspect package origin, repository configuration and exact installed version. Plan a supported package transition or logical migration. Do not point a different product/version at the existing data directory.
+
+## Scenario 10 – Configuration change did not take effect
+
+Check whether the parameter is dynamic or startup-only, whether the correct file is included, whether a later file overrides it, and what value the server reports at runtime.
+
+---
+
+# Practical DBA Labs
+
+Perform labs on disposable VMs. Use separate VMs or snapshots when comparing products.
+
+## Lab 1 – Prepare Ubuntu host
+
+Record OS release, kernel, CPU, memory, disks and network interfaces.
+
+**Expected outcome:** A documented host baseline.
+
+## Lab 2 – Install MySQL on Ubuntu
+
+Use the distribution package or approved official MySQL repository. Record the repository source and exact package version.
+
+**Expected outcome:** Running MySQL service and successful SQL connection.
+
+## Lab 3 – Install MariaDB on Ubuntu
+
+Use the distribution package or approved MariaDB repository. Record exact version and service name.
+
+**Expected outcome:** Running MariaDB service and successful SQL connection.
+
+## Lab 4 – Install MariaDB on AlmaLinux
+
+Install the supported distribution package and enable the service.
+
+**Expected outcome:** A validated MariaDB installation.
+
+## Lab 5 – Configure Oracle MySQL repository on AlmaLinux
+
+Follow the official repository procedure for the selected OS release and MySQL series.
+
+**Expected outcome:** Correct repository channel and verified package candidate.
+
+## Lab 6 – Inspect package ownership
+
+Identify which package owns the client and server binaries.
+
+**Expected outcome:** Package-source awareness.
+
+## Lab 7 – Map MySQL configuration files
+
+Inspect the main file and all included directories.
+
+**Expected outcome:** A configuration include map.
+
+## Lab 8 – Map MariaDB configuration files
+
+Inspect the actual MariaDB option-file hierarchy.
+
+**Expected outcome:** A product-specific configuration map.
+
+## Lab 9 – Identify database paths
+
+Use SQL to retrieve `datadir`, `socket`, `pid_file`, `log_error` and `basedir`.
+
+**Expected outcome:** A documented path inventory.
+
+## Lab 10 – Change a safe dynamic variable
+
+Select a documented dynamic variable in a lab environment, change it, verify it and restore the original value.
+
+**Expected outcome:** Understand runtime configuration scope.
+
+## Lab 11 – Configure a test TCP port
+
+Change a lab instance to a non-default port and update the client connection.
+
+**Expected outcome:** Correct listener and client connectivity.
+
+## Lab 12 – Compare socket and TCP connections
+
+Connect through the Unix socket and through `127.0.0.1`.
+
+**Expected outcome:** Understand local transport selection.
+
+## Lab 13 – Review service lifecycle
+
+Start, stop, restart and inspect logs for a test database.
+
+**Expected outcome:** Service management competency.
+
+## Lab 14 – Configure a separate data volume
+
+On a disposable VM, prepare a filesystem and mount it using a documented procedure. Do not move production data.
+
+**Expected outcome:** Understand persistent mount planning.
+
+## Lab 15 – Plan two instances
+
+Create separate configuration files and document unique data, port, socket, PID and log paths. Do not start both processes until isolation is verified.
+
+**Expected outcome:** An instance-separation plan.
+
+## Lab 16 – Practice initial security configuration
+
+Run the supported secure installation utility and review accounts, authentication and network access.
+
+**Expected outcome:** Hardened lab installation.
+
+## Lab 17 – Version inventory
+
+Capture product version, package version, repository, OS release and configuration revision.
+
+**Expected outcome:** Repeatable version record.
+
+## Lab 18 – Simulate a bad configuration
+
+In a disposable environment, introduce an invalid option, observe the service failure, inspect logs and restore the previous configuration.
+
+**Expected outcome:** Configuration-failure recovery.
+
+## Lab 19 – Remote connection validation
+
+Restrict a lab database to a private source network and validate firewall, bind address, account host and TLS behavior.
+
+**Expected outcome:** Secure remote connectivity.
+
+## Lab 20 – Build an installation runbook
+
+Write a repeatable installation procedure with prerequisites, commands, validation, rollback and security checks.
+
+**Expected outcome:** A DBA-ready deployment runbook.
+
+---
+
+# Production Installation Checklist
+
+## Planning
+
+- [ ] Product selected: MySQL or MariaDB.
+- [ ] Exact supported version selected.
+- [ ] OS release compatibility checked.
+- [ ] Repository source approved.
+- [ ] Host sizing reviewed.
+- [ ] Storage and mount design approved.
+- [ ] Network and security requirements documented.
+- [ ] Backup and restore plan available.
+
+## Installation
+
+- [ ] Existing packages and data checked.
+- [ ] Correct package source configured.
+- [ ] Package version verified.
+- [ ] Server and client installed.
+- [ ] Correct systemd unit identified.
+- [ ] Service starts successfully.
+- [ ] SQL connection verified.
+
+## Configuration
+
+- [ ] Configuration include hierarchy documented.
+- [ ] Data directory verified.
+- [ ] Socket path verified.
+- [ ] Port and bind address reviewed.
+- [ ] Error logging verified.
+- [ ] Memory settings sized for host and workload.
+- [ ] Startup-only changes scheduled safely.
+- [ ] Configuration backed up and managed.
+
+## Security
+
+- [ ] Initial secure-installation steps completed.
+- [ ] Administrative accounts reviewed.
+- [ ] Named DBA accounts created.
+- [ ] Application accounts use least privilege.
+- [ ] Remote access restricted.
+- [ ] TLS policy reviewed.
+- [ ] Filesystem permissions verified.
+- [ ] SELinux/AppArmor considered.
+- [ ] Security updates planned.
+
+## Operations
+
+- [ ] Monitoring configured.
+- [ ] Backup executed.
+- [ ] Restore tested.
+- [ ] Service startup after reboot tested.
+- [ ] Logs collected.
+- [ ] Version inventory recorded.
+- [ ] Runbook and rollback documented.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What are the main steps before installing MySQL?
+
+Confirm OS support, required version, package source, hardware, storage, network, security, backup and recovery requirements.
+
+## 2. What is the difference between MySQL and MariaDB?
+
+MariaDB originated as a MySQL fork but has its own development, release lifecycle, features and compatibility boundaries. They should be treated as separate products.
+
+## 3. How do you install MySQL on Ubuntu?
+
+Update APT metadata, install the approved MySQL server package or configure the official MySQL APT repository, then verify the package version and service.
+
+## 4. How do you install MariaDB on Ubuntu?
+
+Install `mariadb-server` and the required client package from the approved distribution or MariaDB repository, then validate the `mariadb` service.
+
+## 5. How do you install MariaDB on AlmaLinux?
+
+Use DNF with the supported distribution or MariaDB repository packages, then enable and validate the MariaDB systemd service.
+
+## 6. How do you install Oracle MySQL on AlmaLinux?
+
+Configure the official MySQL Yum Repository for the supported OS release and selected series, verify the candidate package and install `mysql-community-server` where applicable.
+
+## 7. Why should repository origin be checked?
+
+Different repositories can provide different product versions, patch levels and dependencies. Repository origin affects support and upgrade behavior.
+
+## 8. What is the purpose of my.cnf?
+
+It is a commonly used MySQL-family option file that supplies configuration options to server and client programs.
+
+## 9. What is mysqld.cnf?
+
+On many Ubuntu MySQL installations, it is a server-specific configuration file containing options in the `[mysqld]` section.
+
+## 10. Are MySQL and MariaDB configuration directories identical?
+
+No. They can share concepts, but package layouts, included files and supported options vary by product and distribution.
+
+## 11. How do you identify the active data directory?
+
+Run `SHOW VARIABLES LIKE 'datadir';` from the database server.
+
+## 12. What is the database socket?
+
+A Unix-domain socket used by local client processes to communicate with the database server.
+
+## 13. What is the default MySQL port?
+
+The commonly used default TCP port is 3306, though it can be configured differently.
+
+## 14. What does bind-address control?
+
+It controls the network interface or addresses on which the server accepts TCP connections, according to the product and version.
+
+## 15. Why is binding to 0.0.0.0 potentially risky?
+
+It can expose the listener on all IPv4 interfaces. Firewall and network controls must restrict access.
+
+## 16. What is the difference between localhost and 127.0.0.1 in client connections?
+
+`localhost` commonly selects a Unix socket on Linux, while `127.0.0.1` generally uses TCP. Explicit protocol options remove ambiguity.
+
+## 17. What is the difference between reload and restart?
+
+Reload requests supported configuration refresh without a full stop/start; restart stops and starts the service. Many database settings require restart.
+
+## 18. Does systemctl daemon-reload reload MySQL settings?
+
+No. It reloads systemd unit definitions, not database server option files.
+
+## 19. How do you check a service's startup logs?
+
+Use `journalctl -u mysql` or `journalctl -u mariadb` and inspect the configured database error log.
+
+## 20. Can two database instances use the same data directory?
+
+No. Two independent server processes must not operate on the same data directory.
+
+## 21. What must be unique for multiple instances?
+
+At minimum, each needs separate data, port, socket, PID and log paths, plus appropriate configuration and resource isolation.
+
+## 22. Why should a database data directory use a dedicated filesystem?
+
+It can improve capacity isolation, monitoring and storage planning, but the design must account for mount dependencies and recovery.
+
+## 23. What should be considered before moving a data directory?
+
+Backup, clean shutdown, copy consistency, ownership, permissions, mount configuration, security labels, service dependencies and validation.
+
+## 24. Why is a live filesystem copy not automatically a valid database backup?
+
+Files may change during the copy, producing an inconsistent set of data and log files. Use supported backup or snapshot procedures.
+
+## 25. How do you check installed MySQL version?
+
+Use `mysql --version`, `mysqld --version` or `SELECT VERSION()`.
+
+## 26. Why should major-version upgrades be tested?
+
+They can change behavior, data formats, defaults and compatibility. A tested upgrade and recovery plan reduces risk.
+
+## 27. Is downgrading a database package straightforward?
+
+No. Data-directory compatibility and supported downgrade paths are constrained. Follow vendor guidance or use a planned logical migration.
+
+## 28. What is initial secure installation?
+
+It is the process of reviewing default accounts, authentication, administrative access and other initial security settings using the supported utility and documentation.
+
+## 29. Why should applications not use the database root account?
+
+Applications should have narrowly scoped privileges. Shared root credentials create unnecessary risk and make auditing difficult.
+
+## 30. What is TLS used for?
+
+TLS protects database traffic in transit between clients and the server. It does not replace authentication, authorization or encryption at rest.
+
+## 31. How do you check whether MySQL is listening on port 3306?
+
+Use `ss -lntp` and inspect the server's `port` and `bind_address` variables.
+
+## 32. What can cause a service to fail after changing my.cnf?
+
+Invalid syntax, unsupported variables, incorrect section names, bad paths, permissions or security-policy denials.
+
+## 33. What is the purpose of a repository release package?
+
+It configures package-manager repository metadata and signing information so the system can discover and install vendor packages.
+
+## 34. Why should MySQL and MariaDB repositories not be mixed casually?
+
+Their packages may conflict or have different dependencies, service definitions and data compatibility. Mixing can lead to unintended product transitions.
+
+## 35. How do you confirm a configuration value took effect?
+
+Query the runtime variable using `SHOW VARIABLES` and compare it with the intended configuration.
+
+## 36. What is the difference between a dynamic and startup-only variable?
+
+A dynamic variable can be changed while the server runs through a supported mechanism; a startup-only variable requires a server restart.
+
+## 37. Does SET GLOBAL necessarily persist after restart?
+
+No. Runtime changes are not automatically persistent unless a supported persistence mechanism is used.
+
+## 38. Why should configuration files be backed up before editing?
+
+It provides a known rollback point and helps identify exactly what changed during troubleshooting.
+
+## 39. What should be validated after installation?
+
+Version, service state, SQL connectivity, data directory, socket, port, logs, security, storage, backup and monitoring.
+
+## 40. What is the most important rule when replacing MySQL with MariaDB or vice versa?
+
+Treat it as a migration between distinct products. Verify compatibility, use a supported migration process, and maintain tested backups rather than pointing the new server at the old data directory.
+
+---
+
+# Recommended Learning Sequence
+
+1. Understand product and version selection.
+2. Install MySQL on Ubuntu.
+3. Install MariaDB on Ubuntu.
+4. Install MariaDB on AlmaLinux.
+5. Configure and verify the official MySQL repository on AlmaLinux.
+6. Learn package origin and version inspection.
+7. Understand systemd service management.
+8. Map MySQL and MariaDB directory structures.
+9. Identify option-file include order.
+10. Configure data directory, port and socket in a lab.
+11. Understand dynamic and startup-only parameters.
+12. Practice safe configuration reload and restart.
+13. Plan multiple instances with isolated paths.
+14. Review version lifecycle and upgrade safety.
+15. Complete initial security configuration.
+16. Build a repeatable installation runbook.
+
+# Official Documentation and References
+
+## MySQL
+
+- [MySQL Downloads](https://dev.mysql.com/downloads/)
+- [MySQL APT Repository](https://dev.mysql.com/downloads/repo/apt/)
+- [MySQL Yum Repository](https://dev.mysql.com/downloads/repo/yum/)
+- [MySQL Reference Manual](https://dev.mysql.com/doc/refman/en/)
+- [MySQL Server Configuration](https://dev.mysql.com/doc/refman/en/server-configuration.html)
+- [MySQL Secure Deployment](https://dev.mysql.com/doc/refman/en/security.html)
+
+## MariaDB
+
+- [MariaDB Downloads](https://mariadb.org/download/)
+- [MariaDB Server Documentation](https://mariadb.com/docs/server/)
+- [MariaDB Package Installation](https://mariadb.com/docs/server/server-management/install-and-upgrade-mariadb/installing-mariadb/)
+- [MariaDB Server System Variables](https://mariadb.com/docs/server/server-management/variables-and-modes/server-system-variables/)
+
+## Linux distributions
+
+- [Ubuntu Server Documentation](https://documentation.ubuntu.com/server/)
+- [AlmaLinux Documentation](https://wiki.almalinux.org/)
+- [systemd Manual](https://www.freedesktop.org/software/systemd/man/)
+
+---
+
+**Module 03 complete – MySQL and MariaDB Installation and Configuration.**
+
+Next recommended module: **Module 04 – MySQL and MariaDB Architecture and Internals**, covering client/server architecture, connection handling, SQL processing, storage engines, InnoDB internals, memory structures, redo and undo logging, binary logging, background threads and internal system components.

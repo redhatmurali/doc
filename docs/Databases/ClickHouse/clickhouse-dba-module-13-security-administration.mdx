@@ -1,0 +1,1832 @@
+---
+title: Module 13 – ClickHouse Security Administration
+description: Practical ClickHouse DBA security guide covering authentication, LDAP, RBAC, grants, row policies, quotas, network controls, TLS, encryption, auditing, hardening and production security.
+sidebar_position: 13
+---
+
+# Module 13 – ClickHouse Security Administration
+
+## Module objectives
+
+After completing this module, you should be able to:
+
+- Explain the ClickHouse security architecture and its trust boundaries.
+- Configure and manage database users and authentication methods.
+- Understand password authentication and LDAP integration.
+- Implement role-based access control (RBAC).
+- Grant and revoke privileges safely.
+- Apply row-level security policies.
+- Configure quotas and resource restrictions.
+- Restrict network and host access.
+- Secure native and HTTP connections with TLS.
+- Understand encryption at rest and key-management requirements.
+- Enable audit logging and review access activity.
+- Harden a ClickHouse deployment and monitor security events.
+- Develop a production security baseline and operational checklist.
+
+> **Version and deployment note:** Authentication methods, configuration syntax, access-storage behavior, LDAP options, TLS settings and encryption capabilities vary by ClickHouse version and deployment model. Validate every setting against the documentation for the installed release. Test security changes in a non-production environment before rollout.
+
+> **Security principle:** Apply least privilege, encrypt traffic, protect credentials and keys, monitor privileged activity, and test that controls work. A configuration file containing a security setting is not proof that the control is effective.
+
+# 1. ClickHouse Security Architecture
+
+ClickHouse security is implemented through multiple controls rather than a single perimeter.
+
+## 1.1 Main security layers
+
+| Layer | Security purpose |
+|---|---|
+| Identity | Identify users and service accounts |
+| Authentication | Verify user identity |
+| Authorization | Determine permitted operations |
+| Row policies | Restrict visible rows |
+| Quotas and limits | Control resource consumption |
+| Network | Restrict reachable interfaces and clients |
+| Transport encryption | Protect data in transit |
+| Storage protection | Protect data and backups at rest |
+| Auditing | Record and investigate activity |
+| Operating system | Protect processes, files and credentials |
+
+## 1.2 Security request flow
+
+```text
+Client / Application
+        |
+        v
+Network firewall and access boundary
+        |
+        v
+TLS-protected connection
+        |
+        v
+ClickHouse authentication
+        |
+        v
+User identity and assigned roles
+        |
+        v
+Privileges and row policies
+        |
+        v
+Quota and resource controls
+        |
+        v
+Query execution and audit records
+```
+
+## 1.3 Security components
+
+Important components include:
+
+- Users and authentication settings.
+- Roles and grants.
+- Row policies.
+- Settings profiles and quotas.
+- Host restrictions.
+- Server listener configuration.
+- TLS certificates and private keys.
+- Access-control storage.
+- Server and query logs.
+- Operating-system permissions and firewall rules.
+
+## 1.4 Trust boundaries
+
+Identify and document:
+- Application-to-database connections.
+- DBA administrative access.
+- Replication and inter-node traffic.
+- Keeper communication.
+- Monitoring and metrics endpoints.
+- Backup and object-storage access.
+- LDAP or identity-provider connectivity.
+
+Do not assume that internal network traffic is automatically trusted.
+
+## 1.5 Security design baseline
+
+- Use named individual DBA accounts.
+- Use separate service accounts for applications.
+- Avoid shared administrator credentials.
+- Grant only required database and table privileges.
+- Require encrypted client connections.
+- Restrict listening interfaces and firewall sources.
+- Protect configuration files and private keys.
+- Retain security logs and monitor privileged operations.
+- Review access periodically and after staff or application changes.
+
+# 2. User Authentication
+
+Authentication verifies the identity of a client before ClickHouse authorizes requests.
+
+## 2.1 Authentication methods
+
+Depending on version and deployment, ClickHouse can support methods such as:
+
+- Password-based authentication.
+- LDAP-backed authentication.
+- Other supported external or certificate-related authentication integrations.
+
+Check the installed release documentation for the supported methods and exact syntax.
+
+## 2.2 Inspect users
+
+```sql
+SHOW USERS;
+```
+
+Inspect user definitions:
+
+```sql
+SHOW CREATE USER analyst;
+```
+
+List roles:
+
+```sql
+SHOW ROLES;
+```
+
+Access to these statements depends on the current user's privileges.
+
+## 2.3 Create a user
+
+Example using SQL-managed access control:
+
+```sql
+CREATE USER app_reader
+IDENTIFIED WITH sha256_password BY 'REPLACE_WITH_A_STRONG_SECRET';
+```
+
+Use a unique secret generated and stored by an approved secrets manager. Do not copy example passwords into production.
+
+## 2.4 Create a user with host restrictions
+
+```sql
+CREATE USER reporting_user
+IDENTIFIED WITH sha256_password BY 'REPLACE_WITH_A_STRONG_SECRET'
+HOST IP '10.20.30.15';
+```
+
+Host restriction syntax and supported host expressions should be checked for the installed version.
+
+## 2.5 Authentication testing
+
+From a trusted client host:
+
+```bash
+clickhouse-client \
+  --host clickhouse.example.internal \
+  --user app_reader \
+  --password
+```
+
+Avoid putting passwords directly on command lines because they can be exposed through shell history or process inspection.
+
+## 2.6 Authentication troubleshooting
+
+Check:
+- Correct username.
+- Authentication method configured for the user.
+- Password or external identity validity.
+- User host restrictions.
+- Client TLS configuration.
+- Server logs.
+- Whether the user is disabled or expired, if such controls are used.
+
+# 3. Password Authentication
+
+Password authentication is common for DBA and application accounts.
+
+## 3.1 Password storage and authentication
+
+ClickHouse supports password authentication mechanisms with different security properties. Examples in supported releases include `sha256_password` and `double_sha1_password`; other methods may be available depending on version.
+
+Choose a supported method based on current documentation and client compatibility. Prefer modern, secure options over legacy compatibility methods.
+
+## 3.2 Create a password user
+
+```sql
+CREATE USER analyst
+IDENTIFIED WITH sha256_password BY 'REPLACE_WITH_A_UNIQUE_SECRET';
+```
+
+## 3.3 Change a password
+
+```sql
+ALTER USER analyst
+IDENTIFIED WITH sha256_password BY 'REPLACE_WITH_A_NEW_SECRET';
+```
+
+## 3.4 Remove a password or change authentication
+
+Authentication changes can lock out users. Plan a controlled change and keep a separate administrative recovery path.
+
+```sql
+SHOW CREATE USER analyst;
+```
+
+Review the existing definition before modifying it.
+
+## 3.5 Password policy
+
+Define organizational requirements for:
+- Password length and complexity.
+- Unique passwords per service.
+- Rotation when required by risk or policy.
+- Secure storage and delivery.
+- Revocation after suspected exposure.
+- Service-account ownership.
+- Prohibition of passwords in source code and scripts.
+
+## 3.6 Secret handling
+
+Recommended:
+- Use a secrets manager or protected deployment secret.
+- Restrict access to configuration files.
+- Avoid passwords in shell history.
+- Avoid credentials in monitoring labels and logs.
+- Rotate exposed credentials immediately.
+- Use separate credentials for development, staging and production.
+
+## 3.7 Password rotation procedure
+
+1. Identify applications and users of the account.
+2. Create or prepare the replacement credential.
+3. Update the approved secret store.
+4. Coordinate application rollout.
+5. Validate new connections.
+6. Revoke the old credential.
+7. Review logs for unexpected authentication failures.
+
+# 4. LDAP Integration
+
+LDAP integration allows ClickHouse to authenticate users against a central directory service.
+
+## 4.1 Why LDAP?
+
+LDAP can provide:
+- Centralized identity management.
+- Central account lifecycle.
+- Integration with enterprise directories.
+- Reduced need for independent local passwords.
+- Consistent authentication policy.
+
+LDAP authentication does not automatically mean that every authorization decision is managed by LDAP. User and role mapping must be designed separately.
+
+## 4.2 Architecture
+
+```text
+User / Application
+       |
+       v
+ClickHouse Server
+       |
+       v
+LDAP configuration
+       |
+       v
+Directory service
+       |
+       v
+Authentication result
+       |
+       v
+ClickHouse authorization
+```
+
+## 4.3 Example LDAP server configuration
+
+The following is an illustrative configuration shape. Verify exact XML elements and supported parameters for your ClickHouse release.
+
+```xml
+<ldap_servers>
+    <corporate_directory>
+        <host>ldap.example.internal</host>
+        <port>636</port>
+        <enable_tls>yes</enable_tls>
+        <bind_dn>cn=clickhouse-reader,ou=service,dc=example,dc=internal</bind_dn>
+        <user_dn_detection>
+            <base_dn>ou=users,dc=example,dc=internal</base_dn>
+            <search_filter>(&amp;(objectClass=person)(uid={user_name}))</search_filter>
+        </user_dn_detection>
+    </corporate_directory>
+</ldap_servers>
+```
+
+Use a protected service bind identity where required. Do not place its password in an unprotected file.
+
+## 4.4 Create an LDAP-authenticated user
+
+Illustrative SQL syntax:
+
+```sql
+CREATE USER directory_analyst
+IDENTIFIED WITH ldap SERVER 'corporate_directory';
+```
+
+Confirm exact syntax for the installed release.
+
+## 4.5 LDAP security requirements
+
+- Use TLS for directory connections.
+- Validate the directory server certificate.
+- Restrict directory network access.
+- Use a dedicated bind identity with minimum permissions.
+- Protect bind credentials.
+- Define behavior for LDAP outages.
+- Monitor authentication failures.
+- Test account disablement and group membership changes.
+
+## 4.6 LDAP troubleshooting
+
+Check:
+- DNS resolution.
+- LDAP port reachability.
+- TLS certificate trust and expiry.
+- Bind identity permissions.
+- User search base and filter.
+- Username mapping.
+- Directory availability.
+- ClickHouse server logs.
+
+Do not weaken TLS verification as a routine troubleshooting shortcut.
+
+# 5. Role-Based Access Control
+
+RBAC assigns permissions to roles and then assigns roles to users.
+
+## 5.1 RBAC concepts
+
+| Object | Purpose |
+|---|---|
+| User | Authenticated identity |
+| Role | Reusable permission set |
+| Privilege | Allowed operation |
+| Grant | Assignment of a privilege or role |
+| Revoke | Removal of a privilege or role |
+| Row policy | Restriction on rows visible or modifiable |
+
+## 5.2 RBAC design example
+
+```text
+analyst_user
+     |
+     +---- analyst_role
+                |
+                +---- SELECT on reporting tables
+
+etl_service
+     |
+     +---- etl_role
+                |
+                +---- INSERT on ingestion tables
+
+dba_user
+     |
+     +---- dba_role
+                |
+                +---- approved administrative privileges
+```
+
+## 5.3 Create roles
+
+```sql
+CREATE ROLE analyst_role;
+CREATE ROLE etl_role;
+CREATE ROLE reporting_admin_role;
+```
+
+## 5.4 Assign role to user
+
+```sql
+GRANT analyst_role TO analyst;
+```
+
+## 5.5 Set a default role
+
+```sql
+SET DEFAULT ROLE analyst_role TO analyst;
+```
+
+Default-role behavior and syntax should be checked against the installed release.
+
+## 5.6 Inspect role assignments
+
+```sql
+SHOW GRANTS FOR analyst;
+SHOW CREATE ROLE analyst_role;
+```
+
+## 5.7 RBAC best practices
+
+- Create roles by job function.
+- Keep application and human roles separate.
+- Avoid granting broad privileges directly to many users.
+- Review inherited roles.
+- Use dedicated administrative roles.
+- Remove unused users and roles.
+- Document the owner and purpose of each role.
+
+# 6. Access Management
+
+Access management covers the full lifecycle of database identities and permissions.
+
+## 6.1 Account categories
+
+Common account categories:
+- DBA administrator.
+- Read-only analyst.
+- Application reader.
+- Ingestion writer.
+- Monitoring account.
+- Backup or maintenance account.
+- Temporary support account.
+
+Each should have a distinct purpose and owner.
+
+## 6.2 Create a read-only role
+
+```sql
+CREATE ROLE reporting_reader;
+
+GRANT SELECT ON analytics.* TO reporting_reader;
+
+CREATE USER report_user
+IDENTIFIED WITH sha256_password BY 'REPLACE_WITH_A_STRONG_SECRET';
+
+GRANT reporting_reader TO report_user;
+SET DEFAULT ROLE reporting_reader TO report_user;
+```
+
+## 6.3 Create an ingestion role
+
+```sql
+CREATE ROLE ingestion_writer;
+
+GRANT INSERT ON analytics.events TO ingestion_writer;
+
+CREATE USER ingestion_service
+IDENTIFIED WITH sha256_password BY 'REPLACE_WITH_A_STRONG_SECRET';
+
+GRANT ingestion_writer TO ingestion_service;
+SET DEFAULT ROLE ingestion_writer TO ingestion_service;
+```
+
+Grant additional privileges only when the ingestion design requires them.
+
+## 6.4 Review access
+
+```sql
+SHOW GRANTS FOR report_user;
+SHOW GRANTS FOR ingestion_service;
+```
+
+For an access review, compare actual grants against the approved role matrix.
+
+## 6.5 Account lifecycle
+
+1. Request and approve access.
+2. Create identity.
+3. Assign role.
+4. Validate permitted and denied actions.
+5. Record owner and purpose.
+6. Review periodically.
+7. Disable or remove access when no longer needed.
+
+## 6.6 Emergency access
+
+Maintain a documented, tightly controlled break-glass process:
+- Strong authentication.
+- Restricted custody.
+- Alert on use.
+- Record reason and duration.
+- Review activity after use.
+- Rotate credentials after suspected exposure.
+
+# 7. GRANT and REVOKE
+
+`GRANT` adds privileges or role membership. `REVOKE` removes them.
+
+## 7.1 Grant SELECT
+
+```sql
+GRANT SELECT ON analytics.events TO analyst_role;
+```
+
+## 7.2 Grant INSERT
+
+```sql
+GRANT INSERT ON analytics.events TO ingestion_writer;
+```
+
+## 7.3 Grant multiple privileges
+
+```sql
+GRANT SELECT, INSERT ON analytics.staging_events TO etl_role;
+```
+
+Only grant operations needed by the workload.
+
+## 7.4 Grant a role
+
+```sql
+GRANT analyst_role TO analyst;
+```
+
+## 7.5 Revoke a privilege
+
+```sql
+REVOKE INSERT ON analytics.staging_events FROM etl_role;
+```
+
+## 7.6 Revoke a role
+
+```sql
+REVOKE analyst_role FROM analyst;
+```
+
+## 7.7 Inspect effective access
+
+```sql
+SHOW GRANTS FOR analyst;
+```
+
+Review role inheritance and default roles as well as direct grants.
+
+## 7.8 Dangerous privilege patterns
+
+Avoid broad grants such as:
+- All privileges to application users.
+- Administrative privileges to reporting accounts.
+- Database-wide write privileges when only one table is required.
+- Unrestricted access to system tables containing sensitive operational data.
+
+## 7.9 Safe privilege change procedure
+
+1. Capture current grants.
+2. Identify dependent applications.
+3. Apply the smallest required change.
+4. Test allowed operations.
+5. Test denied operations.
+6. Record the change.
+7. Monitor authentication and authorization errors.
+
+# 8. Row Policies
+
+Row policies provide row-level access restrictions for supported table engines and query operations.
+
+## 8.1 Purpose
+
+A row policy can restrict which rows a user or role can read or modify. It is useful when multiple users share a table but must see different subsets of data.
+
+## 8.2 Example table
+
+```sql
+CREATE TABLE analytics.customer_events
+(
+    tenant_id UInt32,
+    event_id UInt64,
+    event_type String,
+    event_time DateTime
+)
+ENGINE = MergeTree
+ORDER BY (tenant_id, event_time);
+```
+
+## 8.3 Create a row policy
+
+Illustrative example:
+
+```sql
+CREATE ROW POLICY tenant_100_policy
+ON analytics.customer_events
+USING tenant_id = 100
+TO tenant_100_role;
+```
+
+Verify exact syntax and supported operations for the installed version.
+
+## 8.4 Assign the role
+
+```sql
+CREATE ROLE tenant_100_role;
+
+GRANT SELECT ON analytics.customer_events TO tenant_100_role;
+
+GRANT tenant_100_role TO tenant_100_user;
+```
+
+## 8.5 Inspect policies
+
+```sql
+SHOW ROW POLICIES;
+```
+
+Where supported, inspect a specific policy:
+
+```sql
+SHOW CREATE ROW POLICY tenant_100_policy;
+```
+
+## 8.6 Row policy design
+
+- Make policy predicates simple and testable.
+- Assign policies to explicit users or roles.
+- Avoid overlapping policies unless their combined behavior is understood.
+- Test queries through the actual application identity.
+- Test reads and writes separately.
+- Verify behavior on every relevant table and query path.
+- Review policy changes as security-sensitive changes.
+
+## 8.7 Row policy limitations
+
+Row policies are not a replacement for application authorization, data separation, or network controls. Verify engine and operation support in the current release. Consider whether users can access equivalent data through views, dictionaries, external tables, table functions or other paths.
+
+## 8.8 Validation example
+
+Connect as the restricted user:
+
+```sql
+SELECT DISTINCT tenant_id
+FROM analytics.customer_events;
+```
+
+Confirm that only approved rows are visible. Also test unauthorized access and alternate query paths.
+
+# 9. Quotas and Restrictions
+
+Quotas limit resource consumption over configured time intervals. Settings profiles and user settings can also constrain query behavior.
+
+## 9.1 Why quotas?
+
+Quotas help protect shared systems from:
+- Excessive query counts.
+- Excessive execution time.
+- High read volume.
+- Uncontrolled multi-tenant usage.
+- Abusive or misconfigured clients.
+
+## 9.2 Create a quota
+
+Illustrative example:
+
+```sql
+CREATE QUOTA analyst_quota
+KEYED BY user
+FOR INTERVAL 1 hour
+MAX queries = 1000,
+    errors = 100,
+    result_rows = 1000000,
+    read_rows = 100000000
+TO analyst_role;
+```
+
+Quota syntax and supported counters vary by version. Confirm with the release documentation.
+
+## 9.3 Inspect quotas
+
+```sql
+SHOW QUOTAS;
+SHOW CREATE QUOTA analyst_quota;
+```
+
+## 9.4 Settings profiles
+
+Settings profiles can apply query settings and limits to users or roles.
+
+Illustrative example:
+
+```sql
+CREATE SETTINGS PROFILE analyst_profile
+SETTINGS
+    max_execution_time = 60,
+    max_memory_usage = 4000000000
+TO analyst_role;
+```
+
+Validate syntax and whether the settings are appropriate for the deployment.
+
+## 9.5 Useful restriction concepts
+
+- Maximum execution time.
+- Maximum memory per query.
+- Maximum rows or bytes read.
+- Maximum result size.
+- Concurrent query limits.
+- Network or connection restrictions.
+- Quota intervals and counters.
+
+Do not copy numeric limits blindly. Size them based on measured workload and server capacity.
+
+## 9.6 Quota monitoring
+
+```sql
+SHOW QUOTA USAGE;
+```
+
+Where available, inspect system quota tables and their schemas:
+
+```sql
+SHOW TABLES FROM system LIKE '%quota%';
+```
+
+## 9.7 Quota troubleshooting
+
+- Confirm which quota is assigned.
+- Check quota keying and interval.
+- Inspect usage counters.
+- Determine whether the limit is too strict or workload is abnormal.
+- Adjust through change control.
+- Do not remove all limits simply to make an error disappear.
+
+# 10. Network Security
+
+Network controls reduce the number of systems that can reach ClickHouse.
+
+## 10.1 Common ClickHouse ports
+
+Common default ports include:
+
+| Port | Purpose |
+|---:|---|
+| 9000 | Native TCP |
+| 9440 | Native TCP over TLS |
+| 8123 | HTTP |
+| 8443 | HTTPS |
+| 9009 | Interserver HTTP, depending on configuration |
+| 9181 | ClickHouse Keeper client, when used |
+
+Defaults can be changed. Confirm the active listener configuration.
+
+## 10.2 Inspect listening sockets
+
+```bash
+sudo ss -lntup
+```
+
+## 10.3 Firewall example with UFW
+
+Illustrative host firewall policy:
+
+```bash
+sudo ufw default deny incoming
+sudo ufw default allow outgoing
+
+sudo ufw allow from 10.20.30.0/24 to any port 9440 proto tcp
+sudo ufw allow from 10.20.30.0/24 to any port 8443 proto tcp
+
+sudo ufw status verbose
+```
+
+Allow only required sources and ports. Add cluster, Keeper, monitoring and administrative rules according to the actual topology.
+
+## 10.4 Network segmentation
+
+Separate or restrict:
+- Application clients.
+- DBA administration.
+- Replication and interserver traffic.
+- Keeper traffic.
+- Monitoring collectors.
+- Backup systems.
+
+## 10.5 Do not expose administrative services publicly
+
+Avoid direct public exposure of ClickHouse native, HTTP, Keeper or metrics endpoints. Use private networking, VPN or a controlled access gateway where appropriate.
+
+# 11. Host-Based Access Restrictions
+
+Host restrictions constrain which client hosts can authenticate as a given user.
+
+## 11.1 Restrict a user by IP
+
+Example:
+
+```sql
+CREATE USER app_reader
+IDENTIFIED WITH sha256_password BY 'REPLACE_WITH_A_STRONG_SECRET'
+HOST IP '10.20.30.15';
+```
+
+## 11.2 Restrict to a subnet
+
+Where supported:
+
+```sql
+CREATE USER internal_reader
+IDENTIFIED WITH sha256_password BY 'REPLACE_WITH_A_STRONG_SECRET'
+HOST IP '10.20.30.0/24';
+```
+
+Check supported host expression syntax for the installed version.
+
+## 11.3 Review user definition
+
+```sql
+SHOW CREATE USER app_reader;
+```
+
+## 11.4 Host restriction design
+
+- Prefer stable private IP ranges or controlled DNS names.
+- Keep application egress addresses documented.
+- Account for NAT and proxies.
+- Avoid broad wildcard access.
+- Test from permitted and denied hosts.
+- Coordinate changes with application owners.
+
+## 11.5 Host restrictions versus firewall rules
+
+User host restrictions operate at the database identity layer. Firewalls operate at the network layer. Use both where practical; neither replaces the other.
+
+# 12. SSL/TLS Configuration
+
+TLS protects client-server communication from interception and tampering when configured and validated correctly.
+
+## 12.1 TLS concepts
+
+- Certificate: binds an identity to a public key.
+- Private key: secret key used by the server.
+- Certificate authority: issuer trusted by clients.
+- Certificate chain: certificates used to establish trust.
+- SAN: Subject Alternative Name, used for hostname validation.
+- Mutual TLS: both client and server authenticate using certificates, where supported and configured.
+
+## 12.2 Certificate preparation
+
+Use certificates issued by an approved internal or public CA. Protect private keys and ensure the certificate SAN matches the hostname clients use.
+
+## 12.3 Example TLS server configuration
+
+Illustrative XML structure:
+
+```xml
+<https_port>8443</https_port>
+<tcp_port_secure>9440</tcp_port_secure>
+
+<openSSL>
+    <server>
+        <certificateFile>/etc/clickhouse-server/certs/server.crt</certificateFile>
+        <privateKeyFile>/etc/clickhouse-server/certs/server.key</privateKeyFile>
+        <verificationMode>strict</verificationMode>
+    </server>
+</openSSL>
+```
+
+Exact XML hierarchy and parameter names must be verified for the installed ClickHouse version. Use the official configuration reference.
+
+## 12.4 Secure file permissions
+
+```bash
+sudo chown clickhouse:clickhouse /etc/clickhouse-server/certs/server.key
+sudo chmod 600 /etc/clickhouse-server/certs/server.key
+sudo chmod 644 /etc/clickhouse-server/certs/server.crt
+```
+
+Adjust ownership to the actual service account and certificate deployment model. Do not make private keys world-readable.
+
+## 12.5 Test HTTPS
+
+```bash
+curl --fail --show-error \
+  --cacert /etc/ssl/certs/ca-certificates.crt \
+  https://clickhouse.example.internal:8443/
+```
+
+Use the correct CA bundle for the issuing authority. Do not use `-k` as a production validation method because it disables certificate verification.
+
+## 12.6 Test native TLS
+
+```bash
+clickhouse-client \
+  --host clickhouse.example.internal \
+  --port 9440 \
+  --secure \
+  --user app_reader \
+  --password
+```
+
+Client flags and certificate options can differ by version.
+
+## 12.7 TLS operational checks
+
+- Certificate not expired.
+- Correct SAN and hostname.
+- Complete certificate chain.
+- Private key protected.
+- Clients validate the CA.
+- Weak protocol versions and ciphers disabled according to policy.
+- Renewal process tested.
+- Plaintext listeners restricted or disabled where appropriate.
+
+# 13. Secure HTTP and Native Connections
+
+ClickHouse supports different client protocols. Secure the protocols actually used by applications and administrators.
+
+## 13.1 HTTP and HTTPS
+
+HTTP commonly uses port 8123; HTTPS commonly uses port 8443 when configured.
+
+Test the secure endpoint:
+
+```bash
+curl --fail --show-error \
+  --user app_reader \
+  'https://clickhouse.example.internal:8443/?query=SELECT%201'
+```
+
+This prompts for a password in many curl environments. Avoid embedding secrets in shell history or process arguments.
+
+## 13.2 Native protocol
+
+Native TCP commonly uses port 9000; secure native TCP commonly uses port 9440 when configured.
+
+```bash
+clickhouse-client \
+  --host clickhouse.example.internal \
+  --port 9440 \
+  --secure \
+  --user app_reader \
+  --password
+```
+
+## 13.3 Client configuration
+
+Use a protected client configuration file or approved secret-injection method where appropriate. Restrict its permissions:
+
+```bash
+chmod 600 ~/.clickhouse-client/config.xml
+```
+
+Do not commit credentials or private keys to source control.
+
+## 13.4 Protocol security checklist
+
+- [ ] Only required protocols enabled.
+- [ ] TLS used for remote connections.
+- [ ] Client certificate validation enabled where required.
+- [ ] Plaintext ports blocked from untrusted networks.
+- [ ] Credentials not exposed in command history.
+- [ ] Client and server TLS settings tested.
+- [ ] Interserver traffic secured according to topology.
+
+# 14. Encryption at Rest
+
+Encryption at rest protects stored data if storage media or files are accessed outside the normal database security boundary.
+
+## 14.1 What may require protection?
+
+- ClickHouse data files.
+- Backups.
+- Snapshots.
+- Temporary data.
+- Logs.
+- Configuration files containing secrets.
+- Exported datasets.
+- Object-storage copies.
+
+## 14.2 Encryption approaches
+
+Common approaches include:
+- Full-disk encryption.
+- Encrypted block devices or volumes.
+- Encrypted filesystems.
+- Storage-provider encryption.
+- Object-storage server-side encryption.
+- Application or column-level encryption for selected sensitive data.
+
+Capabilities and operational integration differ. Do not assume ClickHouse automatically encrypts every data file.
+
+## 14.3 Full-disk encryption
+
+A typical Linux deployment can use LUKS for block-device encryption. Plan unlocking, boot, recovery, key escrow and availability before production use.
+
+Illustrative inspection:
+
+```bash
+lsblk -f
+sudo cryptsetup status <mapped_device>
+```
+
+Do not run formatting or encryption initialization commands against a production device without a verified migration and backup plan.
+
+## 14.4 Backup encryption
+
+Encrypt backup data before or during transfer to its storage destination, according to the backup product and storage design. Protect the decryption key separately from the backup.
+
+## 14.5 Encryption design considerations
+
+- Performance overhead.
+- Key availability during restart.
+- Recovery from key loss.
+- Backup and restore compatibility.
+- Temporary-file coverage.
+- Snapshot semantics.
+- Compliance requirements.
+- Secure deletion and media lifecycle.
+
+# 15. Encryption Key Management
+
+Encryption is only as secure as the lifecycle and protection of its keys.
+
+## 15.1 Key-management principles
+
+- Separate keys from encrypted data.
+- Limit key access to required services and operators.
+- Use a central KMS or approved secrets system where possible.
+- Record key ownership and purpose.
+- Define rotation and revocation.
+- Maintain secure recovery and escrow.
+- Audit key access.
+- Test disaster recovery with the required keys.
+
+## 15.2 Key lifecycle
+
+```text
+Generate
+   |
+   v
+Protect and store
+   |
+   v
+Authorize access
+   |
+   v
+Use for encryption / decryption
+   |
+   v
+Rotate when required
+   |
+   v
+Retain for recovery period
+   |
+   v
+Revoke / destroy under approved process
+```
+
+## 15.3 Key-management failure risks
+
+- Lost keys can make data unrecoverable.
+- Overly broad key access defeats separation of duties.
+- Keys stored beside backups can expose both.
+- Unplanned rotation can interrupt service.
+- Old backups may require old keys.
+- Unlogged key access weakens auditability.
+
+## 15.4 Production key-management checklist
+
+- [ ] Key owner defined.
+- [ ] Storage protected.
+- [ ] Access restricted.
+- [ ] Rotation procedure documented.
+- [ ] Recovery process tested.
+- [ ] Backup key availability verified.
+- [ ] Access logged.
+- [ ] Revocation process defined.
+
+# 16. Audit Logging
+
+Audit logging records activities relevant to security, compliance and incident investigation.
+
+## 16.1 Audit objectives
+
+Record enough information to answer:
+- Who connected?
+- When did the action occur?
+- From where did it originate?
+- Which query or administrative action was performed?
+- Did it succeed or fail?
+- Which object was affected?
+- Which node processed it?
+
+## 16.2 Query logging
+
+`system.query_log` can provide query events, users, query IDs, timing and exceptions when configured.
+
+Example:
+
+```sql
+SELECT
+    event_time,
+    user,
+    address,
+    query_id,
+    type,
+    query_duration_ms,
+    exception_code,
+    exception
+FROM system.query_log
+ORDER BY event_time DESC
+LIMIT 100;
+```
+
+Confirm exact fields in the installed schema.
+
+## 16.3 Access-control audit
+
+Review security-sensitive changes such as:
+- User creation, alteration and removal.
+- Role creation and assignment.
+- Grants and revokes.
+- Row policy changes.
+- Settings profile and quota changes.
+- Authentication configuration changes.
+
+The exact audit events and available logging sources depend on release and configuration.
+
+## 16.4 Server logs
+
+```bash
+sudo grep -iE 'authentication|access|denied|grant|revoke|exception' \
+  /var/log/clickhouse-server/clickhouse-server.log | tail -200
+```
+
+Use centralized log collection for multi-node environments.
+
+## 16.5 Audit log protection
+
+- Restrict access to logs.
+- Protect against unauthorized modification.
+- Centralize logs where appropriate.
+- Define retention and deletion policy.
+- Synchronize system clocks.
+- Avoid logging secrets.
+- Monitor logging pipeline failures.
+
+# 17. Access Auditing
+
+Access auditing reviews whether identities and privileges remain appropriate.
+
+## 17.1 List users and roles
+
+```sql
+SHOW USERS;
+SHOW ROLES;
+```
+
+## 17.2 Review user grants
+
+```sql
+SHOW GRANTS FOR analyst;
+SHOW GRANTS FOR ingestion_service;
+```
+
+## 17.3 Inspect role definitions
+
+```sql
+SHOW CREATE ROLE analyst_role;
+```
+
+## 17.4 Build an access review inventory
+
+For each identity record:
+- Account name.
+- Account type.
+- Business or technical owner.
+- Purpose.
+- Authentication method.
+- Host restrictions.
+- Assigned roles.
+- Direct privileges.
+- Last-use evidence, where available.
+- Review date.
+- Expiration or removal decision.
+
+## 17.5 Review process
+
+1. Export the current identity and grant inventory.
+2. Compare with approved access requests.
+3. Identify unused and orphaned accounts.
+4. Identify direct grants and excessive privileges.
+5. Validate service-account ownership.
+6. Confirm host restrictions.
+7. Remove or reduce unneeded access.
+8. Record approval and evidence.
+
+## 17.6 Access review frequency
+
+Set frequency based on risk and organizational policy. Privileged users, service identities and externally reachable systems deserve more frequent review.
+
+# 18. Security Hardening
+
+Hardening reduces unnecessary exposure and strengthens defaults.
+
+## 18.1 Operating-system hardening
+
+- Run ClickHouse as its dedicated service account.
+- Keep the operating system and ClickHouse patched.
+- Restrict SSH access.
+- Use host firewall rules.
+- Protect configuration and certificate files.
+- Apply least privilege to directories.
+- Monitor filesystem and process changes.
+- Use time synchronization.
+- Restrict administrative sudo access.
+
+## 18.2 ClickHouse hardening
+
+- Remove unused users.
+- Remove default or sample credentials.
+- Avoid shared administrator accounts.
+- Use least-privilege roles.
+- Restrict user hosts.
+- Require TLS for remote access.
+- Disable or firewall unused listeners.
+- Limit access to system tables.
+- Configure quotas and resource limits.
+- Protect Keeper and interserver communication.
+- Secure backup destinations and credentials.
+- Review settings after upgrades.
+
+## 18.3 File permissions
+
+Inspect configuration permissions:
+
+```bash
+sudo find /etc/clickhouse-server -maxdepth 2 -type f \
+  -printf '%M %u:%g %p\n'
+```
+
+Review ownership and permissions manually. Do not apply blanket recursive permission changes without understanding the required service access.
+
+## 18.4 Remove unnecessary access
+
+Before dropping a user or role:
+1. Check dependencies.
+2. Review grants and role memberships.
+3. Confirm no application uses the identity.
+4. Coordinate with the owner.
+5. Remove through supported SQL or configuration management.
+6. Verify the account can no longer connect.
+
+## 18.5 Configuration management
+
+Keep security configuration under controlled change management:
+- Peer review.
+- Secret injection.
+- Environment-specific values.
+- Version control without secrets.
+- Deployment validation.
+- Rollback plan.
+
+# 19. Security Monitoring
+
+Security monitoring detects suspicious access, configuration drift and policy failures.
+
+## 19.1 Events to monitor
+
+- Repeated authentication failures.
+- Connections from unexpected hosts.
+- Privileged account usage.
+- User or role creation.
+- Grant and revoke changes.
+- Row policy changes.
+- Unexpected configuration reloads.
+- TLS certificate expiry.
+- Unexpected listener exposure.
+- Unusual query activity.
+- Access to sensitive tables.
+- Audit pipeline interruption.
+
+## 19.2 Query log investigation
+
+```sql
+SELECT
+    event_time,
+    user,
+    address,
+    query_id,
+    type,
+    exception_code,
+    exception
+FROM system.query_log
+WHERE event_time >= now() - INTERVAL 1 DAY
+  AND type LIKE 'Exception%'
+ORDER BY event_time DESC;
+```
+
+## 19.3 Failed authentication monitoring
+
+Authentication failures may be recorded in server logs or other configured security telemetry rather than in `system.query_log`. Check the actual logging configuration and build an alert from the authoritative source available in your deployment.
+
+## 19.4 Configuration drift
+
+Compare each node's:
+- Users and roles.
+- Listener configuration.
+- TLS certificate and expiry.
+- Access-control storage.
+- Firewall rules.
+- LDAP settings.
+- Security-related profiles and quotas.
+
+Use configuration management to reduce inconsistent manual changes.
+
+## 19.5 Alert examples
+
+| Alert | Example condition |
+|---|---|
+| Authentication failure spike | Failures exceed baseline |
+| Privileged account use | Admin identity connects |
+| New account | User created |
+| Permission escalation | Broad privilege granted |
+| TLS expiry | Certificate nearing expiry |
+| Unexpected listener | Unapproved port exposed |
+| Audit pipeline failure | Log ingestion stops |
+| Repeated access denial | Many denied requests from one source |
+
+Thresholds should reflect the environment and avoid alert fatigue.
+
+# 20. Production Security Best Practices
+
+## 20.1 Identity and authentication
+
+- Use unique identities.
+- Separate human and service accounts.
+- Use approved password or external authentication.
+- Protect credentials in a secrets manager.
+- Restrict host access.
+- Remove unused accounts.
+- Monitor privileged logins.
+
+## 20.2 Authorization
+
+- Use RBAC.
+- Grant minimum required privileges.
+- Avoid broad wildcard grants.
+- Review inherited roles.
+- Use row policies where appropriate.
+- Test denied access as well as permitted access.
+
+## 20.3 Network and TLS
+
+- Keep database services on private networks.
+- Restrict ports at network and host firewall layers.
+- Use TLS for remote client connections.
+- Validate certificate chains and hostnames.
+- Protect Keeper and interserver communication.
+- Do not expose metrics or administrative interfaces unnecessarily.
+
+## 20.4 Data and key protection
+
+- Encrypt storage and backups according to risk and policy.
+- Protect encryption keys separately.
+- Restrict backup access.
+- Test recovery with the required keys.
+- Protect temporary data and logs.
+- Define retention and secure deletion requirements.
+
+## 20.5 Audit and monitoring
+
+- Centralize logs where appropriate.
+- Monitor authentication and authorization events.
+- Alert on privilege changes.
+- Retain logs securely.
+- Review access regularly.
+- Test alerting and incident procedures.
+
+## 20.6 Change management
+
+- Review security changes.
+- Test in staging.
+- Record the reason and approver.
+- Use repeatable configuration management.
+- Keep a rollback plan.
+- Revalidate controls after upgrades.
+
+---
+
+# Practical DBA Security Labs
+
+Perform these exercises in a test environment. Use test identities and non-sensitive data.
+
+## Lab 1 – Inspect current users
+
+```sql
+SHOW USERS;
+```
+
+Inspect selected definitions:
+
+```sql
+SHOW CREATE USER default;
+```
+
+**Expected outcome:** Understand existing identities and authentication definitions. Avoid changing the default account during this lab.
+
+## Lab 2 – Create a read-only user
+
+```sql
+CREATE USER lab_reader
+IDENTIFIED WITH sha256_password BY 'REPLACE_WITH_A_LAB_SECRET';
+
+GRANT SELECT ON analytics.* TO lab_reader;
+```
+
+Connect using the new identity and test a permitted SELECT.
+
+**Expected outcome:** Create and validate a restricted user.
+
+## Lab 3 – Verify denied access
+
+As `lab_reader`, attempt a controlled INSERT against a lab table.
+
+**Expected outcome:** Confirm that read-only access does not permit writes.
+
+## Lab 4 – Create and assign a role
+
+```sql
+CREATE ROLE lab_analyst_role;
+GRANT SELECT ON analytics.events TO lab_analyst_role;
+GRANT lab_analyst_role TO lab_reader;
+```
+
+Inspect:
+
+```sql
+SHOW GRANTS FOR lab_reader;
+```
+
+**Expected outcome:** Understand role assignment and grant inspection.
+
+## Lab 5 – Revoke a privilege
+
+```sql
+REVOKE SELECT ON analytics.events FROM lab_analyst_role;
+```
+
+Test the resulting access and restore the intended lab state afterward.
+
+**Expected outcome:** Understand privilege revocation.
+
+## Lab 6 – Test host restrictions
+
+Create a test user restricted to a known lab client IP. Test from an allowed and disallowed client.
+
+**Expected outcome:** Verify that host restrictions match the actual network path, including NAT if present.
+
+## Lab 7 – Create a row policy
+
+Create a test table with a tenant identifier and add a policy for one test role.
+
+**Expected outcome:** Confirm that a restricted identity sees only permitted rows.
+
+## Lab 8 – Inspect quotas
+
+```sql
+SHOW QUOTAS;
+SHOW QUOTA USAGE;
+```
+
+If your release and test setup support it, create a low-impact lab quota and observe its behavior.
+
+**Expected outcome:** Understand quota configuration and usage.
+
+## Lab 9 – Inspect settings profiles
+
+```sql
+SHOW SETTINGS PROFILES;
+```
+
+Inspect the profile definition and test a safe query setting in a lab environment.
+
+**Expected outcome:** Understand how resource restrictions can be associated with identities.
+
+## Lab 10 – Inspect TLS listeners
+
+```bash
+sudo ss -lntup | grep -E 'clickhouse|:8123|:8443|:9000|:9440'
+```
+
+**Expected outcome:** Identify active listeners and compare them with the approved network design.
+
+## Lab 11 – Validate a TLS certificate
+
+```bash
+openssl s_client \
+  -connect clickhouse.example.internal:8443 \
+  -servername clickhouse.example.internal \
+  -showcerts
+```
+
+**Expected outcome:** Inspect the certificate chain and hostname presented by the endpoint.
+
+## Lab 12 – Review certificate expiry
+
+```bash
+openssl x509 \
+  -in /etc/clickhouse-server/certs/server.crt \
+  -noout -subject -issuer -dates
+```
+
+**Expected outcome:** Verify certificate identity and validity period.
+
+## Lab 13 – Review file permissions
+
+```bash
+sudo find /etc/clickhouse-server -maxdepth 2 -type f \
+  -printf '%M %u:%g %p\n'
+```
+
+**Expected outcome:** Identify files requiring tighter access.
+
+## Lab 14 – Review query audit records
+
+```sql
+DESCRIBE TABLE system.query_log;
+
+SELECT
+    event_time,
+    user,
+    address,
+    query_id,
+    type,
+    query
+FROM system.query_log
+ORDER BY event_time DESC
+LIMIT 30;
+```
+
+**Expected outcome:** Understand which identity and query details are available in the log.
+
+## Lab 15 – Review server security events
+
+```bash
+sudo grep -iE 'authentication|access denied|permission|exception' \
+  /var/log/clickhouse-server/clickhouse-server.log | tail -100
+```
+
+**Expected outcome:** Locate security-relevant server messages.
+
+## Lab 16 – Build an access inventory
+
+Create a spreadsheet or controlled report containing users, roles, grants, owners, purpose and review date.
+
+**Expected outcome:** Produce evidence for an access review.
+
+## Lab 17 – Test least privilege
+
+Create a service role with only the permissions needed for one lab workflow. Attempt an unrelated operation and confirm it is denied.
+
+**Expected outcome:** Demonstrate least privilege through positive and negative tests.
+
+## Lab 18 – Create a security runbook
+
+Document how to respond to:
+- Suspected credential exposure.
+- Unexpected administrator login.
+- Excessive failed authentication.
+- Unapproved privilege escalation.
+- Expired TLS certificate.
+- Unexpected public listener.
+
+**Expected outcome:** Produce a practical response procedure.
+
+---
+
+# Production Security Checklist
+
+## Identity
+
+- [ ] Every account has an owner and purpose.
+- [ ] Human and service identities are separated.
+- [ ] No shared administrator credentials.
+- [ ] Authentication methods are approved.
+- [ ] Secrets are stored securely.
+- [ ] Unused identities are removed or disabled.
+- [ ] Host restrictions are reviewed.
+
+## Authorization
+
+- [ ] RBAC is used consistently.
+- [ ] Roles follow job functions.
+- [ ] Direct grants are minimized.
+- [ ] No unnecessary administrative privileges.
+- [ ] Row policies are tested.
+- [ ] Quotas and settings profiles are appropriate.
+- [ ] Access reviews are documented.
+
+## Network and TLS
+
+- [ ] Only required listeners are enabled.
+- [ ] Firewall rules restrict source networks.
+- [ ] Remote client connections use TLS.
+- [ ] Certificates are valid and trusted.
+- [ ] Private keys are protected.
+- [ ] Plaintext ports are not exposed to untrusted networks.
+- [ ] Keeper and interserver traffic are protected according to architecture.
+
+## Storage and keys
+
+- [ ] Data-at-rest protection is defined.
+- [ ] Backups are protected.
+- [ ] Encryption keys are stored separately.
+- [ ] Key access is restricted and audited.
+- [ ] Recovery with keys is tested.
+- [ ] Logs and temporary data are considered.
+
+## Audit and monitoring
+
+- [ ] Query logging is configured appropriately.
+- [ ] Security-relevant server logs are collected.
+- [ ] Privileged access is monitored.
+- [ ] Authentication failures are monitored.
+- [ ] Grant and role changes are reviewed.
+- [ ] Certificate expiry is monitored.
+- [ ] Audit retention and access controls are defined.
+- [ ] Alert delivery is tested.
+
+## Operations
+
+- [ ] ClickHouse and OS patches are maintained.
+- [ ] Configuration changes are reviewed.
+- [ ] Security settings are consistent across nodes.
+- [ ] Emergency access is controlled.
+- [ ] Incident runbooks are current.
+- [ ] Security validation is repeated after upgrades.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What are the main layers of ClickHouse security?
+
+Identity, authentication, authorization, row policies, quotas, network controls, transport encryption, storage protection, auditing and operating-system security.
+
+## 2. What is the difference between authentication and authorization?
+
+Authentication verifies who the user is. Authorization determines what that authenticated identity can do.
+
+## 3. What is RBAC?
+
+Role-based access control assigns privileges to roles and assigns those roles to users, making permission management reusable and easier to audit.
+
+## 4. Why should application users not use the default administrator account?
+
+A shared or overly privileged account increases the impact of credential compromise and makes attribution and access review difficult.
+
+## 5. How do you create a ClickHouse user?
+
+Use `CREATE USER` with an approved authentication method and a unique secret or supported external authentication configuration.
+
+## 6. How do you change a user's password?
+
+Use `ALTER USER` with the intended authentication method and new secret, following a controlled credential-rotation process.
+
+## 7. What is LDAP integration?
+
+It allows ClickHouse to authenticate users through a central directory service, reducing independent local identity management.
+
+## 8. Does LDAP automatically grant database permissions?
+
+No. Authentication and authorization are separate. ClickHouse roles and privileges still need to be designed and assigned as applicable.
+
+## 9. What is a ClickHouse role?
+
+A reusable collection of privileges that can be granted to one or more users or other roles.
+
+## 10. What does GRANT do?
+
+It assigns a privilege or role to a user or role.
+
+## 11. What does REVOKE do?
+
+It removes a previously assigned privilege or role membership.
+
+## 12. What is least privilege?
+
+Granting only the minimum permissions required for a user or service to perform its approved function.
+
+## 13. What is a row policy?
+
+A rule that filters which rows a user or role can access for supported operations and table engines.
+
+## 14. Is a row policy a replacement for application authorization?
+
+No. It is one database-side control and must be tested against all relevant access paths.
+
+## 15. What is a quota?
+
+A control that limits consumption of configured resources or counters over a defined interval.
+
+## 16. What is the purpose of a settings profile?
+
+It applies selected ClickHouse settings and restrictions to users or roles.
+
+## 17. What is the difference between a firewall and a host restriction?
+
+A firewall controls network reachability. A ClickHouse host restriction limits which client hosts may authenticate as a particular database user.
+
+## 18. Why use TLS?
+
+TLS protects communication confidentiality and integrity and can authenticate the server to clients.
+
+## 19. What is mutual TLS?
+
+A TLS configuration in which both client and server present certificates and authenticate each other, when supported and enabled.
+
+## 20. What is the difference between HTTP and HTTPS?
+
+HTTPS is HTTP protected by TLS. The same principle applies to native ClickHouse connections when using the secure native listener.
+
+## 21. Does TLS encrypt data at rest?
+
+No. TLS protects data in transit. Data at rest requires separate storage or data encryption controls.
+
+## 22. What is encryption at rest?
+
+Protection of stored data through mechanisms such as encrypted disks, volumes, filesystems, backups or object storage.
+
+## 23. Why must encryption keys be stored separately?
+
+If an attacker obtains both encrypted data and its decryption key, encryption may provide little protection.
+
+## 24. What should be included in an audit record?
+
+Identity, timestamp, source, action, target object, outcome and enough context to correlate the activity with a node and request.
+
+## 25. How can you inspect user privileges?
+
+Use `SHOW GRANTS FOR <user>` and inspect role definitions and inherited memberships.
+
+## 26. Why is access review important?
+
+It identifies orphaned accounts, excessive privileges, outdated service identities and access that no longer matches business requirements.
+
+## 27. What should be monitored for security?
+
+Authentication failures, privileged logins, permission changes, unexpected sources, certificate expiry, configuration drift and audit pipeline failures.
+
+## 28. Why should private keys not be world-readable?
+
+Anyone who can read a server private key may be able to impersonate the server or compromise the intended TLS trust boundary.
+
+## 29. What is a break-glass account?
+
+A tightly controlled emergency identity used when normal administrative access is unavailable. Its use should be logged and reviewed.
+
+## 30. What are the most important production hardening steps?
+
+Use least privilege, secure credentials, restrict network access, enable TLS, protect storage and keys, audit privileged activity, patch systems and test recovery procedures.
+
+---
+
+# Knowledge Assessment
+
+You should be able to:
+
+- [ ] Explain ClickHouse security architecture.
+- [ ] Create and manage users.
+- [ ] Configure password authentication safely.
+- [ ] Explain LDAP integration and its trust requirements.
+- [ ] Create roles and assign permissions.
+- [ ] Use GRANT and REVOKE.
+- [ ] Design and validate row policies.
+- [ ] Configure quotas and settings profiles.
+- [ ] Apply network and host restrictions.
+- [ ] Configure and validate TLS.
+- [ ] Explain encryption at rest and key management.
+- [ ] Review audit records and access grants.
+- [ ] Harden ClickHouse and its Linux host.
+- [ ] Monitor security events.
+- [ ] Respond to common security incidents.
+
+# Recommended Learning Sequence
+
+1. Understand the ClickHouse security architecture.
+2. Review existing users, roles and access definitions.
+3. Create test users with password authentication.
+4. Design role-based access for DBA, analyst and ingestion identities.
+5. Practice GRANT and REVOKE.
+6. Implement and validate row policies.
+7. Review quotas and settings profiles.
+8. Apply host and firewall restrictions.
+9. Configure TLS for HTTP and native protocols.
+10. Study storage encryption and key-management processes.
+11. Enable and review audit sources.
+12. Build access-review and security-monitoring procedures.
+13. Complete the security labs.
+14. Produce a production hardening checklist for your cluster.
+
+# Official Documentation
+
+Always use the documentation matching the installed ClickHouse release:
+
+- [ClickHouse Documentation](https://clickhouse.com/docs)
+- [Access Control and Account Management](https://clickhouse.com/docs/operations/access-rights)
+- [SQL Statements – CREATE USER](https://clickhouse.com/docs/sql-reference/statements/create/user)
+- [SQL Statements – ALTER USER](https://clickhouse.com/docs/sql-reference/statements/alter/user)
+- [SQL Statements – CREATE ROLE](https://clickhouse.com/docs/sql-reference/statements/create/role)
+- [SQL Statements – GRANT](https://clickhouse.com/docs/sql-reference/statements/grant)
+- [SQL Statements – REVOKE](https://clickhouse.com/docs/sql-reference/statements/revoke)
+- [Row Policies](https://clickhouse.com/docs/operations/access-rights#row-policy-management)
+- [Quotas](https://clickhouse.com/docs/operations/quotas)
+- [Server Configuration](https://clickhouse.com/docs/operations/server-configuration-parameters)
+- [SSL/TLS Configuration](https://clickhouse.com/docs/operations/server-configuration-parameters/settings#openssl)
+- [Monitoring](https://clickhouse.com/docs/operations/monitoring)
+
+---
+
+**Module 13 complete – Security Administration.**
+
+Next recommended module: **Module 14 – ClickHouse Backup and Recovery**, covering backup architecture, native and object-storage backups, snapshots, restore procedures, incremental backups, disaster recovery, recovery testing and backup automation.

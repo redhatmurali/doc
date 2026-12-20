@@ -1,0 +1,1229 @@
+---
+title: Semaphore Complete Practical Guide
+description: Practical guide to Semaphore UI for Ansible automation, installation, configuration, secure operations, monitoring and production workflows.
+sidebar_position: 1
+---
+
+# Semaphore Complete Practical Guide
+
+## 1. Introduction to Semaphore
+
+Semaphore (commonly called **Semaphore UI**) is a web-based interface for running and managing automation workflows. It is commonly used with Ansible and can provide a central place to manage inventories, projects, repositories, credentials, templates, schedules and execution history.
+
+Semaphore is useful when a team wants controlled, repeatable automation without requiring every operator to run Ansible commands manually from a workstation.
+
+### What Semaphore is—and is not
+
+- Semaphore is an automation management and execution interface.
+- Ansible performs the configuration-management and orchestration tasks.
+- Git stores playbooks, roles, templates and other automation code.
+- SSH, WinRM and other supported connection methods provide access to managed systems.
+- Semaphore does not replace sound Ansible design, source control, access control or operational review.
+
+### Common use cases
+
+- Linux server provisioning and configuration.
+- Package installation and patching.
+- User and SSH-key management.
+- Web server and database deployment.
+- Service configuration and restart workflows.
+- Infrastructure health checks.
+- Scheduled maintenance tasks.
+- Controlled execution of approved Ansible playbooks.
+
+## 2. Architecture and Components
+
+A typical deployment contains the following components:
+
+1. **Semaphore web application** — user interface, API and orchestration layer.
+2. **Database** — stores application configuration, users, projects, task metadata and execution records. Supported database options depend on the Semaphore release.
+3. **Task execution environment** — runs Ansible and related commands.
+4. **Git repository** — supplies version-controlled automation content.
+5. **Inventory** — identifies managed hosts and groups.
+6. **Credentials and keys** — allow Semaphore and Ansible to authenticate to repositories and target systems.
+7. **Managed hosts** — Linux, Unix, network or other systems supported by the chosen Ansible connection plugins.
+
+### Typical execution flow
+
+1. An operator signs in to Semaphore.
+2. The operator selects a project and task template.
+3. Semaphore obtains the configured repository revision.
+4. Semaphore prepares the inventory, variables and credentials.
+5. The task is queued and executed by the configured execution environment.
+6. Ansible connects to the target hosts and runs the playbook.
+7. Output and task status are recorded for review.
+
+### Reference architecture
+
+```text
+                  Operators
+                      |
+                 HTTPS / API
+                      |
+              +---------------+
+              | Semaphore UI  |
+              +---------------+
+                 |         |
+          Application    Database
+                 |
+           Task execution
+                 |
+          Git repository
+                 |
+       Ansible playbook and roles
+                 |
+          Inventory / SSH
+                 |
+       Managed Linux servers
+```
+
+## 3. Planning a Deployment
+
+Before installing Semaphore, decide how it will be used and protected.
+
+### Design decisions
+
+| Area | Decision to make |
+|---|---|
+| Environment | Lab, staging or production |
+| Host | Dedicated VM or existing management server |
+| Database | Supported embedded or external database option |
+| Access | Local users, organization identity integration if supported, and administrator roles |
+| TLS | Reverse proxy or supported native TLS configuration |
+| Git | Repository provider and authentication method |
+| Execution | Local execution or supported remote/runner arrangement |
+| Secrets | Where credentials are stored and how they are rotated |
+| Backup | Database, configuration and any required persistent data |
+| Availability | Single instance or a release-supported highly available design |
+
+### Suggested lab sizing
+
+For a small lab, a modest Linux VM is often sufficient. Production sizing depends on concurrent tasks, repository size, playbook behavior, inventory size, output volume and database load. Benchmark the actual workloads rather than treating a sample VM size as a capacity guarantee.
+
+## 4. Linux Host Preparation
+
+Examples below use Ubuntu/Debian-style commands. Adapt package names and service-management steps to the operating system and Semaphore release.
+
+### Update the host
+
+```bash
+sudo apt update
+sudo apt upgrade -y
+sudo reboot
+```
+
+### Install common administration tools
+
+```bash
+sudo apt install -y \
+  curl \
+  wget \
+  ca-certificates \
+  gnupg \
+  git \
+  jq \
+  unzip \
+  vim \
+  htop \
+  openssh-client \
+  python3 \
+  python3-venv
+```
+
+### Check host resources
+
+```bash
+hostnamectl
+uname -a
+free -h
+df -h
+lsblk
+ip address
+```
+
+### Create an administration account
+
+Use a dedicated, non-root account for routine administration. Grant sudo access only where required.
+
+```bash
+sudo adduser automation-admin
+sudo usermod -aG sudo automation-admin
+```
+
+Do not run the Semaphore application as root unless the official deployment method explicitly requires a narrowly scoped privileged operation.
+
+## 5. Installing Semaphore
+
+Semaphore has multiple installation and packaging options. The correct method depends on the release, operating system and deployment model. Use the official installation documentation for the exact release rather than copying an old command or repository URL.
+
+### Installation approaches
+
+- Official package or repository, when provided for the target OS and release.
+- Official container image and deployment instructions.
+- Binary installation where supported by the release.
+- Source-based installation for development or specialized deployments.
+
+### Before installation
+
+Confirm:
+
+- Supported operating system and architecture.
+- Current release and upgrade path.
+- Required runtime dependencies.
+- Supported database engines and versions.
+- Service account and file permissions.
+- Configuration-file location.
+- Required network ports.
+- Reverse-proxy requirements.
+- Backup and restore procedure.
+
+### Validate the installed binary
+
+The exact command and service name can vary by installation method. Where the binary is available, inspect its version and help output:
+
+```bash
+semaphore version
+semaphore --help
+```
+
+If the installed release uses a different command layout, follow its supplied help and service documentation.
+
+### Service checks
+
+After installation, identify the actual service name supplied by the package:
+
+```bash
+systemctl list-unit-files | grep -i semaphore
+systemctl status semaphore
+journalctl -u semaphore -n 100 --no-pager
+```
+
+The example unit name may differ. Do not create a second service unit until you have checked the package-provided one.
+
+## 6. Database Configuration
+
+Semaphore stores application state in a database. Use a database engine and version supported by the exact Semaphore release.
+
+### Database planning
+
+Consider:
+
+- Database support and compatibility.
+- Local versus remote database placement.
+- Dedicated database credentials.
+- Network access restrictions.
+- TLS for remote connections where supported.
+- Backup frequency and retention.
+- Restore testing.
+- Database monitoring and disk capacity.
+
+### Production database practices
+
+- Do not use a database administrator account as the application account.
+- Grant only the permissions required by Semaphore.
+- Restrict database network access to the application host or approved subnet.
+- Keep database credentials out of Git repositories.
+- Monitor connections, disk usage, slow queries and backup status.
+- Test upgrades against a restored copy before production rollout.
+
+### Database backup example
+
+For PostgreSQL, a logical backup can be created with `pg_dump`:
+
+```bash
+pg_dump -Fc -U semaphore_app -h 127.0.0.1 semaphore \
+  > semaphore-$(date +%F).dump
+```
+
+Restore into a prepared database using the appropriate PostgreSQL restore procedure:
+
+```bash
+pg_restore -U semaphore_app -d semaphore_restore \
+  semaphore-YYYY-MM-DD.dump
+```
+
+These commands are PostgreSQL examples, not a claim that every Semaphore installation uses PostgreSQL. Use the correct backup method for the configured database.
+
+## 7. Initial Setup and Web Interface
+
+After the service is running:
+
+1. Access the application over its configured URL.
+2. Complete the initial administrator setup using the release's documented process.
+3. Set a unique, strong administrator password.
+4. Confirm the application can reach its database.
+5. Review the application configuration and logs.
+6. Create a non-administrator account for routine task execution.
+7. Configure HTTPS before exposing the interface beyond a trusted lab network.
+
+Do not expose an unconfigured first-run interface to the public internet.
+
+## 8. Core Semaphore Objects
+
+Names and exact screens can change between releases, but the main concepts are consistent.
+
+### Projects
+
+A project groups automation resources, such as:
+
+- Repository configuration.
+- Inventory definitions.
+- Environment variables.
+- Access keys.
+- Task templates.
+- Task history.
+
+Use separate projects when environments, teams or access boundaries need to be separated.
+
+### Repositories
+
+A repository provides playbooks and related automation code.
+
+A repository configuration normally defines:
+
+- Git URL.
+- Branch, tag or revision selection.
+- Authentication key or token.
+- Optional submodule behavior, if supported and needed.
+
+Prefer protected branches and reviewed changes for production automation.
+
+### Inventories
+
+An inventory defines the target hosts and groups used by Ansible.
+
+Example INI inventory:
+
+```ini
+[web]
+web01.example.internal
+web02.example.internal
+
+[database]
+db01.example.internal
+
+[all:vars]
+ansible_user=automation
+```
+
+Avoid storing passwords or private keys directly in an inventory file.
+
+### Task templates
+
+A task template defines how a playbook is executed, including the playbook path and applicable inventory, credentials, variables and execution options.
+
+Create templates for repeatable operational tasks, such as:
+
+- Linux baseline configuration.
+- Security patching.
+- Nginx deployment.
+- PostgreSQL health checks.
+- Service restart with pre-checks.
+- Backup verification.
+
+### Environment variables and extra variables
+
+Use variables to parameterize reusable playbooks. Keep secret values in supported secret/credential mechanisms rather than plain text.
+
+Example non-secret variables:
+
+```yaml
+environment: staging
+service_name: nginx
+service_state: started
+```
+
+## 9. Connecting Git Repositories
+
+### Prepare a repository
+
+A simple structure:
+
+```text
+ansible-automation/
+├── ansible.cfg
+├── inventories/
+│   ├── staging/
+│   │   └── hosts.ini
+│   └── production/
+│       └── hosts.ini
+├── playbooks/
+│   ├── site.yml
+│   ├── linux_baseline.yml
+│   └── nginx.yml
+├── roles/
+│   └── common/
+├── group_vars/
+├── host_vars/
+└── README.md
+```
+
+### Example Ansible configuration
+
+```ini
+[defaults]
+inventory = inventories/staging/hosts.ini
+host_key_checking = True
+retry_files_enabled = False
+interpreter_python = auto_silent
+```
+
+Avoid disabling SSH host-key checking as a blanket production workaround. Manage trusted host keys deliberately.
+
+### Git access
+
+Use a dedicated deploy key or supported token with the minimum repository permissions required. Prefer read-only access when Semaphore only needs to fetch automation code.
+
+### Branch strategy
+
+A practical model:
+
+- `main` — reviewed production-ready automation.
+- `develop` — integration work, if the team needs it.
+- `feature/*` — individual changes.
+- Release tags — traceable versions for controlled deployments.
+
+For production, pin execution to a reviewed branch, tag or commit according to the release's supported repository settings.
+
+## 10. SSH Access to Managed Hosts
+
+Ansible commonly uses SSH for Linux management.
+
+### Create a dedicated automation account
+
+On each managed Linux host, create a dedicated account and grant only the sudo permissions needed by the playbooks.
+
+```bash
+sudo adduser automation
+sudo install -d -m 700 -o automation -g automation \
+  /home/automation/.ssh
+```
+
+Install the approved public key through a secure process. Do not paste private keys onto managed hosts.
+
+### Test connectivity from the execution host
+
+```bash
+ssh -i /secure/path/automation_ed25519 \
+  automation@web01.example.internal
+```
+
+Test Ansible connectivity:
+
+```bash
+ansible all \
+  -i inventories/staging/hosts.ini \
+  -m ping
+```
+
+### Sudo configuration
+
+Use a dedicated sudoers file created and validated with `visudo`:
+
+```bash
+sudo visudo -f /etc/sudoers.d/automation
+```
+
+Grant only the privileges required by the automation. Avoid broad passwordless sudo unless the operational risk has been reviewed and accepted.
+
+### SSH troubleshooting
+
+```bash
+ssh -vvv automation@web01.example.internal
+getent hosts web01.example.internal
+nc -vz web01.example.internal 22
+```
+
+Check DNS, routing, firewall policy, account status, authorized keys, permissions and host-key trust.
+
+## 11. Credentials and Secrets
+
+Semaphore may manage different credential types, depending on the release and enabled integrations.
+
+Examples include:
+
+- SSH private keys.
+- Repository credentials.
+- Ansible vault passwords.
+- Cloud credentials.
+- Other supported connection secrets.
+
+### Secret-handling rules
+
+1. Never commit secrets to Git.
+2. Do not put passwords in playbook command-line arguments.
+3. Restrict who can create, view or use credentials.
+4. Use separate credentials for lab, staging and production.
+5. Rotate credentials after personnel or access changes.
+6. Use a secrets manager where supported by the architecture.
+7. Review task output for accidental secret disclosure.
+8. Keep backups encrypted and access-controlled.
+
+### Ansible Vault
+
+Ansible Vault can encrypt sensitive variables and files:
+
+```bash
+ansible-vault create group_vars/production/vault.yml
+ansible-vault edit group_vars/production/vault.yml
+ansible-vault view group_vars/production/vault.yml
+```
+
+Configure the matching vault password through Semaphore's supported credential mechanism. Do not place the vault password in the repository.
+
+## 12. Building a First Playbook
+
+Create `playbooks/linux_baseline.yml`:
+
+```yaml
+---
+- name: Apply a basic Linux baseline
+  hosts: all
+  become: true
+  gather_facts: true
+
+  tasks:
+    - name: Display managed host information
+      ansible.builtin.debug:
+        msg:
+          - "Host: {{ inventory_hostname }}"
+          - "OS: {{ ansible_distribution }} {{ ansible_distribution_version }}"
+
+    - name: Ensure time synchronisation package is installed
+      ansible.builtin.package:
+        name: chrony
+        state: present
+
+    - name: Ensure time synchronisation service is enabled
+      ansible.builtin.service:
+        name: chrony
+        enabled: true
+        state: started
+```
+
+The service name and package availability differ by distribution. Adapt the task for the actual operating systems in the inventory.
+
+### Validate before execution
+
+```bash
+ansible-playbook \
+  -i inventories/staging/hosts.ini \
+  playbooks/linux_baseline.yml \
+  --syntax-check
+```
+
+Run a check-mode preview where the modules support it:
+
+```bash
+ansible-playbook \
+  -i inventories/staging/hosts.ini \
+  playbooks/linux_baseline.yml \
+  --check --diff
+```
+
+Check mode is not a perfect simulation for every module. Review the playbook and target impact before production execution.
+
+## 13. Creating a Semaphore Task Template
+
+A typical workflow is:
+
+1. Open the appropriate project.
+2. Add or select the Git repository.
+3. Configure the inventory.
+4. Add the SSH key and other required credentials.
+5. Create a task template.
+6. Select the playbook path.
+7. Select the intended inventory and credentials.
+8. Define non-secret variables.
+9. Save the template.
+10. Run it first against a test host or staging inventory.
+11. Review output and confirm the expected state.
+
+### Template design principles
+
+- One template should have one clear operational purpose.
+- Use explicit environment names.
+- Avoid ambiguous production/staging defaults.
+- Keep destructive tasks separate from routine tasks.
+- Document required variables and expected impact.
+- Make the playbook idempotent.
+- Use tags only where they are consistently maintained and tested.
+
+## 14. Scheduling and Recurring Tasks
+
+Semaphore supports scheduled execution through its scheduling functionality. Exact UI fields and scheduling behavior depend on the release.
+
+Good scheduled tasks include:
+
+- Daily service health checks.
+- Weekly package update reports.
+- Certificate expiry checks.
+- Backup verification.
+- Configuration drift checks.
+- Periodic inventory validation.
+
+### Scheduling safeguards
+
+- Use a clearly named schedule.
+- Specify the intended timezone.
+- Avoid overlapping runs unless the playbook is designed for concurrency.
+- Send output to an appropriate monitoring or notification destination where supported.
+- Review failures rather than silently ignoring them.
+- Use maintenance windows for tasks that can interrupt services.
+
+Do not schedule production patching or reboots until maintenance windows, approval requirements and rollback procedures are established.
+
+## 15. Practical Linux Automation Workflows
+
+### 15.1 Service status check
+
+```yaml
+---
+- name: Check critical services
+  hosts: all
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: Check SSH service
+      ansible.builtin.command: systemctl is-active ssh
+      register: ssh_status
+      changed_when: false
+      failed_when: ssh_status.rc != 0
+
+    - name: Show SSH status
+      ansible.builtin.debug:
+        var: ssh_status.stdout
+```
+
+The service unit may be `sshd` on some distributions. Adapt it to the target.
+
+### 15.2 Disk-space report
+
+```yaml
+---
+- name: Report filesystem capacity
+  hosts: all
+  gather_facts: true
+
+  tasks:
+    - name: Display mounted filesystem facts
+      ansible.builtin.debug:
+        var: ansible_mounts
+```
+
+For production reporting, filter relevant mount points and convert the output into structured monitoring data.
+
+### 15.3 Install and configure Nginx
+
+```yaml
+---
+- name: Install Nginx
+  hosts: web
+  become: true
+
+  tasks:
+    - name: Install Nginx
+      ansible.builtin.package:
+        name: nginx
+        state: present
+
+    - name: Enable and start Nginx
+      ansible.builtin.service:
+        name: nginx
+        enabled: true
+        state: started
+```
+
+### 15.4 Manage a Linux user
+
+```yaml
+---
+- name: Ensure an operations account exists
+  hosts: linux
+  become: true
+
+  tasks:
+    - name: Create operations account
+      ansible.builtin.user:
+        name: operations
+        state: present
+        shell: /bin/bash
+        create_home: true
+```
+
+User creation, group membership and SSH-key deployment should follow the organization's identity and access policy.
+
+## 16. Production Workflow Design
+
+A robust automation workflow separates development, validation and production execution.
+
+### Recommended promotion flow
+
+```text
+Developer change
+      |
+Git pull request
+      |
+Review and approval
+      |
+Syntax / lint / test
+      |
+Staging execution
+      |
+Result verification
+      |
+Production approval
+      |
+Production task template
+      |
+Post-change validation
+```
+
+### Separate environments
+
+Use separate inventories and, where appropriate, separate projects or access boundaries for:
+
+- Development.
+- Staging.
+- Production.
+
+Avoid relying only on a user remembering to change a variable before running a production task.
+
+### Change safety
+
+For potentially disruptive tasks:
+
+- Require peer review.
+- Restrict production template permissions.
+- Use explicit confirmation and change tickets where the organization requires them.
+- Run pre-checks.
+- Use serial batches for large fleets when supported by the playbook.
+- Define failure thresholds and rollback procedures.
+- Verify application health after execution.
+
+## 17. RBAC and Team Administration
+
+Use least privilege.
+
+Typical role concepts include:
+
+- **Administrator** — manages global application settings and users.
+- **Project administrator** — manages a project and its resources.
+- **Operator** — executes approved templates.
+- **Viewer or auditor** — reviews information where the release provides such access.
+
+Actual role names and permissions vary by release. Verify the permission matrix in the installed version.
+
+### Access-control practices
+
+- Give users only the permissions they need.
+- Separate project administration from task execution.
+- Restrict production credentials and templates.
+- Remove access promptly when roles change.
+- Use individual accounts rather than shared operator logins.
+- Review access periodically.
+- Protect API tokens and revoke unused tokens.
+
+## 18. API and Automation Integration
+
+Semaphore releases may expose an API for supported administrative and execution workflows.
+
+Before integrating:
+
+1. Read the API documentation for the installed release.
+2. Identify the exact endpoint and authentication mechanism.
+3. Create a dedicated identity or token with limited privileges.
+4. Store the token in a secret store.
+5. Use HTTPS and validate certificates.
+6. Handle errors, timeouts and task state explicitly.
+7. Log the caller and requested operation.
+8. Avoid exposing tokens in shell history or CI logs.
+
+Do not assume endpoint paths, payload fields or token behavior from examples for another release.
+
+### Example API call pattern
+
+The following is a generic `curl` pattern, not a guaranteed Semaphore endpoint:
+
+```bash
+curl --fail --silent --show-error \
+  --header "Authorization: Bearer ${SEMAPHORE_API_TOKEN}" \
+  --header "Accept: application/json" \
+  "https://semaphore.example.internal/<documented-api-path>"
+```
+
+Replace the placeholder with the endpoint documented for the deployed release.
+
+## 19. Notifications and External Integrations
+
+Notification capabilities and integration options vary by Semaphore version.
+
+Potential integration points include:
+
+- Email.
+- Chat or collaboration platforms.
+- Webhooks.
+- Monitoring and alerting systems.
+- CI/CD pipelines.
+- Change-management systems.
+
+Design notifications to include:
+
+- Project and template.
+- Environment.
+- Task result.
+- Start and completion time.
+- Initiating user or automation identity.
+- Link to the task details.
+- A concise failure reason, without leaking secrets.
+
+If native integration is unavailable, use a supported API or external orchestration mechanism rather than assuming an undocumented plugin exists.
+
+## 20. Monitoring and Logging
+
+Monitor both Semaphore and the systems it manages.
+
+### Application monitoring
+
+Track:
+
+- Service availability.
+- HTTP response and latency.
+- Application errors.
+- Task queue and execution duration.
+- Failed and cancelled tasks.
+- Database connectivity.
+- Database storage and connection usage.
+- CPU, memory and disk.
+- TLS certificate expiry.
+- Backup success and age.
+
+### Logs
+
+Use the logging method supplied by the installed package or deployment.
+
+For a systemd-managed service:
+
+```bash
+sudo journalctl -u semaphore -f
+sudo journalctl -u semaphore --since "1 hour ago"
+sudo journalctl -u semaphore -p warning --since today
+```
+
+The unit name may differ.
+
+### Prometheus and Grafana
+
+If the installed release exposes supported metrics, scrape them using the documented endpoint and authentication configuration. Do not assume a metrics path or metric names without checking the deployed version.
+
+If native metrics are not available, monitor the service, host, database, reverse proxy and task outcomes through supported logs and external checks.
+
+Suggested dashboard sections:
+
+- Semaphore availability.
+- Task success/failure trends.
+- Task execution duration.
+- Host resource utilization.
+- Database health.
+- TLS expiry.
+- Backup status.
+
+## 21. Reverse Proxy and HTTPS
+
+For production, expose Semaphore through HTTPS. A reverse proxy such as Nginx or HAProxy can terminate TLS and provide controlled external access.
+
+### Reverse-proxy planning
+
+- Forward requests to the actual Semaphore listen address and port.
+- Preserve required host and forwarding headers.
+- Configure WebSocket or streaming behavior if required by the release.
+- Set request and proxy timeouts suitable for long-running task output.
+- Restrict direct access to the backend listener.
+- Use a valid certificate and automated renewal.
+- Log access without recording sensitive headers or tokens.
+
+### Example Nginx proxy pattern
+
+This is a starting pattern only. Confirm the application listen port and any streaming requirements from the deployed release.
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name semaphore.example.internal;
+
+    ssl_certificate     /etc/letsencrypt/live/semaphore.example.internal/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/semaphore.example.internal/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}
+```
+
+Validate the configuration before reload:
+
+```bash
+sudo nginx -t
+sudo systemctl reload nginx
+```
+
+Do not copy the example port blindly; use the configured backend address.
+
+## 22. Security Hardening
+
+Semaphore can hold credentials that provide privileged access to many systems. Treat it as a high-value management service.
+
+### Host security
+
+- Keep the OS and Semaphore release patched.
+- Use a dedicated service account.
+- Restrict inbound network access.
+- Permit SSH only from approved execution hosts and networks.
+- Use a host firewall.
+- Protect configuration and data directories.
+- Enable time synchronization.
+- Monitor authentication and system logs.
+
+### Application security
+
+- Enforce HTTPS.
+- Use strong individual accounts.
+- Apply least-privilege project permissions.
+- Protect and rotate API tokens.
+- Restrict production template execution.
+- Remove unused users and credentials.
+- Keep the application and database off public administrative networks where possible.
+
+### Automation security
+
+- Review playbooks before production execution.
+- Pin and review third-party roles and collections.
+- Avoid untrusted dynamic content.
+- Validate input variables.
+- Avoid shell commands when a safe Ansible module is available.
+- Use `no_log: true` for tasks that could expose secrets, while ensuring sufficient safe operational logging remains.
+- Do not disable SSH host-key checking as a convenience.
+- Use separate credentials across environments.
+
+## 23. Backup and Recovery
+
+A useful backup plan includes all persistent state needed to restore the application.
+
+### Identify what must be backed up
+
+Depending on the deployment, this can include:
+
+- Semaphore database.
+- Application configuration.
+- Encryption or secret-related configuration required to interpret stored credentials.
+- Custom files and certificates managed outside the application.
+- Deployment manifests or service definitions.
+- Any persistent task data that the release requires.
+
+Git repositories should also have their own backup and recovery strategy.
+
+### Backup principles
+
+- Encrypt backups.
+- Restrict backup access.
+- Store a copy outside the Semaphore host.
+- Use a defined retention policy.
+- Monitor backup completion.
+- Test restoration regularly.
+- Record the exact application and database versions used.
+
+### Recovery sequence
+
+1. Prepare a clean supported host.
+2. Install the compatible Semaphore release.
+3. Restore the database.
+4. Restore required application configuration and secret-related material.
+5. Restore permissions and ownership.
+6. Start the service.
+7. Verify login and project visibility.
+8. Test repository access and a non-disruptive task.
+9. Confirm credentials work without exposing them.
+10. Record the recovery result.
+
+A database dump alone may not be sufficient if the deployment relies on external configuration or encryption material.
+
+## 24. Upgrades and Change Management
+
+Before upgrading:
+
+- Read the release notes and migration instructions.
+- Check supported OS, runtime and database versions.
+- Review breaking changes.
+- Back up the database and configuration.
+- Test the upgrade in staging.
+- Confirm compatibility of repositories, credentials and execution dependencies.
+- Plan a maintenance window.
+- Define rollback or restore steps.
+
+Do not assume that every release supports direct upgrades from every older version.
+
+## 25. Troubleshooting
+
+### Web interface unavailable
+
+Check:
+
+```bash
+systemctl status semaphore
+journalctl -u semaphore -n 200 --no-pager
+ss -lntp
+curl -vk https://semaphore.example.internal/
+```
+
+Investigate service state, bind address, port, reverse proxy, TLS, firewall and database connectivity.
+
+### Database connection failure
+
+Check:
+
+- Database service status.
+- Hostname resolution and network route.
+- Firewall rules.
+- Application database settings.
+- Database account permissions.
+- TLS configuration.
+- Database logs.
+
+### Repository clone failure
+
+Check:
+
+- Repository URL.
+- Branch or revision.
+- Deploy-key or token permissions.
+- Known-host trust.
+- DNS and outbound network access.
+- Repository provider availability.
+
+Test from the actual execution environment, not only from an administrator's laptop.
+
+### SSH authentication failure
+
+Check:
+
+```bash
+ssh -vvv automation@target.example.internal
+```
+
+Review key selection, account status, `authorized_keys`, directory permissions, SSH server policy, host-key trust and network access.
+
+### Playbook failure
+
+Run validation from the same Ansible version and execution environment where possible:
+
+```bash
+ansible-playbook --syntax-check playbooks/site.yml
+ansible-lint playbooks/site.yml
+```
+
+Then inspect the task output and target-host logs. Distinguish connection errors, privilege escalation errors, missing collections, variable errors and application-level failures.
+
+### Task remains queued or does not start
+
+Check:
+
+- Application logs.
+- Database health.
+- Execution process availability.
+- Host resource pressure.
+- Concurrent task limits or locks, if configured.
+- Repository checkout errors.
+- Version-specific execution configuration.
+
+### Task output is incomplete
+
+Check proxy timeouts, application logs, browser connectivity and the release's task-output streaming behavior. Avoid reducing timeouts without understanding the effect on long-running tasks.
+
+## 26. Operational Best Practices
+
+1. Store all automation code in Git.
+2. Keep playbooks idempotent and reviewable.
+3. Separate lab, staging and production.
+4. Use dedicated SSH accounts and least privilege.
+5. Restrict production templates and credentials.
+6. Validate syntax and lint before execution.
+7. Test changes on a small staging inventory.
+8. Use maintenance windows for disruptive tasks.
+9. Make task names and variables explicit.
+10. Monitor task outcomes and application health.
+11. Back up database and required configuration.
+12. Test restoration and upgrades.
+13. Document ownership, dependencies and rollback.
+14. Keep Semaphore, Ansible and collections on supported versions.
+15. Review task output for sensitive information.
+
+## 27. Practical Labs
+
+Complete these labs in a disposable environment before managing production infrastructure.
+
+### Lab 1 — Install Semaphore
+
+- Prepare an Ubuntu/Debian VM.
+- Install Semaphore using the official release-specific method.
+- Configure its database.
+- Start and verify the service.
+- Record the version and configuration locations.
+
+**Expected result:** Semaphore is reachable on a private test network.
+
+### Lab 2 — Create a Git repository
+
+- Create an Ansible repository.
+- Add a basic inventory and playbook.
+- Commit and push the repository.
+- Configure repository access in Semaphore.
+
+**Expected result:** Semaphore can retrieve the intended revision.
+
+### Lab 3 — Configure inventory and SSH
+
+- Create two disposable Linux VMs.
+- Add them to a staging inventory.
+- Create a dedicated automation account.
+- Configure SSH credentials.
+- Test Ansible connectivity.
+
+**Expected result:** Both hosts are reachable from the execution environment.
+
+### Lab 4 — Run a first task template
+
+- Create a project.
+- Select the repository and inventory.
+- Create a template for the baseline playbook.
+- Run it against staging.
+- Review the task output.
+
+**Expected result:** The playbook completes and reports the expected host facts.
+
+### Lab 5 — Deploy Nginx
+
+- Write an idempotent Nginx playbook.
+- Validate it with syntax check and lint.
+- Run it through Semaphore.
+- Verify the service and HTTP response.
+
+**Expected result:** Nginx is installed and running on the test web hosts.
+
+### Lab 6 — Manage credentials safely
+
+- Configure an SSH key through the supported credential mechanism.
+- Add an Ansible Vault-protected variable file.
+- Configure the vault password securely.
+- Confirm no secret appears in Git or task output.
+
+**Expected result:** The task can use encrypted variables without exposing credentials.
+
+### Lab 7 — Schedule a health check
+
+- Create a non-disruptive health-check playbook.
+- Create a schedule.
+- Verify timezone and execution history.
+- Introduce a controlled test failure and observe the result.
+
+**Expected result:** Scheduled runs are visible and failures can be identified.
+
+### Lab 8 — Configure HTTPS
+
+- Place Semaphore behind a reverse proxy.
+- Configure a valid TLS certificate.
+- Restrict direct backend access.
+- Verify login and long-running task output.
+
+**Expected result:** Operators use HTTPS to access the application.
+
+### Lab 9 — Implement environment separation
+
+- Create staging and production inventories.
+- Use separate credentials.
+- Restrict production execution permissions.
+- Demonstrate a reviewed promotion from staging to production.
+
+**Expected result:** A staging task cannot accidentally target production.
+
+### Lab 10 — Backup and restore
+
+- Back up the database and required configuration.
+- Restore into a separate test instance.
+- Verify users, projects, repository access and task execution.
+- Document any missing external dependencies.
+
+**Expected result:** A tested recovery procedure exists.
+
+## 28. Recommended Learning Sequence
+
+1. Understand Semaphore architecture and installation.
+2. Learn Ansible inventories, playbooks, variables and roles.
+3. Configure Git repository access.
+4. Configure SSH and least-privilege credentials.
+5. Build and run task templates.
+6. Add schedules and environment separation.
+7. Apply RBAC and production execution controls.
+8. Configure HTTPS and network restrictions.
+9. Implement monitoring, backup and recovery.
+10. Integrate Semaphore into reviewed CI/CD and operations workflows.
+
+## 29. Semaphore and Ansible Command Reference
+
+| Task | Example |
+|---|---|
+| Check Ansible version | `ansible --version` |
+| Ping inventory hosts | `ansible all -i hosts.ini -m ping` |
+| Syntax check | `ansible-playbook site.yml --syntax-check` |
+| Lint playbook | `ansible-lint site.yml` |
+| Dry-run where supported | `ansible-playbook site.yml --check` |
+| Show differences in check mode | `ansible-playbook site.yml --check --diff` |
+| Run a playbook manually | `ansible-playbook -i hosts.ini site.yml` |
+| Inspect Semaphore service | `systemctl status semaphore` |
+| Follow service logs | `journalctl -u semaphore -f` |
+| Check listening ports | `ss -lntp` |
+| Check host resources | `free -h && df -h` |
+
+Semaphore-specific CLI commands, API endpoints and service names must be confirmed against the installed release and package.
+
+## 30. Official Documentation
+
+Use official documentation as the authority for installation, supported databases, configuration options, API details and upgrades.
+
+- [Semaphore UI documentation](https://docs.semaphoreui.com/)
+- [Semaphore UI project repository](https://github.com/semaphoreui/semaphore)
+- [Ansible documentation](https://docs.ansible.com/)
+- [Ansible playbook guide](https://docs.ansible.com/ansible/latest/playbook_guide/)
+- [Ansible inventory guide](https://docs.ansible.com/ansible/latest/inventory_guide/)
+- [Ansible Vault guide](https://docs.ansible.com/ansible/latest/vault_guide/)
+- [Ansible Lint documentation](https://ansible.readthedocs.io/projects/lint/)
+
+---
+
+## Production Readiness Checklist
+
+- [ ] Installed a supported Semaphore release.
+- [ ] Configured a supported database.
+- [ ] Created individual user accounts.
+- [ ] Enabled HTTPS.
+- [ ] Restricted network access to the management interface.
+- [ ] Configured Git access with least privilege.
+- [ ] Configured dedicated SSH accounts on managed hosts.
+- [ ] Stored secrets using supported credential mechanisms.
+- [ ] Separated staging and production inventories.
+- [ ] Restricted production template execution.
+- [ ] Validated and reviewed playbooks.
+- [ ] Configured schedules with safe maintenance windows.
+- [ ] Monitored service, database and task outcomes.
+- [ ] Backed up database and required configuration.
+- [ ] Tested restoration.
+- [ ] Documented upgrade and rollback procedures.
+
+**Important:** Semaphore's installation commands, supported database versions, configuration keys, API endpoints, UI labels and execution features can change. Verify each item against the documentation for the exact release deployed. Treat the examples in this guide as practical patterns to adapt and test—not as a substitute for release-specific documentation or change approval.

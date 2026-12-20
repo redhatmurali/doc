@@ -1,0 +1,1076 @@
+---
+title: GitLab CI/CD
+description: Practical GitLab CI/CD guide covering pipelines, runners, testing, security, deployment, operations and real-world projects.
+sidebar_position: 9
+---
+
+# GitLab CI/CD
+
+GitLab CI/CD is the continuous integration and continuous delivery/deployment system built into GitLab. It automates the process of validating code, building artifacts and container images, and deploying applications to target environments.
+
+This guide focuses on the concepts and practical skills required to design, operate, troubleshoot and secure GitLab CI/CD pipelines in real environments.
+
+## 1. Learning objectives
+
+By the end of this guide, you should be able to:
+
+- Explain GitLab CI/CD architecture and pipeline execution.
+- Create and maintain `.gitlab-ci.yml` pipeline configurations.
+- Configure GitLab Runners and select suitable executors.
+- Build, test, scan and package applications.
+- Manage variables, secrets, artifacts and caches.
+- Build and publish container images.
+- Deploy applications to Linux servers and Kubernetes.
+- Implement environments, approvals and release workflows.
+- Troubleshoot failed and slow pipelines.
+- Secure and maintain a production GitLab CI/CD platform.
+
+## 2. CI/CD fundamentals
+
+### 2.1 Continuous Integration
+
+Continuous Integration (CI) automatically validates changes whenever developers push code or create merge requests.
+
+Typical CI activities:
+
+- Check out source code.
+- Install dependencies.
+- Run formatting and lint checks.
+- Run unit and integration tests.
+- Perform static analysis and security scans.
+- Build application packages.
+- Publish test reports and build artifacts.
+
+### 2.2 Continuous Delivery and Continuous Deployment
+
+- **Continuous Delivery:** every validated change is kept ready for release, but production deployment may require manual approval.
+- **Continuous Deployment:** validated changes are automatically deployed to production when all required conditions pass.
+
+### 2.3 Typical pipeline lifecycle
+
+1. Developer pushes a commit.
+2. GitLab receives the repository event.
+3. GitLab creates a pipeline from the CI configuration.
+4. Eligible jobs are assigned to available runners.
+5. Jobs execute in stages and according to dependencies.
+6. Test reports and artifacts are uploaded.
+7. Deployment jobs update the selected environment.
+8. Pipeline status and deployment history are recorded.
+
+## 3. GitLab CI/CD architecture
+
+Understand these components before building complex pipelines.
+
+### 3.1 GitLab instance
+
+The GitLab instance manages:
+
+- Projects and repositories.
+- Merge requests and branch permissions.
+- CI/CD pipeline configuration.
+- Job scheduling and status.
+- Variables, environments and deployment records.
+- Container and package registries, when enabled.
+
+### 3.2 Pipeline
+
+A pipeline is a collection of jobs created for a commit, merge request, schedule, tag or other supported trigger.
+
+Pipeline types include:
+
+- Branch pipelines.
+- Merge request pipelines.
+- Tag pipelines.
+- Scheduled pipelines.
+- Parent-child pipelines.
+- Multi-project pipelines.
+- Triggered pipelines.
+
+### 3.3 Jobs and stages
+
+- A **job** is an individual unit of work executed by a runner.
+- A **stage** groups jobs into a logical pipeline phase.
+- Jobs in the same stage can run in parallel when runner capacity and dependencies permit.
+- By default, later stages wait for earlier stages to succeed, subject to configuration.
+
+Common stages:
+
+```yaml
+stages:
+  - validate
+  - test
+  - build
+  - package
+  - deploy
+```
+
+### 3.4 GitLab Runner
+
+GitLab Runner is the agent that picks up and executes CI/CD jobs.
+
+Important concepts:
+
+- Runner registration and authentication.
+- Runner scope: instance, group or project.
+- Tags and job-to-runner matching.
+- Protected and unprotected runners.
+- Shared versus dedicated runners.
+- Concurrent job limits.
+- Runner version compatibility.
+
+### 3.5 Executors
+
+The executor determines where and how a job runs.
+
+| Executor | Typical use |
+| --- | --- |
+| Shell | Jobs run directly on the runner host |
+| Docker | Jobs run in isolated containers |
+| Kubernetes | Jobs run as Kubernetes pods |
+| Instance | Jobs run on provisioned virtual machines |
+| SSH | Jobs run on a remote host through SSH |
+
+Choose an executor based on isolation, workload, operational overhead and security requirements. Avoid using a privileged or shared execution environment for untrusted workloads without appropriate isolation.
+
+## 4. GitLab CI configuration: `.gitlab-ci.yml`
+
+The `.gitlab-ci.yml` file is normally stored in the repository root. It defines pipeline stages, jobs, images, rules, scripts, artifacts and other CI/CD behavior.
+
+### 4.1 Basic pipeline
+
+```yaml
+stages:
+  - test
+  - build
+
+unit_tests:
+  stage: test
+  image: python:3.12
+  script:
+    - python --version
+    - pip install -r requirements.txt
+    - pytest -q
+
+build_app:
+  stage: build
+  image: python:3.12
+  script:
+    - python -m compileall .
+  needs:
+    - unit_tests
+```
+
+### 4.2 Main configuration keywords
+
+Learn the purpose and behavior of:
+
+- `stages`
+- `stage`
+- `script`
+- `before_script`
+- `after_script`
+- `image`
+- `services`
+- `variables`
+- `default`
+- `workflow`
+- `rules`
+- `only` and `except` (legacy syntax; understand existing pipelines, prefer `rules` for new work)
+- `needs`
+- `dependencies`
+- `artifacts`
+- `cache`
+- `tags`
+- `timeout`
+- `retry`
+- `allow_failure`
+- `when`
+- `interruptible`
+- `resource_group`
+- `environment`
+- `release`
+- `include`
+- `extends`
+- `parallel`
+
+### 4.3 Scripts and command execution
+
+```yaml
+lint:
+  stage: test
+  image: alpine:3.20
+  before_script:
+    - apk add --no-cache shellcheck
+  script:
+    - shellcheck scripts/*.sh
+  after_script:
+    - echo "Lint job finished"
+```
+
+Use explicit commands and fail the job when a required check fails. Keep scripts readable; move long and reusable logic into version-controlled scripts.
+
+### 4.4 Pipeline rules
+
+Use `rules` to control when jobs and pipelines are created.
+
+```yaml
+unit_tests:
+  stage: test
+  script:
+    - ./scripts/test.sh
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+```
+
+Common conditions include:
+
+- Pipeline source.
+- Branch name.
+- Tag presence.
+- Merge request context.
+- Changed file paths.
+- Protected ref status.
+- Custom CI/CD variables.
+
+Avoid combining legacy `only/except` and `rules` without understanding their different behavior.
+
+### 4.5 Workflow rules
+
+`workflow: rules` controls whether a pipeline is created at all. Job-level `rules` controls whether a particular job is included.
+
+Example: avoid duplicate branch pipelines when a merge request pipeline is available.
+
+```yaml
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
+      when: never
+    - if: '$CI_COMMIT_BRANCH'
+```
+
+Review the logic against your repository's branching model before adopting it.
+
+## 5. Variables and secrets
+
+### 5.1 Variable types and sources
+
+GitLab CI/CD variables can be defined at different levels:
+
+- Project.
+- Group.
+- Instance.
+- Pipeline or trigger request.
+- Job or top-level YAML configuration.
+- Predefined GitLab CI/CD variables.
+
+Important predefined variables include:
+
+- `CI_PROJECT_PATH`
+- `CI_PROJECT_DIR`
+- `CI_COMMIT_SHA`
+- `CI_COMMIT_REF_NAME`
+- `CI_COMMIT_BRANCH`
+- `CI_COMMIT_TAG`
+- `CI_PIPELINE_ID`
+- `CI_JOB_ID`
+- `CI_PIPELINE_SOURCE`
+- `CI_REGISTRY`
+- `CI_REGISTRY_IMAGE`
+
+Check the current GitLab documentation for the exact availability and behavior of variables in each pipeline type.
+
+### 5.2 Defining variables
+
+```yaml
+variables:
+  APP_ENV: "test"
+
+test_app:
+  stage: test
+  script:
+    - echo "Testing environment: $APP_ENV"
+```
+
+### 5.3 Secure variable handling
+
+- Store credentials in GitLab CI/CD settings or an approved secrets manager.
+- Mask sensitive values where supported.
+- Protect variables so they are exposed only to protected refs.
+- Use environment scope when a credential belongs to a specific environment.
+- Never commit passwords, tokens, private keys or certificates to Git.
+- Do not print secrets or enable shell tracing around secret-handling commands.
+- Avoid passing secrets as command-line arguments when they may be visible in process listings or logs.
+- Rotate credentials and use short-lived credentials where possible.
+
+### 5.4 File-type variables
+
+File variables expose the variable value through a temporary file path. They are useful for certificates, configuration files and keys when the consuming tool expects a file.
+
+Do not assume that masking alone makes a secret safe. Untrusted pipeline code can still exfiltrate secrets available to the job.
+
+## 6. Artifacts and cache
+
+Artifacts and caches solve different problems.
+
+### 6.1 Artifacts
+
+Artifacts are outputs produced by a job and made available for download or use by later jobs.
+
+```yaml
+build:
+  stage: build
+  script:
+    - mkdir -p dist
+    - ./scripts/build.sh
+  artifacts:
+    name: "app-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - dist/
+    expire_in: 7 days
+```
+
+Learn:
+
+- Artifact paths and names.
+- Expiration and retention.
+- Artifact reports.
+- Passing artifacts between jobs.
+- Downloading artifacts from previous jobs and pipelines.
+- Access control and sensitive-data risks.
+
+### 6.2 Cache
+
+Cache stores reusable dependencies or intermediate files to reduce repeated work.
+
+```yaml
+cache:
+  key:
+    files:
+      - requirements.txt
+  paths:
+    - .cache/pip/
+
+test:
+  stage: test
+  image: python:3.12
+  script:
+    - pip install --cache-dir .cache/pip -r requirements.txt
+    - pytest
+```
+
+Cache guidance:
+
+- Cache dependencies, not the final release artifact.
+- Use stable and appropriate cache keys.
+- Separate caches by operating system, runtime or dependency lock file when needed.
+- Do not cache secrets.
+- Expect caches to be unavailable or evicted; jobs must still work correctly.
+
+## 7. Runner installation and administration
+
+### 7.1 Runner setup
+
+Be able to:
+
+1. Install GitLab Runner using the official package or supported deployment method.
+2. Register or authenticate a runner using the current GitLab workflow.
+3. Select an executor.
+4. Configure runner tags.
+5. Set concurrency and job limits.
+6. Configure protected-runner behavior.
+7. Verify runner connectivity and job execution.
+8. Upgrade and monitor the runner.
+
+Example service checks on Linux:
+
+```bash
+sudo systemctl status gitlab-runner
+sudo systemctl restart gitlab-runner
+sudo journalctl -u gitlab-runner -f
+gitlab-runner --version
+gitlab-runner list
+```
+
+Use the registration and authentication commands documented for your GitLab version. Runner registration workflows and tokens have changed over time.
+
+### 7.2 Runner configuration
+
+The runner configuration file is commonly:
+
+```text
+/etc/gitlab-runner/config.toml
+```
+
+Important settings to understand:
+
+- `concurrent`
+- `check_interval`
+- `executor`
+- `limit`
+- `request_concurrency`
+- `environment`
+- `builds_dir`
+- `cache_dir`
+- Docker image and volume settings
+- Kubernetes namespace and pod settings
+
+Protect the configuration file because it may contain sensitive runner credentials.
+
+### 7.3 Runner security
+
+- Prefer ephemeral or disposable runners for untrusted workloads.
+- Separate trusted deployment runners from general build runners.
+- Restrict privileged Docker execution.
+- Do not mount the host Docker socket into jobs unless the security implications are accepted.
+- Use protected runners for protected deployment workflows.
+- Keep runner hosts patched and minimally provisioned.
+- Restrict network access from runners.
+- Avoid running untrusted code on a runner that can access production credentials.
+
+## 8. Build and test pipelines
+
+### 8.1 Typical quality gates
+
+A practical pipeline may include:
+
+1. Formatting and lint checks.
+2. Unit tests.
+3. Integration tests.
+4. Static code analysis.
+5. Dependency vulnerability scanning.
+6. Build and package.
+7. Container image scanning.
+8. Deployment validation.
+
+### 8.2 Python CI example
+
+```yaml
+stages:
+  - validate
+  - test
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+
+python_lint:
+  stage: validate
+  image: python:3.12
+  script:
+    - pip install ruff
+    - ruff check .
+
+python_tests:
+  stage: test
+  image: python:3.12
+  cache:
+    key:
+      files:
+        - requirements.txt
+    paths:
+      - .cache/pip/
+  script:
+    - pip install -r requirements.txt
+    - pip install pytest
+    - pytest --junitxml=report.xml
+  artifacts:
+    when: always
+    reports:
+      junit: report.xml
+```
+
+### 8.3 Node.js CI example
+
+```yaml
+stages:
+  - validate
+  - test
+  - build
+
+node_lint:
+  stage: validate
+  image: node:22
+  script:
+    - npm ci
+    - npm run lint
+
+node_test:
+  stage: test
+  image: node:22
+  script:
+    - npm ci
+    - npm test
+
+node_build:
+  stage: build
+  image: node:22
+  script:
+    - npm ci
+    - npm run build
+  artifacts:
+    paths:
+      - dist/
+```
+
+Use a runtime version supported by the application and pin versions appropriately for reproducible builds.
+
+### 8.4 Database integration tests
+
+Learn how to use service containers for disposable test dependencies such as PostgreSQL, MySQL and Redis.
+
+```yaml
+integration_test:
+  stage: test
+  image: postgres:17
+  services:
+    - name: postgres:17
+      alias: db
+  variables:
+    POSTGRES_DB: app_test
+    POSTGRES_USER: app_test
+    POSTGRES_PASSWORD: test-only-password
+  script:
+    - echo "Run application integration tests against db"
+```
+
+This is a simplified illustration. In a real pipeline, choose a job image containing the required client and test tools, wait for the database to become ready, and use test-only credentials.
+
+## 9. Container image build and registry
+
+### 9.1 GitLab Container Registry
+
+Learn how to:
+
+- Enable and use the project container registry.
+- Authenticate from CI jobs.
+- Tag images with commit SHA and release version.
+- Push and pull images.
+- Apply retention and cleanup policies.
+- Avoid using mutable tags as the only production release identifier.
+
+### 9.2 Build and push an image
+
+A common Docker-in-Docker pattern is shown below. It requires a runner configured to support the required privileged service. Review the security trade-offs before using it.
+
+```yaml
+build_image:
+  stage: package
+  image: docker:27
+  services:
+    - name: docker:27-dind
+      command: ["--tls=false"]
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  script:
+    - echo "$CI_REGISTRY_PASSWORD" | docker login "$CI_REGISTRY" -u "$CI_REGISTRY_USER" --password-stdin
+    - docker build -t "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHA" .
+    - docker push "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHA"
+```
+
+Alternative approaches include rootless BuildKit, Buildah or other supported image builders. Select one based on runner isolation and organizational policy.
+
+## 10. Deployment to Linux servers
+
+### 10.1 Deployment concepts
+
+Understand:
+
+- Development, staging and production environments.
+- Deployment jobs and environment tracking.
+- SSH key management.
+- Host key verification.
+- Artifact or image promotion.
+- Rolling and blue-green deployment patterns.
+- Health checks and rollback.
+- Manual approvals and protected environments.
+
+### 10.2 SSH deployment example
+
+```yaml
+deploy_staging:
+  stage: deploy
+  image: alpine:3.20
+  environment:
+    name: staging
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  before_script:
+    - apk add --no-cache openssh-client
+    - install -d -m 700 ~/.ssh
+    - printf '%s' "$SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+    - chmod 600 ~/.ssh/id_ed25519
+    - printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+    - chmod 600 ~/.ssh/known_hosts
+  script:
+    - ssh "$DEPLOY_USER@$DEPLOY_HOST" "sudo /usr/local/bin/deploy-my-app"
+```
+
+Store the private key and known-hosts data as protected variables. Populate known hosts through a trusted verification process; do not disable host key checking as a shortcut. Configure narrowly scoped sudo permissions on the target server.
+
+### 10.3 Production deployment controls
+
+- Deploy only from approved branches or signed release tags.
+- Use protected environments and protected variables.
+- Require approval where appropriate.
+- Restrict who can run production jobs.
+- Serialize deployments to the same target using `resource_group`.
+- Record the deployed commit and artifact digest.
+- Run post-deployment health checks.
+- Define a tested rollback procedure.
+
+## 11. Kubernetes deployment
+
+Learn these areas before automating Kubernetes releases:
+
+- Kubernetes objects: Deployment, Service, ConfigMap, Secret and Ingress.
+- Namespace and service-account permissions.
+- Kubernetes authentication from CI.
+- Helm chart structure and values.
+- Kustomize overlays.
+- Image tags and immutable digests.
+- Readiness and liveness probes.
+- Rolling updates and rollout status.
+- Rollback and release history.
+- GitOps integration and the boundary between CI and CD.
+
+### 11.1 Deployment job outline
+
+```yaml
+deploy_kubernetes:
+  stage: deploy
+  image: alpine/helm:3.16.4
+  environment:
+    name: staging
+  script:
+    - helm upgrade --install my-app ./chart
+        --namespace staging
+        --create-namespace
+        --set image.repository="$CI_REGISTRY_IMAGE"
+        --set image.tag="$CI_COMMIT_SHA"
+```
+
+This outline assumes Kubernetes credentials are securely provided to the job and the chart is present in the repository. Do not put cluster credentials in the repository.
+
+### 11.2 GitLab Kubernetes integration
+
+Understand the available integration and agent approaches for your GitLab edition and version. Learn how an agent, its permissions and repository authorization are configured. Prefer narrowly scoped Kubernetes RBAC rather than cluster-admin access.
+
+## 12. Environments, approvals and releases
+
+### 12.1 Environments
+
+An environment represents a deployment target, such as:
+
+- Development.
+- Testing.
+- Staging.
+- Production.
+
+Learn environment names, URLs, deployment history, stop actions and environment-scoped variables.
+
+### 12.2 Manual jobs
+
+```yaml
+deploy_production:
+  stage: deploy
+  script:
+    - ./scripts/deploy-production.sh
+  environment:
+    name: production
+  rules:
+    - if: '$CI_COMMIT_TAG'
+      when: manual
+```
+
+A manual job is not, by itself, a complete approval or access-control system. Combine it with protected refs, protected environments and suitable permissions.
+
+### 12.3 Release management
+
+Learn:
+
+- Semantic versioning.
+- Release tags.
+- Release notes.
+- GitLab Releases.
+- Build once, promote the same artifact.
+- Artifact provenance and checksums.
+- Container image digests.
+- Deployment traceability.
+
+## 13. Reusable and advanced pipeline design
+
+### 13.1 YAML reuse
+
+Use `extends`, hidden jobs, anchors where appropriate, and `default` to reduce duplication.
+
+```yaml
+.default_python:
+  image: python:3.12
+  before_script:
+    - python --version
+
+unit_tests:
+  extends: .default_python
+  stage: test
+  script:
+    - pytest
+```
+
+### 13.2 Include external configuration
+
+```yaml
+include:
+  - local: "/ci/security.yml"
+  - project: "platform/ci-templates"
+    ref: "v1.2.0"
+    file: "/templates/python.yml"
+```
+
+Pin shared templates to a stable tag or commit where reproducibility and supply-chain control matter. Review changes to centrally maintained templates.
+
+### 13.3 DAG pipelines with `needs`
+
+`needs` allows jobs to start as soon as their required jobs complete instead of waiting for the entire previous stage.
+
+```yaml
+stages:
+  - test
+  - build
+  - package
+
+unit_tests:
+  stage: test
+  script:
+    - ./scripts/test.sh
+
+build_api:
+  stage: build
+  script:
+    - ./scripts/build-api.sh
+
+build_worker:
+  stage: build
+  script:
+    - ./scripts/build-worker.sh
+
+package_api:
+  stage: package
+  needs:
+    - build_api
+    - unit_tests
+  script:
+    - ./scripts/package-api.sh
+```
+
+Understand how `needs` changes scheduling and artifact availability.
+
+### 13.4 Parallel and matrix jobs
+
+Use parallel jobs for independent test suites, platforms or runtime versions. Avoid excessive parallelism that overwhelms runner capacity or external services.
+
+### 13.5 Parent-child and multi-project pipelines
+
+Learn when to use:
+
+- Child pipelines to split a large repository pipeline.
+- Parent-child pipelines for component or directory-specific builds.
+- Multi-project pipelines to coordinate multiple repositories.
+- Pipeline triggers for controlled downstream execution.
+
+Understand permissions, variable forwarding, status propagation and failure behavior.
+
+### 13.6 Scheduled pipelines
+
+Use schedules for tasks such as:
+
+- Nightly integration tests.
+- Dependency audits.
+- Database maintenance validation.
+- Periodic image rebuilds.
+- Scheduled reporting.
+
+Schedules run with the permissions of their configured owner. Review ownership and access when that person's role changes.
+
+## 14. Security and DevSecOps
+
+Security must be built into the pipeline rather than added only at release time.
+
+### 14.1 Essential controls
+
+- Secret detection.
+- Static application security testing (SAST).
+- Dependency scanning.
+- Container scanning.
+- Dynamic application security testing (DAST), where suitable.
+- License compliance checks.
+- Infrastructure-as-code scanning.
+- SBOM generation and review.
+- Artifact integrity and provenance.
+- Least-privilege job tokens and access tokens.
+
+Availability of built-in security features depends on GitLab tier, version and configuration. Check the product documentation for your instance.
+
+### 14.2 Pipeline security practices
+
+- Set restrictive `workflow` and job `rules`.
+- Use protected branches and tags.
+- Restrict who can modify CI configuration.
+- Protect deployment variables and environments.
+- Minimize `CI_JOB_TOKEN` permissions.
+- Pin third-party CI components and images.
+- Review external scripts and downloaded tools.
+- Avoid privileged runners for untrusted code.
+- Separate build and production deployment identities.
+- Keep logs free of credentials and sensitive customer data.
+
+### 14.3 Supply-chain security
+
+Understand:
+
+- Dependency lock files.
+- Image digests and trusted base images.
+- SBOM formats.
+- Artifact checksums.
+- Signed commits and tags.
+- Provenance attestations.
+- Dependency update automation.
+- Verification before deployment.
+
+## 15. Quality, performance and reliability
+
+### 15.1 Pipeline optimization
+
+- Use dependency caching correctly.
+- Run independent jobs in parallel.
+- Use `needs` to reduce unnecessary stage waits.
+- Avoid repeated dependency installation.
+- Build once and promote artifacts.
+- Use efficient and maintained base images.
+- Cancel obsolete pipelines when safe.
+- Split slow test suites.
+- Monitor runner saturation and queue time.
+
+### 15.2 Reliability controls
+
+- Add sensible timeouts.
+- Retry only transient failures.
+- Use `allow_failure` only for genuinely non-blocking checks.
+- Make deployment scripts idempotent where possible.
+- Use health checks after deployment.
+- Preserve useful test reports and logs.
+- Keep a documented rollback path.
+
+### 15.3 Concurrency and deployment locking
+
+Use `resource_group` to prevent conflicting deployments to the same environment.
+
+```yaml
+deploy_staging:
+  stage: deploy
+  resource_group: staging
+  script:
+    - ./scripts/deploy-staging.sh
+```
+
+Understand process modes and how queued deployments should be handled in your release process.
+
+## 16. Troubleshooting
+
+Be able to investigate these common failure classes.
+
+| Symptom | Areas to inspect |
+| --- | --- |
+| Job stuck | Runner online status, tags, protected status, capacity and executor |
+| Runner unavailable | Runner service, network, authentication and GitLab connectivity |
+| Job fails before script | Image pull, executor startup, permissions and runner logs |
+| Dependency installation fails | Network, package registry, lock file and cache |
+| Artifact missing | Artifact paths, job status, expiration and `needs` configuration |
+| Variable is empty | Variable scope, protection, environment scope and pipeline source |
+| Docker build fails | Daemon availability, executor privileges, storage and registry access |
+| SSH deployment fails | Key format, permissions, known hosts, firewall and remote permissions |
+| Kubernetes deployment fails | Credentials, RBAC, context, namespace, image pull and rollout status |
+| Pipeline runs twice | `workflow: rules`, merge request and branch pipeline behavior |
+| Pipeline is slow | Queue time, job duration, cache, parallelism and runner resources |
+
+### 16.1 Useful runner commands
+
+```bash
+sudo systemctl status gitlab-runner
+sudo journalctl -u gitlab-runner --since "30 minutes ago"
+sudo gitlab-runner verify
+sudo gitlab-runner list
+sudo gitlab-runner --version
+```
+
+### 16.2 Troubleshooting workflow
+
+1. Identify the first failing job.
+2. Read the complete job log, including setup and cleanup sections.
+3. Determine whether the failure is in GitLab scheduling, runner setup or the job script.
+4. Reproduce the command locally or in a controlled container.
+5. Check variables and permissions without exposing secret values.
+6. Inspect runner and target-system logs.
+7. Fix the root cause and rerun the smallest relevant test.
+8. Document recurring failures and prevention steps.
+
+## 17. GitLab CI/CD administration and operations
+
+For platform or DevOps engineers, learn:
+
+- Runner fleet design and capacity planning.
+- Runner autoscaling and ephemeral runners.
+- Runner upgrades and compatibility.
+- Runner registration/authentication lifecycle.
+- GitLab backup and restore responsibilities.
+- Object storage for artifacts and uploads, where applicable.
+- Registry storage and cleanup.
+- Pipeline and job retention.
+- Group-level CI templates and standards.
+- Access tokens and token rotation.
+- Audit events and access reviews.
+- Monitoring GitLab and runner health.
+- Disaster recovery and operational runbooks.
+
+Remember that GitLab application administration and runner administration are separate responsibilities. Understand which team owns each layer.
+
+## 18. Practical projects and labs
+
+Complete these projects in sequence. Use a test repository and non-production infrastructure.
+
+### Project 1 — Basic CI pipeline
+
+- Create a repository with a small Python or Node.js application.
+- Add `.gitlab-ci.yml`.
+- Create lint, test and build jobs.
+- Confirm that a failed test blocks later stages.
+
+### Project 2 — Configure a self-managed runner
+
+- Install GitLab Runner on a Linux VM.
+- Register or authenticate it using the current supported workflow.
+- Configure a Docker executor.
+- Add runner tags.
+- Run a test pipeline and inspect runner logs.
+
+### Project 3 — Artifacts and cache
+
+- Build a static application artifact.
+- Upload the output as an artifact.
+- Add dependency caching.
+- Compare pipeline execution time with and without a warm cache.
+
+### Project 4 — Merge request quality gates
+
+- Configure merge request pipelines.
+- Run linting and tests for merge requests.
+- Prevent merge when required checks fail.
+- Verify that branch and merge request pipelines are not unintentionally duplicated.
+
+### Project 5 — Container image pipeline
+
+- Build an application image.
+- Push it to GitLab Container Registry.
+- Tag it with the commit SHA.
+- Verify that the pushed image can be pulled by a separate job.
+
+### Project 6 — Staging deployment
+
+- Prepare a Linux staging VM.
+- Configure a dedicated deployment account.
+- Store SSH credentials as protected CI/CD variables.
+- Deploy a versioned artifact.
+- Add a health check and rollback procedure.
+
+### Project 7 — Kubernetes deployment
+
+- Create a non-production Kubernetes cluster or use a lab cluster.
+- Deploy an application with Helm.
+- Configure least-privilege access.
+- Check rollout status and demonstrate rollback.
+
+### Project 8 — Security pipeline
+
+- Enable suitable secret, dependency and static analysis checks.
+- Generate or collect an SBOM.
+- Configure failure thresholds appropriate to the lab.
+- Confirm that secrets are not printed in job logs.
+
+### Project 9 — Reusable pipeline templates
+
+- Create shared CI templates in a separate repository.
+- Include them from an application repository.
+- Pin the template reference.
+- Update the template and validate the impact on consumers.
+
+### Project 10 — Production-style release pipeline
+
+- Build and test once.
+- Publish a versioned artifact and container image.
+- Deploy to staging automatically.
+- Require an authorized production approval.
+- Deploy the same artifact to production.
+- Record release metadata and validate rollback.
+
+## 19. Recommended learning sequence
+
+| Order | Area | Priority |
+| ---: | --- | --- |
+| 1 | CI/CD fundamentals and GitLab pipeline lifecycle | Must learn |
+| 2 | `.gitlab-ci.yml`, jobs, stages and scripts | Must learn |
+| 3 | Rules, workflow and predefined variables | Must learn |
+| 4 | GitLab Runner, executors, tags and administration | Must learn |
+| 5 | Artifacts and cache | Must learn |
+| 6 | Build, test and quality gates | Must learn |
+| 7 | Variables, secrets and permissions | Must learn |
+| 8 | Container build and GitLab Registry | Must learn |
+| 9 | Environments and Linux deployment | Must learn |
+| 10 | Troubleshooting and pipeline optimization | Must learn |
+| 11 | Kubernetes deployment and Helm | Strongly recommended |
+| 12 | Security scanning and supply-chain controls | Strongly recommended |
+| 13 | Reusable, child and multi-project pipelines | Advanced |
+| 14 | Runner autoscaling and platform operations | Advanced |
+| 15 | GitOps and advanced release strategies | Advanced |
+
+## 20. Quick reference checklist
+
+Use this checklist to assess practical readiness.
+
+- [ ] Explain the GitLab CI/CD pipeline lifecycle.
+- [ ] Write a pipeline with multiple stages and jobs.
+- [ ] Use `rules` and `workflow: rules` correctly.
+- [ ] Use predefined and custom CI/CD variables.
+- [ ] Configure a GitLab Runner and understand its executor.
+- [ ] Configure runner tags and protected runners.
+- [ ] Publish and consume artifacts.
+- [ ] Configure dependency caching.
+- [ ] Build and push a container image.
+- [ ] Deploy to a Linux staging environment.
+- [ ] Configure a protected production deployment.
+- [ ] Troubleshoot stuck and failed jobs.
+- [ ] Secure secrets and job permissions.
+- [ ] Implement a Kubernetes deployment.
+- [ ] Use shared templates or child pipelines.
+- [ ] Document release, rollback and runner operations.
+
+## 21. Official documentation
+
+Use the official documentation as the source of truth for features, syntax and version-specific behavior.
+
+- [GitLab CI/CD documentation](https://docs.gitlab.com/ci/)
+- [CI/CD YAML syntax reference](https://docs.gitlab.com/ci/yaml/)
+- [GitLab Runner documentation](https://docs.gitlab.com/runner/)
+- [Runner executors](https://docs.gitlab.com/runner/executors/)
+- [CI/CD variables](https://docs.gitlab.com/ci/variables/)
+- [Job artifacts](https://docs.gitlab.com/ci/jobs/job_artifacts/)
+- [Caching](https://docs.gitlab.com/ci/caching/)
+- [Environments and deployments](https://docs.gitlab.com/ci/environments/)
+- [Container Registry](https://docs.gitlab.com/user/packages/container_registry/)
+- [GitLab security configuration](https://docs.gitlab.com/security/)
+
+---
+
+## Final learning target
+
+You should be able to take a repository from a developer commit through automated validation, testing, packaging and controlled deployment, while maintaining secure runners, protected credentials, traceable releases and a reliable rollback process.

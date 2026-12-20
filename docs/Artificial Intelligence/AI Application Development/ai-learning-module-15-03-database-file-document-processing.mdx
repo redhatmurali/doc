@@ -1,0 +1,342 @@
+---
+title: Module 15.3 – Database, File and Document Processing
+description: Integrate PostgreSQL, Redis and ClickHouse with AI applications and build safe file and document processing pipelines.
+sidebar_position: 3
+---
+
+# Database, File and Document Processing
+
+## 1. Learning objectives
+
+- Select an appropriate database for application data.
+- Integrate PostgreSQL, Redis and ClickHouse.
+- Design conversation and document data models.
+- Implement safe file upload and processing.
+- Understand document extraction and chunking.
+- Build asynchronous document ingestion.
+
+## 2. Data architecture
+
+AI applications commonly store several kinds of information:
+
+| Data | Possible storage |
+|---|---|
+| Users and permissions | PostgreSQL |
+| Conversations and messages | PostgreSQL |
+| Document metadata | PostgreSQL |
+| Temporary cache | Redis |
+| Rate-limit counters | Redis |
+| High-volume event analytics | ClickHouse |
+| Original files | Object or file storage |
+| Embeddings | PostgreSQL with pgvector or a vector database |
+
+Choose based on access patterns, consistency, scale and operational requirements. Do not put all application data into one database simply because it is convenient.
+
+## 3. PostgreSQL
+
+PostgreSQL is suitable for transactional application data.
+
+Common AI application tables:
+
+- users.
+- tenants.
+- conversations.
+- messages.
+- documents.
+- ingestion_jobs.
+- model_usage.
+- approvals.
+
+Use foreign keys, indexes, transactions and migrations.
+
+Example schema:
+
+```sql
+CREATE TABLE conversations (
+    id UUID PRIMARY KEY,
+    user_id UUID NOT NULL,
+    title TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE messages (
+    id UUID PRIMARY KEY,
+    conversation_id UUID NOT NULL
+        REFERENCES conversations(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX messages_conversation_created_idx
+ON messages (conversation_id, created_at);
+```
+
+In a real system, link user IDs to the appropriate identity table and enforce tenant authorization.
+
+## 4. Database access layer
+
+Keep SQL and database operations out of API route handlers.
+
+A repository layer can provide methods such as:
+
+```python
+class ConversationRepository:
+    async def get_for_user(self, conversation_id, user_id):
+        ...
+
+    async def add_message(self, conversation_id, role, content):
+        ...
+```
+
+The example is a design outline. Implement transactions, parameterized queries and authorization-aware filters in the actual repository.
+
+## 5. Redis
+
+Redis is commonly used for:
+
+- Caching.
+- Rate-limit counters.
+- Short-lived session data.
+- Job coordination.
+- Temporary status.
+- Distributed locks where carefully justified.
+
+Do not treat a cache as the authoritative store for important conversation or billing records unless the architecture explicitly supports that durability model.
+
+## 6. ClickHouse
+
+ClickHouse is designed for analytical workloads and high-volume event analysis.
+
+Potential AI application events:
+
+- Model request counts.
+- Token usage.
+- Latency measurements.
+- Tool invocation events.
+- Application usage analytics.
+- Evaluation results.
+
+Keep transactional operations in a suitable transactional database. Send analytical events to ClickHouse using a pipeline appropriate to your volume and delivery guarantees.
+
+## 7. File upload architecture
+
+A file upload flow may look like:
+
+```text
+Browser
+  |
+  v
+API upload endpoint
+  |
+  v
+Authentication and validation
+  |
+  v
+Quarantine / temporary storage
+  |
+  v
+Background processing job
+  |
+  v
+Text extraction and validation
+  |
+  v
+Document storage / indexing
+  |
+  v
+Ready status
+```
+
+The API should not assume that a successful upload means the file is safe or fully processed.
+
+## 8. Upload validation
+
+Validate:
+
+- Authentication and ownership.
+- File size.
+- Allowed file types.
+- File signature where practical.
+- Filename and path handling.
+- Archive expansion limits.
+- Malware scanning where required.
+- Storage quotas.
+- Processing timeout.
+
+Do not trust a filename extension or browser-provided MIME type alone.
+
+## 9. File storage
+
+For development, local storage may be sufficient. Production deployments often use object storage.
+
+Store metadata separately:
+
+```text
+document_id
+tenant_id
+owner_id
+original_filename
+storage_key
+media_type
+file_size
+checksum
+processing_status
+created_at
+```
+
+Use generated storage keys. Avoid using user-provided filenames as filesystem paths.
+
+## 10. Document processing pipeline
+
+Common stages:
+
+1. Receive file.
+2. Validate file.
+3. Store original.
+4. Extract text.
+5. Extract metadata.
+6. Detect pages and sections.
+7. Clean extracted content.
+8. Split into chunks if needed.
+9. Generate embeddings if required.
+10. Store content and metadata.
+11. Mark processing status.
+12. Record errors and metrics.
+
+Processing should be repeatable and observable.
+
+## 11. Document formats and extraction
+
+Examples:
+
+- PDF: text extraction; OCR for scanned pages.
+- DOCX: paragraphs and tables.
+- HTML: visible content and metadata.
+- TXT: text decoding.
+- CSV: tabular records.
+- Images: OCR or vision model processing.
+
+Extraction quality varies. Preserve page or section references when users need citations.
+
+## 12. Chunking
+
+Chunking splits long documents into smaller units for retrieval or processing.
+
+Useful strategies:
+
+- Fixed-size chunks.
+- Sentence-aware chunks.
+- Paragraph-aware chunks.
+- Heading and section-aware chunks.
+- Table-aware extraction.
+
+Store metadata such as document ID, page, section, chunk index and source location.
+
+Do not split tables or code examples blindly if their structure matters.
+
+## 13. Asynchronous document processing
+
+Large documents should usually be processed outside the upload request.
+
+A job record may include:
+
+```text
+job_id
+document_id
+status
+attempt
+created_at
+started_at
+completed_at
+error_code
+```
+
+Return `202 Accepted` with a job identifier. The client can poll a status endpoint or receive an event notification.
+
+## 14. Idempotency and reprocessing
+
+A document may be uploaded or processed more than once.
+
+Use:
+
+- File checksum.
+- Document version.
+- Ingestion job ID.
+- Unique chunk identifiers.
+- Idempotent upsert strategy.
+- Processing version.
+
+A reprocessing job should not create uncontrolled duplicate chunks.
+
+## 15. Database and file security
+
+- Apply tenant filters.
+- Use parameterized SQL.
+- Restrict database roles.
+- Encrypt sensitive data where required.
+- Keep storage private.
+- Generate short-lived download links if using object storage.
+- Validate file access on every request.
+- Apply retention and deletion policies.
+- Redact document content from logs.
+
+## 16. Practical lab
+
+Build a document upload and processing service:
+
+1. Create a document metadata table.
+2. Create an upload endpoint.
+3. Enforce file size and type rules.
+4. Generate a safe storage key.
+5. Store the original file.
+6. Create an ingestion job.
+7. Process text in a worker.
+8. Store extracted text and source metadata.
+9. Expose job status.
+10. Test duplicate upload and reprocessing.
+
+## 17. Troubleshooting
+
+| Problem | Possible cause | Action |
+|---|---|---|
+| PDF text is empty | Scanned document | Add OCR path |
+| Upload is slow | Processing in request handler | Move work to a worker |
+| Duplicate chunks | Non-idempotent ingestion | Add checksum and version keys |
+| Database pool exhausted | Too many concurrent operations | Tune pool and worker concurrency |
+| Redis data disappears | Expiry or eviction | Do not store authoritative records only in cache |
+| Wrong tenant sees a file | Missing ownership check | Enforce access at every operation |
+| Storage fills up | Missing quotas and retention | Add limits and lifecycle policies |
+
+## 18. Knowledge check
+
+1. What data belongs in PostgreSQL?
+2. What are suitable Redis use cases?
+3. Why use ClickHouse for analytics?
+4. Why separate file storage and metadata?
+5. Why is MIME type alone insufficient?
+6. What is a document ingestion pipeline?
+7. When is OCR needed?
+8. Why preserve page metadata?
+9. What is an idempotent ingestion job?
+10. Why process large files asynchronously?
+
+## 19. Lesson checklist
+
+- [ ] Design PostgreSQL tables.
+- [ ] Build a repository layer.
+- [ ] Identify suitable Redis use cases.
+- [ ] Identify ClickHouse analytics use cases.
+- [ ] Implement secure file uploads.
+- [ ] Store files separately from metadata.
+- [ ] Build document extraction.
+- [ ] Implement asynchronous ingestion.
+- [ ] Add idempotency and reprocessing controls.
+
+## 20. References
+
+- [PostgreSQL documentation](https://www.postgresql.org/docs/)
+- [Redis documentation](https://redis.io/docs/latest/)
+- [ClickHouse documentation](https://clickhouse.com/docs)
+- [FastAPI request files](https://fastapi.tiangolo.com/tutorial/request-files/)
+- [OWASP File Upload Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/File_Upload_Cheat_Sheet.html)

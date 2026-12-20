@@ -1,0 +1,373 @@
+---
+title: Module 13.6 – Quantization, Distillation and Model Deployment
+description: Learn model quantization, knowledge distillation, export, deployment, serving and production monitoring.
+sidebar_position: 6
+---
+
+# Quantization, Distillation and Model Deployment
+
+## 1. Learning objectives
+
+- Explain model quantization.
+- Understand common precision formats and trade-offs.
+- Explain knowledge distillation.
+- Prepare a model or adapter for deployment.
+- Understand export and serving considerations.
+- Monitor deployed models and manage version changes.
+
+## 2. Why optimise a trained model?
+
+A model that performs well in training may still be too large or slow for production.
+
+Deployment constraints include:
+
+- GPU or CPU memory.
+- Inference latency.
+- Throughput.
+- Hardware availability.
+- Cost.
+- Power consumption.
+- Model licence.
+- Data privacy.
+- Availability and recovery.
+
+Optimisation methods can reduce resource requirements, but may change output quality.
+
+## 3. Model quantization
+
+Quantization represents model values using lower-precision or compressed numerical formats.
+
+Examples include:
+
+- FP32.
+- FP16.
+- BF16.
+- INT8.
+- 4-bit representations.
+
+Potential benefits:
+
+- Lower memory usage.
+- Faster inference on supported hardware.
+- Lower serving cost.
+- Ability to serve larger models on constrained hardware.
+
+Trade-offs include quantization error, hardware compatibility and different kernel performance.
+
+## 4. Weight-only and broader quantization
+
+Weight-only quantization reduces the precision of stored model weights while computation may use another dtype.
+
+Other approaches may quantize activations or additional parts of the computation.
+
+The correct method depends on:
+
+- Model architecture.
+- Inference framework.
+- Hardware.
+- Quality target.
+- Batch and sequence workload.
+
+Do not assume a 4-bit model will be exactly four times faster or use exactly one quarter of total memory. Runtime overhead, metadata, activations and kernels matter.
+
+## 5. Quantization evaluation
+
+Compare the original and quantized model on the same test set.
+
+Measure:
+
+- Task accuracy.
+- Output quality.
+- Structured format validity.
+- Hallucination or error rate.
+- p50 and p95 latency.
+- Tokens per second.
+- Peak memory.
+- Concurrent throughput.
+
+Test difficult and edge-case inputs, not only easy examples.
+
+## 6. Knowledge distillation
+
+Knowledge distillation trains a smaller student model to imitate a larger teacher model.
+
+Conceptual workflow:
+
+```text
+Large teacher model
+        |
+        v
+Teacher outputs / soft targets
+        |
+        v
+Training dataset
+        |
+        v
+Smaller student model
+        |
+        v
+Student evaluation
+```
+
+Possible approaches:
+
+- Response imitation.
+- Logit distillation.
+- Feature-level distillation.
+- Task-specific distillation.
+
+The student may be cheaper and faster, but it may not retain all teacher capabilities.
+
+## 7. Quantization versus distillation
+
+| Quantization | Distillation |
+|---|---|
+| Changes numerical representation | Trains a smaller or different model |
+| Often uses existing model weights | Requires teacher/student training process |
+| Can reduce memory and sometimes latency | Can reduce model size and serving cost |
+| May introduce numerical quality loss | May lose teacher capabilities |
+| Does not necessarily change architecture | Often uses a smaller architecture |
+
+They can be combined, but evaluate the combined effect.
+
+## 8. Model export
+
+A deployment artefact may include:
+
+- Model weights.
+- Model configuration.
+- Tokenizer files.
+- Generation configuration.
+- Adapter files where separate.
+- Quantization configuration.
+- Licence and model card.
+- Evaluation report.
+- Dependency and runtime requirements.
+
+Do not export only the weight file and assume the model can be loaded correctly.
+
+## 9. Hugging Face model saving
+
+A common Transformers pattern:
+
+```python
+model.save_pretrained("./model-output")
+tokenizer.save_pretrained("./model-output")
+```
+
+For PEFT adapters, save the adapter using the PEFT model's supported save method and retain the matching base model identifier.
+
+Test loading the exported artefact in a clean environment. Ensure all required files and licences are included.
+
+## 10. Deployment options
+
+Possible serving approaches:
+
+- Hugging Face Transformers in a Python service.
+- Dedicated model-serving frameworks.
+- Managed model API providers.
+- GPU inference servers.
+- CPU inference for smaller or quantized models.
+- Containerised deployment where appropriate.
+
+Select based on throughput, latency, hardware, operational complexity and security.
+
+## 11. Inference service architecture
+
+```text
+Client
+  |
+  v
+API gateway / authentication
+  |
+  v
+Inference service
+  |
+  +---- Request validation
+  |
+  +---- Rate limits and queue
+  |
+  +---- Tokenizer
+  |
+  +---- Model runtime
+  |
+  +---- Output validation
+  |
+  v
+Response
+```
+
+For RAG applications, retrieval and context assembly may happen before the inference service receives the prompt.
+
+## 12. Serving metrics
+
+Monitor:
+
+- Request rate.
+- Queue depth.
+- Time to first token.
+- Tokens per second.
+- Total response latency.
+- Input and output token counts.
+- GPU memory.
+- GPU utilisation.
+- CPU and RAM.
+- Error and timeout rate.
+- Model load and warm-up time.
+- Cost per request.
+
+Measure p50, p95 and p99 latency rather than relying only on averages.
+
+## 13. Batching and concurrency
+
+Batching can improve hardware utilisation by processing multiple requests together.
+
+Trade-offs:
+
+- Larger batches may improve throughput.
+- Waiting to form a batch can increase latency.
+- Long prompts can make batch memory unpredictable.
+- Continuous batching is supported by some inference runtimes.
+
+Test realistic request lengths and concurrency levels.
+
+## 14. Deployment safety
+
+Before production:
+
+- Validate model licence and permitted use.
+- Scan and review dependencies.
+- Protect model artefacts and API keys.
+- Authenticate clients.
+- Apply request limits.
+- Validate input sizes.
+- Prevent unsafe tool execution.
+- Protect logs and user data.
+- Test model behaviour on adversarial inputs.
+- Define rollback and incident procedures.
+
+Model output should be treated as untrusted input when passed to tools or downstream systems.
+
+## 15. Model versioning
+
+Record:
+
+```text
+model_name
+base_model_revision
+adapter_revision
+tokenizer_revision
+quantization_method
+training_dataset_version
+training_configuration
+evaluation_report
+export_date
+runtime_version
+```
+
+Use immutable release identifiers where possible. Avoid silently replacing model files behind a production endpoint.
+
+## 16. Canary and rollback deployment
+
+A safer rollout can:
+
+1. Deploy the new model to a test environment.
+2. Run automated evaluation.
+3. Send a small percentage of production traffic.
+4. Compare quality, latency and errors.
+5. Increase traffic gradually.
+6. Roll back if agreed thresholds are exceeded.
+
+Keep the previous artefact and configuration available until the new version is accepted.
+
+## 17. Practical lab
+
+Take a permitted fine-tuned model or adapter from earlier lessons.
+
+1. Save model and tokenizer.
+2. Load the saved artefact in a clean environment.
+3. Measure baseline inference latency and memory.
+4. Test a supported quantization method.
+5. Re-run the same evaluation set.
+6. Compare quality and resource use.
+7. Export a deployment package.
+8. Build a minimal authenticated inference API.
+9. Add request limits and logging.
+10. Document rollback.
+
+## 18. Troubleshooting
+
+| Problem | Possible cause | Action |
+|---|---|---|
+| Model fails to load | Missing config or tokenizer files | Validate export directory |
+| Quantized model performs poorly | Quantization error or unsuitable method | Compare supported quantization options |
+| Slow first request | Model loading or compilation | Measure warm-up separately |
+| Low throughput | Poor batching or resource bottleneck | Profile serving runtime |
+| GPU memory spikes | Long prompts or concurrency | Bound sequence and batch size |
+| Wrong outputs after export | Tokenizer or config mismatch | Verify exact revisions |
+| Deployment cannot roll back | Old artefact removed | Retain immutable releases |
+
+## 19. Integrated project: fine-tune and deploy a domain model
+
+Complete a small end-to-end project:
+
+1. Select a permitted base model.
+2. Prepare and version a supervised dataset.
+3. Fine-tune with LoRA or QLoRA.
+4. Track experiments with Weights & Biases or an equivalent system.
+5. Evaluate against the base model.
+6. Test a preference-training method if appropriate.
+7. Save the adapter and model configuration.
+8. Test quantization.
+9. Export a deployment artefact.
+10. Build a basic inference endpoint.
+11. Benchmark latency and throughput.
+12. Add monitoring and rollback instructions.
+
+Deliverables:
+
+- Dataset card and version.
+- Training configuration.
+- Adapter or model checkpoint.
+- Evaluation report.
+- Quantization comparison.
+- Deployment package.
+- Operations runbook.
+
+## 20. Knowledge check
+
+1. What is quantization?
+2. Why does quantization not guarantee a proportional speed improvement?
+3. What is weight-only quantization?
+4. What is knowledge distillation?
+5. What is a teacher model?
+6. How does distillation differ from quantization?
+7. What files may be needed to load a model?
+8. What is time to first token?
+9. Why should model versions be immutable?
+10. What is a canary rollout?
+
+## 21. Lesson checklist
+
+- [ ] Explain quantization and its trade-offs.
+- [ ] Compare precision formats.
+- [ ] Explain knowledge distillation.
+- [ ] Save and reload model artefacts.
+- [ ] Understand inference serving architecture.
+- [ ] Measure latency, throughput and memory.
+- [ ] Add security and request limits.
+- [ ] Version model releases.
+- [ ] Plan canary rollout and rollback.
+
+## 22. References
+
+- [Transformers documentation](https://huggingface.co/docs/transformers/)
+- [PyTorch documentation](https://pytorch.org/docs/stable/)
+- [bitsandbytes documentation](https://huggingface.co/docs/bitsandbytes/)
+- [PEFT documentation](https://huggingface.co/docs/peft/)
+- [TRL documentation](https://huggingface.co/docs/trl/)
+- [Accelerate documentation](https://huggingface.co/docs/accelerate/)
+- [DeepSpeed documentation](https://www.deepspeed.ai/)
+- [Unsloth documentation](https://docs.unsloth.ai/)
+- [Axolotl documentation](https://docs.axolotl.ai/)
+- [Weights & Biases](https://docs.wandb.ai/)

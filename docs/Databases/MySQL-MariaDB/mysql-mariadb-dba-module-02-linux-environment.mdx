@@ -1,0 +1,2073 @@
+---
+title: Module 02 – Linux Environment for MySQL and MariaDB
+description: Practical Linux administration reference for MySQL and MariaDB DBAs covering filesystem, permissions, processes, systemd, storage, LVM, RAID, memory, networking, firewall, SSH, monitoring, troubleshooting and Bash.
+sidebar_position: 2
+---
+
+# Module 02 – Linux Environment for MySQL and MariaDB
+
+## Module objectives
+
+A MySQL or MariaDB DBA must understand the Linux operating system because database performance, reliability and recovery depend on the underlying host.
+
+After completing this module, you should be able to:
+
+- Understand the Linux server environment used for database hosting.
+- Navigate the Linux filesystem and identify important database paths.
+- Manage users, groups, ownership and permissions.
+- Inspect and manage processes safely.
+- Operate MySQL and MariaDB services with systemd.
+- Understand disks, partitions, filesystems, LVM and RAID.
+- Monitor memory, swap, CPU and disk I/O.
+- Configure basic networking, firewalls and SSH access.
+- Troubleshoot common operating-system performance problems.
+- Write Bash scripts for routine DBA tasks.
+
+> **Safety warning:** Commands that format disks, modify partitions, change ownership recursively, alter firewall rules or restart database services can cause outages or data loss. Verify the target, understand the impact and test procedures before using them on production systems.
+
+> **Distribution note:** Commands and paths in this guide are common on modern systemd-based Linux distributions such as Ubuntu Server and RHEL-family systems. Package names, service names, configuration paths and firewall tools can differ. Check your distribution before applying a command.
+
+# 1. Linux Server Fundamentals
+
+## 1.1 What is Linux?
+
+Linux is an open-source operating-system kernel used by many server distributions. A Linux distribution combines the kernel with system utilities, package management, libraries, services and administration tools.
+
+Common server distributions include:
+- Ubuntu Server.
+- Debian.
+- Red Hat Enterprise Linux.
+- Rocky Linux.
+- AlmaLinux.
+- SUSE Linux Enterprise Server.
+
+## 1.2 Why Linux is used for MySQL and MariaDB
+
+Linux is widely used for database servers because it provides:
+- Stable server operating environments.
+- Process and memory management.
+- Filesystem and storage support.
+- Networking and firewall controls.
+- Service management.
+- Automation tools.
+- Monitoring utilities.
+- Package and security update mechanisms.
+
+Database performance still depends on correct configuration, hardware, workload and operational practices.
+
+## 1.3 Linux architecture
+
+```text
++----------------------------------+
+| Applications                     |
+| MySQL / MariaDB / Backup / Agent |
++----------------------------------+
+| User-space libraries and tools   |
+| systemd / shell / utilities      |
++----------------------------------+
+| Linux kernel                     |
+| Process / Memory / VFS / Network |
+| Block I/O / Scheduler / Security |
++----------------------------------+
+| Hardware                         |
+| CPU / RAM / Disk / NIC           |
++----------------------------------+
+```
+
+## 1.4 Kernel responsibilities
+
+The kernel manages:
+- Processes and CPU scheduling.
+- Virtual memory.
+- Filesystems and the Virtual File System (VFS).
+- Block-device I/O.
+- Network stack.
+- Device drivers.
+- Security and access controls.
+
+## 1.5 Check operating-system details
+
+```bash
+cat /etc/os-release
+uname -a
+hostnamectl
+```
+
+Kernel version:
+
+```bash
+uname -r
+```
+
+Architecture:
+
+```bash
+uname -m
+```
+
+## 1.6 Check system resources
+
+```bash
+lscpu
+free -h
+lsblk
+df -hT
+uptime
+```
+
+## 1.7 Hostname and time
+
+```bash
+hostnamectl
+timedatectl
+```
+
+Database logs, replication and troubleshooting depend on accurate system time. Use an approved time-synchronization service and monitor clock synchronization.
+
+## 1.8 Package management
+
+Debian and Ubuntu:
+
+```bash
+sudo apt update
+apt list --installed
+```
+
+RHEL-family distributions:
+
+```bash
+sudo dnf check-update
+rpm -qa
+```
+
+Do not update a production database host blindly. Review package changes, database compatibility and maintenance requirements.
+
+# 2. Filesystem and Directory Structure
+
+## 2.1 Linux filesystem hierarchy
+
+Linux uses a hierarchical directory structure beginning at `/`.
+
+| Directory | Purpose |
+|---|---|
+| `/` | Filesystem root |
+| `/boot` | Boot-related files |
+| `/etc` | System configuration |
+| `/home` | User home directories |
+| `/root` | Root user's home |
+| `/var` | Variable data, logs and spool files |
+| `/tmp` | Temporary files |
+| `/usr` | User-space programs and libraries |
+| `/opt` | Optional application software |
+| `/dev` | Device nodes |
+| `/proc` | Process and kernel information |
+| `/sys` | Kernel and device information |
+| `/run` | Runtime state |
+| `/mnt` | Temporary mount points |
+| `/media` | Removable-media mount locations |
+
+## 2.2 Important database paths
+
+Common package-based layouts include:
+
+| Path | Possible purpose |
+|---|---|
+| `/var/lib/mysql` | Database data directory |
+| `/etc/mysql/` | MySQL or MariaDB configuration on many Debian-family systems |
+| `/etc/my.cnf` | Main configuration on some RHEL-family installations |
+| `/etc/my.cnf.d/` | Configuration fragments on some distributions |
+| `/var/log/mysql/` | Database log directory on some installations |
+| `/var/log/mariadb/` | MariaDB log directory on some installations |
+| `/run/mysqld/` | Runtime socket and PID directory on some systems |
+
+Always verify actual paths:
+
+```sql
+SHOW VARIABLES LIKE 'datadir';
+SHOW VARIABLES LIKE 'socket';
+SHOW VARIABLES LIKE 'log_error';
+```
+
+Also inspect service configuration:
+
+```bash
+systemctl cat mysql
+systemctl cat mariadb
+```
+
+One of these service names may not exist on the installed distribution.
+
+## 2.3 Navigate the filesystem
+
+```bash
+pwd
+ls -lah
+cd /var/lib
+find /etc -maxdepth 2 -type d
+```
+
+## 2.4 Find large files
+
+```bash
+sudo find /var -xdev -type f -size +1G -ls
+```
+
+Use `-xdev` to avoid crossing filesystem boundaries. Review output before deleting anything.
+
+## 2.5 Disk usage commands
+
+```bash
+df -hT
+du -sh /var/lib/mysql
+du -xhd1 /var/lib 2>/dev/null | sort -h
+```
+
+`df` reports filesystem usage; `du` estimates directory usage. Differences can occur because of deleted-but-open files, permissions, mount boundaries and filesystem metadata.
+
+## 2.6 Database directory planning
+
+A production design may separate:
+- Database data.
+- Redo and other database logs, where supported and deliberately configured.
+- Binary logs.
+- Temporary files.
+- Backups.
+- Operating-system logs.
+
+Separation can improve capacity management and operational isolation, but it must be planned according to the database product, storage layout and recovery requirements.
+
+# 3. User and Group Management
+
+## 3.1 Linux users
+
+Linux users represent identities used to access the operating system.
+
+Types include:
+- Root user.
+- Human administrator accounts.
+- Service accounts.
+- Automation accounts.
+
+MySQL and MariaDB commonly run under a dedicated operating-system account such as `mysql`. Verify the actual service account.
+
+## 3.2 View users
+
+```bash
+getent passwd
+```
+
+Check the database service account:
+
+```bash
+id mysql
+getent passwd mysql
+```
+
+The account name may differ in custom deployments.
+
+## 3.3 Create an administration user
+
+```bash
+sudo useradd -m -s /bin/bash dbaadmin
+sudo passwd dbaadmin
+```
+
+## 3.4 Create a group
+
+```bash
+sudo groupadd dbadmins
+```
+
+Add a user to a supplementary group:
+
+```bash
+sudo usermod -aG dbadmins dbaadmin
+```
+
+The `-a` option is important. Without it, `usermod -G` can replace existing supplementary groups.
+
+## 3.5 Verify group membership
+
+```bash
+id dbaadmin
+groups dbaadmin
+```
+
+## 3.6 Service-account principles
+
+- Use a dedicated service account.
+- Do not run the database server as root.
+- Avoid interactive login for service accounts unless required.
+- Limit filesystem access.
+- Avoid sharing service credentials.
+- Use controlled privilege elevation for administrators.
+
+## 3.7 Sudo access
+
+Check sudo policy:
+
+```bash
+sudo -l
+```
+
+Use `visudo` to edit sudoers safely:
+
+```bash
+sudo visudo
+```
+
+Prefer narrowly scoped commands or role-based administration over unrestricted sudo access.
+
+# 4. File Permissions and Ownership
+
+## 4.1 Linux permission model
+
+Linux permissions are defined for:
+- Owner.
+- Group.
+- Others.
+
+Each can have:
+- Read (`r`).
+- Write (`w`).
+- Execute (`x`).
+
+Example:
+
+```text
+-rw-r----- 1 mysql mysql 2048 Dec 20 10:00 my.cnf
+```
+
+## 4.2 Numeric permissions
+
+| Permission | Numeric value |
+|---|---:|
+| Read | 4 |
+| Write | 2 |
+| Execute | 1 |
+| Read + write | 6 |
+| Read + execute | 5 |
+| Read + write + execute | 7 |
+
+Examples:
+- `600`: owner read/write.
+- `640`: owner read/write, group read.
+- `750`: owner full, group read/execute.
+- `700`: owner full only.
+
+## 4.3 Change permissions
+
+```bash
+chmod 640 /path/to/config-file
+chmod 750 /path/to/backup-script.sh
+```
+
+## 4.4 Change ownership
+
+```bash
+sudo chown mysql:mysql /var/lib/mysql/example-file
+```
+
+## 4.5 Inspect permissions
+
+```bash
+ls -l /var/lib/mysql
+namei -l /var/lib/mysql
+stat /var/lib/mysql
+```
+
+`namei -l` is useful when a service cannot traverse one of the parent directories.
+
+## 4.6 Database directory permissions
+
+The database service account needs appropriate access to its data, runtime and log paths.
+
+Do not apply a blind command such as:
+
+```bash
+# Dangerous: do not run without verifying the full path and ownership design.
+sudo chown -R mysql:mysql /var/lib
+```
+
+This can change ownership of unrelated system data.
+
+If a data-directory ownership correction is required:
+1. Confirm the actual `datadir`.
+2. Stop the service using the approved procedure if required.
+3. Inspect mount points and directory contents.
+4. Identify the exact affected path.
+5. Apply a narrowly scoped correction.
+6. Verify ownership and permissions.
+7. Start and validate the database.
+
+## 4.7 Special permissions and access controls
+
+Advanced Linux controls may include:
+- ACLs.
+- SELinux.
+- AppArmor.
+- Capabilities.
+- Immutable attributes.
+
+A permission problem may not be solved by changing mode bits if SELinux or AppArmor denies access.
+
+Inspect ACLs:
+
+```bash
+getfacl /var/lib/mysql
+```
+
+SELinux status, where installed:
+
+```bash
+getenforce
+```
+
+AppArmor status, where installed:
+
+```bash
+sudo aa-status
+```
+
+# 5. Process Management
+
+## 5.1 What is a process?
+
+A process is an executing program instance with a process ID (PID), memory mappings, file descriptors and other operating-system resources.
+
+MySQL or MariaDB runs as a server process with threads handling connections and internal work.
+
+## 5.2 View processes
+
+```bash
+ps aux
+ps -ef
+top
+htop
+```
+
+Find database processes:
+
+```bash
+pgrep -a mysqld
+pgrep -a mariadbd
+```
+
+The process name depends on product and release.
+
+## 5.3 Process tree
+
+```bash
+pstree -ap
+```
+
+## 5.4 Process resource usage
+
+```bash
+ps -o pid,ppid,stat,%cpu,%mem,rss,etime,cmd -p <PID>
+```
+
+Replace `<PID>` with the actual process ID. Do not type the angle brackets.
+
+## 5.5 Signals
+
+Common signals:
+- `SIGTERM`: requests orderly process termination.
+- `SIGKILL`: forcibly terminates a process.
+- `SIGHUP`: traditionally requests reload behavior in some applications; do not assume the database server handles it as intended.
+- `SIGINT`: interrupt signal.
+
+## 5.6 Safe database process management
+
+Prefer service management:
+
+```bash
+sudo systemctl stop mysql
+```
+
+or:
+
+```bash
+sudo systemctl stop mariadb
+```
+
+Use the service name that exists.
+
+Do not use `kill -9` as a routine database shutdown method. Forced termination can interrupt database activity and cause crash recovery on restart.
+
+## 5.7 Process file descriptors
+
+```bash
+sudo lsof -p <PID>
+```
+
+Check open files and sockets when diagnosing file-descriptor exhaustion or unexpected file usage.
+
+# 6. Systemd and Service Management
+
+## 6.1 What is systemd?
+
+Systemd is a system and service manager used by many modern Linux distributions.
+
+It can:
+- Start and stop services.
+- Manage dependencies.
+- Restart failed services according to policy.
+- Track service status.
+- Collect logs through the journal.
+- Manage timers and other system units.
+
+## 6.2 Identify service name
+
+```bash
+systemctl list-unit-files | grep -Ei 'mysql|maria'
+```
+
+## 6.3 Check service status
+
+```bash
+sudo systemctl status mysql
+```
+
+or:
+
+```bash
+sudo systemctl status mariadb
+```
+
+## 6.4 Start and stop
+
+```bash
+sudo systemctl start mysql
+sudo systemctl stop mysql
+```
+
+Use `mariadb` instead if that is the installed unit.
+
+## 6.5 Restart and reload
+
+```bash
+sudo systemctl restart mysql
+sudo systemctl reload mysql
+```
+
+A reload may not be supported or may not reload every database setting. Check the service unit and database documentation. Restarting a database can interrupt connections.
+
+## 6.6 Enable at boot
+
+```bash
+sudo systemctl enable mysql
+```
+
+Enable and start:
+
+```bash
+sudo systemctl enable --now mysql
+```
+
+## 6.7 Service logs
+
+```bash
+sudo journalctl -u mysql -n 200 --no-pager
+sudo journalctl -u mysql -f
+```
+
+Replace the unit name as appropriate.
+
+## 6.8 Inspect unit definition
+
+```bash
+systemctl cat mysql
+systemctl show mysql
+```
+
+## 6.9 Service failure workflow
+
+1. Check service status.
+2. Read recent journal messages.
+3. Check database error log.
+4. Check disk and inode availability.
+5. Check data-directory mount.
+6. Check permissions and security controls.
+7. Review recent configuration changes.
+8. Correct the root cause.
+9. Start the service.
+10. Validate SQL connectivity and application health.
+
+# 7. Disk and Filesystem Management
+
+## 7.1 Disk concepts
+
+A Linux database server may use:
+- Physical disks.
+- Virtual disks.
+- Partitions.
+- Logical volumes.
+- Filesystems.
+- Mount points.
+
+Understand the relationship before changing storage.
+
+## 7.2 Identify block devices
+
+```bash
+lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS,MODEL,SERIAL
+```
+
+Additional details:
+
+```bash
+sudo fdisk -l
+sudo blkid
+```
+
+## 7.3 Check mounted filesystems
+
+```bash
+findmnt
+df -hT
+```
+
+## 7.4 Filesystem concepts
+
+Common Linux filesystems include:
+- ext4.
+- XFS.
+- Other distribution-supported filesystems.
+
+Evaluate filesystem choice based on distribution support, workload, operational standards and database documentation.
+
+## 7.5 Mounting filesystems
+
+Create a mount point:
+
+```bash
+sudo mkdir -p /data/mysql
+```
+
+Mounting requires the correct device and filesystem. Example only:
+
+```bash
+sudo mount /dev/mapper/vgdata-mysql /data/mysql
+```
+
+Do not copy this device path without confirming it exists and is the intended volume.
+
+## 7.6 Persistent mounts
+
+Use UUIDs or stable identifiers in `/etc/fstab` where appropriate.
+
+Inspect:
+
+```bash
+cat /etc/fstab
+```
+
+Before changing `/etc/fstab`:
+- Back up the file.
+- Confirm the UUID with `blkid`.
+- Validate mount options.
+- Test with `mount -a` in a controlled way.
+- Ensure a failed mount will not prevent critical boot behavior.
+
+## 7.7 Inode monitoring
+
+```bash
+df -i
+```
+
+A filesystem can run out of inodes even when free byte capacity remains.
+
+## 7.8 Disk capacity planning
+
+Account for:
+- Database data growth.
+- Index growth.
+- Temporary files.
+- Redo and binary logs.
+- Backups.
+- Replication and maintenance overhead.
+- Upgrade staging.
+- Filesystem reserve.
+
+Do not allocate 100% of available capacity to the current database dataset.
+
+# 8. LVM and RAID Fundamentals
+
+## 8.1 What is LVM?
+
+Logical Volume Manager provides a flexible storage-management layer over physical devices.
+
+Common concepts:
+- Physical Volume (PV).
+- Volume Group (VG).
+- Logical Volume (LV).
+- Filesystem.
+- Mount point.
+
+## 8.2 LVM architecture
+
+```text
+Physical disk / partition
+          |
+          v
+     Physical Volume
+          |
+          v
+      Volume Group
+          |
+          v
+    Logical Volume
+          |
+          v
+       Filesystem
+          |
+          v
+       Mount point
+```
+
+## 8.3 Inspect LVM
+
+```bash
+sudo pvs
+sudo vgs
+sudo lvs
+```
+
+Detailed views:
+
+```bash
+sudo pvdisplay
+sudo vgdisplay
+sudo lvdisplay
+```
+
+## 8.4 LVM benefits
+
+- Flexible volume sizing.
+- Online extension in supported filesystem scenarios.
+- Storage pooling.
+- Snapshot features, subject to implementation and workload constraints.
+- Easier capacity management.
+
+LVM does not automatically provide redundancy or a database backup.
+
+## 8.5 Extend a logical volume
+
+A safe extension workflow:
+1. Identify the correct volume group and logical volume.
+2. Confirm free extents.
+3. Confirm filesystem type and supported resize method.
+4. Confirm backup and change approval.
+5. Extend the logical volume.
+6. Grow the filesystem using the correct tool.
+7. Verify capacity and mounts.
+
+Example inspection:
+
+```bash
+sudo vgs
+sudo lvs
+df -hT
+```
+
+Actual extension commands depend on the device, filesystem and distribution. Never run `lvextend` against an assumed device.
+
+## 8.6 What is RAID?
+
+RAID combines multiple physical disks into an array to provide performance, redundancy or both, depending on the level.
+
+Common levels:
+
+| RAID level | Concept | Main trade-off |
+|---|---|---|
+| RAID 0 | Striping | Performance, no redundancy |
+| RAID 1 | Mirroring | Redundancy, capacity overhead |
+| RAID 5 | Striping with distributed parity | Capacity efficiency, rebuild risk |
+| RAID 6 | Dual distributed parity | More fault tolerance, write overhead |
+| RAID 10 | Mirrored pairs with striping | Performance and redundancy, capacity overhead |
+
+Actual suitability depends on drive type, controller, workload and failure model.
+
+## 8.7 RAID and database reliability
+
+- RAID is not a backup.
+- RAID does not protect against accidental deletion.
+- RAID does not protect against corruption replicated at the application level.
+- Rebuilds can reduce performance.
+- Monitor array health and rebuild state.
+- Maintain tested independent backups.
+
+## 8.8 Inspect software RAID
+
+```bash
+cat /proc/mdstat
+sudo mdadm --detail --scan
+```
+
+Only use `mdadm` commands after confirming the host uses Linux software RAID.
+
+# 9. Memory and Swap Management
+
+## 9.1 Linux memory overview
+
+Linux memory is used by:
+- Database processes.
+- Kernel.
+- Filesystem page cache.
+- Other services.
+- Shared memory and buffers.
+
+Available memory is not the same as completely unused memory. Linux uses memory for caching and can reclaim some cache when needed.
+
+## 9.2 Check memory
+
+```bash
+free -h
+cat /proc/meminfo
+vmstat 1 5
+```
+
+## 9.3 Swap
+
+Swap provides backing storage for memory pages when the kernel needs to reclaim RAM.
+
+Check swap:
+
+```bash
+swapon --show
+free -h
+```
+
+High swap activity on a database server can increase latency substantially.
+
+## 9.4 Swappiness
+
+Inspect:
+
+```bash
+sysctl vm.swappiness
+```
+
+A value can be adjusted temporarily:
+
+```bash
+sudo sysctl -w vm.swappiness=10
+```
+
+The appropriate value depends on workload and distribution. Do not treat `10` as a universal database setting.
+
+## 9.5 Persistent sysctl settings
+
+Use a dedicated configuration file under `/etc/sysctl.d/` when a change is justified.
+
+Example:
+
+```text
+# /etc/sysctl.d/90-database-tuning.conf
+vm.swappiness = 10
+```
+
+Apply:
+
+```bash
+sudo sysctl --system
+```
+
+Validate the result and document the reason for the setting.
+
+## 9.6 OOM killer
+
+When the system cannot satisfy memory demand, the kernel may invoke the Out-Of-Memory (OOM) killer.
+
+Inspect kernel messages:
+
+```bash
+sudo journalctl -k | grep -i -E 'oom|out of memory|killed process'
+```
+
+A database process killed by OOM requires investigation of:
+- Total memory demand.
+- Database buffer pool sizing.
+- Connection and query concurrency.
+- Other processes.
+- Memory limits or cgroups.
+- Recent workload changes.
+
+## 9.7 MySQL and MariaDB memory considerations
+
+Memory may be consumed by:
+- InnoDB buffer pool.
+- Connection buffers.
+- Sort and join buffers.
+- Temporary tables.
+- Performance Schema.
+- Replication and background threads.
+- Operating-system cache.
+
+Per-connection buffers can multiply with concurrent sessions. Avoid setting large per-session buffers without workload analysis.
+
+# 10. Linux Networking Fundamentals
+
+## 10.1 Networking concepts
+
+A database host commonly uses:
+- IP addresses.
+- Subnets.
+- Routing.
+- DNS.
+- TCP.
+- Listening sockets.
+- Firewalls.
+- TLS.
+
+## 10.2 IP address
+
+An IP address identifies a network interface in an IP network.
+
+View addresses:
+
+```bash
+ip addr
+```
+
+## 10.3 Routing
+
+```bash
+ip route
+```
+
+The routing table determines where network packets are sent.
+
+## 10.4 DNS
+
+```bash
+getent hosts db01.example.internal
+resolvectl status
+```
+
+DNS errors can appear as database connection failures even when the database service is healthy.
+
+## 10.5 Listening ports
+
+```bash
+sudo ss -lntup
+```
+
+Common MySQL-family TCP port:
+
+```text
+3306/tcp
+```
+
+The port may be changed in server configuration.
+
+## 10.6 Test connectivity
+
+```bash
+nc -vz db01.example.internal 3306
+```
+
+A successful TCP connection does not prove successful database authentication or query execution.
+
+## 10.7 Check network path
+
+```bash
+ip route get 10.10.10.20
+```
+
+Use the actual destination address.
+
+## 10.8 Database network settings
+
+Inspect runtime values:
+
+```sql
+SHOW VARIABLES LIKE 'port';
+SHOW VARIABLES LIKE 'bind_address';
+SHOW VARIABLES LIKE 'max_connections';
+```
+
+The exact variable name and accepted values depend on the server product and release.
+
+## 10.9 Network security
+
+- Bind only to required interfaces.
+- Restrict source networks.
+- Use TLS where required.
+- Avoid exposing database ports directly to the public internet.
+- Use private network access or secure tunnels.
+- Monitor failed connections.
+
+# 11. Firewall Configuration
+
+## 11.1 Firewall purpose
+
+A firewall controls network traffic based on rules such as source, destination, protocol and port.
+
+Database firewall policy should permit only required application, replication, administration and monitoring paths.
+
+## 11.2 UFW on Ubuntu
+
+Check status:
+
+```bash
+sudo ufw status verbose
+```
+
+Allow SSH before enabling a firewall on a remote server:
+
+```bash
+sudo ufw allow OpenSSH
+```
+
+Allow MySQL only from an approved subnet:
+
+```bash
+sudo ufw allow from 10.10.10.0/24 to any port 3306 proto tcp
+```
+
+Enable:
+
+```bash
+sudo ufw enable
+```
+
+Do not enable remotely until SSH access and recovery access have been verified.
+
+## 11.3 firewalld on RHEL-family systems
+
+Check status:
+
+```bash
+sudo firewall-cmd --state
+sudo firewall-cmd --list-all
+```
+
+Add a source-restricted port rule to the appropriate zone:
+
+```bash
+sudo firewall-cmd \
+    --permanent \
+    --zone=internal \
+    --add-rich-rule='rule family="ipv4" source address="10.10.10.0/24" port port="3306" protocol="tcp" accept'
+```
+
+Reload only after reviewing the full ruleset:
+
+```bash
+sudo firewall-cmd --reload
+```
+
+The zone name must match the actual network interface and policy.
+
+## 11.4 Firewall checklist
+
+- [ ] SSH management access preserved.
+- [ ] Database port restricted to approved clients.
+- [ ] Replication paths allowed only where required.
+- [ ] Monitoring access scoped.
+- [ ] Public exposure reviewed.
+- [ ] Rules documented.
+- [ ] Remote access tested after changes.
+
+# 12. SSH and Remote Administration
+
+## 12.1 SSH purpose
+
+SSH provides encrypted remote shell access and supports secure administration, file transfer and tunneling.
+
+## 12.2 Connect to a server
+
+```bash
+ssh admin@db01.example.internal
+```
+
+Specify a port:
+
+```bash
+ssh -p 2222 admin@db01.example.internal
+```
+
+## 12.3 SSH key authentication
+
+Generate a key pair:
+
+```bash
+ssh-keygen -t ed25519
+```
+
+Install the public key:
+
+```bash
+ssh-copy-id admin@db01.example.internal
+```
+
+Protect the private key and use an approved passphrase and key-management policy.
+
+## 12.4 SSH configuration
+
+Client configuration example:
+
+```text
+Host mysql-prod
+    HostName db01.example.internal
+    User admin
+    Port 22
+    IdentityFile ~/.ssh/id_ed25519
+```
+
+Connect:
+
+```bash
+ssh mysql-prod
+```
+
+## 12.5 Secure SSH practices
+
+- Prefer key-based authentication where appropriate.
+- Restrict administrative source networks.
+- Disable direct root login where policy permits.
+- Use MFA or an approved access gateway where available.
+- Keep OpenSSH patched.
+- Monitor authentication logs.
+- Protect private keys.
+- Maintain a tested break-glass process.
+
+Do not disable password authentication until key access has been verified in a separate session.
+
+## 12.6 SSH tunnel to MySQL
+
+A local port forward can provide secure access to a database reachable from the SSH host.
+
+```bash
+ssh -L 13306:127.0.0.1:3306 admin@db01.example.internal
+```
+
+Then connect locally to port `13306`.
+
+The database server must be reachable from the SSH host at the specified target address.
+
+# 13. CPU and Memory Monitoring
+
+## 13.1 Why monitor CPU and memory?
+
+Database workload can be limited by:
+- CPU saturation.
+- Memory pressure.
+- Excessive concurrency.
+- Context switching.
+- NUMA effects.
+- Memory bandwidth.
+- OOM events.
+
+## 13.2 CPU information
+
+```bash
+lscpu
+nproc
+```
+
+## 13.3 Real-time CPU and process monitoring
+
+```bash
+top
+htop
+```
+
+## 13.4 CPU utilization and run queue
+
+```bash
+vmstat 1 10
+```
+
+Important fields include:
+- `r`: runnable processes.
+- `b`: blocked processes.
+- `us`: user CPU.
+- `sy`: system CPU.
+- `id`: idle CPU.
+- `wa`: I/O wait.
+- `si` and `so`: swap in and swap out.
+
+Interpret fields together and over time.
+
+## 13.5 Per-process monitoring
+
+```bash
+pidstat -u -r -d 1
+```
+
+The `sysstat` package may need to be installed.
+
+## 13.6 Memory monitoring
+
+```bash
+free -h
+vmstat 1 5
+sar -r 1 5
+```
+
+## 13.7 NUMA inspection
+
+On larger servers:
+
+```bash
+numactl --hardware
+numastat
+```
+
+NUMA behavior can affect memory access latency. Do not change CPU or memory binding without testing.
+
+## 13.8 Database process memory
+
+```bash
+ps -o pid,%cpu,%mem,rss,vsz,cmd -C mysqld
+```
+
+The process name may be `mariadbd` on the installed release.
+
+# 14. Disk I/O Monitoring
+
+## 14.1 Why disk I/O matters
+
+Database storage operations include:
+- Data and index reads.
+- Page writes.
+- Redo and binary log writes.
+- Temporary files.
+- Checkpoint and flushing activity.
+- Backup reads and writes.
+
+Disk latency can affect transaction commit time and query performance.
+
+## 14.2 Identify disk devices
+
+```bash
+lsblk -o NAME,SIZE,TYPE,ROTA,MODEL,MOUNTPOINTS
+```
+
+## 14.3 iostat
+
+```bash
+iostat -xz 1 10
+```
+
+Common fields:
+- `r/s`: read operations per second.
+- `w/s`: write operations per second.
+- `rkB/s` or `rMB/s`: read throughput.
+- `wkB/s` or `wMB/s`: write throughput.
+- `await`: average request latency.
+- `aqu-sz`: average queue size.
+- `%util`: time the device had I/O requests in progress, with interpretation depending on device and storage architecture.
+
+Do not use `%util` alone as a universal saturation measurement, especially for modern multi-queue, virtual or network storage.
+
+## 14.4 iotop
+
+```bash
+sudo iotop -oPa
+```
+
+Shows processes performing I/O, subject to kernel and permission support.
+
+## 14.5 Process I/O statistics
+
+```bash
+pidstat -d 1
+```
+
+## 14.6 Filesystem usage
+
+```bash
+df -hT
+df -i
+```
+
+## 14.7 SMART health
+
+For supported physical devices:
+
+```bash
+sudo smartctl -a /dev/sda
+```
+
+SMART availability can be limited by RAID controllers, virtual disks and cloud block storage. Confirm the correct device before running device-specific commands.
+
+## 14.8 Database I/O investigation
+
+Correlate Linux metrics with:
+- InnoDB buffer-pool reads and writes.
+- Redo log activity.
+- Binary log writes.
+- Temporary table activity.
+- Checkpoint and flushing behavior.
+- Query workload.
+- Backup operations.
+
+# 15. Linux Performance Troubleshooting
+
+## 15.1 Troubleshooting approach
+
+Use a structured process:
+
+1. Define the symptom and impact.
+2. Establish when it started.
+3. Check recent changes.
+4. Check CPU, memory, disk and network.
+5. Identify the affected process and workload.
+6. Correlate operating-system and database metrics.
+7. Form a hypothesis.
+8. Test one change at a time.
+9. Verify the result.
+10. Record findings.
+
+## 15.2 High CPU
+
+Possible causes:
+- Expensive queries.
+- High connection concurrency.
+- Inefficient indexes.
+- Large sorts or joins.
+- Background database activity.
+- Other host processes.
+
+Commands:
+
+```bash
+top
+pidstat -u 1
+ps -eo pid,pcpu,pmem,cmd --sort=-pcpu | head
+```
+
+Then inspect database activity using product-specific tools and SQL.
+
+## 15.3 High memory usage
+
+Possible causes:
+- Large buffer pool.
+- Many concurrent connections.
+- Large sort or join operations.
+- Temporary tables.
+- Memory leaks in other processes.
+- Kernel memory pressure.
+
+Commands:
+
+```bash
+free -h
+vmstat 1 10
+ps aux --sort=-%mem | head
+sudo journalctl -k | grep -i oom
+```
+
+## 15.4 High disk latency
+
+Possible causes:
+- Random I/O saturation.
+- Storage throttling.
+- Backup activity.
+- Checkpoint or flush pressure.
+- Temporary file workload.
+- Shared storage contention.
+
+Commands:
+
+```bash
+iostat -xz 1 10
+pidstat -d 1
+```
+
+Correlate with database metrics and query logs.
+
+## 15.5 Disk full
+
+Check:
+
+```bash
+df -hT
+df -i
+sudo du -xhd1 /var 2>/dev/null | sort -h
+```
+
+Also inspect deleted-but-open files:
+
+```bash
+sudo lsof +L1
+```
+
+Do not delete database files manually to recover space. Identify the cause and use supported database retention, log rotation or capacity expansion procedures.
+
+## 15.6 Network connection problem
+
+Check:
+
+```bash
+getent hosts db01.example.internal
+ip route
+ss -lntp
+nc -vz db01.example.internal 3306
+```
+
+Then inspect firewall, TLS, authentication, server bind address and client error details.
+
+## 15.7 Database service fails to start
+
+Check:
+
+```bash
+sudo systemctl status mysql --no-pager
+sudo journalctl -u mysql -n 200 --no-pager
+df -hT
+findmnt
+```
+
+Use the correct unit name and inspect the configured database error log.
+
+Potential causes:
+- Full filesystem.
+- Missing data mount.
+- Incorrect permissions.
+- Invalid configuration.
+- Port conflict.
+- Incompatible package update.
+- Security policy denial.
+- Database recovery issue.
+
+## 15.8 Load average
+
+```bash
+uptime
+cat /proc/loadavg
+```
+
+Load average includes runnable tasks and tasks in uninterruptible sleep. It is not a direct CPU-utilization percentage. Interpret it with CPU count, I/O wait and process state.
+
+## 15.9 Troubleshooting matrix
+
+| Symptom | Linux checks | Database checks |
+|---|---|---|
+| High CPU | `top`, `pidstat` | Active queries, execution plans |
+| High memory | `free`, `vmstat`, OOM logs | Buffer pool, sessions, workload |
+| Slow storage | `iostat`, `iotop` | InnoDB I/O and log activity |
+| Disk full | `df`, `du`, `lsof` | Data growth, logs, temporary tables |
+| Connection refused | `ss`, firewall, DNS | Port, bind address, service state |
+| Service startup failure | `journalctl`, mounts, permissions | Error log, configuration |
+| Unexpected restart | Kernel logs, service logs | Crash recovery and database logs |
+
+# 16. Bash Scripting Fundamentals
+
+## 16.1 What is Bash?
+
+Bash is a command-line shell and scripting language used to automate Linux administration.
+
+DBAs use Bash for:
+- Health checks.
+- Backup orchestration.
+- Log collection.
+- Service monitoring.
+- Disk checks.
+- Scheduled reports.
+- Deployment support.
+
+## 16.2 Create a script
+
+```bash
+#!/usr/bin/env bash
+
+echo "MySQL DBA automation"
+```
+
+Save as `hello.sh` and make executable:
+
+```bash
+chmod +x hello.sh
+./hello.sh
+```
+
+## 16.3 Variables
+
+```bash
+DB_HOST="127.0.0.1"
+DB_PORT=3306
+
+echo "Host: $DB_HOST"
+echo "Port: $DB_PORT"
+```
+
+Use braces for clear expansion:
+
+```bash
+echo "Database host: ${DB_HOST}"
+```
+
+## 16.4 Command substitution
+
+```bash
+CURRENT_DATE="$(date +%F)"
+HOSTNAME_VALUE="$(hostname)"
+
+echo "$CURRENT_DATE"
+echo "$HOSTNAME_VALUE"
+```
+
+## 16.5 Conditions
+
+```bash
+if systemctl is-active --quiet mysql; then
+    echo "MySQL is running"
+else
+    echo "MySQL is not running"
+    exit 1
+fi
+```
+
+## 16.6 Loops
+
+```bash
+for host in db01 db02 db03; do
+    echo "Checking $host"
+done
+```
+
+## 16.7 Functions
+
+```bash
+log() {
+    printf '%s %s\n' "$(date --iso-8601=seconds)" "$*"
+}
+
+log "DBA script started"
+```
+
+## 16.8 Arguments
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+DB_NAME="${1:?Usage: $0 database_name}"
+
+echo "Database: $DB_NAME"
+```
+
+## 16.9 Exit codes
+
+```bash
+if command -v mysql >/dev/null 2>&1; then
+    echo "MySQL client available"
+else
+    echo "MySQL client missing" >&2
+    exit 3
+fi
+```
+
+## 16.10 Strict mode
+
+```bash
+set -Eeuo pipefail
+```
+
+This improves failure detection but does not replace explicit handling of expected errors.
+
+## 16.11 Logging template
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+LOG_FILE="/var/log/db-health-check.log"
+
+log() {
+    printf '%s [%s] %s\n' \
+        "$(date --iso-8601=seconds)" \
+        "$1" \
+        "$2" | tee -a "$LOG_FILE"
+}
+
+log INFO "Health check started"
+```
+
+Ensure the executing account has appropriate access to the log directory.
+
+## 16.12 MySQL service health script
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SERVICE="${DB_SERVICE:-mysql}"
+
+if systemctl is-active --quiet "$SERVICE"; then
+    echo "OK: $SERVICE is active"
+else
+    echo "CRITICAL: $SERVICE is not active" >&2
+    systemctl status "$SERVICE" --no-pager || true
+    exit 1
+fi
+```
+
+For MariaDB, set `DB_SERVICE=mariadb` if that is the installed service unit.
+
+## 16.13 SQL connectivity script
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+MYSQL_BIN="${MYSQL_BIN:-mysql}"
+
+timeout 10s "$MYSQL_BIN" \
+    --defaults-extra-file=/etc/mysql/health-check.cnf \
+    --batch \
+    --skip-column-names \
+    --execute="SELECT 1" >/dev/null
+
+echo "OK: database query succeeded"
+```
+
+The client option file must be protected and readable by the script account. The exact location and option-file format should match the installed client.
+
+## 16.14 Disk alert script
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+MOUNT_POINT="${1:-/var/lib/mysql}"
+THRESHOLD="${THRESHOLD:-85}"
+
+USAGE="$(df -P "$MOUNT_POINT" | awk 'NR==2 {gsub("%","",$5); print $5}')"
+
+if [[ -z "$USAGE" || ! "$USAGE" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: unable to determine filesystem usage" >&2
+    exit 1
+fi
+
+if (( USAGE >= THRESHOLD )); then
+    echo "CRITICAL: $MOUNT_POINT is ${USAGE}% full"
+    exit 2
+fi
+
+echo "OK: $MOUNT_POINT is ${USAGE}% full"
+```
+
+This is a basic example. Production monitoring should check all database and backup filesystems and use the organization's standard exit-code contract.
+
+## 16.15 Safe scripting practices
+
+- Quote variables.
+- Validate arguments.
+- Use absolute paths for critical commands.
+- Check command return codes.
+- Use timeouts for remote operations.
+- Avoid exposing credentials.
+- Log meaningful outcomes.
+- Avoid destructive wildcard operations.
+- Test with non-production data.
+- Use `shellcheck` where available.
+- Use `flock` to prevent overlapping scheduled jobs where necessary.
+
+---
+
+# Practical Linux DBA Labs
+
+Use a disposable Linux server or virtual machine. Run destructive storage and firewall exercises only on test systems.
+
+## Lab 1 – Identify the Linux distribution
+
+Run:
+
+```bash
+cat /etc/os-release
+uname -r
+hostnamectl
+```
+
+**Expected outcome:** Record OS, kernel and hostname.
+
+## Lab 2 – Inspect CPU and memory
+
+```bash
+lscpu
+free -h
+uptime
+```
+
+**Expected outcome:** Produce a basic host inventory.
+
+## Lab 3 – Explore filesystem hierarchy
+
+Inspect `/etc`, `/var`, `/usr`, `/home` and `/run`.
+
+**Expected outcome:** Identify configuration, logs, application and runtime locations.
+
+## Lab 4 – Locate database paths
+
+Connect to MySQL or MariaDB and inspect:
+
+```sql
+SHOW VARIABLES LIKE 'datadir';
+SHOW VARIABLES LIKE 'socket';
+SHOW VARIABLES LIKE 'log_error';
+```
+
+**Expected outcome:** Map database paths to Linux mounts.
+
+## Lab 5 – Create a DBA user
+
+Create a non-root administration account and verify group membership.
+
+**Expected outcome:** Understand user and group administration.
+
+## Lab 6 – Practice permissions
+
+Create a test directory and file. Apply `chmod`, `chown`, `stat` and `namei`.
+
+**Expected outcome:** Understand ownership and directory traversal permissions.
+
+## Lab 7 – Inspect database processes
+
+Use `ps`, `pgrep`, `top` and `pstree` to inspect the database server.
+
+**Expected outcome:** Identify the database process and resource usage.
+
+## Lab 8 – Manage a test database service
+
+Check status, restart in a maintenance window and validate SQL connectivity.
+
+**Expected outcome:** Understand systemd service lifecycle.
+
+## Lab 9 – Inspect block devices
+
+Run `lsblk`, `blkid` and `findmnt`.
+
+**Expected outcome:** Map disks, partitions, filesystems and mount points.
+
+## Lab 10 – Inspect LVM
+
+On a host using LVM, run `pvs`, `vgs` and `lvs`.
+
+**Expected outcome:** Understand the storage layers.
+
+## Lab 11 – Inspect RAID
+
+On a test host with software RAID, inspect `/proc/mdstat` and `mdadm --detail`.
+
+**Expected outcome:** Understand array status and health.
+
+## Lab 12 – Review memory and swap
+
+Run `free`, `vmstat`, `swapon --show` and inspect `vm.swappiness`.
+
+**Expected outcome:** Identify memory pressure and swap activity.
+
+## Lab 13 – Test DNS and TCP connectivity
+
+Use `getent`, `ip route` and `nc` against an approved test database host.
+
+**Expected outcome:** Distinguish DNS, routing and TCP connection problems.
+
+## Lab 14 – Configure a test firewall rule
+
+In a disposable environment, allow database access from a controlled source subnet and validate connectivity.
+
+**Expected outcome:** Understand source-restricted database access.
+
+## Lab 15 – Configure SSH key access
+
+Create a key pair, install the public key and test remote access in a second session before changing authentication policy.
+
+**Expected outcome:** Understand key-based administration.
+
+## Lab 16 – Monitor CPU and memory
+
+Use `top`, `pidstat` and `sar` during a controlled test workload.
+
+**Expected outcome:** Correlate process and host utilization.
+
+## Lab 17 – Monitor disk I/O
+
+Use `iostat`, `iotop` and `pidstat -d` during a test database workload.
+
+**Expected outcome:** Identify I/O rate and latency indicators.
+
+## Lab 18 – Troubleshoot a simulated disk alert
+
+Fill a disposable test filesystem with a controlled temporary file, observe the alert and remove only the test file.
+
+**Expected outcome:** Understand filesystem capacity monitoring.
+
+## Lab 19 – Build a Bash health check
+
+Combine service status, SQL connectivity and disk usage checks.
+
+**Expected outcome:** A script with clear exit codes.
+
+## Lab 20 – Schedule a health check
+
+Use a systemd timer or cron in a test environment. Ensure jobs do not overlap.
+
+**Expected outcome:** A scheduled and logged DBA health check.
+
+---
+
+# Production Linux DBA Checklist
+
+## Operating system
+
+- [ ] Supported Linux distribution and kernel.
+- [ ] Security updates planned.
+- [ ] Time synchronization healthy.
+- [ ] Hostname and DNS correct.
+- [ ] Resource inventory documented.
+
+## Filesystem and storage
+
+- [ ] Actual database data path identified.
+- [ ] Database and backup filesystems monitored.
+- [ ] Inode usage monitored.
+- [ ] Mounts persist after reboot.
+- [ ] Disk latency and throughput monitored.
+- [ ] Capacity headroom reserved.
+- [ ] RAID health monitored where applicable.
+- [ ] No manual deletion of database data files.
+
+## Access and security
+
+- [ ] Dedicated service account.
+- [ ] Least-privilege administration.
+- [ ] Sudo access reviewed.
+- [ ] File ownership and permissions correct.
+- [ ] SELinux or AppArmor considered.
+- [ ] SSH access protected.
+- [ ] Firewall rules restricted.
+- [ ] Database port not unnecessarily public.
+
+## Performance
+
+- [ ] CPU and memory baseline established.
+- [ ] Swap activity monitored.
+- [ ] OOM events monitored.
+- [ ] Disk I/O latency monitored.
+- [ ] Network connectivity tested.
+- [ ] Database and OS metrics correlated.
+
+## Automation
+
+- [ ] Scripts validated and logged.
+- [ ] Secrets protected.
+- [ ] Timeouts and exit codes defined.
+- [ ] Scheduled jobs do not overlap.
+- [ ] Destructive commands protected.
+- [ ] Scripts tested on staging.
+
+---
+
+# Interview Questions and Answers
+
+## 1. Why is Linux knowledge important for a MySQL DBA?
+
+The database depends on Linux for CPU scheduling, memory, storage, filesystems, networking, service management and security.
+
+## 2. What is the Linux kernel?
+
+The core of the operating system responsible for hardware and resource management, including processes, memory, filesystems and networking.
+
+## 3. What is the difference between `/etc` and `/var`?
+
+`/etc` contains system configuration; `/var` contains variable data such as logs, spool files and application state.
+
+## 4. Where is the MySQL data directory?
+
+A common package default is `/var/lib/mysql`, but the actual path must be checked using the server's `datadir` variable.
+
+## 5. How do you check Linux version?
+
+Use `cat /etc/os-release` and `uname -r`.
+
+## 6. How do you check CPU information?
+
+Use `lscpu` and `nproc`.
+
+## 7. What is a Linux service account?
+
+A dedicated operating-system identity used to run a service with controlled privileges.
+
+## 8. Why should MySQL not run as root?
+
+A dedicated low-privilege service account limits the impact of application or service compromise and protects unrelated system resources.
+
+## 9. What is the difference between chmod and chown?
+
+`chmod` changes permissions; `chown` changes ownership.
+
+## 10. What does permission 640 mean?
+
+Owner can read and write, group can read, and others have no permissions.
+
+## 11. Why is recursive chown risky?
+
+It can change ownership of unrelated files, including system and application data, and may cause service failures.
+
+## 12. What is a process ID?
+
+A numeric identifier assigned by Linux to a running process.
+
+## 13. What is the difference between SIGTERM and SIGKILL?
+
+SIGTERM requests orderly termination. SIGKILL forcibly terminates the process and cannot be handled by it.
+
+## 14. Why use systemctl instead of killing mysqld?
+
+Systemd manages the service lifecycle and allows the database to perform an orderly shutdown.
+
+## 15. What is systemd?
+
+A system and service manager that starts, stops and supervises services on many modern Linux distributions.
+
+## 16. How do you check MySQL service status?
+
+Use `systemctl status mysql` or the actual service unit name installed on the host.
+
+## 17. What is a filesystem?
+
+A structure and set of rules used to organize, store and access files on a storage device.
+
+## 18. What is the difference between df and du?
+
+`df` reports filesystem capacity and usage; `du` estimates space used by files and directories.
+
+## 19. What are inodes?
+
+Filesystem data structures that represent file metadata and references to file content. A filesystem can run out of inodes even with free byte capacity.
+
+## 20. What is LVM?
+
+Logical Volume Manager provides flexible logical storage volumes built over physical storage devices.
+
+## 21. What is the difference between PV, VG and LV?
+
+A Physical Volume is storage managed by LVM; a Volume Group pools PV capacity; a Logical Volume allocates capacity from a VG.
+
+## 22. What is RAID?
+
+A method of combining disks to provide performance, redundancy or both according to the RAID level.
+
+## 23. Is RAID a backup?
+
+No. RAID does not provide historical recovery from accidental deletion, logical corruption or many operator errors.
+
+## 24. What is swap?
+
+Disk-backed space used by Linux for memory-page management when RAM needs to be reclaimed.
+
+## 25. What does high swap activity indicate?
+
+It may indicate memory pressure and can cause performance degradation, but should be evaluated with other memory and workload metrics.
+
+## 26. What is the OOM killer?
+
+A kernel mechanism that may terminate processes when the system cannot satisfy memory requirements.
+
+## 27. What is a TCP port?
+
+A transport-layer identifier used to direct network traffic to an application endpoint. MySQL commonly listens on TCP port 3306.
+
+## 28. How do you check listening ports?
+
+Use `ss -lntup`.
+
+## 29. Does a successful nc test prove database login works?
+
+No. It proves TCP connectivity to the tested endpoint, not authentication or SQL functionality.
+
+## 30. Why restrict database access with a firewall?
+
+To limit network access to approved application, administration, replication and monitoring systems.
+
+## 31. Why use SSH keys?
+
+SSH keys support encrypted authentication without sending a reusable password for each login, subject to secure key management.
+
+## 32. What does iostat show?
+
+It reports CPU and device I/O statistics, including throughput, operations, latency and queue information.
+
+## 33. Is `%util` always a reliable disk saturation metric?
+
+No. Its interpretation depends on the device and storage architecture, particularly with modern multi-queue and virtual storage.
+
+## 34. What does Linux load average represent?
+
+It reflects runnable and uninterruptible tasks averaged over time, not a direct CPU utilization percentage.
+
+## 35. What is Bash scripting used for by a DBA?
+
+Automating health checks, backups, diagnostics, monitoring, service operations and routine administration.
+
+## 36. Why use `set -Eeuo pipefail`?
+
+It enables stricter shell error handling, including unset-variable and pipeline failure detection.
+
+## 37. Why should scripts use timeouts?
+
+To prevent stalled commands from running indefinitely and blocking scheduled automation.
+
+## 38. Why should passwords not be passed directly in command-line arguments?
+
+They may be exposed through process listings, shell history, logs or other process-inspection mechanisms.
+
+## 39. How do you investigate a MySQL service startup failure?
+
+Check systemd status, journal and database error logs, then inspect disk capacity, mounts, permissions, configuration and security controls.
+
+## 40. What is the first step in Linux performance troubleshooting?
+
+Define the symptom and impact, establish when it started, then measure CPU, memory, storage and network before making changes.
+
+---
+
+# Recommended Learning Sequence
+
+1. Learn Linux commands and server basics.
+2. Understand the filesystem and database directory paths.
+3. Learn users, groups and permissions.
+4. Understand process inspection and systemd.
+5. Learn disks, filesystems and mount points.
+6. Understand LVM and RAID concepts.
+7. Learn memory, swap and OOM troubleshooting.
+8. Understand IP, DNS, routing and TCP.
+9. Configure firewall rules safely.
+10. Learn SSH key-based administration.
+11. Practice CPU, memory and disk I/O monitoring.
+12. Troubleshoot simulated resource and service problems.
+13. Write Bash health-check and diagnostic scripts.
+14. Schedule and monitor automation.
+
+# Official Documentation and References
+
+## Linux
+
+- [Linux Kernel Documentation](https://docs.kernel.org/)
+- [Ubuntu Server Documentation](https://documentation.ubuntu.com/server/)
+- [Red Hat Enterprise Linux Documentation](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/)
+- [Debian Administrator's Handbook](https://www.debian.org/doc/manuals/debian-handbook/)
+- [systemd Documentation](https://www.freedesktop.org/software/systemd/man/)
+- [OpenSSH Manual](https://www.openssh.com/manual.html)
+- [Bash Reference Manual](https://www.gnu.org/software/bash/manual/)
+- [LVM Documentation](https://sourceware.org/lvm2/)
+
+## MySQL and MariaDB
+
+- [MySQL Reference Manual](https://dev.mysql.com/doc/refman/en/)
+- [MySQL Installation and Administration](https://dev.mysql.com/doc/refman/en/)
+- [MariaDB Server Documentation](https://mariadb.com/docs/server/)
+- [MariaDB Server Administration](https://mariadb.com/docs/server/server-management/)
+
+---
+
+**Module 02 complete – Linux Environment for MySQL and MariaDB.**
+
+Next recommended module: **Module 03 – MySQL and MariaDB Installation and Configuration**, covering repository setup, installation, initial service configuration, server directories, configuration files, ports, users, authentication, initial security hardening and post-installation validation.

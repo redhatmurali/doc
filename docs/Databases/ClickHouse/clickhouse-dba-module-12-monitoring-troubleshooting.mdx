@@ -1,0 +1,2167 @@
+---
+title: Module 12 – ClickHouse Monitoring and Troubleshooting
+description: Practical ClickHouse DBA guide to system databases and tables, query and replication monitoring, merges, mutations, metrics, logs, resource monitoring, exception analysis and production incident troubleshooting.
+sidebar_position: 12
+---
+
+# Module 12 – Monitoring and Troubleshooting
+
+## Module objectives
+
+After completing this module, you should be able to:
+
+- Understand ClickHouse monitoring architecture and observability layers.
+- Explore system databases and important system tables.
+- Monitor tables, databases, parts, columns and storage.
+- Monitor merges, mutations and replication queues.
+- Monitor cluster topology, running queries and query history.
+- Use query-thread logs, metric logs and asynchronous metrics.
+- Read and interpret ClickHouse server logs.
+- Monitor replication health, disk, memory and CPU.
+- Analyze errors, exceptions and performance incidents.
+- Build practical operational checks and troubleshooting runbooks.
+
+> **Version note:** System-table columns, metric names, log event types and settings vary between ClickHouse versions. Before using a query in automation, inspect the installed schema with `DESCRIBE TABLE system.<table>` and confirm the current official documentation.
+
+> **Operational principle:** Monitoring should help answer what changed, where the problem is, which workload is affected, and whether the system is recovering. Do not rely on one metric in isolation.
+
+# 1. ClickHouse Monitoring Architecture
+
+Monitoring collects information about ClickHouse availability, workload, performance, storage, replication and background activity.
+
+## 1.1 Monitoring layers
+
+A practical monitoring architecture has several layers:
+
+| Layer | What to monitor |
+|---|---|
+| Host | CPU, RAM, swap, disk, network, filesystem |
+| ClickHouse server | Availability, uptime, errors, connections |
+| Query workload | Running queries, latency, read volume, exceptions |
+| Storage | Databases, tables, parts, disk capacity, merges |
+| Replication | Replica status, queue, lag, Keeper connectivity |
+| Cluster | Shard/replica availability, distributed query health |
+| Application | Ingestion delay, query failures, business-level freshness |
+
+## 1.2 Data sources
+
+ClickHouse exposes observability data through:
+- `system` database tables.
+- Server text logs.
+- Prometheus-compatible metrics.
+- OpenTelemetry integrations, depending on version and configuration.
+- Query and thread logs.
+- Host operating-system metrics.
+
+## 1.3 Typical monitoring flow
+
+```text
+ClickHouse Server
+   |
+   +---- system tables
+   |
+   +---- server logs
+   |
+   +---- Prometheus metrics
+   |
+   v
+Metrics and log collectors
+   |
+   +---- Prometheus
+   +---- Log storage
+   |
+   v
+Grafana dashboards and alerts
+   |
+   v
+DBA incident response
+```
+
+## 1.4 Monitoring design principles
+
+- Monitor every shard and replica.
+- Keep monitoring independent of the database workload where possible.
+- Alert on symptoms and service objectives, not every metric fluctuation.
+- Include query and ingestion freshness checks.
+- Retain enough history for trend analysis.
+- Use stable labels such as cluster, shard, replica and environment.
+- Protect metrics and logs because they may expose query text or infrastructure details.
+- Test alert delivery and runbooks.
+
+## 1.5 Baseline monitoring checklist
+
+- [ ] Server availability.
+- [ ] Query latency and error rate.
+- [ ] Insert throughput and failures.
+- [ ] Disk free space and growth.
+- [ ] CPU, memory and swap.
+- [ ] Active parts and merge backlog.
+- [ ] Mutation backlog and failures.
+- [ ] Replication queue and lag.
+- [ ] Keeper health.
+- [ ] Cluster node reachability.
+
+# 2. System Databases
+
+ClickHouse provides system databases that expose metadata, runtime state, logs and metrics.
+
+## 2.1 List databases
+
+```sql
+SHOW DATABASES;
+```
+
+Or:
+
+```sql
+SELECT
+    name,
+    engine
+FROM system.databases
+ORDER BY name;
+```
+
+## 2.2 Common system database objects
+
+| System table | Purpose |
+|---|---|
+| `system.tables` | Table metadata |
+| `system.databases` | Database metadata |
+| `system.parts` | MergeTree data parts |
+| `system.parts_columns` | Column-level part storage information |
+| `system.merges` | Active merges and mutations |
+| `system.mutations` | Mutation status |
+| `system.replicas` | Replicated table state |
+| `system.replication_queue` | Replication tasks |
+| `system.clusters` | Configured cluster topology |
+| `system.processes` | Currently running queries |
+| `system.query_log` | Query history |
+| `system.query_thread_log` | Per-thread query execution details |
+| `system.metric_log` | Historical metric samples |
+| `system.asynchronous_metrics` | Latest asynchronous metric values |
+
+Not every table is enabled or available in every deployment.
+
+## 2.3 Inspect a system table
+
+```sql
+DESCRIBE TABLE system.parts;
+```
+
+This is the safest first step before writing a query that depends on system-table fields.
+
+## 2.4 System table retention
+
+Some system tables represent current state; others are log tables with configurable retention. Do not assume that every historical event is retained indefinitely.
+
+# 3. system.tables
+
+`system.tables` provides metadata about tables visible to the current user.
+
+## 3.1 List user tables
+
+```sql
+SELECT
+    database,
+    name,
+    engine,
+    total_rows,
+    total_bytes
+FROM system.tables
+WHERE database NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA')
+ORDER BY database, name;
+```
+
+Some size or row-count fields may be estimates or unavailable for certain engines.
+
+## 3.2 Find MergeTree tables
+
+```sql
+SELECT
+    database,
+    name,
+    engine,
+    sorting_key,
+    primary_key,
+    partition_key
+FROM system.tables
+WHERE engine LIKE '%MergeTree%'
+ORDER BY database, name;
+```
+
+## 3.3 Find tables without expected definitions
+
+Use metadata to compare expected database and table names with the actual deployment.
+
+## 3.4 Operational uses
+
+- Inventory tables.
+- Identify engines.
+- Audit sorting and partition keys.
+- Find unexpectedly created tables.
+- Support schema documentation.
+- Verify deployment consistency across nodes.
+
+## 3.5 Important limitation
+
+`system.tables` does not replace a schema-management process. Export and version-control important `SHOW CREATE TABLE` definitions.
+
+# 4. system.databases
+
+`system.databases` lists database metadata.
+
+## 4.1 List databases and engines
+
+```sql
+SELECT
+    name,
+    engine,
+    data_path,
+    metadata_path
+FROM system.databases
+ORDER BY name;
+```
+
+Fields vary by version and database engine.
+
+## 4.2 Count tables by database
+
+```sql
+SELECT
+    database,
+    count() AS tables
+FROM system.tables
+GROUP BY database
+ORDER BY tables DESC;
+```
+
+## 4.3 Check database engine
+
+```sql
+SELECT
+    name,
+    engine
+FROM system.databases
+WHERE name = 'analytics';
+```
+
+## 4.4 Operational uses
+
+- Database inventory.
+- Engine verification.
+- Deployment checks.
+- Metadata-path troubleshooting.
+- Comparing database definitions across cluster nodes.
+
+# 5. system.parts
+
+`system.parts` is a key table for monitoring MergeTree storage.
+
+## 5.1 What is a data part?
+
+A data part is a physical storage unit containing rows for one or more partitions. Inserts create parts; background merges combine parts over time.
+
+## 5.2 List active parts
+
+```sql
+SELECT
+    database,
+    table,
+    partition,
+    name,
+    rows,
+    formatReadableSize(bytes_on_disk) AS size,
+    level,
+    active
+FROM system.parts
+WHERE active
+ORDER BY database, table, partition;
+```
+
+## 5.3 Count active parts by table
+
+```sql
+SELECT
+    database,
+    table,
+    count() AS active_parts,
+    sum(rows) AS rows,
+    formatReadableSize(sum(bytes_on_disk)) AS size
+FROM system.parts
+WHERE active
+GROUP BY database, table
+ORDER BY active_parts DESC;
+```
+
+## 5.4 Find tables with many active parts
+
+```sql
+SELECT
+    database,
+    table,
+    count() AS active_parts,
+    sum(rows) AS rows,
+    formatReadableSize(sum(bytes_on_disk)) AS size
+FROM system.parts
+WHERE active
+GROUP BY database, table
+HAVING active_parts > 100
+ORDER BY active_parts DESC;
+```
+
+The threshold is an example. Interpret part counts in the context of table size, partition count and insert workload.
+
+## 5.5 Inspect inactive parts
+
+Inactive parts may remain temporarily after merges or drops until cleanup. Their presence is not automatically a problem.
+
+```sql
+SELECT
+    database,
+    table,
+    count() AS inactive_parts,
+    formatReadableSize(sum(bytes_on_disk)) AS size
+FROM system.parts
+WHERE NOT active
+GROUP BY database, table
+ORDER BY sum(bytes_on_disk) DESC;
+```
+
+## 5.6 Part monitoring indicators
+
+- Rapid active-part growth.
+- Large number of tiny parts.
+- Long-running merges.
+- Unusual inactive-part storage.
+- Partition-level imbalance.
+- Disk growth faster than ingestion estimates.
+
+# 6. system.parts_columns
+
+`system.parts_columns` exposes column-level storage information for data parts.
+
+## 6.1 Column storage report
+
+```sql
+SELECT
+    database,
+    table,
+    column,
+    formatReadableSize(sum(column_data_compressed_bytes)) AS compressed,
+    formatReadableSize(sum(column_data_uncompressed_bytes)) AS uncompressed
+FROM system.parts_columns
+WHERE active
+GROUP BY database, table, column
+ORDER BY sum(column_data_compressed_bytes) DESC;
+```
+
+Confirm exact column names using `DESCRIBE TABLE system.parts_columns`.
+
+## 6.2 Identify large columns
+
+```sql
+SELECT
+    database,
+    table,
+    column,
+    sum(column_data_compressed_bytes) AS compressed_bytes
+FROM system.parts_columns
+WHERE active
+GROUP BY database, table, column
+ORDER BY compressed_bytes DESC
+LIMIT 30;
+```
+
+## 6.3 Operational uses
+
+- Identify storage-heavy columns.
+- Review compression effectiveness.
+- Find unexpectedly large string or payload columns.
+- Support codec evaluation.
+- Track column-level storage growth.
+
+## 6.4 Caveat
+
+Column-level totals should be interpreted with active-part filtering and the installed schema. Avoid double counting inactive and active versions of data.
+
+# 7. system.merges
+
+`system.merges` reports active MergeTree merges and mutation-related processing.
+
+## 7.1 View active merges
+
+```sql
+SELECT
+    database,
+    table,
+    elapsed,
+    progress,
+    num_parts,
+    source_part_names,
+    result_part_name,
+    total_size_bytes_compressed,
+    memory_usage
+FROM system.merges
+ORDER BY elapsed DESC;
+```
+
+Fields can differ by release.
+
+## 7.2 Monitor merge progress
+
+```sql
+SELECT
+    database,
+    table,
+    round(progress * 100, 2) AS progress_percent,
+    elapsed,
+    num_parts,
+    formatReadableSize(total_size_bytes_compressed) AS source_size
+FROM system.merges
+ORDER BY elapsed DESC;
+```
+
+## 7.3 Why merges matter
+
+Merges:
+- Combine smaller parts.
+- Maintain storage organization.
+- Apply certain TTL operations.
+- Consume CPU, disk I/O and memory.
+- Can compete with foreground queries.
+
+## 7.4 Merge backlog diagnosis
+
+If active parts keep increasing:
+1. Check insert frequency and batch size.
+2. Check active merge count and progress.
+3. Check disk throughput and free space.
+4. Check CPU and memory.
+5. Review merge-related logs.
+6. Identify tables or partitions with high part creation rates.
+
+## 7.5 Avoid manual intervention
+
+Do not delete or move active part directories manually. Use supported ClickHouse operations and understand the consequences before changing merge settings.
+
+# 8. system.mutations
+
+`system.mutations` shows mutation commands and their progress for MergeTree tables.
+
+## 8.1 List mutations
+
+```sql
+SELECT
+    database,
+    table,
+    mutation_id,
+    command,
+    create_time,
+    parts_to_do,
+    is_done,
+    latest_fail_reason
+FROM system.mutations
+ORDER BY create_time DESC;
+```
+
+Confirm available columns in your release.
+
+## 8.2 Find pending mutations
+
+```sql
+SELECT
+    database,
+    table,
+    mutation_id,
+    command,
+    parts_to_do,
+    latest_fail_reason
+FROM system.mutations
+WHERE NOT is_done
+ORDER BY create_time;
+```
+
+## 8.3 Mutation examples
+
+Mutations can be triggered by commands such as:
+
+```sql
+ALTER TABLE analytics.events
+UPDATE status = 200
+WHERE status = 201;
+```
+
+or:
+
+```sql
+ALTER TABLE analytics.events
+DELETE WHERE event_type = 'test';
+```
+
+These examples can be expensive on large datasets.
+
+## 8.4 Mutation monitoring
+
+Watch:
+- Pending parts.
+- Mutation age.
+- Failure reason.
+- Disk and CPU pressure.
+- Interaction with merges.
+- Whether new parts are also being processed.
+
+## 8.5 Operational guidance
+
+- Prefer correct ingestion design over frequent large mutations.
+- Avoid broad updates and deletes on very large tables without capacity planning.
+- Test mutation cost in staging.
+- Use partition-level lifecycle operations when they fit the requirement.
+- Do not assume a mutation is complete until its status confirms completion.
+
+# 9. system.replicas
+
+`system.replicas` provides the state of replicated MergeTree tables on the current server.
+
+## 9.1 Basic replica status
+
+```sql
+SELECT
+    database,
+    table,
+    replica_name,
+    is_leader,
+    is_readonly,
+    is_session_expired,
+    queue_size,
+    absolute_delay,
+    inserts_in_queue,
+    merges_in_queue,
+    part_mutations_in_queue
+FROM system.replicas
+ORDER BY database, table;
+```
+
+Inspect the schema because field names can vary.
+
+## 9.2 Find unhealthy replicas
+
+```sql
+SELECT
+    database,
+    table,
+    replica_name,
+    is_readonly,
+    is_session_expired,
+    queue_size,
+    absolute_delay
+FROM system.replicas
+WHERE is_readonly
+   OR is_session_expired
+   OR queue_size > 0
+ORDER BY queue_size DESC;
+```
+
+A nonzero queue is not automatically unhealthy. Check whether it is draining and whether delay is increasing.
+
+## 9.3 Key indicators
+
+- `is_readonly`: replica may not accept normal writes.
+- `is_session_expired`: Keeper session problem.
+- `queue_size`: pending replication tasks.
+- `absolute_delay`: reported replication delay.
+- Queue-specific counters: pending inserts, merges or mutations where available.
+
+## 9.4 Replica health procedure
+
+1. Identify affected table and replica.
+2. Check Keeper connectivity.
+3. Inspect replication queue.
+4. Check network and disk.
+5. Review ClickHouse logs.
+6. Confirm whether the queue is progressing.
+7. Compare data and replica state with healthy peers.
+
+# 10. system.replication_queue
+
+`system.replication_queue` shows pending replication tasks for replicated tables.
+
+## 10.1 Inspect queue
+
+```sql
+SELECT
+    database,
+    table,
+    replica_name,
+    position,
+    type,
+    create_time,
+    num_tries,
+    last_exception
+FROM system.replication_queue
+ORDER BY create_time;
+```
+
+Confirm columns with `DESCRIBE TABLE system.replication_queue`.
+
+## 10.2 Find repeatedly failing tasks
+
+```sql
+SELECT
+    database,
+    table,
+    type,
+    num_tries,
+    last_exception,
+    create_time
+FROM system.replication_queue
+WHERE num_tries > 0
+ORDER BY num_tries DESC;
+```
+
+## 10.3 Queue task types
+
+Tasks can include:
+- Fetching parts.
+- Merging parts.
+- Mutations.
+- Metadata-related replication operations.
+
+The exact task types depend on version and operation.
+
+## 10.4 Queue backlog causes
+
+- Replica offline.
+- Keeper connectivity failure.
+- Network failure.
+- Missing or unavailable parts.
+- Disk full.
+- Slow fetch or merge.
+- Repeated task exception.
+
+## 10.5 Troubleshooting
+
+Inspect the exception, affected table, task age, retry count and peer replica state. Correct the underlying issue before attempting replica recovery operations.
+
+# 11. system.clusters
+
+`system.clusters` lists configured cluster topology visible to the server.
+
+## 11.1 Cluster inventory
+
+```sql
+SELECT
+    cluster,
+    shard_num,
+    shard_weight,
+    replica_num,
+    host_name,
+    port,
+    is_local
+FROM system.clusters
+ORDER BY cluster, shard_num, replica_num;
+```
+
+## 11.2 Count replicas by shard
+
+```sql
+SELECT
+    cluster,
+    shard_num,
+    count() AS replicas
+FROM system.clusters
+GROUP BY cluster, shard_num
+ORDER BY cluster, shard_num;
+```
+
+## 11.3 Operational uses
+
+- Validate `remote_servers` configuration.
+- Confirm all expected shards and replicas.
+- Detect inconsistent configuration.
+- Support distributed query troubleshooting.
+- Verify local-node identity.
+
+## 11.4 Important limitation
+
+Presence in `system.clusters` proves configuration visibility, not that the remote server is reachable or healthy. Test connectivity and query execution separately.
+
+# 12. system.processes
+
+`system.processes` displays currently running queries.
+
+## 12.1 Active queries
+
+```sql
+SELECT
+    user,
+    query_id,
+    elapsed,
+    read_rows,
+    read_bytes,
+    memory_usage,
+    query
+FROM system.processes
+ORDER BY elapsed DESC;
+```
+
+## 12.2 Find long-running queries
+
+```sql
+SELECT
+    user,
+    query_id,
+    elapsed,
+    formatReadableSize(memory_usage) AS memory,
+    read_rows,
+    query
+FROM system.processes
+WHERE elapsed > 30
+ORDER BY elapsed DESC;
+```
+
+The threshold is an example; set it according to workload.
+
+## 12.3 Identify expensive active queries
+
+Look for:
+- Long elapsed time.
+- High memory.
+- Rapidly growing read rows.
+- Large result sets.
+- Unexpected users or applications.
+- Multiple copies of expensive queries.
+
+## 12.4 Kill a query carefully
+
+After verifying the query ID and impact:
+
+```sql
+KILL QUERY
+WHERE query_id = 'query-id-here'
+SYNC;
+```
+
+Use the exact query ID and appropriate privileges. Killing a query can interrupt application work; follow operational approval and incident procedures.
+
+# 13. system.query_log
+
+`system.query_log` stores query execution events when query logging is enabled.
+
+## 13.1 Recent completed queries
+
+```sql
+SELECT
+    event_time,
+    query_id,
+    user,
+    query_duration_ms,
+    read_rows,
+    read_bytes,
+    result_rows,
+    memory_usage,
+    query
+FROM system.query_log
+WHERE type = 'QueryFinish'
+ORDER BY event_time DESC
+LIMIT 50;
+```
+
+## 13.2 Slow queries
+
+```sql
+SELECT
+    event_time,
+    query_id,
+    query_duration_ms,
+    read_rows,
+    read_bytes,
+    memory_usage,
+    query
+FROM system.query_log
+WHERE type = 'QueryFinish'
+ORDER BY query_duration_ms DESC
+LIMIT 20;
+```
+
+## 13.3 Query error analysis
+
+```sql
+SELECT
+    event_time,
+    query_id,
+    exception_code,
+    exception,
+    query
+FROM system.query_log
+WHERE type LIKE 'Exception%'
+ORDER BY event_time DESC
+LIMIT 50;
+```
+
+## 13.4 Query workload by user
+
+```sql
+SELECT
+    user,
+    count() AS queries,
+    round(avg(query_duration_ms), 2) AS avg_duration_ms,
+    sum(read_rows) AS rows_read,
+    sum(read_bytes) AS bytes_read
+FROM system.query_log
+WHERE type = 'QueryFinish'
+  AND event_time >= now() - INTERVAL 1 HOUR
+GROUP BY user
+ORDER BY queries DESC;
+```
+
+## 13.5 Query log caveats
+
+- Logging must be configured.
+- Logs may be flushed asynchronously.
+- Retention is finite unless configured otherwise.
+- Query text can contain sensitive values.
+- Distributed queries may generate related records on multiple nodes.
+- `query_id` and `initial_query_id` help correlate execution.
+
+# 14. system.query_thread_log
+
+`system.query_thread_log` records query execution information at thread level when enabled.
+
+## 14.1 Inspect recent records
+
+```sql
+SELECT *
+FROM system.query_thread_log
+ORDER BY event_time DESC
+LIMIT 20;
+```
+
+First inspect its schema:
+
+```sql
+DESCRIBE TABLE system.query_thread_log;
+```
+
+## 14.2 Why thread logs matter
+
+They can help investigate:
+- Thread-level work distribution.
+- CPU time.
+- Read volume.
+- Uneven execution.
+- Parallelism behavior.
+- Query stages that use substantial resources.
+
+## 14.3 Correlate with query logs
+
+Use query identifiers to relate thread events to the parent query. Field names and exact correlation options depend on the release.
+
+## 14.4 Enablement and overhead
+
+Thread logging may need explicit configuration and can add overhead and storage consumption. Enable it deliberately and set retention appropriately.
+
+# 15. system.metric_log
+
+`system.metric_log` stores historical samples of server metrics when metric logging is enabled.
+
+## 15.1 Inspect schema
+
+```sql
+DESCRIBE TABLE system.metric_log;
+```
+
+## 15.2 Inspect recent samples
+
+```sql
+SELECT *
+FROM system.metric_log
+ORDER BY event_time DESC
+LIMIT 20;
+```
+
+The exact metric representation varies by version.
+
+## 15.3 Uses
+
+- Historical metric analysis.
+- Correlating resource changes with incidents.
+- Identifying recurring load patterns.
+- Investigating growth and capacity trends.
+
+## 15.4 Current versus historical metrics
+
+`system.metrics` commonly exposes current instantaneous metrics, while `system.metric_log` stores historical samples when enabled. `system.asynchronous_metrics` exposes periodically updated asynchronous measurements.
+
+Do not confuse these sources.
+
+# 16. system.asynchronous_metrics
+
+`system.asynchronous_metrics` provides the latest values of asynchronous server metrics.
+
+## 16.1 Inspect metrics
+
+```sql
+SELECT
+    metric,
+    value,
+    description
+FROM system.asynchronous_metrics
+ORDER BY metric;
+```
+
+Check available fields in your version.
+
+## 16.2 Find memory-related metrics
+
+```sql
+SELECT
+    metric,
+    value,
+    description
+FROM system.asynchronous_metrics
+WHERE metric ILIKE '%memory%';
+```
+
+Metric names are version-specific.
+
+## 16.3 Uses
+
+- Memory and OS measurements.
+- Background resource state.
+- Storage and process-related metrics.
+- Capacity and trend diagnostics.
+
+## 16.4 Metric families
+
+ClickHouse also exposes current metrics and events through other system tables such as:
+- `system.metrics`
+- `system.events`
+- `system.asynchronous_metrics`
+
+Use the table appropriate to the measurement type.
+
+# 17. Server Logs
+
+Server logs provide detailed information about errors, warnings, startup, configuration, background operations and connectivity.
+
+## 17.1 Common log locations
+
+Package installations commonly write logs under:
+
+```text
+/var/log/clickhouse-server/
+```
+
+Common files may include:
+- `clickhouse-server.log`
+- `clickhouse-server.err.log`
+
+Exact paths depend on configuration and installation method.
+
+## 17.2 Follow logs
+
+```bash
+sudo tail -f /var/log/clickhouse-server/clickhouse-server.log
+```
+
+Search errors:
+
+```bash
+sudo grep -iE 'error|exception|failed' \
+  /var/log/clickhouse-server/clickhouse-server.log | tail -100
+```
+
+## 17.3 systemd logs
+
+```bash
+sudo journalctl -u clickhouse-server -n 200 --no-pager
+sudo journalctl -u clickhouse-server -f
+```
+
+## 17.4 Log levels
+
+Common severity concepts include:
+- Trace.
+- Debug.
+- Information.
+- Warning.
+- Error.
+- Fatal.
+
+Exact configured levels and output behavior depend on the logger configuration.
+
+## 17.5 Log rotation and retention
+
+Monitor log size and rotation. Ensure that logs remain available for incident analysis without filling the filesystem.
+
+## 17.6 Sensitive information
+
+Query text, credentials accidentally included in commands, IP addresses and business data may appear in logs. Restrict access and define retention.
+
+# 18. Query Monitoring
+
+Query monitoring combines live query state, historical execution logs and workload-level metrics.
+
+## 18.1 Live query dashboard data
+
+```sql
+SELECT
+    user,
+    count() AS running_queries,
+    max(elapsed) AS longest_seconds,
+    sum(read_rows) AS rows_read,
+    sum(memory_usage) AS current_memory
+FROM system.processes
+GROUP BY user
+ORDER BY running_queries DESC;
+```
+
+## 18.2 Query latency distribution
+
+```sql
+SELECT
+    quantile(0.50)(query_duration_ms) AS p50_ms,
+    quantile(0.95)(query_duration_ms) AS p95_ms,
+    quantile(0.99)(query_duration_ms) AS p99_ms,
+    count() AS completed_queries
+FROM system.query_log
+WHERE type = 'QueryFinish'
+  AND event_time >= now() - INTERVAL 1 HOUR;
+```
+
+## 18.3 Query failure rate
+
+A simplified failure-rate calculation:
+
+```sql
+SELECT
+    countIf(type = 'QueryFinish') AS finished,
+    countIf(type LIKE 'Exception%') AS exceptions
+FROM system.query_log
+WHERE event_time >= now() - INTERVAL 1 HOUR;
+```
+
+This is not necessarily an exact application failure rate because logging event types, retries and distributed execution records must be interpreted correctly.
+
+## 18.4 Query monitoring dimensions
+
+Track:
+- Query count.
+- p50, p95 and p99 duration.
+- Error count and error rate.
+- Rows and bytes read.
+- Peak memory.
+- User and application.
+- Query class or normalized hash.
+- Running query count.
+- Distributed query latency.
+
+## 18.5 Alerting guidance
+
+Alert on sustained service impact, such as a rising error rate or p95 latency above an agreed objective. Avoid alerting on every isolated slow query.
+
+# 19. Replication Monitoring
+
+Replication monitoring checks whether replicas are connected, writable and processing their queues.
+
+## 19.1 Replica overview
+
+```sql
+SELECT
+    database,
+    table,
+    replica_name,
+    is_leader,
+    is_readonly,
+    is_session_expired,
+    queue_size,
+    absolute_delay
+FROM system.replicas
+ORDER BY absolute_delay DESC;
+```
+
+## 19.2 Queue details
+
+```sql
+SELECT
+    database,
+    table,
+    replica_name,
+    type,
+    create_time,
+    num_tries,
+    last_exception
+FROM system.replication_queue
+ORDER BY create_time;
+```
+
+## 19.3 What to monitor
+
+- Read-only replicas.
+- Expired Keeper sessions.
+- Queue size and age.
+- Absolute delay.
+- Repeated task failures.
+- Fetch throughput.
+- Keeper availability.
+- Network connectivity.
+
+## 19.4 Replication alert examples
+
+Potential alerts:
+- Replica is read-only for a sustained period.
+- Keeper session is expired.
+- Replication delay exceeds workload-specific threshold.
+- Oldest queue task exceeds an agreed age.
+- Queue size grows continuously.
+- Repeated exceptions occur.
+
+## 19.5 Avoid false alarms
+
+A queue may temporarily grow during bulk ingestion or maintenance. Evaluate its age and trend, not just its current size.
+
+# 20. Merge Monitoring
+
+Merge monitoring helps identify whether background part consolidation is keeping up with inserts and other work.
+
+## 20.1 Active merges
+
+```sql
+SELECT
+    database,
+    table,
+    elapsed,
+    progress,
+    num_parts,
+    memory_usage
+FROM system.merges
+ORDER BY elapsed DESC;
+```
+
+## 20.2 Active part count
+
+```sql
+SELECT
+    database,
+    table,
+    count() AS active_parts
+FROM system.parts
+WHERE active
+GROUP BY database, table
+ORDER BY active_parts DESC;
+```
+
+## 20.3 What to watch
+
+- Active part growth.
+- Merge duration.
+- Merge progress.
+- Number of source parts.
+- Disk throughput.
+- CPU usage.
+- Free disk space.
+- Insert frequency and batch size.
+
+## 20.4 Merge incident workflow
+
+1. Identify affected table and partition.
+2. Check active part count.
+3. Inspect `system.merges`.
+4. Check disk and CPU.
+5. Review insert batch sizes.
+6. Inspect server logs.
+7. Determine whether merge throughput is lower than part creation rate.
+8. Apply a controlled remediation.
+
+## 20.5 Do not force merges blindly
+
+`OPTIMIZE TABLE ... FINAL` can consume significant resources. Use it only for a defined operational reason and after assessing impact.
+
+# 21. Mutation Monitoring
+
+Mutations can consume substantial resources and remain pending for a long time on large tables.
+
+## 21.1 Pending mutation report
+
+```sql
+SELECT
+    database,
+    table,
+    mutation_id,
+    command,
+    create_time,
+    parts_to_do,
+    latest_fail_reason
+FROM system.mutations
+WHERE NOT is_done
+ORDER BY create_time;
+```
+
+## 21.2 Monitor age
+
+```sql
+SELECT
+    database,
+    table,
+    mutation_id,
+    dateDiff('minute', create_time, now()) AS age_minutes,
+    parts_to_do,
+    latest_fail_reason
+FROM system.mutations
+WHERE NOT is_done
+ORDER BY age_minutes DESC;
+```
+
+## 21.3 Mutation incident indicators
+
+- Mutation age increasing.
+- Parts remaining unchanged.
+- Repeated failure reason.
+- Disk pressure.
+- Merge backlog.
+- Excessive mutation creation rate.
+
+## 21.4 Troubleshooting
+
+- Read the exact failure reason.
+- Check table and partition size.
+- Check disk and merge activity.
+- Review server logs.
+- Confirm whether the mutation is blocked or simply processing a large dataset.
+- Avoid submitting duplicate mutations while the original is pending.
+
+# 22. Disk and Memory Monitoring
+
+Disk and memory are critical resources for ClickHouse.
+
+## 22.1 Disk usage by filesystem
+
+```bash
+df -h
+df -i
+lsblk
+```
+
+Check both capacity and inode availability.
+
+## 22.2 ClickHouse disk metrics
+
+```sql
+SELECT
+    name,
+    path,
+    formatReadableSize(total_space) AS total,
+    formatReadableSize(free_space) AS free,
+    formatReadableSize(unreserved_space) AS unreserved
+FROM system.disks;
+```
+
+Confirm column availability for the release.
+
+## 22.3 Storage policy and volumes
+
+```sql
+SELECT *
+FROM system.storage_policies;
+```
+
+Inspect storage policy and volume tables as supported by your release.
+
+## 22.4 Memory on Linux
+
+```bash
+free -h
+vmstat 1
+ps -o pid,rss,vsz,%mem,cmd -p "$(pidof clickhouse-server)"
+```
+
+## 22.5 Memory inside ClickHouse
+
+```sql
+SELECT
+    metric,
+    value,
+    description
+FROM system.asynchronous_metrics
+WHERE metric ILIKE '%memory%';
+```
+
+Use `system.processes` to identify memory used by currently running queries.
+
+## 22.6 Memory troubleshooting
+
+Check:
+- Query memory.
+- Concurrent query count.
+- OS available memory.
+- Swap activity.
+- Large joins and aggregations.
+- Background merge workload.
+- Memory limits.
+- Cache and page-cache behavior.
+
+## 22.7 Disk-full response
+
+If disk space is critically low:
+1. Identify the filesystem and affected ClickHouse disk.
+2. Determine whether data, logs, temporary files or backups are consuming space.
+3. Check merges, mutations and distributed queues.
+4. Preserve service and data integrity.
+5. Use supported cleanup or capacity expansion procedures.
+6. Never manually delete active part directories.
+
+# 23. CPU Monitoring
+
+CPU monitoring identifies saturation, uneven load and compute-heavy workloads.
+
+## 23.1 Linux commands
+
+```bash
+top -H -p "$(pidof clickhouse-server)"
+mpstat -P ALL 1
+pidstat -u -p "$(pidof clickhouse-server)" 1
+uptime
+```
+
+## 23.2 What to observe
+
+- Overall CPU utilization.
+- Per-core utilization.
+- Run queue and load average.
+- User versus system CPU.
+- I/O wait.
+- ClickHouse thread activity.
+- CPU consumed by merges and queries.
+
+## 23.3 Query-level diagnosis
+
+Correlate high CPU periods with:
+- Query logs.
+- Thread logs.
+- Query count.
+- Merge activity.
+- Mutation activity.
+- Ingestion workload.
+
+## 23.4 CPU alerting
+
+Use sustained CPU saturation together with latency, queueing or throughput symptoms. A short CPU spike during a large analytical query may be normal.
+
+# 24. Error and Exception Analysis
+
+Errors can originate from SQL, permissions, data types, storage, networking, Keeper, replication or resource limits.
+
+## 24.1 Query exceptions
+
+```sql
+SELECT
+    event_time,
+    query_id,
+    user,
+    exception_code,
+    exception,
+    query
+FROM system.query_log
+WHERE type LIKE 'Exception%'
+ORDER BY event_time DESC
+LIMIT 100;
+```
+
+## 24.2 Group exceptions
+
+```sql
+SELECT
+    exception_code,
+    exception,
+    count() AS occurrences
+FROM system.query_log
+WHERE type LIKE 'Exception%'
+  AND event_time >= now() - INTERVAL 1 DAY
+GROUP BY exception_code, exception
+ORDER BY occurrences DESC
+LIMIT 30;
+```
+
+Long exception text can create many groups. Normalize or group by code for broader reporting.
+
+## 24.3 Common error categories
+
+| Category | Examples |
+|---|---|
+| SQL | Syntax, unknown identifier, invalid type |
+| Access | Permission denied, authentication failure |
+| Resource | Memory limit, execution timeout |
+| Storage | Disk full, read/write failure |
+| Network | Connection refused, timeout |
+| Replication | Fetch failure, queue exception |
+| Keeper | Session expired, coordination unavailable |
+| Distributed | Remote exception, missing table |
+
+## 24.4 Error investigation workflow
+
+1. Capture exact error and code.
+2. Capture query ID and timestamp.
+3. Identify affected node.
+4. Check server logs.
+5. Check related system tables.
+6. Identify recent configuration or workload changes.
+7. Reproduce safely where possible.
+8. Fix root cause.
+9. Validate recovery and monitor recurrence.
+
+## 24.5 Error trends
+
+A single exception may be expected or user-generated. A sustained increase, a new error class or a growing failure rate deserves investigation.
+
+# 25. Performance Incident Troubleshooting
+
+Use a consistent incident workflow to avoid random configuration changes.
+
+## 25.1 Incident response sequence
+
+```text
+Detect symptom
+     |
+     v
+Define impact and scope
+     |
+     v
+Identify affected node / query / table
+     |
+     v
+Collect system tables, logs and host metrics
+     |
+     v
+Form a testable hypothesis
+     |
+     v
+Apply a controlled remediation
+     |
+     v
+Validate service and data correctness
+     |
+     v
+Document root cause and prevention
+```
+
+## 25.2 Incident: server is unavailable
+
+**Check**
+
+```bash
+sudo systemctl status clickhouse-server
+sudo journalctl -u clickhouse-server -n 200 --no-pager
+df -h
+free -h
+```
+
+**Investigate**
+- Service crash.
+- Configuration error.
+- Disk full.
+- Permission problem.
+- OOM kill.
+- Port conflict.
+- Keeper or startup dependency.
+
+**Recovery**
+- Correct the root cause.
+- Validate configuration.
+- Start service using systemd.
+- Check server logs.
+- Verify SQL connectivity.
+- Confirm replicas and cluster health.
+
+## 25.3 Incident: query latency suddenly increases
+
+**Check**
+- `system.processes`.
+- `system.query_log`.
+- `system.merges`.
+- `system.parts`.
+- Host CPU, memory and I/O.
+- Recent data growth or schema changes.
+
+**Possible causes**
+- Query plan changed.
+- More data scanned.
+- Merge contention.
+- Resource saturation.
+- Distributed shard slowdown.
+- Increased concurrency.
+
+## 25.4 Incident: disk usage rises rapidly
+
+**Check**
+- `system.disks`.
+- `system.parts`.
+- `system.parts_columns`.
+- `system.merges`.
+- `system.mutations`.
+- Logs and temporary files.
+- Distributed insert queues.
+
+**Possible causes**
+- Ingestion spike.
+- Too many parts.
+- Mutation rewrite.
+- TTL not keeping pace.
+- Replica copies.
+- Unexpected large columns.
+- Logs or backups on the same filesystem.
+
+## 25.5 Incident: replication lag increases
+
+**Check**
+- `system.replicas`.
+- `system.replication_queue`.
+- Keeper health.
+- Network connectivity.
+- Disk space.
+- Fetch and merge performance.
+- Server logs.
+
+**Possible causes**
+- Replica offline.
+- Keeper session problem.
+- Network interruption.
+- Slow disk.
+- Large backlog.
+- Repeated task exceptions.
+
+## 25.6 Incident: merges are not keeping up
+
+**Check**
+- Active parts by table and partition.
+- Active merge count and duration.
+- Insert frequency and batch size.
+- Disk throughput and latency.
+- CPU and memory.
+- Server logs.
+
+**Remediation**
+- Reduce tiny insert frequency.
+- Improve batching.
+- Address storage bottlenecks.
+- Restore available capacity.
+- Review workload scheduling.
+- Avoid unsafe manual part manipulation.
+
+## 25.7 Incident: mutations remain pending
+
+**Check**
+- `system.mutations`.
+- Failure reason.
+- Parts remaining.
+- Disk and merge pressure.
+- Server logs.
+
+**Remediation**
+- Correct the failure cause.
+- Allow large operations to finish when healthy.
+- Avoid issuing overlapping mutations.
+- Consider a redesigned ingestion or partition lifecycle strategy for future operations.
+
+## 25.8 Incident: memory pressure or OOM
+
+**Check**
+- `free -h`.
+- `vmstat`.
+- `system.processes`.
+- Query logs.
+- Concurrent query count.
+- Merge activity.
+- Kernel OOM messages.
+
+**Remediation**
+- Identify and control the offending workload.
+- Reduce concurrency where appropriate.
+- Review query memory limits.
+- Optimize large joins and aggregations.
+- Preserve enough memory for server and operating system operation.
+
+## 25.9 Incident: CPU saturation
+
+**Check**
+- `mpstat`.
+- `pidstat`.
+- Query logs and thread logs.
+- Merge activity.
+- Active query count.
+
+**Remediation**
+- Identify compute-heavy queries.
+- Reduce unnecessary work.
+- Review concurrency and parallelism.
+- Consider capacity changes only after confirming the bottleneck.
+
+## 25.10 Incident: distributed query fails
+
+**Check**
+- `system.clusters`.
+- DNS and network.
+- Remote server logs.
+- Authentication.
+- Local table schema.
+- Replica health.
+
+**Remediation**
+- Restore remote reachability.
+- Correct configuration.
+- Verify every shard.
+- Rerun a small test query.
+- Confirm data completeness.
+
+---
+
+# Practical DBA Labs
+
+Perform these labs on a test server or non-production cluster.
+
+## Lab 1 – Explore system databases
+
+```sql
+SHOW DATABASES;
+
+SELECT
+    name,
+    engine
+FROM system.databases
+ORDER BY name;
+```
+
+**Expected outcome:** Understand the system database and user database inventory.
+
+## Lab 2 – Inspect system table schemas
+
+```sql
+DESCRIBE TABLE system.tables;
+DESCRIBE TABLE system.parts;
+DESCRIBE TABLE system.merges;
+DESCRIBE TABLE system.replicas;
+DESCRIBE TABLE system.query_log;
+```
+
+**Expected outcome:** Learn to verify field names before writing monitoring queries.
+
+## Lab 3 – Inventory tables
+
+```sql
+SELECT
+    database,
+    name,
+    engine,
+    total_rows,
+    total_bytes
+FROM system.tables
+ORDER BY database, name;
+```
+
+**Expected outcome:** Build a table inventory.
+
+## Lab 4 – Inspect active parts
+
+```sql
+SELECT
+    database,
+    table,
+    count() AS parts,
+    sum(rows) AS rows,
+    sum(bytes_on_disk) AS bytes
+FROM system.parts
+WHERE active
+GROUP BY database, table
+ORDER BY parts DESC;
+```
+
+**Expected outcome:** Identify tables with high active-part counts.
+
+## Lab 5 – Inspect column storage
+
+```sql
+SELECT
+    database,
+    table,
+    column,
+    sum(column_data_compressed_bytes) AS compressed_bytes
+FROM system.parts_columns
+WHERE active
+GROUP BY database, table, column
+ORDER BY compressed_bytes DESC
+LIMIT 20;
+```
+
+**Expected outcome:** Identify the largest stored columns.
+
+## Lab 6 – Monitor active merges
+
+```sql
+SELECT
+    database,
+    table,
+    elapsed,
+    progress,
+    num_parts,
+    memory_usage
+FROM system.merges
+ORDER BY elapsed DESC;
+```
+
+**Expected outcome:** Understand current background merge activity.
+
+## Lab 7 – Monitor mutations
+
+```sql
+SELECT
+    database,
+    table,
+    mutation_id,
+    command,
+    parts_to_do,
+    is_done,
+    latest_fail_reason
+FROM system.mutations
+ORDER BY create_time DESC;
+```
+
+**Expected outcome:** Identify pending and failed mutations.
+
+## Lab 8 – Monitor replicas
+
+```sql
+SELECT
+    database,
+    table,
+    replica_name,
+    is_readonly,
+    is_session_expired,
+    queue_size,
+    absolute_delay
+FROM system.replicas;
+```
+
+**Expected outcome:** Build a basic replica-health report.
+
+## Lab 9 – Inspect replication queue
+
+```sql
+SELECT
+    database,
+    table,
+    type,
+    create_time,
+    num_tries,
+    last_exception
+FROM system.replication_queue
+ORDER BY create_time;
+```
+
+**Expected outcome:** Identify old and repeatedly failing tasks.
+
+## Lab 10 – Inspect cluster configuration
+
+```sql
+SELECT
+    cluster,
+    shard_num,
+    replica_num,
+    host_name,
+    port,
+    is_local
+FROM system.clusters
+ORDER BY cluster, shard_num, replica_num;
+```
+
+**Expected outcome:** Verify the configured cluster topology.
+
+## Lab 11 – Monitor running queries
+
+```sql
+SELECT
+    user,
+    query_id,
+    elapsed,
+    read_rows,
+    read_bytes,
+    memory_usage,
+    query
+FROM system.processes
+ORDER BY elapsed DESC;
+```
+
+**Expected outcome:** Identify long-running and resource-heavy queries.
+
+## Lab 12 – Analyze query history
+
+```sql
+SELECT
+    event_time,
+    query_id,
+    query_duration_ms,
+    read_rows,
+    read_bytes,
+    memory_usage,
+    query
+FROM system.query_log
+WHERE type = 'QueryFinish'
+ORDER BY event_time DESC
+LIMIT 50;
+```
+
+**Expected outcome:** Build a historical query report.
+
+## Lab 13 – Inspect thread logs
+
+```sql
+DESCRIBE TABLE system.query_thread_log;
+
+SELECT *
+FROM system.query_thread_log
+ORDER BY event_time DESC
+LIMIT 20;
+```
+
+**Expected outcome:** Understand thread-level logging and its availability.
+
+## Lab 14 – Inspect metric logs
+
+```sql
+DESCRIBE TABLE system.metric_log;
+
+SELECT *
+FROM system.metric_log
+ORDER BY event_time DESC
+LIMIT 20;
+```
+
+**Expected outcome:** Understand historical metric collection.
+
+## Lab 15 – Inspect asynchronous metrics
+
+```sql
+SELECT
+    metric,
+    value,
+    description
+FROM system.asynchronous_metrics
+ORDER BY metric;
+```
+
+**Expected outcome:** Explore server-level asynchronous metrics.
+
+## Lab 16 – Analyze exceptions
+
+```sql
+SELECT
+    exception_code,
+    count() AS occurrences
+FROM system.query_log
+WHERE type LIKE 'Exception%'
+GROUP BY exception_code
+ORDER BY occurrences DESC;
+```
+
+**Expected outcome:** Identify frequent query error codes.
+
+## Lab 17 – Build a disk report
+
+```sql
+SELECT
+    name,
+    path,
+    total_space,
+    free_space,
+    unreserved_space
+FROM system.disks;
+```
+
+Compare with `df -h` and explain any differences.
+
+**Expected outcome:** Understand ClickHouse disk reporting and OS filesystem capacity.
+
+## Lab 18 – Build a host monitoring report
+
+Run:
+
+```bash
+uptime
+free -h
+df -h
+iostat -xz 1 5
+mpstat -P ALL 1 5
+```
+
+**Expected outcome:** Correlate host metrics with ClickHouse query and background activity.
+
+## Lab 19 – Simulate a slow query
+
+Run a controlled analytical query against test data. Inspect it in `system.processes`, then inspect its completed record in `system.query_log`.
+
+**Expected outcome:** Follow a query from live execution to history.
+
+## Lab 20 – Create an incident runbook
+
+Choose one scenario:
+- Disk pressure.
+- Replica lag.
+- Merge backlog.
+- Mutation failure.
+- High memory.
+- Slow query.
+
+Document detection, impact, commands, root-cause hypotheses, safe remediation and validation.
+
+**Expected outcome:** Produce a usable operational runbook.
+
+---
+
+# Production Monitoring Checklist
+
+## Server health
+
+- [ ] ClickHouse process availability.
+- [ ] SQL connectivity.
+- [ ] Startup and restart events.
+- [ ] Server error and warning trends.
+- [ ] Keeper connectivity.
+
+## Tables and storage
+
+- [ ] Database and table inventory.
+- [ ] Active parts by table.
+- [ ] Parts growth rate.
+- [ ] Column storage growth.
+- [ ] Disk free space.
+- [ ] Inode usage.
+- [ ] Storage policy and volume status.
+
+## Background operations
+
+- [ ] Merge progress and backlog.
+- [ ] Mutation progress and failure.
+- [ ] TTL and cleanup behavior.
+- [ ] Replication queue age and size.
+- [ ] Distributed insert backlog where applicable.
+
+## Query workload
+
+- [ ] Running query count.
+- [ ] p50, p95 and p99 latency.
+- [ ] Query errors.
+- [ ] Rows and bytes read.
+- [ ] Memory-heavy queries.
+- [ ] Long-running queries.
+- [ ] User and application workload.
+
+## Resources
+
+- [ ] CPU utilization and load.
+- [ ] Memory and swap.
+- [ ] Disk I/O latency and throughput.
+- [ ] Network throughput and errors.
+- [ ] File descriptor and connection health.
+
+## Cluster and replication
+
+- [ ] All expected shards configured.
+- [ ] All expected replicas present.
+- [ ] Replica read-only state.
+- [ ] Keeper session state.
+- [ ] Replication lag.
+- [ ] Queue exceptions.
+- [ ] Distributed query reachability.
+
+## Incident readiness
+
+- [ ] Dashboards available.
+- [ ] Alert routes tested.
+- [ ] Runbooks documented.
+- [ ] Logs retained securely.
+- [ ] Escalation ownership defined.
+- [ ] Recovery and data validation procedures tested.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What is the purpose of the ClickHouse system database?
+
+It exposes metadata, runtime state, query history, background activity and server metrics.
+
+## 2. What is the difference between `system.metrics` and `system.asynchronous_metrics`?
+
+`system.metrics` exposes current event-driven or instantaneous metrics, while asynchronous metrics are periodically updated measurements. Exact metric availability varies by release.
+
+## 3. What is `system.parts` used for?
+
+It provides information about MergeTree data parts, including partition, rows, size, state and related metadata.
+
+## 4. Why should active parts be monitored?
+
+A rapid increase can indicate excessive small inserts or insufficient merge throughput and may increase query and metadata overhead.
+
+## 5. What does `system.parts_columns` show?
+
+Column-level storage information for data parts, useful for identifying large columns and evaluating compression.
+
+## 6. What is `system.merges`?
+
+It shows currently active MergeTree merges and related processing.
+
+## 7. What is `system.mutations`?
+
+It records mutation commands and their processing state for MergeTree tables.
+
+## 8. How do you identify a failed mutation?
+
+Inspect `is_done`, `parts_to_do` and the latest failure reason, along with server logs.
+
+## 9. What does `system.replicas` show?
+
+Replica health and replication state for replicated tables on the current server.
+
+## 10. What is `system.replication_queue`?
+
+It shows pending replication tasks and information about retries and exceptions.
+
+## 11. Does a nonzero replication queue always indicate a failure?
+
+No. The queue may be processing normal work. Check task age, progress, exceptions and trend.
+
+## 12. What does `system.clusters` prove?
+
+It shows the cluster topology configured on the current node, not necessarily the live reachability or health of remote nodes.
+
+## 13. What is `system.processes` used for?
+
+It lists currently running queries and their live execution information.
+
+## 14. How do you find a long-running query?
+
+Query `system.processes`, order by elapsed time and inspect the query ID and resource usage.
+
+## 15. What is `system.query_log`?
+
+It stores query execution events and performance information when query logging is enabled.
+
+## 16. Why use `system.query_thread_log`?
+
+It provides thread-level query execution information that can help diagnose parallelism and uneven work.
+
+## 17. What is `system.metric_log`?
+
+It stores historical metric samples when metric logging is enabled.
+
+## 18. How do you identify the largest tables?
+
+Aggregate active `system.parts` bytes by database and table.
+
+## 19. How do you identify the largest columns?
+
+Aggregate compressed bytes from active `system.parts_columns` by column.
+
+## 20. How do you investigate disk pressure?
+
+Check OS filesystem usage, ClickHouse disks, parts, merges, mutations, logs and temporary storage.
+
+## 21. How do you investigate high memory usage?
+
+Check host memory, running queries, query logs, large joins, aggregations, concurrency and background operations.
+
+## 22. How do you investigate high CPU usage?
+
+Correlate OS CPU metrics with query logs, thread logs, merges and active workload.
+
+## 23. What causes merge backlog?
+
+Small frequent inserts, inadequate I/O or CPU, resource contention and high data-part creation rates.
+
+## 24. What causes replication lag?
+
+Offline replicas, Keeper issues, network problems, slow disk, backlog or repeated replication task failures.
+
+## 25. How do you troubleshoot a ClickHouse server startup failure?
+
+Check systemd status, server logs, configuration validity, disk capacity, permissions, ports and resource availability.
+
+## 26. Why is query-log retention important?
+
+It provides enough history to investigate trends and incidents while controlling storage use and sensitive information exposure.
+
+## 27. Why should alerts consider trends rather than only thresholds?
+
+A single spike may be normal, while sustained growth or worsening latency often indicates a real service problem.
+
+## 28. How do you troubleshoot a distributed query failure?
+
+Check cluster configuration, remote connectivity, authentication, table definitions, replica health and remote logs.
+
+## 29. Why should active part directories never be manually deleted?
+
+They are managed storage objects. Manual deletion can corrupt table state or cause data loss.
+
+## 30. What should an incident runbook contain?
+
+Detection, impact assessment, diagnostic commands, hypotheses, safe remediation, validation and escalation details.
+
+---
+
+# Knowledge Assessment
+
+You should be able to:
+
+- [ ] Explain ClickHouse monitoring architecture.
+- [ ] Navigate system databases.
+- [ ] Use `system.tables` and `system.databases`.
+- [ ] Monitor parts and column storage.
+- [ ] Monitor merges and mutations.
+- [ ] Monitor replicas and replication queues.
+- [ ] Validate cluster configuration.
+- [ ] Monitor live queries and query history.
+- [ ] Use query-thread and metric logs.
+- [ ] Interpret asynchronous metrics.
+- [ ] Read server and systemd logs.
+- [ ] Monitor disk, memory and CPU.
+- [ ] Analyze query exceptions.
+- [ ] Troubleshoot performance and availability incidents.
+- [ ] Build operational dashboards and runbooks.
+
+# Recommended Learning Sequence
+
+1. Explore system databases and inspect table schemas.
+2. Build database and table inventory queries.
+3. Monitor parts, columns and disk growth.
+4. Monitor merges and mutations.
+5. Monitor replicas and replication queues.
+6. Validate cluster topology.
+7. Monitor live queries and query history.
+8. Enable and inspect thread and metric logs.
+9. Review server logs and error patterns.
+10. Correlate ClickHouse metrics with Linux resource metrics.
+11. Build Grafana dashboards and meaningful alerts.
+12. Practice incident response using controlled lab scenarios.
+
+# Official Documentation
+
+Use documentation matching your installed ClickHouse version:
+
+- [ClickHouse Documentation](https://clickhouse.com/docs)
+- [System Tables](https://clickhouse.com/docs/operations/system-tables)
+- [system.tables](https://clickhouse.com/docs/operations/system-tables/tables)
+- [system.parts](https://clickhouse.com/docs/operations/system-tables/parts)
+- [system.merges](https://clickhouse.com/docs/operations/system-tables/merges)
+- [system.mutations](https://clickhouse.com/docs/operations/system-tables/mutations)
+- [system.replicas](https://clickhouse.com/docs/operations/system-tables/replicas)
+- [system.replication_queue](https://clickhouse.com/docs/operations/system-tables/replication_queue)
+- [system.clusters](https://clickhouse.com/docs/operations/system-tables/clusters)
+- [system.processes](https://clickhouse.com/docs/operations/system-tables/processes)
+- [system.query_log](https://clickhouse.com/docs/operations/system-tables/query_log)
+- [Monitoring](https://clickhouse.com/docs/operations/monitoring)
+- [Prometheus Integration](https://clickhouse.com/docs/operations/server-configuration-parameters/settings#prometheus)
+- [Server Configuration](https://clickhouse.com/docs/operations/server-configuration-parameters)
+
+---
+
+**Module 12 complete – Monitoring and Troubleshooting.**
+
+Next recommended module: **Module 13 – ClickHouse Backup and Recovery**, covering backup architecture, native and object-storage backups, snapshots, restore procedures, incremental backups, disaster recovery, recovery testing and backup automation.

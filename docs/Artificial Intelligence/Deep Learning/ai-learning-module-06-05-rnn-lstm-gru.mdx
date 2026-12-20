@@ -1,0 +1,382 @@
+---
+title: Module 06.05 – Recurrent Neural Networks, LSTM and GRU
+description: Understand sequence modelling, recurrent neural networks, vanishing gradients, LSTM and GRU architectures.
+sidebar_position: 5
+---
+
+# Module 06.05 – Recurrent Neural Networks, LSTM and GRU
+
+## 1. Learning objectives
+
+- Explain sequence data and why order matters.
+- Understand recurrent neural networks.
+- Describe hidden states and unrolling through time.
+- Explain vanishing and exploding gradients.
+- Understand LSTM gates and cell state.
+- Understand GRU update and reset gates.
+- Build sequence models using PyTorch.
+- Compare recurrent models with modern alternatives.
+
+## 2. Introduction to sequence learning
+
+Sequence data contains observations where order matters. Examples include:
+- Text and language.
+- Speech and audio.
+- Sensor readings.
+- Server metrics over time.
+- Financial and demand time series.
+- Event and click streams.
+
+A simple tabular model may treat each row independently. A sequence model uses context from earlier elements to process the current element.
+
+## 3. Recurrent Neural Networks (RNNs)
+
+A Recurrent Neural Network processes a sequence one step at a time and maintains a hidden state that carries information from previous steps.
+
+At each time step:
+- Receive the current input.
+- Combine it with the previous hidden state.
+- Produce a new hidden state.
+- Optionally produce an output.
+
+```text
+x1 ---> [RNN] ---> h1
+          |
+x2 ---> [RNN] ---> h2
+          |
+x3 ---> [RNN] ---> h3
+          |
+x4 ---> [RNN] ---> h4
+```
+
+The recurrent cell shares parameters across time steps.
+
+### 3.1 Hidden state
+
+The hidden state is a learned representation of sequence context. It is updated as the model processes each element.
+
+The hidden state is not a perfect memory of the entire past. Its ability to retain useful information depends on the architecture, training and sequence characteristics.
+
+### 3.2 Unrolling through time
+
+An RNN can be visualised as repeated copies of the same cell across time. Backpropagation through time (BPTT) calculates gradients through these unrolled steps.
+
+### 3.3 RNN limitations
+
+- Long-range dependencies can be difficult to learn.
+- Vanishing gradients make earlier inputs hard to influence learning.
+- Exploding gradients can cause unstable updates.
+- Sequential computation limits parallelism across time steps.
+
+## 4. Vanishing and Exploding Gradients
+
+During backpropagation through many time steps, gradients are repeatedly multiplied by derivatives and weight matrices.
+
+- **Vanishing gradients:** gradients become very small, making early sequence information difficult to learn.
+- **Exploding gradients:** gradients become extremely large and can destabilise training.
+
+Common responses:
+- Gated architectures such as LSTM and GRU.
+- Gradient clipping for exploding gradients.
+- Suitable initialisation and normalisation.
+- Shorter or carefully designed sequences.
+- Attention-based or transformer architectures for some tasks.
+
+Gradient clipping does not solve every vanishing-gradient issue.
+
+## 5. Long Short-Term Memory (LSTM)
+
+LSTM is a gated recurrent architecture designed to preserve and control information over longer sequences.
+
+It maintains:
+- A hidden state.
+- A cell state that provides a path for information to persist.
+
+### 5.1 LSTM gates
+
+- **Forget gate:** controls how much previous cell-state information to retain.
+- **Input gate:** controls how much new candidate information to add.
+- **Candidate cell content:** proposes new information.
+- **Output gate:** controls what information is exposed as hidden state.
+
+```text
+Previous cell state -----> Forget / update operations -----> New cell state
+                                  ^       ^
+Current input + previous hidden --+       |
+                                          |
+                                  Output gate -> New hidden state
+```
+
+The gates use learned transformations and sigmoid-like values to regulate information flow.
+
+### 5.2 Why LSTM helps
+
+The cell-state pathway and gates can help preserve information over longer spans than a basic RNN. They do not guarantee that every long dependency will be learned.
+
+## 6. Gated Recurrent Unit (GRU)
+
+GRU is another gated recurrent architecture. It combines aspects of hidden-state update into a simpler structure than a traditional LSTM.
+
+Common gates:
+- **Update gate:** controls how much previous state information is carried forward.
+- **Reset gate:** controls how much past information is used when forming candidate state.
+
+GRUs have fewer gates and typically fewer parameters than comparable LSTMs, though exact parameter counts depend on dimensions and implementation.
+
+## 7. LSTM versus GRU
+
+| Aspect | LSTM | GRU |
+|---|---|---|
+| State | Hidden and cell state | Hidden state |
+| Gates | Forget, input and output, plus candidate computation | Update and reset |
+| Complexity | Often more parameters | Often simpler |
+| Training speed | Depends on data and implementation | Can be faster in some settings |
+| Performance | Task-dependent | Task-dependent |
+
+Do not assume one is universally better. Compare them using the same split, preprocessing and compute budget.
+
+## 8. PyTorch RNN example
+
+PyTorch recurrent layers commonly accept input in sequence-first form by default, or batch-first when configured.
+
+```python
+import torch
+from torch import nn
+
+batch_size = 16
+sequence_length = 20
+input_features = 8
+
+x = torch.randn(batch_size, sequence_length, input_features)
+
+rnn = nn.RNN(
+    input_size=input_features,
+    hidden_size=32,
+    num_layers=1,
+    batch_first=True
+)
+
+output, hidden = rnn(x)
+
+print(output.shape)  # (16, 20, 32)
+print(hidden.shape)  # (1, 16, 32)
+```
+
+`output` contains the hidden output at each sequence position. `hidden` contains the final hidden state for each layer and direction.
+
+## 9. PyTorch LSTM example
+
+```python
+import torch
+from torch import nn
+
+lstm = nn.LSTM(
+    input_size=8,
+    hidden_size=32,
+    num_layers=2,
+    batch_first=True,
+    dropout=0.2
+)
+
+x = torch.randn(16, 20, 8)
+output, (hidden, cell) = lstm(x)
+
+print(output.shape)  # (16, 20, 32)
+print(hidden.shape)  # (2, 16, 32)
+print(cell.shape)    # (2, 16, 32)
+```
+
+The `dropout` argument in a multi-layer recurrent module applies dropout between recurrent layers, not after every time step in the same way as a generic standalone dropout layer. It is ignored for a single-layer recurrent module.
+
+## 10. PyTorch GRU example
+
+```python
+import torch
+from torch import nn
+
+gru = nn.GRU(
+    input_size=8,
+    hidden_size=32,
+    num_layers=2,
+    batch_first=True
+)
+
+x = torch.randn(16, 20, 8)
+output, hidden = gru(x)
+
+print(output.shape)  # (16, 20, 32)
+print(hidden.shape)  # (2, 16, 32)
+```
+
+## 11. Sequence modelling tasks
+
+### 11.1 Many-to-one
+
+A sequence produces one prediction. Example: classify a sensor window as normal or faulty.
+
+### 11.2 Many-to-many
+
+A sequence produces an output at each time step. Example: label each token in a sentence.
+
+### 11.3 One-to-many
+
+One input produces a sequence. Example: a conditioned sequence generator.
+
+### 11.4 Forecasting
+
+Use past observations to predict future values. Define the forecast horizon and ensure features contain only information available at the forecast origin.
+
+## 12. Preparing sequence data
+
+Important considerations:
+- Preserve chronological order.
+- Define sequence length and prediction horizon.
+- Avoid windows crossing inappropriate train/test boundaries.
+- Fit scalers only on training periods.
+- Handle missing timestamps and irregular sampling.
+- Use padding and masks for variable-length sequences where supported.
+- Keep target alignment correct.
+
+Example of creating sliding windows:
+
+```python
+import numpy as np
+
+def make_windows(values, window_size, horizon=1):
+    X, y = [], []
+    for end in range(window_size, len(values) - horizon + 1):
+        X.append(values[end - window_size:end])
+        y.append(values[end + horizon - 1])
+    return np.asarray(X), np.asarray(y)
+
+series = np.arange(100, dtype=np.float32)
+X, y = make_windows(series, window_size=10, horizon=1)
+
+print(X.shape, y.shape)
+```
+
+For real forecasting, split chronologically before constructing or assigning windows so validation and test periods are not accidentally used in training targets.
+
+## 13. Beyond RNNs
+
+Transformers use attention mechanisms to model relationships between sequence positions and allow more parallel processing during training. They have become central in many language and sequence tasks.
+
+RNNs remain useful for:
+- Smaller or streaming systems.
+- Certain low-latency sequence workloads.
+- Understanding sequential modelling foundations.
+- Tasks where recurrent state is convenient.
+
+Choose architecture based on sequence length, data volume, latency, memory, interpretability and deployment constraints.
+
+## 14. Practical labs
+
+### Lab 1 – Sequence classification
+
+1. Generate or load labelled sensor sequences.
+2. Define sequence length and labels.
+3. Build a small RNN classifier.
+4. Replace the RNN with LSTM and GRU.
+5. Compare validation metrics and training time.
+
+### Lab 2 – Time-series forecasting
+
+1. Load a chronological univariate series.
+2. Create sliding windows.
+3. Split chronologically.
+4. Fit a scaler on training data only.
+5. Train an LSTM to predict the next value.
+6. Compare with a simple last-value baseline.
+7. Plot actual and predicted values.
+
+### Lab 3 – Gradient clipping
+
+Train a recurrent model with and without gradient clipping. Monitor gradient norms and training stability. Do not assume clipping improves every dataset.
+
+## 15. Common mistakes
+
+- Shuffling time-series data before creating a chronological split.
+- Using future observations in rolling features.
+- Confusing sequence length with batch size.
+- Misreading the hidden-state dimensions.
+- Forgetting `batch_first=True` when supplying batch-first input.
+- Assuming LSTM always outperforms GRU.
+- Ignoring padding and masks for variable-length sequences.
+- Comparing models with different data windows or validation periods.
+
+## 16. Interview questions and answers
+
+**1. What is an RNN?**
+
+A neural network that processes sequential inputs while maintaining a hidden state across time steps.
+
+**2. What is a hidden state?**
+
+A learned representation carrying context from previous sequence elements.
+
+**3. What is backpropagation through time?**
+
+Applying backpropagation through an RNN unrolled across sequence steps.
+
+**4. What is the vanishing-gradient problem?**
+
+Gradients become very small as they propagate through many steps, making long-range dependencies difficult to learn.
+
+**5. What is an LSTM?**
+
+A gated recurrent network with hidden and cell states designed to manage information over sequences.
+
+**6. What does the forget gate do?**
+
+It controls how much previous cell-state information is retained.
+
+**7. What is a GRU?**
+
+A gated recurrent unit with update and reset gates and a simpler state structure than a typical LSTM.
+
+**8. What is the difference between LSTM and GRU?**
+
+LSTM has a separate cell state and more gate structure; GRU combines state control into a simpler design.
+
+**9. Why use gradient clipping?**
+
+To limit excessively large gradients and reduce unstable updates.
+
+**10. Why is chronological splitting important in forecasting?**
+
+It simulates predicting future observations from past information and prevents future-to-past leakage.
+
+## 17. Knowledge check
+
+1. What does an RNN hidden state carry?
+2. What is the purpose of an LSTM forget gate?
+3. Which gates are commonly associated with a GRU?
+4. What is BPTT?
+5. Why should a forecasting test period be later than its training period?
+
+### Answers
+
+1. A learned representation of sequence context.
+2. To control retention of previous cell-state information.
+3. Update and reset gates.
+4. Backpropagation through time.
+5. To evaluate the real task of predicting future data using past information.
+
+## 18. Completion checklist
+
+- [ ] I understand sequence data and hidden states.
+- [ ] I can explain recurrent computation.
+- [ ] I understand vanishing and exploding gradients.
+- [ ] I can explain LSTM gates.
+- [ ] I can explain GRU gates.
+- [ ] I can build RNN, LSTM and GRU layers in PyTorch.
+- [ ] I can prepare chronological sequence datasets.
+- [ ] I can compare recurrent models with simple baselines.
+
+## 19. Official references
+
+- [PyTorch RNN](https://pytorch.org/docs/stable/generated/torch.nn.RNN.html)
+- [PyTorch LSTM](https://pytorch.org/docs/stable/generated/torch.nn.LSTM.html)
+- [PyTorch GRU](https://pytorch.org/docs/stable/generated/torch.nn.GRU.html)
+- [Keras recurrent layers](https://keras.io/api/layers/recurrent_layers/)
+- [TensorFlow time-series tutorial](https://www.tensorflow.org/tutorials/structured_data/time_series)

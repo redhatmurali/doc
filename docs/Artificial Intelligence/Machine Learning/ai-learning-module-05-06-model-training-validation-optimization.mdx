@@ -1,0 +1,664 @@
+---
+title: Module 05.06 – Model Training, Validation and Optimization
+description: Learn feature engineering, model training, validation, cross-validation, generalisation, hyperparameter tuning and evaluation metrics.
+sidebar_position: 6
+---
+
+# Module 05.06 – Model Training, Validation and Optimization
+
+## 1. Learning objectives
+
+- Prepare features for machine learning safely.
+- Understand training, validation and test workflows.
+- Use Scikit-learn pipelines and cross-validation.
+- Diagnose overfitting and underfitting.
+- Tune hyperparameters with search and Optuna.
+- Evaluate classification and regression models.
+- Track experiments with MLflow.
+- Build a repeatable end-to-end model development workflow.
+
+## 2. Feature Engineering
+
+Feature engineering transforms raw data into useful model inputs. It uses domain understanding, data analysis and validation to create representations that help a model learn.
+
+Examples:
+- Extract day of week from a timestamp.
+- Calculate account age from a creation date.
+- Convert a category into encoded columns.
+- Create ratios such as requests per active user.
+- Aggregate transaction activity over a defined past time window.
+
+### 2.1 Numerical features
+
+Common transformations:
+- Imputation for missing values.
+- Standardisation or normalisation.
+- Log or power transformations for skewed distributions.
+- Binning when justified by domain requirements.
+- Ratios, counts and domain-specific aggregates.
+
+StandardScaler transforms a feature using its training mean and standard deviation. MinMaxScaler maps values into a chosen range based on training minimum and maximum. RobustScaler uses robust statistics such as median and interquartile range.
+
+### 2.2 Categorical features
+
+Common approaches:
+- One-hot encoding for nominal categories.
+- Ordinal encoding only when an actual order exists or the model's representation is appropriate.
+- Frequency encoding or carefully validated target encoding in suitable workflows.
+- Native categorical handling in supported algorithms.
+
+Do not assign arbitrary integer codes to nominal categories and assume that numeric distance or order is meaningful.
+
+### 2.3 Date and time features
+
+Potential features include:
+- Hour, weekday, month and season.
+- Time since an event.
+- Rolling counts and aggregates.
+- Time between events.
+
+Time-derived features must use only information available at prediction time. A rolling average must not include future observations.
+
+### 2.4 Feature engineering example
+
+```python
+import pandas as pd
+
+df = pd.DataFrame({
+    "created_at": pd.to_datetime([
+        "2025-01-01 09:00", "2025-01-02 14:30", "2025-01-03 18:15"
+    ]),
+    "amount": [120, 250, 80],
+    "quantity": [2, 5, 1]
+})
+
+df["created_hour"] = df["created_at"].dt.hour
+df["created_weekday"] = df["created_at"].dt.dayofweek
+df["amount_per_item"] = df["amount"] / df["quantity"].clip(lower=1)
+
+print(df)
+```
+
+Feature definitions should be documented so the same logic is applied during training and inference.
+
+## 3. Feature Selection
+
+Feature selection chooses a subset of input variables. It can reduce noise, training cost and complexity, and may improve interpretability.
+
+### 3.1 Filter methods
+
+Use properties of features and targets before fitting a specific predictive model:
+- Variance threshold.
+- Correlation analysis.
+- Statistical tests such as ANOVA or chi-squared, where assumptions fit.
+
+### 3.2 Wrapper methods
+
+Evaluate subsets by repeatedly fitting a model. Recursive Feature Elimination (RFE) is an example. Wrapper methods can be computationally expensive.
+
+### 3.3 Embedded methods
+
+Feature selection occurs as part of model fitting:
+- Lasso can drive coefficients to zero.
+- Tree-based models can use split-based selection or importance.
+- Some regularised estimators shrink less useful coefficients.
+
+### 3.4 Leakage warning
+
+Feature selection must be performed inside the training fold during cross-validation. Selecting features once using the full dataset before cross-validation leaks validation information.
+
+## 4. Model Training
+
+Training estimates model parameters from training data by minimising an objective or loss function.
+
+### 4.1 Baselines
+
+A baseline provides a reference:
+- Regression: predict the training target mean or median.
+- Classification: predict the majority class or use a simple domain rule.
+- Time series: use a last-value or seasonal-naive forecast where suitable.
+
+A complex model should demonstrate meaningful improvement over a credible baseline.
+
+### 4.2 Reproducibility
+
+Record:
+- Dataset version and source.
+- Feature definitions.
+- Train/validation/test split strategy.
+- Random seeds where applicable.
+- Code revision and environment.
+- Model configuration and hyperparameters.
+- Metrics and artefacts.
+
+A fixed random seed improves repeatability but does not guarantee identical results across hardware, library versions or nondeterministic algorithms.
+
+### 4.3 Scikit-learn pipeline
+
+Pipelines ensure preprocessing and estimator steps are fitted together.
+
+```python
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.ensemble import RandomForestClassifier
+
+numeric_features = ["age", "monthly_spend"]
+categorical_features = ["region", "plan"]
+
+numeric_pipeline = Pipeline([
+    ("imputer", SimpleImputer(strategy="median")),
+    ("scaler", StandardScaler())
+])
+
+categorical_pipeline = Pipeline([
+    ("imputer", SimpleImputer(strategy="most_frequent")),
+    ("onehot", OneHotEncoder(handle_unknown="ignore"))
+])
+
+preprocess = ColumnTransformer([
+    ("numeric", numeric_pipeline, numeric_features),
+    ("categorical", categorical_pipeline, categorical_features)
+])
+
+model = Pipeline([
+    ("preprocess", preprocess),
+    ("classifier", RandomForestClassifier(
+        n_estimators=200, random_state=42
+    ))
+])
+```
+
+This is a template. Replace feature names with columns in your own dataset.
+
+## 5. Model Validation
+
+Validation estimates how well a model is likely to perform on data not used to fit its parameters.
+
+### 5.1 Holdout split
+
+A simple approach is to divide data into training, validation and test sets. The exact proportions depend on dataset size and problem design; there is no universal split percentage.
+
+### 5.2 Stratified splitting
+
+For classification, stratification preserves approximate class proportions across partitions. It is useful when class counts are limited or imbalanced, but it does not solve all sampling problems.
+
+### 5.3 Group-based splitting
+
+When multiple rows belong to the same customer, patient, device or organisation, random row-level splitting can leak identity-specific information. Use group-aware splitting so groups do not appear in both training and validation/test partitions.
+
+### 5.4 Time-based splitting
+
+For time-dependent predictions, train on the past and validate on later periods. Random splitting can allow future information to influence past predictions.
+
+## 6. Cross-Validation
+
+Cross-validation estimates performance across multiple train/validation partitions.
+
+### 6.1 K-fold cross-validation
+
+1. Divide data into k folds.
+2. Train on k-1 folds.
+3. Validate on the remaining fold.
+4. Repeat until every fold has been used for validation.
+5. Aggregate the scores.
+
+```text
+Round 1: [VALID] [TRAIN] [TRAIN] [TRAIN] [TRAIN]
+Round 2: [TRAIN] [VALID] [TRAIN] [TRAIN] [TRAIN]
+Round 3: [TRAIN] [TRAIN] [VALID] [TRAIN] [TRAIN]
+...
+```
+
+### 6.2 Stratified K-fold
+
+StratifiedKFold attempts to preserve class proportions in each fold. It is commonly useful for classification.
+
+### 6.3 Group and time-series cross-validation
+
+- GroupKFold keeps groups separate.
+- TimeSeriesSplit uses earlier observations for training and later observations for validation.
+
+Choose a splitter that matches the data-generating process.
+
+### 6.4 Cross-validation example
+
+```python
+from sklearn.datasets import load_breast_cancer
+from sklearn.model_selection import StratifiedKFold, cross_validate
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import LogisticRegression
+
+X, y = load_breast_cancer(return_X_y=True)
+
+pipeline = make_pipeline(
+    StandardScaler(),
+    LogisticRegression(max_iter=2000)
+)
+
+cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+
+scores = cross_validate(
+    pipeline,
+    X,
+    y,
+    cv=cv,
+    scoring=["accuracy", "precision", "recall", "f1", "roc_auc"]
+)
+
+for metric in ["test_accuracy", "test_f1", "test_roc_auc"]:
+    print(metric, scores[metric].mean(), scores[metric].std())
+```
+
+The reported mean and standard deviation help describe variation across folds. They are not a guarantee of future production performance.
+
+## 7. Overfitting and Underfitting
+
+### 7.1 Overfitting
+
+Overfitting occurs when a model learns training-specific noise or patterns that do not generalise. It often shows very good training performance but worse validation/test performance.
+
+Possible causes:
+- Excessive model complexity.
+- Too many features relative to observations.
+- Data leakage.
+- Small or unrepresentative training data.
+- Excessive tuning against one validation set.
+
+Ways to reduce overfitting:
+- Simplify the model.
+- Add regularisation.
+- Use more representative data.
+- Use cross-validation.
+- Limit tree depth or increase minimum leaf size.
+- Remove leakage and review feature quality.
+- Use early stopping where supported.
+
+### 7.2 Underfitting
+
+Underfitting occurs when a model is too simple to capture important patterns. It performs poorly on both training and validation data.
+
+Possible remedies:
+- Add meaningful features.
+- Use a more expressive model.
+- Reduce excessive regularisation.
+- Train sufficiently.
+- Review whether the target can be predicted from available data.
+
+### 7.3 Learning curves
+
+Learning curves plot training and validation performance against training-set size. They can help identify whether more data, a more expressive model or stronger regularisation may help.
+
+## 8. Hyperparameter Tuning
+
+A parameter is learned from data during fitting. A hyperparameter is selected by the practitioner or search procedure, such as tree depth, regularisation strength or number of neighbours.
+
+### 8.1 Grid search
+
+GridSearchCV evaluates every specified combination. It is easy to understand but can be expensive as the search space grows.
+
+```python
+from sklearn.model_selection import GridSearchCV
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
+
+pipeline = make_pipeline(StandardScaler(), SVC())
+
+param_grid = {
+    "svc__C": [0.1, 1, 10],
+    "svc__kernel": ["linear", "rbf"],
+    "svc__gamma": ["scale", 0.1, 1]
+}
+
+search = GridSearchCV(
+    pipeline,
+    param_grid=param_grid,
+    cv=5,
+    scoring="f1",
+    n_jobs=-1
+)
+search.fit(X, y)
+
+print(search.best_params_)
+print(search.best_score_)
+```
+
+In a real workflow, keep a final test set separate from the search data.
+
+### 8.2 Randomized search
+
+RandomizedSearchCV samples a fixed number of parameter combinations. It can explore large spaces more efficiently than a full grid.
+
+### 8.3 Optuna
+
+Optuna is a framework for hyperparameter optimisation. It supports defining search spaces, running trials and pruning unpromising trials.
+
+Install:
+
+```bash
+python -m pip install optuna
+```
+
+Example:
+
+```python
+import optuna
+from sklearn.datasets import load_breast_cancer
+from sklearn.model_selection import cross_val_score, StratifiedKFold
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
+
+X, y = load_breast_cancer(return_X_y=True)
+cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+
+def objective(trial):
+    c_value = trial.suggest_float("C", 1e-3, 100.0, log=True)
+    gamma = trial.suggest_float("gamma", 1e-4, 1.0, log=True)
+
+    model = make_pipeline(
+        StandardScaler(),
+        SVC(C=c_value, gamma=gamma, kernel="rbf")
+    )
+
+    score = cross_val_score(
+        model, X, y, cv=cv, scoring="f1", n_jobs=-1
+    ).mean()
+    return score
+
+study = optuna.create_study(direction="maximize")
+study.optimize(objective, n_trials=30)
+
+print(study.best_params)
+print(study.best_value)
+```
+
+This example demonstrates the workflow. For larger searches, consider pruning, parallelism, persistent storage and compute budgets. Do not use the final test set in the objective.
+
+## 9. Model Evaluation Metrics
+
+Choose metrics based on the task and the costs of errors.
+
+### 9.1 Classification metrics
+
+Confusion matrix:
+
+| | Predicted positive | Predicted negative |
+|---|---:|---:|
+| Actual positive | True Positive (TP) | False Negative (FN) |
+| Actual negative | False Positive (FP) | True Negative (TN) |
+
+- **Accuracy:** proportion of all predictions that are correct.
+- **Precision:** among predicted positives, proportion that are truly positive.
+- **Recall / sensitivity:** among actual positives, proportion detected.
+- **Specificity:** among actual negatives, proportion correctly identified.
+- **F1:** harmonic mean of precision and recall.
+- **ROC AUC:** measures ranking discrimination across thresholds.
+- **Average precision / PR AUC:** summarises precision-recall behaviour, often useful for imbalanced classification.
+
+Formulas:
+
+```text
+Accuracy    = (TP + TN) / (TP + TN + FP + FN)
+Precision   = TP / (TP + FP)
+Recall      = TP / (TP + FN)
+Specificity = TN / (TN + FP)
+F1          = 2 * Precision * Recall / (Precision + Recall)
+```
+
+Handle zero denominators according to the metric implementation's documented behaviour.
+
+### 9.2 Regression metrics
+
+- **MAE:** average absolute prediction error.
+- **MSE:** average squared prediction error.
+- **RMSE:** square root of MSE, in target units.
+- **R-squared:** relative fit compared with a mean baseline.
+- **MAPE:** percentage error measure; problematic when actual values are zero or near zero.
+
+### 9.3 Threshold selection
+
+Classification metrics such as precision and recall depend on the classification threshold. Select the threshold using validation data and the business cost of errors. Do not select it by repeatedly optimising against the test set.
+
+### 9.4 Metric selection examples
+
+| Scenario | Important considerations |
+|---|---|
+| Fraud detection | Recall, precision, PR curve, investigation capacity |
+| Medical screening | Sensitivity, specificity, calibration and clinical costs |
+| Spam filtering | Precision and recall trade-off |
+| Demand prediction | MAE, RMSE and business impact of under/over-forecast |
+| House price prediction | MAE/RMSE and error distribution across price bands |
+
+## 10. MLflow experiment tracking
+
+MLflow helps record parameters, metrics, code and model artefacts so experiments can be compared and reproduced.
+
+### 10.1 Main concepts
+
+- **Experiment:** groups related runs.
+- **Run:** one model-training attempt.
+- **Parameters:** configuration values.
+- **Metrics:** numeric results.
+- **Artifacts:** files such as plots, reports and model files.
+- **Model registry:** manages model versions and lifecycle metadata, depending on deployment setup.
+
+### 10.2 Installation
+
+```bash
+python -m pip install mlflow scikit-learn
+```
+
+Start a local tracking UI:
+
+```bash
+mlflow ui --host 127.0.0.1 --port 5000
+```
+
+Open `http://127.0.0.1:5000` in a browser on the same machine.
+
+### 10.3 Tracking example
+
+```python
+import mlflow
+import mlflow.sklearn
+from sklearn.datasets import load_breast_cancer
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, f1_score
+
+X, y = load_breast_cancer(return_X_y=True)
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, stratify=y, random_state=42
+)
+
+model = make_pipeline(
+    StandardScaler(),
+    LogisticRegression(C=1.0, max_iter=2000)
+)
+
+mlflow.set_experiment("module-05-classification")
+
+with mlflow.start_run():
+    model.fit(X_train, y_train)
+    pred = model.predict(X_test)
+
+    mlflow.log_param("model", "LogisticRegression")
+    mlflow.log_param("C", 1.0)
+    mlflow.log_metric("accuracy", accuracy_score(y_test, pred))
+    mlflow.log_metric("f1", f1_score(y_test, pred))
+    mlflow.sklearn.log_model(model, name="classifier")
+```
+
+For real model selection, use validation or cross-validation metrics for experiments and reserve the test set for final evaluation. The compact example demonstrates logging; do not treat repeated test-set runs as a tuning workflow.
+
+## 11. End-to-end project – Customer churn prediction
+
+### 11.1 Objective
+
+Predict whether a customer is likely to leave a service within a defined future period. The prediction date and churn definition must be explicit.
+
+### 11.2 Data design
+
+Potential features:
+- Customer tenure.
+- Subscription plan.
+- Monthly spend.
+- Support interactions observed before prediction date.
+- Usage summaries from a historical window.
+
+Target:
+- Churn within a defined future horizon.
+
+Exclude:
+- Cancellation date if it occurs after the prediction date.
+- Refund or closure information only known after churn.
+- Any field created using future data.
+
+### 11.3 Project workflow
+
+1. Define churn and prediction horizon.
+2. Build a point-in-time correct dataset.
+3. Check missing values, duplicates and target balance.
+4. Split by time if the deployment scenario predicts future customers.
+5. Create preprocessing with ColumnTransformer.
+6. Train a simple baseline.
+7. Train Logistic Regression and a tree-based candidate.
+8. Evaluate precision, recall, F1 and PR AUC.
+9. Tune hyperparameters using cross-validation or Optuna.
+10. Select a threshold using validation data.
+11. Log the selected experiment in MLflow.
+12. Evaluate once on a final holdout.
+13. Document limitations and monitoring requirements.
+
+### 11.4 Suggested project layout
+
+```text
+churn-ml-project/
+├── data/
+│   ├── raw/
+│   └── processed/
+├── notebooks/
+│   └── exploration.ipynb
+├── src/
+│   ├── data_validation.py
+│   ├── features.py
+│   ├── train.py
+│   ├── evaluate.py
+│   └── predict.py
+├── models/
+├── reports/
+├── requirements.txt
+└── README.md
+```
+
+Keep sensitive production data out of source control. Add data access controls, retention rules and appropriate privacy protections.
+
+## 12. Common mistakes
+
+- Creating features using information from after the prediction time.
+- Performing feature selection before cross-validation.
+- Using random splits for time-dependent or grouped records.
+- Optimising on the final test set.
+- Selecting accuracy without understanding error costs.
+- Tuning too many parameters without a compute budget.
+- Failing to record data and code versions.
+- Assuming a good offline metric guarantees production performance.
+- Logging sensitive records or personal information as experiment artefacts.
+- Deploying a model without monitoring data quality and drift.
+
+## 13. Interview questions and answers
+
+**1. What is feature engineering?**
+
+The process of transforming raw data into useful model inputs using domain knowledge and data analysis.
+
+**2. What is feature selection?**
+
+Choosing a subset of features to reduce noise, complexity or cost.
+
+**3. What is data leakage?**
+
+Information unavailable at prediction time influences model fitting or evaluation.
+
+**4. What is cross-validation?**
+
+A repeated train/validation procedure that estimates performance across multiple data partitions.
+
+**5. Why use stratified cross-validation?**
+
+It helps preserve class proportions across folds in classification tasks.
+
+**6. When should GroupKFold be used?**
+
+When related observations must remain together so the same group does not occur in both training and validation folds.
+
+**7. What is overfitting?**
+
+A model fits training-specific patterns that do not generalise to new data.
+
+**8. What is underfitting?**
+
+A model is too simple or poorly trained to capture important patterns, resulting in weak training and validation performance.
+
+**9. What is the difference between a parameter and hyperparameter?**
+
+Parameters are learned during fitting; hyperparameters configure the learning process or model structure.
+
+**10. What is Optuna used for?**
+
+Automating and managing hyperparameter optimisation trials.
+
+**11. What is MLflow used for?**
+
+Tracking experiments, parameters, metrics and artefacts, and managing model lifecycle workflows.
+
+**12. Why keep a test set separate?**
+
+To obtain a final evaluation that has not influenced feature selection, model choice or hyperparameter tuning.
+
+## 14. Knowledge check
+
+1. Why should a scaler be inside a cross-validation pipeline?
+2. Which split is appropriate when future data must be predicted from past data?
+3. What is overfitting?
+4. Which metric is the harmonic mean of precision and recall?
+5. What does Optuna optimise?
+6. What does MLflow record?
+
+### Answers
+
+1. To fit scaling statistics only on each training fold and prevent leakage.
+2. A time-aware split such as TimeSeriesSplit or a suitable chronological holdout.
+3. Learning patterns that fit training data but generalise poorly.
+4. F1-score.
+5. A user-defined objective, often a validation metric.
+6. Experiment parameters, metrics, artefacts and related run information.
+
+## 15. Module completion checklist
+
+- [ ] I can engineer numerical, categorical and time features safely.
+- [ ] I understand filter, wrapper and embedded feature selection.
+- [ ] I can build Scikit-learn pipelines.
+- [ ] I can choose holdout, group, stratified or time-aware validation.
+- [ ] I can explain cross-validation.
+- [ ] I can diagnose overfitting and underfitting.
+- [ ] I can use GridSearchCV and RandomizedSearchCV.
+- [ ] I can write an Optuna objective.
+- [ ] I can select classification and regression metrics.
+- [ ] I can track an experiment using MLflow.
+- [ ] I can describe an end-to-end churn modelling workflow.
+
+## 16. Official references
+
+- [Scikit-learn preprocessing](https://scikit-learn.org/stable/modules/preprocessing.html)
+- [Scikit-learn pipelines and composite estimators](https://scikit-learn.org/stable/modules/compose.html)
+- [Scikit-learn model selection](https://scikit-learn.org/stable/modules/cross_validation.html)
+- [Scikit-learn metrics](https://scikit-learn.org/stable/modules/model_evaluation.html)
+- [Optuna documentation](https://optuna.readthedocs.io/)
+- [MLflow documentation](https://mlflow.org/docs/latest/)

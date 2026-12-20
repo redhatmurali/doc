@@ -1,0 +1,244 @@
+---
+title: Module 11.3 – ANN and Vector Indexing
+description: Understand approximate nearest neighbour search, HNSW, IVF, product quantization and index tuning.
+sidebar_position: 3
+---
+
+# ANN and Vector Indexing
+
+## 1. Learning objectives
+
+- Explain exact and approximate nearest-neighbour search.
+- Understand why vector indexes are needed.
+- Describe HNSW and IVF at a practical level.
+- Understand product quantization.
+- Tune index parameters using measured quality and latency.
+
+## 2. Nearest-neighbour search
+
+Given a query vector, nearest-neighbour search finds stored vectors that are closest under a selected metric.
+
+**Exact nearest-neighbour search** compares the query against every eligible vector. This can be accurate but expensive for large collections.
+
+**Approximate nearest-neighbour (ANN) search** uses an index to find likely neighbours without evaluating every vector. ANN trades some recall for lower latency and resource consumption.
+
+ANN is not automatically better for every dataset. Small datasets or workloads requiring exact results may work well with a sequential scan.
+
+## 3. Why vector indexes matter
+
+Without an index, a database may need to calculate distances for many rows. As data grows, this can increase CPU use and response time.
+
+An index organises vector information to reduce the amount of search work. The index also consumes memory and disk and introduces build and maintenance costs.
+
+Evaluate:
+
+- Dataset size.
+- Vector dimension.
+- Metric.
+- Query rate.
+- Update and delete rate.
+- Recall requirement.
+- Latency target.
+- RAM and disk budget.
+
+## 4. HNSW
+
+HNSW means **Hierarchical Navigable Small World**. It is a graph-based ANN approach.
+
+Conceptually:
+
+1. Vectors become nodes in a graph.
+2. Nodes are connected to selected neighbouring nodes.
+3. Multiple graph layers provide navigation at different scales.
+4. Search starts in upper layers and moves toward promising neighbours.
+5. The lower layer performs a more detailed search.
+
+HNSW commonly offers strong recall and low query latency, but can require substantial memory and index build time.
+
+### Important HNSW parameters
+
+Names and meanings vary by implementation, but common parameters include:
+
+- `M`: controls the approximate number of graph connections per node.
+- `ef_construction`: controls candidate exploration during index construction.
+- `ef_search`: controls candidate exploration during querying.
+
+General trade-offs:
+
+| Parameter change | Typical effect |
+|---|---|
+| Higher M | More connections, larger index, potentially better recall |
+| Higher ef_construction | More build work, potentially better graph quality |
+| Higher ef_search | More query work, often higher recall and latency |
+
+Benchmark rather than assuming a setting is universally optimal.
+
+## 5. IVF index
+
+IVF means **Inverted File**. It partitions vectors into groups, often using clustering.
+
+Conceptual workflow:
+
+1. Train or create cluster centroids.
+2. Assign vectors to clusters.
+3. Store vectors in corresponding inverted lists.
+4. At query time, identify promising clusters.
+5. Search only selected lists.
+
+A key query parameter is often named `nprobe`, which controls how many clusters are searched. A higher value usually improves recall while increasing query work.
+
+IVF generally requires training or representative data for its centroids. Consider how updates and changing data distributions affect index quality.
+
+## 6. Product quantization
+
+Product Quantization (PQ) compresses vectors to reduce memory and storage requirements.
+
+At a high level:
+
+1. Divide a vector into smaller subvectors.
+2. Learn a codebook for each subspace.
+3. Represent each subvector using a compact code.
+4. Use the codes to estimate distances during search.
+
+PQ can reduce memory use, but quantization introduces approximation error. Evaluate recall and ranking quality against the uncompressed baseline.
+
+## 7. HNSW versus IVF
+
+| Characteristic | HNSW | IVF |
+|---|---|---|
+| Index structure | Navigable graph | Clustered inverted lists |
+| Main search control | Graph exploration | Number of lists probed |
+| Memory | Can be high | Depends on lists and compression |
+| Build | Graph construction | Centroid training and assignment |
+| Typical tuning | M, ef_construction, ef_search | nlist, nprobe, PQ settings |
+| Best choice | Must be benchmarked | Must be benchmarked |
+
+Some systems combine IVF and PQ or offer other index variants. Exact availability and parameter names are product-specific.
+
+## 8. Vector index optimization workflow
+
+1. Create a representative benchmark dataset.
+2. Establish an exact-search baseline.
+3. Record query latency and recall.
+4. Build one index configuration.
+5. Measure build duration, index size and memory.
+6. Run the same query set.
+7. Adjust one parameter at a time.
+8. Compare recall, p50, p95 and p99 latency.
+9. Test inserts, updates and deletes.
+10. Select settings that satisfy service-level targets.
+
+Do not optimise only average latency. Tail latency and recall can be more important to users.
+
+## 9. PostgreSQL pgvector index examples
+
+The following examples use pgvector syntax. Check the installed extension version for supported options.
+
+HNSW:
+
+```sql
+CREATE INDEX documents_embedding_hnsw
+ON documents
+USING hnsw (embedding vector_cosine_ops)
+WITH (m = 16, ef_construction = 64);
+```
+
+IVFFlat:
+
+```sql
+CREATE INDEX documents_embedding_ivfflat
+ON documents
+USING ivfflat (embedding vector_cosine_ops)
+WITH (lists = 100);
+```
+
+For IVFFlat, create the index after loading a representative amount of data. The appropriate list count depends on the dataset and workload.
+
+Set query exploration where supported:
+
+```sql
+SET hnsw.ef_search = 100;
+SET ivfflat.probes = 10;
+```
+
+Use only the setting appropriate to the index being tested.
+
+## 10. Examine query plans
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT id, content
+FROM documents
+ORDER BY embedding <=> '[0.1,0.2,0.3]'::vector
+LIMIT 10;
+```
+
+The vector literal above is illustrative only. In production, supply a vector with the correct dimension generated by the matching embedding model.
+
+Review:
+
+- Whether the intended index is used.
+- Rows scanned and returned.
+- Execution time.
+- Buffer reads and hits.
+- Filter selectivity.
+- Whether a filter changes the query plan.
+
+## 11. Practical lab
+
+Build two indexes over the same dataset:
+
+- HNSW with a baseline configuration.
+- IVFFlat with a baseline list count.
+
+Run a fixed set of 100 queries. For each index, record:
+
+```text
+Index type
+Build duration
+Index size
+p50 latency
+p95 latency
+p99 latency
+Recall@10
+Insert/update impact
+```
+
+Use exact search as a reference for recall calculation. Repeat with different search parameters and document the trade-off.
+
+## 12. Common mistakes
+
+- Building an index before understanding the metric.
+- Comparing recall results from different test sets.
+- Ignoring index build time and memory.
+- Using an unsuitable IVF training dataset.
+- Increasing search parameters without measuring latency.
+- Assuming ANN results are exact.
+- Ignoring write amplification and index maintenance.
+
+## 13. Knowledge check
+
+1. What is ANN?
+2. How does HNSW navigate a graph?
+3. What does `ef_search` generally control?
+4. How does IVF partition vectors?
+5. What does `nprobe` control?
+6. What problem does product quantization address?
+7. Why can compression reduce recall?
+8. Why should exact search be used as a benchmark baseline?
+
+## 14. Lesson checklist
+
+- [ ] Explain exact versus approximate search.
+- [ ] Explain HNSW graph navigation.
+- [ ] Explain IVF cluster search.
+- [ ] Explain PQ compression.
+- [ ] Create HNSW and IVF indexes in pgvector.
+- [ ] Benchmark recall and tail latency.
+
+## 15. References
+
+- [pgvector documentation](https://github.com/pgvector/pgvector)
+- [FAISS documentation](https://github.com/facebookresearch/faiss)
+- [Qdrant indexing concepts](https://qdrant.tech/documentation/concepts/indexing/)
+- [Milvus index documentation](https://milvus.io/docs/index.md)

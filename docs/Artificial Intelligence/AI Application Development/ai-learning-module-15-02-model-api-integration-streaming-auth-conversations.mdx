@@ -1,0 +1,348 @@
+---
+title: Module 15.2 – Model API Integration, Streaming and Conversation Management
+description: Integrate model APIs, stream responses, secure endpoints and manage conversation history.
+sidebar_position: 2
+---
+
+# Model API Integration, Streaming and Conversation Management
+
+## 1. Learning objectives
+
+- Integrate a model provider through a backend service.
+- Manage provider credentials safely.
+- Understand synchronous and streaming responses.
+- Design conversation APIs.
+- Persist message history.
+- Implement authentication and authorization boundaries.
+
+## 2. Model API integration
+
+A model API lets an application send structured input to a hosted model and receive generated output.
+
+Common request elements include:
+
+- Model identifier.
+- System or developer instructions.
+- User messages.
+- Generation parameters.
+- Tool definitions.
+- Output format.
+- Timeout and cancellation settings.
+
+Provider APIs differ. Use the current official SDK and documentation for the provider and version selected.
+
+## 3. Keep provider integration behind an adapter
+
+Avoid scattering provider-specific code across route handlers.
+
+```text
+FastAPI route
+     |
+     v
+Model service interface
+     |
+     v
+Provider adapter
+     |
+     v
+Model API
+```
+
+A provider adapter should manage request construction, authentication, timeout, response parsing and provider-specific errors.
+
+This makes it easier to test and change providers.
+
+## 4. Model service example
+
+The following is a provider-neutral outline:
+
+```python
+class ModelService:
+    async def generate(self, messages: list[dict]) -> str:
+        # Build provider request.
+        # Call provider using its official SDK.
+        # Validate and return the response.
+        raise NotImplementedError
+```
+
+Implement the adapter using the official SDK for the chosen model provider. Do not assume request parameter names or response formats are identical across providers.
+
+## 5. API credentials
+
+Keep provider API keys on the server.
+
+Good practices:
+
+- Load keys from a secret manager or environment.
+- Never place keys in browser JavaScript.
+- Never commit keys to Git.
+- Use separate development and production credentials.
+- Rotate exposed keys.
+- Restrict credentials where the provider supports it.
+- Redact keys from logs and error reports.
+
+## 6. Timeouts and provider errors
+
+Handle:
+
+- Connection errors.
+- DNS failures.
+- TLS failures.
+- Provider timeouts.
+- Rate limits.
+- Quota exhaustion.
+- Invalid requests.
+- Model unavailable.
+- Interrupted streams.
+
+Use bounded retries for suitable transient failures. Do not blindly retry a request if doing so may duplicate a billable or state-changing operation.
+
+## 7. Synchronous responses
+
+A synchronous endpoint waits for the model result before returning.
+
+```text
+Client
+  |
+  | POST /chat
+  v
+Backend
+  |
+  | model request
+  v
+Provider
+  |
+  | complete response
+  v
+Backend
+  |
+  v
+Client response
+```
+
+This is simple for short tasks. Long model operations may exceed proxy, browser or application timeouts.
+
+## 8. Streaming responses
+
+Streaming sends output progressively instead of waiting for the entire response.
+
+Benefits:
+
+- Earlier visible output.
+- Better interactive experience.
+- Lower perceived latency.
+
+Considerations:
+
+- Client disconnects.
+- Partial output.
+- Provider stream interruption.
+- Cancellation.
+- Heartbeats and proxy timeouts.
+- Final usage metadata.
+- Error handling after headers are sent.
+
+## 9. Server-Sent Events
+
+Server-Sent Events (SSE) provide a one-way event stream from server to browser over HTTP.
+
+Example event format:
+
+```text
+event: token
+data: {"text":"Hello"}
+
+event: token
+data: {"text":" there"}
+
+event: done
+data: {"status":"completed"}
+```
+
+SSE is useful when the browser receives generated output but does not need a bidirectional event channel on the same connection.
+
+## 10. FastAPI streaming outline
+
+```python
+from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
+import asyncio
+
+app = FastAPI()
+
+async def demo_stream():
+    for part in ["Hello", " from", " the", " AI", " API"]:
+        yield f"data: {part}\n\n"
+        await asyncio.sleep(0.2)
+    yield "event: done\ndata: complete\n\n"
+
+@app.get("/api/v1/stream")
+async def stream():
+    return StreamingResponse(
+        demo_stream(),
+        media_type="text/event-stream"
+    )
+```
+
+This is a demonstration stream, not a real model integration. Production streams should handle cancellation, errors, heartbeats and provider events.
+
+## 11. Conversation management
+
+A conversation is a collection of messages associated with a user or application session.
+
+Typical message fields:
+
+```text
+message_id
+conversation_id
+role
+content
+created_at
+model
+status
+token_usage
+```
+
+Roles commonly include system or developer instructions, user messages, assistant messages and tool messages. Provider-specific formats may differ.
+
+## 12. Conversation lifecycle
+
+```text
+Create conversation
+       |
+       v
+Store user message
+       |
+       v
+Load permitted history
+       |
+       v
+Call model
+       |
+       v
+Store assistant result
+       |
+       v
+Return response
+```
+
+Store the user message and assistant result consistently. Define what happens if the provider fails after the user message has been stored.
+
+## 13. Conversation APIs
+
+Example design:
+
+```text
+POST   /api/v1/conversations
+GET    /api/v1/conversations
+GET    /api/v1/conversations/{id}
+GET    /api/v1/conversations/{id}/messages
+POST   /api/v1/conversations/{id}/messages
+PATCH  /api/v1/conversations/{id}
+DELETE /api/v1/conversations/{id}
+```
+
+Every endpoint must verify that the authenticated user can access the requested conversation.
+
+## 14. Authentication and authorization
+
+Authentication answers: who is making the request?
+
+Authorization answers: what may that identity do?
+
+Common approaches include:
+
+- Session-based authentication.
+- OAuth 2.0 and OpenID Connect.
+- Short-lived access tokens.
+- Service-to-service credentials.
+- Role-based access control.
+- Attribute-based access control.
+
+Use a mature identity provider or established library rather than inventing password or token security.
+
+## 15. User and tenant isolation
+
+For a multi-user or multi-tenant application:
+
+- Derive user identity from verified authentication.
+- Check ownership on every conversation and file operation.
+- Apply tenant scope in database queries.
+- Avoid trusting user IDs supplied in request bodies.
+- Test cross-tenant access attempts.
+- Include authorization checks in background jobs.
+
+An unguessable conversation ID is not an authorization mechanism.
+
+## 16. Conversation context management
+
+Sending all previous messages forever increases cost and can exceed the model context limit.
+
+Strategies:
+
+- Keep recent messages.
+- Summarise older history.
+- Retrieve relevant prior messages.
+- Store durable facts separately from conversation history.
+- Apply per-user and per-tenant limits.
+- Allow users to delete conversations where required.
+
+A summary is derived data. Preserve source references or message IDs where traceability matters.
+
+## 17. Practical lab
+
+Build a conversation API:
+
+1. Create a conversation.
+2. Authenticate the caller.
+3. Store a user message.
+4. Load permitted conversation history.
+5. Call a model adapter.
+6. Store the assistant response.
+7. Return a response with request ID.
+8. Add an SSE demonstration endpoint.
+9. Test provider timeout.
+10. Test a user attempting to read another user's conversation.
+
+## 18. Troubleshooting
+
+| Problem | Possible cause | Action |
+|---|---|---|
+| Provider authentication fails | Invalid or missing key | Verify server-side secret |
+| Stream stops early | Proxy timeout or disconnect | Inspect proxy and stream logs |
+| Duplicate messages | Client retry or repeated submission | Add request idempotency |
+| Conversation leaks across users | Missing ownership filter | Enforce authorization in every query |
+| Context too large | Excessive history | Summarise or retrieve relevant history |
+| Provider throttles requests | Concurrency or quota | Apply rate limits and backoff |
+
+## 19. Knowledge check
+
+1. Why use a provider adapter?
+2. Where should provider API keys be stored?
+3. What is streaming?
+4. What is SSE?
+5. Why handle client disconnects?
+6. What fields belong in a message record?
+7. What is the difference between authentication and authorization?
+8. Why is an unguessable ID not sufficient authorization?
+9. Why can full conversation history become expensive?
+10. What is request idempotency?
+
+## 20. Lesson checklist
+
+- [ ] Integrate a model through a service adapter.
+- [ ] Protect provider credentials.
+- [ ] Handle provider errors and timeouts.
+- [ ] Understand synchronous and streaming APIs.
+- [ ] Implement an SSE endpoint.
+- [ ] Design conversation and message records.
+- [ ] Add authentication and authorization.
+- [ ] Enforce user and tenant isolation.
+- [ ] Manage conversation context.
+
+## 21. References
+
+- [FastAPI](https://fastapi.tiangolo.com/)
+- [MDN – Server-Sent Events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events)
+- [OAuth 2.0 – RFC 6749](https://www.rfc-editor.org/rfc/rfc6749)
+- [OpenID Connect](https://openid.net/developers/how-connect-works/)

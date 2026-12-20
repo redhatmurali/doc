@@ -1,0 +1,1777 @@
+---
+title: Module 15 – PostgreSQL Maintenance and Upgrades
+description: Practical PostgreSQL DBA guide to routine maintenance, health checks, minor and major version upgrades, pg_upgrade, logical migration, extension compatibility, cleanup, index and statistics maintenance, configuration management, production maintenance windows and rollback planning.
+sidebar_position: 15
+---
+
+# Module 15 – PostgreSQL Maintenance and Upgrades
+
+## Module objectives
+
+This module explains how to maintain PostgreSQL databases safely and how to plan, execute, validate and recover from version upgrades and migrations.
+
+By the end of this module, you should be able to:
+
+- Build a repeatable routine maintenance schedule.
+- Perform database, cluster, storage and replication health checks.
+- Understand PostgreSQL minor and major release updates.
+- Select an appropriate major-upgrade method.
+- Execute and validate `pg_upgrade`.
+- Plan logical migration using dump/restore or logical replication.
+- Verify extension and application compatibility.
+- Clean up obsolete database objects safely.
+- Maintain indexes and planner statistics.
+- Manage configuration changes through controlled processes.
+- Execute production maintenance windows with clear ownership and communication.
+- Prepare realistic rollback and recovery plans.
+
+## 1. Routine Database Maintenance
+
+Routine maintenance keeps the database stable, predictable and recoverable. PostgreSQL performs some maintenance automatically, but DBAs remain responsible for verifying that automation is working and responding to exceptions.
+
+### 1.1 Maintenance categories
+
+| Category | Purpose | Typical activity |
+|---|---|---|
+| Routine | Preserve normal operation | Review logs, connections and capacity |
+| Automatic | Maintain internal structures | Autovacuum and auto-analyze |
+| Preventive | Reduce future incidents | Capacity review, backup tests |
+| Corrective | Resolve an identified issue | Remove obsolete objects, rebuild an index |
+| Release maintenance | Apply vendor fixes | Minor version update |
+| Lifecycle maintenance | Move to a supported major release | Major upgrade |
+
+### 1.2 Daily DBA checks
+
+A daily review should include:
+
+1. PostgreSQL service and cluster availability.
+2. Database connectivity from application networks.
+3. Active, idle and waiting connections.
+4. Long-running queries and idle-in-transaction sessions.
+5. Lock waits and deadlocks.
+6. Replication status and lag, where applicable.
+7. WAL generation and retained WAL.
+8. Disk space for data, WAL, logs and backup destinations.
+9. Recent backup completion and backup destination health.
+10. PostgreSQL error logs and operating-system events.
+11. Autovacuum activity and tables with stale statistics.
+12. Alert status and monitoring gaps.
+
+Example service checks on a systemd-based Linux host:
+
+```bash
+sudo systemctl status postgresql
+sudo systemctl is-active postgresql
+sudo journalctl -u postgresql --since "24 hours ago"
+```
+
+Service names vary by distribution and cluster packaging. On Debian-based systems, `pg_lsclusters` can help identify installed clusters:
+
+```bash
+pg_lsclusters
+```
+
+### 1.3 Weekly checks
+
+- Review database and table growth.
+- Review top SQL statements by total time and execution count.
+- Inspect tables with high dead-tuple counts.
+- Review unused and duplicate index candidates.
+- Verify replication slot retention.
+- Check backup retention and restore-test results.
+- Review filesystem inode usage.
+- Review certificates and credentials approaching expiry.
+- Check for failed scheduled jobs and maintenance scripts.
+
+### 1.4 Monthly checks
+
+- Perform a restore test in an isolated environment.
+- Review PostgreSQL and extension release status.
+- Review security updates and operating-system lifecycle.
+- Check configuration drift.
+- Review capacity forecasts.
+- Validate alert thresholds.
+- Review access and privileged roles.
+- Review recovery objectives and operational runbooks.
+
+### 1.5 Maintenance register
+
+Maintain a record for each cluster:
+
+| Field | Example |
+|---|---|
+| Cluster | production-pg01 |
+| PostgreSQL version | 16.x |
+| Environment | Production |
+| Owner | Database Operations |
+| Backup policy | Daily full logical/physical strategy |
+| RPO | Defined by service owner |
+| RTO | Defined by service owner |
+| Maintenance window | Approved window |
+| Replication | Primary and standby |
+| Extensions | Inventory maintained |
+| Last restore test | Recorded date |
+| Next review | Scheduled date |
+
+Do not copy example RPO/RTO values into a production register without service-owner approval.
+
+## 2. Database Health Checks
+
+Health checks should combine PostgreSQL views, operating-system metrics, logs and application-level tests. A successful TCP connection alone does not prove that a database is healthy.
+
+### 2.1 Server identity and version
+
+```sql
+SELECT version();
+
+SHOW server_version;
+SHOW server_version_num;
+
+SELECT
+    current_database(),
+    current_user,
+    inet_server_addr(),
+    inet_server_port();
+```
+
+Record the exact version and build information before maintenance.
+
+### 2.2 Database inventory and size
+
+```sql
+SELECT
+    datname,
+    pg_size_pretty(pg_database_size(datname)) AS database_size
+FROM pg_database
+WHERE datallowconn
+ORDER BY pg_database_size(datname) DESC;
+```
+
+Largest user tables:
+
+```sql
+SELECT
+    schemaname,
+    relname,
+    pg_size_pretty(pg_total_relation_size(relid)) AS total_size,
+    pg_size_pretty(pg_relation_size(relid)) AS table_size,
+    pg_size_pretty(pg_indexes_size(relid)) AS index_size
+FROM pg_stat_user_tables
+ORDER BY pg_total_relation_size(relid) DESC
+LIMIT 20;
+```
+
+### 2.3 Connection health
+
+```sql
+SELECT
+    state,
+    wait_event_type,
+    wait_event,
+    count(*) AS sessions
+FROM pg_stat_activity
+GROUP BY state, wait_event_type, wait_event
+ORDER BY sessions DESC;
+```
+
+Find long-running active statements:
+
+```sql
+SELECT
+    pid,
+    usename,
+    datname,
+    application_name,
+    client_addr,
+    now() - query_start AS query_duration,
+    wait_event_type,
+    wait_event,
+    left(query, 300) AS query_text
+FROM pg_stat_activity
+WHERE state = 'active'
+  AND query_start < now() - interval '5 minutes'
+ORDER BY query_start;
+```
+
+Find idle transactions:
+
+```sql
+SELECT
+    pid,
+    usename,
+    datname,
+    now() - xact_start AS transaction_age,
+    state,
+    left(query, 200) AS last_query
+FROM pg_stat_activity
+WHERE state = 'idle in transaction'
+ORDER BY xact_start;
+```
+
+A five-minute threshold is an example, not a universal production policy. Set thresholds based on application behavior.
+
+### 2.4 Lock and blocking checks
+
+```sql
+SELECT
+    blocked.pid AS blocked_pid,
+    blocked.usename AS blocked_user,
+    blocking.pid AS blocking_pid,
+    blocking.usename AS blocking_user,
+    now() - blocked.query_start AS blocked_duration,
+    left(blocked.query, 200) AS blocked_query,
+    left(blocking.query, 200) AS blocking_query
+FROM pg_stat_activity AS blocked
+JOIN pg_stat_activity AS blocking
+  ON blocking.pid = ANY (pg_blocking_pids(blocked.pid))
+ORDER BY blocked.query_start;
+```
+
+Do not terminate a backend until you understand the transaction, business impact and recovery implications.
+
+### 2.5 Replication health
+
+On a primary:
+
+```sql
+SELECT
+    application_name,
+    client_addr,
+    state,
+    sync_state,
+    sent_lsn,
+    write_lsn,
+    flush_lsn,
+    replay_lsn,
+    write_lag,
+    flush_lag,
+    replay_lag
+FROM pg_stat_replication;
+```
+
+On a standby:
+
+```sql
+SELECT
+    pg_is_in_recovery() AS is_standby,
+    pg_last_wal_receive_lsn(),
+    pg_last_wal_replay_lsn(),
+    pg_last_xact_replay_timestamp();
+```
+
+A replay timestamp can be misleading on an idle system because no new transactions may have arrived. Compare LSN positions and use monitoring that understands workload activity.
+
+### 2.6 Checkpoint and background activity
+
+For PostgreSQL 17 and later, checkpoint statistics are exposed through `pg_stat_checkpointer`. Earlier major versions expose checkpoint-related statistics through `pg_stat_bgwriter`.
+
+```sql
+-- PostgreSQL 17+
+SELECT * FROM pg_stat_checkpointer;
+
+-- PostgreSQL 16 and earlier
+SELECT * FROM pg_stat_bgwriter;
+```
+
+Check the exact view and columns for the installed major version.
+
+### 2.7 Operating-system health
+
+```bash
+df -h
+df -i
+free -h
+vmstat 1 5
+iostat -xz 1 5
+uptime
+```
+
+Inspect PostgreSQL processes:
+
+```bash
+ps -ef | grep '[p]ostgres'
+```
+
+Inspect mount points and filesystem types:
+
+```bash
+findmnt
+lsblk -f
+```
+
+### 2.8 Health-check result categories
+
+Use explicit statuses:
+
+- **Healthy:** checks are within agreed thresholds.
+- **Warning:** degradation exists but service remains operational.
+- **Critical:** service objective or safety margin is breached.
+- **Unknown:** monitoring data is missing or stale.
+
+Never classify missing monitoring data as healthy.
+
+## 3. PostgreSQL Minor Version Updates
+
+### 3.1 What is a minor release?
+
+A PostgreSQL minor release is a maintenance update within the same major version series. For example, an update from one PostgreSQL 16.x release to a later PostgreSQL 16.x release remains within major version 16.
+
+Minor releases primarily provide bug fixes and security fixes. They do not normally require a data-directory format upgrade.
+
+### 3.2 Minor update characteristics
+
+- The major version remains unchanged.
+- The existing data directory is normally retained.
+- All PostgreSQL server processes must be restarted to run the updated binaries.
+- Client libraries and extensions should still be checked.
+- Read the release notes for every relevant minor update.
+- Package names and service-management procedures vary by operating system.
+
+### 3.3 Pre-update checklist
+
+1. Confirm current PostgreSQL version.
+2. Read release notes for the target update.
+3. Confirm the package repository and package provenance.
+4. Check operating-system and extension compatibility.
+5. Verify recent backups and restore procedures.
+6. Check replication and HA manager requirements.
+7. Confirm sufficient disk space.
+8. Capture configuration and package inventory.
+9. Notify application and operations owners.
+10. Prepare a maintenance and recovery plan.
+
+Capture version and package details:
+
+```bash
+psql -X -d postgres -c "SHOW server_version;"
+psql -X -d postgres -c "SHOW data_directory;"
+```
+
+On Debian/Ubuntu:
+
+```bash
+dpkg -l | grep postgresql
+apt-cache policy postgresql
+```
+
+On RHEL-family systems:
+
+```bash
+rpm -qa | grep -i postgresql
+dnf list installed '*postgresql*'
+```
+
+### 3.4 Update workflow
+
+The exact commands depend on the installation method and package repository. A generic package-managed workflow is:
+
+1. Confirm the target package version.
+2. Put the service into the approved maintenance state.
+3. Stop or coordinate HA components as required.
+4. Apply the package update using the distribution's supported process.
+5. Restart the correct cluster.
+6. Confirm the running server version.
+7. Inspect logs.
+8. Test application connectivity and critical transactions.
+9. Verify replication and monitoring.
+10. Record the change.
+
+Do not blindly run a package upgrade on a multi-cluster host without identifying which cluster and package versions are affected.
+
+### 3.5 Post-update validation
+
+```sql
+SELECT version();
+SHOW server_version;
+SELECT now();
+```
+
+Also verify:
+
+- Application login and representative transactions.
+- Extension loading.
+- Replication state.
+- Scheduled jobs.
+- Backup jobs.
+- Error logs.
+- Monitoring and alert delivery.
+
+### 3.6 Minor update rollback
+
+Package downgrade is not automatically a safe rollback strategy. A minor release may change on-disk state or expose a bug that requires a recovery procedure. Use the vendor's documented downgrade guidance. In many cases, recovery means restoring a verified backup or rebuilding from a known-good standby, not simply installing older binaries.
+
+## 4. PostgreSQL Major Version Upgrades
+
+### 4.1 What is a major upgrade?
+
+A major upgrade moves a cluster from one PostgreSQL major version to another, for example PostgreSQL 15 to PostgreSQL 16.
+
+Major releases can change:
+
+- Internal data-file formats.
+- SQL behavior and planner behavior.
+- System catalog definitions.
+- Configuration parameters.
+- Extension APIs and binary compatibility.
+- Replication and client capabilities.
+- Default settings and operational behavior.
+
+A major upgrade requires a supported migration method. It is not equivalent to replacing server binaries.
+
+### 4.2 Upgrade methods
+
+| Method | Main mechanism | Downtime profile | Typical use |
+|---|---|---|---|
+| `pg_upgrade` | Reuses or copies existing data files | Usually shorter planned downtime | Large clusters where supported |
+| Logical dump/restore | Exports and imports database objects/data | Often longer | Clean migration or selective migration |
+| Logical replication | Replicates changes to a new cluster | Can reduce cutover downtime | Large systems needing a controlled cutover |
+| Managed-service migration | Provider migration tooling | Provider-dependent | Cloud database services |
+
+Choose based on data size, downtime allowance, compatibility, operational skill and rollback requirements.
+
+### 4.3 Major-upgrade discovery
+
+Collect:
+
+- Source and target major versions.
+- Operating-system version and architecture.
+- Installed extensions and versions.
+- Database count and sizes.
+- Tablespaces and file-system layout.
+- Collation provider and collation versions.
+- Replication topology.
+- Backup and restore status.
+- Application drivers and ORM versions.
+- Scheduled jobs and external integrations.
+- Authentication and TLS configuration.
+- Custom scripts and monitoring integrations.
+
+### 4.4 Upgrade compatibility review
+
+Review the official release notes for every intervening major release, not only the final target release.
+
+Check:
+
+- Removed or changed parameters.
+- Deprecated SQL behavior.
+- Reserved keywords.
+- Planner changes.
+- Extension support.
+- Replication restrictions.
+- Authentication changes.
+- Operating-system and library dependencies.
+- Collation changes.
+- Backup tool compatibility.
+
+### 4.5 Upgrade rehearsal
+
+A production upgrade should be rehearsed using a recent, representative copy of production.
+
+Measure:
+
+- Backup or clone duration.
+- Upgrade execution time.
+- Required disk capacity.
+- Index and statistics work.
+- Application validation duration.
+- Replication rebuild time.
+- Cutover steps.
+- Rollback time.
+
+Use the rehearsal to establish realistic downtime and staffing requirements.
+
+## 5. pg_upgrade
+
+### 5.1 What is pg_upgrade?
+
+`pg_upgrade` upgrades a PostgreSQL data directory from an older major version to a newer major version while avoiding a full logical export and import of every row.
+
+It requires compatible source and target environments and must be run using the correct binaries and cluster configuration.
+
+### 5.2 Important concepts
+
+- **Old cluster:** source data directory and old server binaries.
+- **New cluster:** target data directory and new server binaries.
+- **Check mode:** checks whether an upgrade can proceed without performing the upgrade.
+- **Copy mode:** copies data files to the new cluster.
+- **Link mode:** uses hard links where supported to avoid copying relation files.
+- **Clone mode:** uses filesystem clone capabilities where supported.
+
+Always check the installed version's `pg_upgrade --help` and official documentation. Supported options vary by PostgreSQL version and platform.
+
+### 5.3 Link mode warning
+
+Link mode can make rollback more complicated because old and new clusters may reference the same underlying files. Do not start the old cluster after a link-mode upgrade unless the documented procedure explicitly permits it. Preserve a separate, verified backup before the operation.
+
+### 5.4 Preparation
+
+Identify binaries and data directories:
+
+```bash
+which pg_upgrade
+pg_upgrade --version
+```
+
+For each cluster, record:
+
+```sql
+SHOW data_directory;
+SHOW config_file;
+SHOW hba_file;
+SHOW port;
+SHOW shared_preload_libraries;
+```
+
+Record extensions:
+
+```sql
+SELECT
+    e.extname,
+    e.extversion,
+    n.nspname AS schema_name
+FROM pg_extension AS e
+JOIN pg_namespace AS n ON n.oid = e.extnamespace
+ORDER BY e.extname;
+```
+
+Record databases:
+
+```sql
+SELECT datname, pg_size_pretty(pg_database_size(datname))
+FROM pg_database
+WHERE datallowconn
+ORDER BY pg_database_size(datname) DESC;
+```
+
+### 5.5 Initialize the new cluster
+
+The target cluster must be initialized using the target version's `initdb`, with settings appropriate for the source and target environment.
+
+Example only:
+
+```bash
+/path/to/new/bin/initdb \
+  -D /path/to/new/data \
+  --encoding=UTF8 \
+  --locale=en_US.UTF-8
+```
+
+Do not copy this locale blindly. Match the intended database encoding, locale provider, collation and operating-system support. Locale differences can affect sort order and index correctness.
+
+### 5.6 Run check mode
+
+The general command pattern is:
+
+```bash
+/path/to/new/bin/pg_upgrade \
+  --old-bindir=/path/to/old/bin \
+  --new-bindir=/path/to/new/bin \
+  --old-datadir=/path/to/old/data \
+  --new-datadir=/path/to/new/data \
+  --check
+```
+
+Use the exact options and requirements documented for the target release. Resolve every reported incompatibility before proceeding.
+
+### 5.7 Execute the upgrade
+
+A simplified command pattern:
+
+```bash
+/path/to/new/bin/pg_upgrade \
+  --old-bindir=/path/to/old/bin \
+  --new-bindir=/path/to/new/bin \
+  --old-datadir=/path/to/old/data \
+  --new-datadir=/path/to/new/data
+```
+
+The actual command must include the correct user, paths, ports, configuration and any required options for the environment.
+
+Do not run this against a production cluster without a tested backup and approved change window.
+
+### 5.8 Post-upgrade tasks
+
+1. Review generated reports and scripts.
+2. Review and update configuration files.
+3. Install compatible extension packages.
+4. Start the new cluster using the approved service manager.
+5. Run the generated statistics collection script when provided.
+6. Rebuild indexes if required by the upgrade or collation review.
+7. Validate database objects and application behavior.
+8. Recreate replication and monitoring integrations as required.
+9. Confirm backup jobs work against the new cluster.
+10. Retain the old cluster and backups according to the rollback policy.
+
+A generated `analyze_new_cluster` script may be provided by `pg_upgrade`; inspect it before execution. Statistics collection is important because planner statistics are not a substitute for a fresh post-upgrade analysis.
+
+### 5.9 pg_upgrade validation
+
+```sql
+SELECT version();
+
+SELECT
+    datname,
+    pg_size_pretty(pg_database_size(datname))
+FROM pg_database
+WHERE datallowconn;
+
+SELECT extname, extversion
+FROM pg_extension
+ORDER BY extname;
+```
+
+Check invalid indexes:
+
+```sql
+SELECT
+    n.nspname,
+    c.relname AS index_name,
+    i.indisvalid,
+    i.indisready
+FROM pg_index AS i
+JOIN pg_class AS c ON c.oid = i.indexrelid
+JOIN pg_namespace AS n ON n.oid = c.relnamespace
+WHERE NOT i.indisvalid OR NOT i.indisready;
+```
+
+Check constraints that are not validated:
+
+```sql
+SELECT
+    conrelid::regclass AS table_name,
+    conname,
+    contype
+FROM pg_constraint
+WHERE NOT convalidated;
+```
+
+Review these results against the pre-upgrade baseline; not every pre-existing invalid or unvalidated object was caused by the upgrade.
+
+## 6. Logical Migration
+
+### 6.1 What is logical migration?
+
+Logical migration moves database objects and data through SQL-level representations rather than reusing the original physical data files.
+
+Common methods include:
+
+- `pg_dump` and `pg_restore`.
+- `pg_dumpall` for cluster-wide globals and databases.
+- Logical replication.
+- Application-level export/import.
+- ETL pipelines.
+
+### 6.2 Dump and restore
+
+Create a custom-format database dump:
+
+```bash
+pg_dump \
+  -Fc \
+  -d application_db \
+  -f application_db.dump
+```
+
+Restore into a target database:
+
+```bash
+createdb -h target-db -U postgres application_db
+
+pg_restore \
+  -h target-db \
+  -U postgres \
+  -d application_db \
+  --verbose \
+  application_db.dump
+```
+
+For a parallel restore, use `-j` where supported by the selected archive format and restore conditions:
+
+```bash
+pg_restore -j 4 -d application_db application_db.dump
+```
+
+### 6.3 Global objects
+
+Roles and tablespaces are cluster-level objects, not ordinary database-local objects.
+
+Export globals:
+
+```bash
+pg_dumpall \
+  --globals-only \
+  -f globals.sql
+```
+
+Review the file for sensitive role attributes and environment-specific tablespace paths before applying it to the target.
+
+### 6.4 Logical migration sequence
+
+1. Build and secure the target cluster.
+2. Install compatible extensions.
+3. Create roles and required global objects.
+4. Create tablespaces and directories where applicable.
+5. Export source databases.
+6. Restore schema and data.
+7. Restore or validate ownership and grants.
+8. Recreate external integrations and jobs.
+9. Validate row counts and application behavior.
+10. Plan final write freeze and cutover.
+11. Redirect applications.
+12. Monitor the target closely.
+
+### 6.5 Logical replication migration
+
+Logical replication can keep a target cluster synchronized while applications continue using the source.
+
+High-level sequence:
+
+1. Prepare target schema and compatible extensions.
+2. Configure source publication.
+3. Configure target subscription.
+4. Allow initial table synchronization.
+5. Monitor replication state and lag.
+6. Validate data and sequence handling.
+7. Freeze application writes for cutover.
+8. Confirm the target has received all required changes.
+9. Move application connections to the target.
+10. Keep the source fenced from writes.
+
+Example publication:
+
+```sql
+CREATE PUBLICATION migration_pub
+FOR TABLE public.customers, public.orders;
+```
+
+Example subscription:
+
+```sql
+CREATE SUBSCRIPTION migration_sub
+CONNECTION 'host=source-db.example port=5432 dbname=application_db user=replicator password=REPLACE_ME sslmode=verify-full'
+PUBLICATION migration_pub;
+```
+
+Use a secure secret-management approach; do not store production passwords in shell history, source control or public documentation.
+
+### 6.6 Logical replication limitations
+
+Plan explicitly for:
+
+- DDL changes, which are not automatically replicated as ordinary table data changes.
+- Sequence state, which requires separate handling.
+- Large objects, which need separate migration planning.
+- Tables without suitable replica identity.
+- Unsupported or incompatible data types and extensions.
+- Conflict and apply errors.
+- Replication slot WAL retention.
+- Cutover ordering and write fencing.
+
+Logical replication is not a complete automatic migration of every cluster object.
+
+## 7. Migration Planning
+
+### 7.1 Define migration scope
+
+Document:
+
+- Source and target cluster identifiers.
+- PostgreSQL versions.
+- Database list.
+- Schemas and object inventory.
+- Data volume and growth.
+- Extensions and custom modules.
+- Roles, grants and ownership.
+- Tablespaces and storage paths.
+- Replication and HA topology.
+- Application endpoints.
+- Batch jobs and integrations.
+- Backup and recovery dependencies.
+
+### 7.2 Define service objectives
+
+Agree with service owners on:
+
+- Maximum permitted downtime.
+- Recovery Point Objective (RPO).
+- Recovery Time Objective (RTO).
+- Data validation requirements.
+- Performance acceptance criteria.
+- Security and compliance requirements.
+
+### 7.3 Migration decision matrix
+
+| Requirement | Likely method to evaluate |
+|---|---|
+| Short, planned downtime and large cluster | `pg_upgrade` |
+| Clean target and acceptable longer downtime | Dump/restore |
+| Low downtime and supported schema | Logical replication |
+| Selective database/object migration | Logical dump/restore or ETL |
+| Provider-managed database | Provider-supported migration tooling |
+
+This is a starting point. Test the chosen method against actual versions, extensions and workload.
+
+### 7.4 Build a dependency map
+
+Include:
+
+- Applications and connection pools.
+- DNS records and service discovery.
+- Firewall rules and security groups.
+- TLS certificates and trust chains.
+- Monitoring and alerting.
+- Backup agents and repositories.
+- Replication and HA components.
+- ETL, reporting and BI systems.
+- Scheduled jobs and external scripts.
+
+### 7.5 Migration runbook structure
+
+A useful runbook includes:
+
+1. Change ID and business owner.
+2. Technical owner and escalation contacts.
+3. Scope and exclusions.
+4. Source and target details.
+5. Pre-check results.
+6. Backup references and restore verification.
+7. Exact execution commands.
+8. Expected duration for each step.
+9. Validation queries and expected outcomes.
+10. Go/no-go decision points.
+11. Rollback triggers.
+12. Rollback steps.
+13. Communication plan.
+14. Post-change monitoring period.
+
+### 7.6 Go/no-go criteria
+
+Do not proceed if:
+
+- A verified backup is unavailable.
+- The target version or extension compatibility is unresolved.
+- Critical pre-checks fail.
+- Disk capacity is insufficient.
+- Replication or HA state is unclear.
+- Application owners are unavailable for validation.
+- The rollback method is untested or impossible within the agreed window.
+- The maintenance window is insufficient based on rehearsal.
+
+## 8. Extension Compatibility
+
+### 8.1 Why extensions matter
+
+PostgreSQL extensions can include SQL objects, shared libraries, background workers, hooks and custom data types. A server major upgrade may require compatible extension binaries and an extension-specific upgrade path.
+
+### 8.2 Inventory extensions
+
+Run in every relevant database:
+
+```sql
+SELECT
+    e.extname,
+    e.extversion,
+    n.nspname AS extension_schema
+FROM pg_extension AS e
+JOIN pg_namespace AS n ON n.oid = e.extnamespace
+ORDER BY e.extname;
+```
+
+Review available extension versions:
+
+```sql
+SELECT
+    name,
+    default_version,
+    installed_version
+FROM pg_available_extensions
+ORDER BY name;
+```
+
+This view reflects extensions available to the current server installation. It does not guarantee that every extension is supported by the target major version.
+
+### 8.3 Compatibility checklist
+
+For every extension, verify:
+
+- Target PostgreSQL major version support.
+- Compatible package or shared library.
+- Required operating-system libraries.
+- Required `shared_preload_libraries` entries.
+- Extension SQL upgrade path.
+- Data migration requirements.
+- Known restrictions and release notes.
+- Application dependencies on extension behavior.
+
+Examples of commonly encountered extensions include:
+
+- `pg_stat_statements`
+- `pgcrypto`
+- `uuid-ossp`
+- `postgres_fdw`
+- PostGIS
+- `pg_trgm`
+- `hstore`
+- `pgvector`
+
+Do not assume compatibility based only on the extension name.
+
+### 8.4 Extension upgrade
+
+Where a supported update path exists:
+
+```sql
+ALTER EXTENSION extension_name UPDATE;
+```
+
+To inspect available update paths, examine the extension control and update files installed for the server. Use the extension's official documentation for supported version transitions.
+
+For `pg_stat_statements`, confirm that the library is available and configured in `shared_preload_libraries` when required by the installed release. A change to `shared_preload_libraries` requires a server restart.
+
+### 8.5 Extension failure troubleshooting
+
+Check:
+
+- Server logs for library loading errors.
+- `shared_preload_libraries`.
+- Installed package version.
+- Library path and permissions.
+- Extension SQL version.
+- Target PostgreSQL ABI compatibility.
+- Whether the extension needs an explicit `ALTER EXTENSION ... UPDATE`.
+
+Never copy an old shared library into a new PostgreSQL installation as a compatibility workaround.
+
+## 9. Extension Management
+
+### 9.1 Create and inspect extensions
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+
+SELECT extname, extversion
+FROM pg_extension
+ORDER BY extname;
+```
+
+Create an extension in a chosen schema only where the extension supports relocatable installation and the design permits it:
+
+```sql
+CREATE SCHEMA IF NOT EXISTS extensions;
+CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA extensions;
+```
+
+### 9.2 Update an extension
+
+```sql
+ALTER EXTENSION pg_trgm UPDATE;
+```
+
+Where a target version is supported:
+
+```sql
+ALTER EXTENSION pg_trgm UPDATE TO 'TARGET_VERSION';
+```
+
+Check installed extension documentation and available update scripts before specifying a target.
+
+### 9.3 Remove an extension
+
+```sql
+DROP EXTENSION extension_name;
+```
+
+Use `RESTRICT` by default unless dependency removal is explicitly intended. `CASCADE` can remove dependent objects and should not be used casually.
+
+### 9.4 Extension governance
+
+Maintain an extension register:
+
+| Extension | Installed version | Target support | Preload required | Owner |
+|---|---|---|---|---|
+| pg_stat_statements | Record actual | Verify | Usually yes | DBA |
+| pgcrypto | Record actual | Verify | No | DBA |
+| PostGIS | Record actual | Verify exact release | Depends on feature | GIS team |
+| pgvector | Record actual | Verify exact release | No | Application team |
+
+The table is illustrative. Fill in real versions and requirements for the environment.
+
+## 10. Database Cleanup
+
+### 10.1 Cleanup principles
+
+Cleanup should remove confirmed obsolete objects and data while preserving audit, retention, legal and application requirements.
+
+Before deleting anything:
+
+1. Identify the owner.
+2. Confirm the object is unused.
+3. Check dependencies.
+4. Check retention requirements.
+5. Capture a backup or export if required.
+6. Test in a non-production environment.
+7. Obtain approval.
+8. Record the change.
+
+### 10.2 Find large tables
+
+```sql
+SELECT
+    schemaname,
+    relname,
+    pg_size_pretty(pg_total_relation_size(relid)) AS total_size
+FROM pg_stat_user_tables
+ORDER BY pg_total_relation_size(relid) DESC
+LIMIT 30;
+```
+
+### 10.3 Find old rows
+
+Example only; replace the date column and retention period with approved business rules:
+
+```sql
+SELECT count(*)
+FROM public.audit_events
+WHERE created_at < now() - interval '2 years';
+```
+
+Do not delete audit or business records based on an arbitrary age threshold.
+
+### 10.4 Batch deletion
+
+Large deletes can create WAL, dead tuples, replication lag and long-running transactions. Delete in controlled batches using a stable key and a repeatable selection rule.
+
+Example pattern:
+
+```sql
+WITH batch AS (
+    SELECT id
+    FROM public.event_queue
+    WHERE processed_at < now() - interval '90 days'
+    ORDER BY id
+    LIMIT 5000
+)
+DELETE FROM public.event_queue AS e
+USING batch
+WHERE e.id = batch.id;
+```
+
+Repeat in controlled transactions, monitor WAL and replication, and ensure the selection condition matches the retention policy.
+
+### 10.5 Remove obsolete objects
+
+Review schemas and tables:
+
+```sql
+SELECT
+    n.nspname AS schema_name,
+    c.relname AS object_name,
+    c.relkind
+FROM pg_class AS c
+JOIN pg_namespace AS n ON n.oid = c.relnamespace
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+ORDER BY n.nspname, c.relname;
+```
+
+Review database roles:
+
+```sql
+SELECT
+    rolname,
+    rolsuper,
+    rolcreatedb,
+    rolcreaterole,
+    rolcanlogin
+FROM pg_roles
+ORDER BY rolname;
+```
+
+Before dropping a role, inspect and resolve owned objects and privileges. Use `REASSIGN OWNED` and `DROP OWNED` only with a clear understanding of their scope and effects.
+
+### 10.6 VACUUM and space reclamation
+
+Normal cleanup generally relies on autovacuum. `VACUUM` makes dead-tuple space reusable inside the relation; it does not normally return all reclaimed space to the operating system.
+
+```sql
+VACUUM (VERBOSE, ANALYZE) public.orders;
+```
+
+`VACUUM FULL` rewrites the table and requires an exclusive lock. It can require significant additional disk space. Use it only after assessing impact and alternatives.
+
+### 10.7 Temporary files and WAL
+
+Investigate temporary-file generation and retained WAL before attempting cleanup. Never manually delete files from `PGDATA`, `pg_wal`, or PostgreSQL-managed directories.
+
+## 11. Index Maintenance
+
+### 11.1 Identify index usage
+
+```sql
+SELECT
+    schemaname,
+    relname AS table_name,
+    indexrelname AS index_name,
+    idx_scan,
+    idx_tup_read,
+    idx_tup_fetch,
+    pg_size_pretty(pg_relation_size(indexrelid)) AS index_size
+FROM pg_stat_user_indexes
+ORDER BY idx_scan, pg_relation_size(indexrelid) DESC;
+```
+
+A low `idx_scan` count does not prove an index is unused. Consider reset timing, rare queries, constraints, uniqueness, foreign keys and workload cycles.
+
+### 11.2 Find invalid indexes
+
+```sql
+SELECT
+    i.indexrelid::regclass AS index_name,
+    i.indrelid::regclass AS table_name
+FROM pg_index AS i
+WHERE NOT i.indisvalid OR NOT i.indisready;
+```
+
+Investigate why an index is invalid before rebuilding or dropping it.
+
+### 11.3 Reindex
+
+For a normal reindex:
+
+```sql
+REINDEX INDEX public.orders_customer_id_idx;
+```
+
+For a table:
+
+```sql
+REINDEX TABLE public.orders;
+```
+
+Concurrent reindexing can reduce blocking for supported cases:
+
+```sql
+REINDEX INDEX CONCURRENTLY public.orders_customer_id_idx;
+```
+
+Concurrent operations have restrictions and take longer. Review the exact PostgreSQL version documentation and monitor progress.
+
+### 11.4 Index bloat
+
+Index bloat is not accurately diagnosed by a single universal percentage. Use workload, index size, page inspection tools where approved, scan behavior and table churn together.
+
+Potential responses include:
+
+- Confirming whether the index is needed.
+- Rebuilding an index.
+- Adjusting fillfactor for a measured workload.
+- Reducing unnecessary index maintenance caused by redundant indexes.
+- Improving write patterns or vacuum behavior.
+
+### 11.5 Duplicate and overlapping indexes
+
+Review indexes with similar definitions, but do not automatically drop them. Unique constraints, partial predicates, expression definitions, included columns, operator classes and sort order can make apparently similar indexes semantically different.
+
+## 12. Statistics Maintenance
+
+### 12.1 Why statistics matter
+
+The query planner uses statistics to estimate row counts and choose execution plans. Stale or insufficient statistics can lead to poor plans.
+
+### 12.2 Analyze a table
+
+```sql
+ANALYZE public.orders;
+```
+
+Analyze the whole database:
+
+```sql
+ANALYZE;
+```
+
+Vacuum and analyze together:
+
+```sql
+VACUUM (ANALYZE) public.orders;
+```
+
+### 12.3 Inspect table statistics
+
+```sql
+SELECT
+    schemaname,
+    relname,
+    n_live_tup,
+    n_dead_tup,
+    last_vacuum,
+    last_autovacuum,
+    last_analyze,
+    last_autoanalyze
+FROM pg_stat_user_tables
+ORDER BY n_dead_tup DESC;
+```
+
+Statistics are estimates and timestamps can be null if an operation has not run.
+
+### 12.4 Column statistics target
+
+For a column with skewed or complex data distribution:
+
+```sql
+ALTER TABLE public.orders
+ALTER COLUMN status SET STATISTICS 500;
+
+ANALYZE public.orders;
+```
+
+A higher target increases statistics detail and analysis cost. Tune based on evidence.
+
+### 12.5 Extended statistics
+
+For correlated columns:
+
+```sql
+CREATE STATISTICS orders_customer_status_stats
+    (dependencies, mcv)
+ON customer_id, status
+FROM public.orders;
+
+ANALYZE public.orders;
+```
+
+Extended statistics can improve estimates for certain multi-column conditions. They do not solve every estimation problem.
+
+### 12.6 Autovacuum review
+
+Inspect relevant settings:
+
+```sql
+SHOW autovacuum;
+SHOW autovacuum_vacuum_threshold;
+SHOW autovacuum_vacuum_scale_factor;
+SHOW autovacuum_analyze_threshold;
+SHOW autovacuum_analyze_scale_factor;
+SHOW autovacuum_naptime;
+```
+
+Tune per table when large or high-churn tables need different behavior. Avoid disabling autovacuum as a generic performance fix.
+
+## 13. Configuration Management
+
+### 13.1 Configuration sources
+
+PostgreSQL settings can come from:
+
+- `postgresql.conf`
+- Included configuration files
+- `postgresql.auto.conf` written by `ALTER SYSTEM`
+- Command-line server options
+- Environment or service-manager configuration
+- Defaults compiled into the server
+
+Inspect active file paths:
+
+```sql
+SHOW config_file;
+SHOW hba_file;
+SHOW ident_file;
+SHOW data_directory;
+```
+
+### 13.2 Inspect effective settings
+
+```sql
+SELECT
+    name,
+    setting,
+    unit,
+    source,
+    sourcefile,
+    sourceline,
+    pending_restart
+FROM pg_settings
+ORDER BY name;
+```
+
+Find settings awaiting restart:
+
+```sql
+SELECT name, setting, sourcefile, sourceline
+FROM pg_settings
+WHERE pending_restart;
+```
+
+### 13.3 Reload versus restart
+
+- **Reload:** asks PostgreSQL to reread settings that support reload.
+- **Restart:** required for settings marked as restart-only.
+
+Check context:
+
+```sql
+SELECT
+    name,
+    setting,
+    context,
+    pending_restart
+FROM pg_settings
+WHERE name IN (
+    'shared_buffers',
+    'work_mem',
+    'max_connections',
+    'shared_preload_libraries',
+    'log_min_duration_statement'
+);
+```
+
+### 13.4 Configuration change process
+
+1. Capture the current effective value.
+2. Identify the source file and setting context.
+3. Read the parameter documentation for the installed major version.
+4. Calculate memory and concurrency impact.
+5. Change one logical group at a time.
+6. Validate syntax and configuration.
+7. Reload or schedule restart as required.
+8. Confirm effective values.
+9. Monitor performance and logs.
+10. Record the change and rollback value.
+
+### 13.5 Configuration validation
+
+```sql
+SELECT
+    sourcefile,
+    sourceline,
+    name,
+    setting,
+    error
+FROM pg_file_settings
+WHERE error IS NOT NULL;
+```
+
+`pg_file_settings` reports configuration file parsing and setting issues. It does not guarantee that a proposed value is operationally safe.
+
+### 13.6 Version control and secrets
+
+Keep reviewed configuration templates in version control. Do not commit passwords, private keys, connection strings containing secrets or sensitive certificates. Use a secret manager and controlled deployment process.
+
+## 14. Production Maintenance Windows
+
+### 14.1 Define the maintenance window
+
+A production maintenance window should include:
+
+- Approved start and end time.
+- Business owner approval.
+- Technical owner and backup operator.
+- Application owner availability.
+- Monitoring and incident coverage.
+- User communication.
+- Change freeze or write freeze requirements.
+- Rollback decision deadline.
+
+### 14.2 Pre-maintenance checklist
+
+- Confirm change approval.
+- Confirm scope and target versions.
+- Confirm backups and restore evidence.
+- Confirm source and target disk capacity.
+- Confirm extension and application compatibility.
+- Confirm replication and HA state.
+- Confirm monitoring is operational.
+- Capture baseline performance.
+- Prepare exact commands and expected output.
+- Confirm access to servers and emergency credentials.
+- Notify stakeholders.
+
+### 14.3 During maintenance
+
+1. Announce start.
+2. Confirm application behavior and current health.
+3. Stop or drain application writes if required.
+4. Execute the approved runbook.
+5. Record timestamps and command results.
+6. Validate database and application behavior.
+7. Make an explicit go/no-go decision.
+8. Resume traffic only after required checks pass.
+9. Monitor error rates, latency, locks and replication.
+10. Announce completion or rollback.
+
+### 14.4 Post-maintenance monitoring
+
+For an agreed observation period, monitor:
+
+- Connection errors.
+- Query latency and throughput.
+- CPU, memory and disk I/O.
+- WAL generation and disk usage.
+- Replication lag.
+- Deadlocks and lock waits.
+- Autovacuum activity.
+- Application errors.
+- Backup and scheduled-job status.
+
+Compare against a pre-change baseline rather than relying on a generic threshold.
+
+### 14.5 Change record
+
+Record:
+
+- Actual start and end time.
+- Operators.
+- Commands and versions.
+- Deviations from the runbook.
+- Validation results.
+- Incidents and mitigations.
+- Final service-owner acceptance.
+- Follow-up actions.
+
+## 15. Rollback Planning
+
+### 15.1 Rollback is not always downgrade
+
+A rollback plan must identify what can be reversed safely. Installing old binaries over a new data directory is not a general PostgreSQL major-upgrade rollback method.
+
+For a major upgrade, recovery may require:
+
+- Keeping the old cluster unchanged and available.
+- Restoring a pre-upgrade backup.
+- Rebuilding from a known-good standby.
+- Reversing application traffic before writes occur on the target.
+- Performing a reverse logical migration, if explicitly designed and tested.
+
+### 15.2 Define rollback triggers
+
+Examples:
+
+- Critical application transactions fail.
+- Data validation fails.
+- Severe performance regression exceeds agreed limits.
+- Replication or HA cannot be restored.
+- Security or extension failures block required functions.
+- Recovery objectives can no longer be met.
+- The maintenance window's rollback decision deadline is reached.
+
+Triggers must be measurable and agreed before the change.
+
+### 15.3 Critical write-direction rule
+
+After an application begins writing to the new cluster, the old cluster is no longer automatically a valid rollback target. New writes may exist only on the new cluster.
+
+To return to the old cluster, the team must either:
+- Prove that no unique writes occurred on the new cluster, or
+- Reconcile and migrate those writes back using a tested procedure.
+
+Never point applications at both clusters as writable primaries for the same dataset.
+
+### 15.4 Rollback plan for pg_upgrade
+
+Before upgrade:
+
+1. Take and verify an independent backup.
+2. Preserve the old cluster according to the chosen mode's requirements.
+3. Record exact binary and data-directory paths.
+4. Confirm the old cluster has not been modified by the upgrade procedure.
+5. Define the point at which application writes are enabled on the new cluster.
+
+After a failed upgrade:
+
+1. Stop application traffic.
+2. Stop the new cluster if it is running.
+3. Preserve logs and failed-upgrade artifacts for diagnosis.
+4. Follow the documented procedure for the chosen `pg_upgrade` mode.
+5. Restore or restart only a cluster that is known to be internally consistent.
+6. Validate database and application behavior before reopening traffic.
+
+With link mode, do not assume the old cluster remains independently usable. Follow the target release's documented link-mode rollback behavior.
+
+### 15.5 Rollback plan for logical migration
+
+Before cutover:
+
+- Keep source as the only writable system.
+- Confirm target synchronization and validation.
+- Define how writes are frozen.
+- Define the final replication catch-up condition.
+
+After cutover:
+
+- Fence the source from application writes.
+- If rollback is needed, stop writes to the target.
+- Determine whether target-only writes occurred.
+- Reconcile data before reopening the source.
+- Verify sequence values and non-replicated objects.
+- Resume application traffic on exactly one writable system.
+
+### 15.6 Backup and recovery evidence
+
+A backup is not proven until restore has been tested. Maintain:
+
+- Backup identifier and timestamp.
+- Backup method and tool version.
+- WAL/archive coverage where required.
+- Restore test result.
+- Recovery duration.
+- Integrity validation.
+- Owner and storage location.
+
+## Practical DBA Labs
+
+Perform labs in an isolated environment. Never run destructive cleanup, upgrade or rollback exercises against production without an approved change.
+
+### Lab 1 – Build a daily health report
+
+1. Connect to a test PostgreSQL cluster.
+2. Capture server version and database sizes.
+3. Capture connection state counts.
+4. Find long-running queries.
+5. Review locks and blockers.
+6. Review replication status if a standby exists.
+7. Capture disk, memory and I/O metrics from Linux.
+8. Save the results with a timestamp.
+
+Deliverable: a daily health report with Healthy, Warning, Critical or Unknown status for each check.
+
+### Lab 2 – Review autovacuum activity
+
+1. Query `pg_stat_user_tables`.
+2. Identify tables with high estimated dead tuples.
+3. Review last autovacuum and auto-analyze timestamps.
+4. Inspect table size and write activity.
+5. Review per-table autovacuum settings.
+6. Run `VACUUM (ANALYZE)` on a test table.
+7. Compare statistics before and after.
+
+Deliverable: a short maintenance recommendation for each table.
+
+### Lab 3 – Find index maintenance candidates
+
+1. Query `pg_stat_user_indexes`.
+2. Review index sizes and scan counts.
+3. Identify invalid indexes.
+4. Inspect constraints and index definitions.
+5. Reindex one test index.
+6. Compare query plans before and after.
+
+Deliverable: an index maintenance report with evidence and risk notes.
+
+### Lab 4 – Inventory extensions
+
+1. Query `pg_extension`.
+2. Query `pg_available_extensions`.
+3. Record extension versions for each database.
+4. Review preload requirements.
+5. Check official compatibility information for a target major version.
+6. Build an extension upgrade matrix.
+
+Deliverable: extension compatibility register.
+
+### Lab 5 – Minor update rehearsal
+
+1. Create a disposable test cluster.
+2. Record current server and package versions.
+3. Read the release notes for a later minor release.
+4. Verify backup and configuration capture.
+5. Apply the update using the supported package procedure.
+6. Restart and validate.
+7. Review logs and application connectivity.
+
+Deliverable: a minor-update runbook with measured duration.
+
+### Lab 6 – Major upgrade discovery
+
+1. Inventory databases, roles and extensions.
+2. Record tablespaces and configuration files.
+3. Identify application drivers.
+4. Review source and target release notes.
+5. Compare `pg_upgrade`, dump/restore and logical replication.
+6. Create a risk register.
+
+Deliverable: a major-upgrade assessment.
+
+### Lab 7 – pg_upgrade test
+
+1. Create source and target test clusters using supported versions.
+2. Install compatible extensions.
+3. Take a verified backup.
+4. Run `pg_upgrade --check`.
+5. Resolve reported blockers.
+6. Execute the upgrade in the test environment.
+7. Review generated scripts and logs.
+8. Run statistics collection.
+9. Validate application queries and database objects.
+
+Deliverable: an upgrade report with timings and validation evidence.
+
+### Lab 8 – Dump and restore
+
+1. Create a test database with tables, indexes, sequences and roles.
+2. Export globals.
+3. Create a custom-format dump.
+4. Restore into a separate target cluster.
+5. Compare object inventories and row counts.
+6. Test application connectivity.
+
+Deliverable: a repeatable logical migration script.
+
+### Lab 9 – Logical replication cutover rehearsal
+
+1. Configure a source publication.
+2. Configure a target subscription.
+3. Insert and update test records on the source.
+4. Monitor synchronization.
+5. Test a controlled write freeze.
+6. Confirm final catch-up.
+7. Simulate a cutover in the lab.
+8. Document how target-only writes would be handled during rollback.
+
+Deliverable: logical migration cutover and rollback runbook.
+
+### Lab 10 – Configuration audit
+
+1. Query `pg_settings`.
+2. Identify settings with `pending_restart`.
+3. Review `pg_file_settings` errors.
+4. Locate configuration source files.
+5. Compare active values with a baseline.
+6. Propose one safe test change.
+7. Validate reload or restart behavior.
+
+Deliverable: configuration drift report.
+
+### Lab 11 – Cleanup rehearsal
+
+1. Identify large tables.
+2. Review retention policy with a hypothetical data owner.
+3. Count eligible rows.
+4. Delete a small batch in a test database.
+5. Observe WAL and dead-tuple changes.
+6. Run vacuum and analyze.
+7. Compare table and filesystem sizes.
+
+Deliverable: a safe cleanup procedure.
+
+### Lab 12 – Production maintenance tabletop exercise
+
+1. Write a maintenance announcement.
+2. Assign operator and approver roles.
+3. Define go/no-go checks.
+4. Define measurable rollback triggers.
+5. Walk through a failed upgrade scenario.
+6. Record decisions and timing.
+7. Create a post-maintenance report.
+
+Deliverable: an approved maintenance-window template.
+
+## Production DBA Checklists
+
+### Daily maintenance checklist
+
+- [ ] PostgreSQL service is available.
+- [ ] Application connectivity works.
+- [ ] Connection usage is within limits.
+- [ ] No unexplained long-running transactions.
+- [ ] No unresolved critical lock waits.
+- [ ] Replication is healthy where configured.
+- [ ] WAL and filesystem capacity are safe.
+- [ ] Backup jobs completed.
+- [ ] PostgreSQL logs reviewed.
+- [ ] Monitoring data is current.
+
+### Before a minor update
+
+- [ ] Release notes reviewed.
+- [ ] Package source and target version confirmed.
+- [ ] Backup verified.
+- [ ] Extensions and clients checked.
+- [ ] HA procedure reviewed.
+- [ ] Maintenance window approved.
+- [ ] Restart and validation steps prepared.
+- [ ] Recovery method documented.
+
+### Before a major upgrade
+
+- [ ] Source and target versions confirmed.
+- [ ] All intervening major release notes reviewed.
+- [ ] Upgrade method selected and rehearsed.
+- [ ] Extension compatibility verified.
+- [ ] Application compatibility verified.
+- [ ] Roles, tablespaces and configuration inventoried.
+- [ ] Backup restore tested.
+- [ ] Disk and temporary capacity verified.
+- [ ] Downtime and RPO/RTO agreed.
+- [ ] Cutover and rollback rehearsed.
+- [ ] Owners and communications confirmed.
+
+### After an upgrade
+
+- [ ] Correct target version is running.
+- [ ] Logs contain no unresolved critical errors.
+- [ ] Database inventory is correct.
+- [ ] Extensions are installed and usable.
+- [ ] Index and constraint checks reviewed.
+- [ ] Statistics refreshed as required.
+- [ ] Application transactions pass.
+- [ ] Replication and HA are healthy.
+- [ ] Monitoring and backups work.
+- [ ] Service owner accepts the change.
+
+## Common maintenance mistakes
+
+| Mistake | Why it is dangerous | Better approach |
+|---|---|---|
+| Treating a major upgrade like a minor update | Data format may differ | Use a supported major migration method |
+| Updating without a restore-tested backup | Recovery may be impossible within the objective | Test restore before change |
+| Assuming all extensions are compatible | Shared libraries or SQL objects may fail | Verify each extension and release |
+| Running `VACUUM FULL` as routine cleanup | Requires strong locks and extra space | Use ordinary vacuum unless rewrite is justified |
+| Dropping indexes based only on low scan count | Rare or constraint-related use may be missed | Review workload and dependencies |
+| Deleting files from `pg_wal` | Can corrupt recovery or replication | Fix retention cause through PostgreSQL |
+| Reusing the old cluster after link-mode upgrade | Old and new files may be linked | Follow exact `pg_upgrade` rollback guidance |
+| Enabling writes on both clusters | Creates divergent data | Enforce a single-writer design |
+| Skipping post-upgrade analyze | Planner estimates may be poor | Refresh statistics |
+| No rollback trigger or deadline | Decision is delayed during outage | Agree measurable criteria in advance |
+
+## Suggested learning sequence
+
+1. Complete daily health checks and routine maintenance labs.
+2. Learn autovacuum, index maintenance and statistics review.
+3. Practice configuration auditing and controlled changes.
+4. Rehearse minor updates on a disposable cluster.
+5. Build an upgrade inventory and compatibility matrix.
+6. Practice dump/restore migration.
+7. Practice `pg_upgrade` using supported test versions.
+8. Practice logical replication and controlled cutover.
+9. Run a maintenance-window tabletop exercise.
+10. Produce a complete upgrade and rollback runbook.
+
+## Official documentation
+
+Use documentation matching the exact PostgreSQL major version installed.
+
+- PostgreSQL documentation: https://www.postgresql.org/docs/
+- Routine vacuuming: https://www.postgresql.org/docs/current/routine-vacuuming.html
+- `pg_upgrade`: https://www.postgresql.org/docs/current/pgupgrade.html
+- `pg_dump`: https://www.postgresql.org/docs/current/app-pgdump.html
+- `pg_restore`: https://www.postgresql.org/docs/current/app-pgrestore.html
+- Logical replication: https://www.postgresql.org/docs/current/logical-replication.html
+- Monitoring statistics: https://www.postgresql.org/docs/current/monitoring-stats.html
+- Configuration settings: https://www.postgresql.org/docs/current/runtime-config.html
+- Extension support: https://www.postgresql.org/docs/current/extend-extensions.html
+
+> **Version reminder:** The `current` documentation URL may describe a newer major version than the one running in your environment. Select the documentation for your installed source and target releases before executing commands.
+
+## Module completion criteria
+
+You have completed this module when you can:
+
+- Produce a daily PostgreSQL health report.
+- Explain the difference between minor updates and major upgrades.
+- Select and justify an upgrade method.
+- Inventory and validate extensions.
+- Rehearse a `pg_upgrade` operation.
+- Perform a logical dump/restore migration.
+- Explain logical replication cutover limitations.
+- Plan safe cleanup and index maintenance.
+- Audit configuration and pending restarts.
+- Lead a production maintenance window using a documented rollback plan.

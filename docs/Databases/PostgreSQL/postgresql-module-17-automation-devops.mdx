@@ -1,0 +1,1744 @@
+---
+title: Module 17 – Automation and DevOps for PostgreSQL
+description: Practical PostgreSQL DBA guide to Bash and shell automation, backup and health-check scripts, backup verification, Ansible, Terraform, deployment automation, Git-based configuration, database CI/CD, Prometheus exporters, Grafana, Alertmanager, log monitoring and automated incident detection.
+sidebar_position: 17
+---
+
+# Module 17 – Automation and DevOps for PostgreSQL
+
+## Module objectives
+
+This module explains how to automate repeatable PostgreSQL administration tasks and integrate database operations into modern DevOps workflows.
+
+After completing this module, you should be able to:
+
+- Write reliable Bash scripts for PostgreSQL administration.
+- Automate SQL execution and routine DBA operations.
+- Build backup, retention and verification workflows.
+- Automate database health checks.
+- Use Ansible to configure and administer PostgreSQL hosts.
+- Understand Terraform fundamentals and where it fits in database infrastructure.
+- Automate PostgreSQL deployment in controlled environments.
+- Manage database configuration through Git.
+- Build CI/CD pipelines for database schema changes.
+- Deploy and operate Prometheus PostgreSQL exporters.
+- Build Grafana dashboards and Alertmanager routes.
+- Monitor PostgreSQL logs.
+- Detect operational incidents using metrics, logs and rules.
+
+> **Operational principle:** Automation should make a safe procedure repeatable. It should not remove review, validation, access control or recovery planning from high-impact database changes.
+
+## 1. Bash Automation
+
+### 1.1 Why Bash matters to PostgreSQL DBAs
+
+Bash is useful for orchestrating Linux and PostgreSQL tools, including:
+
+- `psql`
+- `pg_dump`
+- `pg_dumpall`
+- `pg_restore`
+- `pg_basebackup`
+- `pg_isready`
+- `pg_ctl`
+- `systemctl`
+- `find`
+- `gzip`
+- `sha256sum`
+- `curl`
+- `logger`
+
+Use Bash to coordinate tools. Prefer PostgreSQL-native utilities for database operations rather than manipulating database files directly.
+
+### 1.2 Script structure
+
+A basic administrative script:
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+readonly SCRIPT_NAME="$(basename "$0")"
+
+log() {
+    printf '%s [%s] %s\n' \
+        "$(date --iso-8601=seconds)" \
+        "$SCRIPT_NAME" \
+        "$*" >&2
+}
+
+die() {
+    log "ERROR: $*"
+    exit 1
+}
+
+main() {
+    log "Starting task"
+    command -v psql >/dev/null 2>&1 || die "psql not found"
+    log "psql found: $(psql --version)"
+}
+
+main "$@"
+```
+
+### 1.3 Important Bash options
+
+- `set -e`: exit on many unhandled command failures.
+- `set -u`: treat unset variables as errors.
+- `set -o pipefail`: a pipeline fails if a command in it fails.
+- `set -E`: inherit error traps in more contexts.
+
+These options improve reliability but do not replace explicit error handling. Understand their behavior in conditionals, pipelines, subshells and command substitutions.
+
+### 1.4 Variables and quoting
+
+```bash
+DB_NAME="application_db"
+BACKUP_DIR="/var/backups/postgresql"
+
+mkdir -p -- "$BACKUP_DIR"
+printf 'Database: %s\n' "$DB_NAME"
+```
+
+Always quote variable expansions unless intentional word splitting or glob expansion is required.
+
+### 1.5 Command-line arguments
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+usage() {
+    echo "Usage: $0 DATABASE_NAME"
+}
+
+if [[ $# -ne 1 ]]; then
+    usage >&2
+    exit 2
+fi
+
+DB_NAME="$1"
+[[ -n "$DB_NAME" ]] || {
+    echo "Database name cannot be empty" >&2
+    exit 2
+}
+
+printf 'Requested database: %s\n' "$DB_NAME"
+```
+
+Validate input before using it in commands. Do not build SQL by concatenating untrusted input.
+
+### 1.6 Logging
+
+Use timestamps and a consistent severity convention:
+
+```bash
+log_info() {
+    logger -t postgres-maintenance -p user.info -- "$*"
+    printf '%s INFO %s\n' "$(date --iso-8601=seconds)" "$*"
+}
+
+log_error() {
+    logger -t postgres-maintenance -p user.err -- "$*"
+    printf '%s ERROR %s\n' "$(date --iso-8601=seconds)" "$*" >&2
+}
+```
+
+For systemd services, send output to standard output/error and let journald collect it where appropriate.
+
+### 1.7 Locking and duplicate execution
+
+Use `flock` to avoid overlapping scheduled runs:
+
+```bash
+LOCK_FILE="/run/lock/postgres-maintenance.lock"
+exec 9>"$LOCK_FILE"
+
+if ! flock -n 9; then
+    echo "Another maintenance job is running" >&2
+    exit 1
+fi
+```
+
+The lock file path and permissions must be appropriate for the execution user.
+
+### 1.8 Secure scripting practices
+
+- Use a dedicated operating-system account.
+- Avoid passwords in command-line arguments.
+- Avoid `set -x` around secrets.
+- Restrict script and log permissions.
+- Validate all external inputs.
+- Use absolute paths for critical tools.
+- Set a controlled `PATH`.
+- Avoid unsafe `eval`.
+- Quote file paths.
+- Use least-privilege database roles.
+- Keep scripts in version control.
+- Review changes before production execution.
+
+## 2. PostgreSQL Shell Scripts
+
+### 2.1 Running SQL with psql
+
+Use non-interactive mode:
+
+```bash
+psql -X \
+  -v ON_ERROR_STOP=1 \
+  -d application_db \
+  -c "SELECT now();"
+```
+
+Options:
+
+- `-X`: do not load user `psqlrc`.
+- `-v ON_ERROR_STOP=1`: stop on SQL errors in scripts.
+- `-d`: database connection target.
+- `-c`: execute a command.
+
+### 2.2 Execute a SQL file
+
+```bash
+psql -X \
+  -v ON_ERROR_STOP=1 \
+  -d application_db \
+  -f maintenance.sql
+```
+
+### 2.3 Use environment-based connection configuration
+
+For example:
+
+```bash
+export PGHOST="127.0.0.1"
+export PGPORT="5432"
+export PGDATABASE="application_db"
+export PGUSER="dba_automation"
+
+psql -X -v ON_ERROR_STOP=1 -c "SELECT current_database();"
+```
+
+Do not export `PGPASSWORD` in shell profiles or persistent environment files. Prefer a protected `.pgpass` file, a supported secret manager or another secure authentication method.
+
+### 2.4 `.pgpass`
+
+A `.pgpass` entry has this format:
+
+```text
+hostname:port:database:username:password
+```
+
+Protect the file:
+
+```bash
+chmod 0600 ~/.pgpass
+```
+
+On Unix-like systems, libpq ignores a password file with overly permissive permissions. Use the correct account's home directory and protect backups of the file.
+
+### 2.5 Connection readiness check
+
+```bash
+pg_isready \
+  -h 127.0.0.1 \
+  -p 5432 \
+  -d application_db \
+  -U dba_automation
+```
+
+`pg_isready` checks server connection status. It does not prove that application queries, permissions or business transactions work.
+
+### 2.6 Capture query output
+
+```bash
+psql -X -A -t \
+  -v ON_ERROR_STOP=1 \
+  -d application_db \
+  -c "SELECT count(*) FROM pg_stat_activity;"
+```
+
+For CSV:
+
+```bash
+psql -X \
+  -v ON_ERROR_STOP=1 \
+  --csv \
+  -d application_db \
+  -c "SELECT datname, numbackends FROM pg_stat_database;"
+```
+
+Check the psql version for supported output flags.
+
+### 2.7 Avoid SQL injection in scripts
+
+Use psql variables with correct quoting:
+
+```bash
+psql -X -v ON_ERROR_STOP=1 \
+  -v target_schema="public" \
+  -d application_db \
+  -c 'SELECT count(*) FROM :"target_schema".orders;'
+```
+
+For values, use psql variable interpolation with the appropriate SQL literal quoting:
+
+```bash
+psql -X -v ON_ERROR_STOP=1 \
+  -v customer_id="1001" \
+  -d application_db \
+  -c "SELECT * FROM public.customers WHERE customer_id = :'customer_id';"
+```
+
+For complex or untrusted input, use parameterized application code or a carefully reviewed SQL file rather than constructing SQL text.
+
+### 2.8 Reusable shell function
+
+```bash
+run_sql() {
+    local database="$1"
+    local sql="$2"
+
+    psql -X \
+      -v ON_ERROR_STOP=1 \
+      -d "$database" \
+      -c "$sql"
+}
+```
+
+Only pass SQL text controlled by the script author. Do not pass raw user input as SQL.
+
+## 3. Automated Backup Scripts
+
+### 3.1 Choose the backup method
+
+| Method | Utility | Typical purpose |
+|---|---|---|
+| Logical database dump | `pg_dump` | Database-level export |
+| Global object export | `pg_dumpall --globals-only` | Roles and tablespaces |
+| Physical base backup | `pg_basebackup` | Physical cluster backup |
+| Continuous archiving | `archive_command` or supported archive integration | WAL-based recovery/PITR |
+
+A logical dump is not a substitute for a physical backup strategy when point-in-time recovery or whole-cluster recovery is required.
+
+### 3.2 Custom-format logical backup
+
+```bash
+pg_dump \
+  -Fc \
+  -d application_db \
+  -f application_db.dump
+```
+
+Custom format supports selective and parallel restore using `pg_restore`.
+
+### 3.3 Backup script example
+
+This example creates a compressed custom-format dump, records a checksum and uses a lock. Adapt the connection method, ownership and retention policy to the environment.
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+
+DB_NAME="application_db"
+BACKUP_DIR="/var/backups/postgresql"
+TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+BACKUP_FILE="${BACKUP_DIR}/${DB_NAME}_${TIMESTAMP}.dump"
+LOG_FILE="${BACKUP_DIR}/backup.log"
+LOCK_FILE="/run/lock/pg-${DB_NAME}-backup.lock"
+
+mkdir -p -- "$BACKUP_DIR"
+exec 9>"$LOCK_FILE"
+flock -n 9 || {
+    echo "Backup already running" >&2
+    exit 1
+}
+
+log() {
+    printf '%s %s\n' "$(date --iso-8601=seconds)" "$*" \
+      | tee -a "$LOG_FILE"
+}
+
+cleanup() {
+    if [[ -f "${BACKUP_FILE}.partial" ]]; then
+        rm -f -- "${BACKUP_FILE}.partial"
+    fi
+}
+trap cleanup EXIT
+
+TEMP_FILE="${BACKUP_FILE}.partial"
+
+log "Starting backup for ${DB_NAME}"
+
+pg_dump -Fc \
+  -d "$DB_NAME" \
+  -f "$TEMP_FILE"
+
+test -s "$TEMP_FILE"
+mv -- "$TEMP_FILE" "$BACKUP_FILE"
+
+sha256sum "$BACKUP_FILE" > "${BACKUP_FILE}.sha256"
+
+log "Backup completed: ${BACKUP_FILE}"
+```
+
+For a production script, add explicit connection parameters, backup destination checks, storage monitoring, alert delivery and a retention process. Ensure the temporary and final files are on the same filesystem if relying on atomic rename behavior.
+
+### 3.4 Global objects backup
+
+```bash
+pg_dumpall \
+  --globals-only \
+  -f "/var/backups/postgresql/globals_$(date -u +%Y%m%d).sql"
+```
+
+Global dumps may contain sensitive role information. Protect the file as a credential-bearing artifact.
+
+### 3.5 Physical base backup
+
+Example:
+
+```bash
+pg_basebackup \
+  -h primary-db.example.internal \
+  -U replication_user \
+  -D /var/backups/postgresql/basebackup \
+  -Fp \
+  -Xs \
+  -P
+```
+
+The replication role, authentication, server configuration, backup destination and WAL method must be configured correctly. Review the exact version's `pg_basebackup` documentation.
+
+### 3.6 Backup retention
+
+Example retention using `find`:
+
+```bash
+find /var/backups/postgresql \
+  -type f \
+  -name 'application_db_*.dump' \
+  -mtime +14 \
+  -print
+```
+
+Review the output before deleting anything. A production retention job should account for successful backup sets, checksum files, global dumps, WAL archives, restore points, legal retention and off-site copies. Never delete WAL files manually from PostgreSQL-managed directories.
+
+### 3.7 Backup monitoring
+
+Record:
+
+- Start and completion timestamps.
+- Backup method.
+- Source cluster and version.
+- Backup size.
+- Exit code.
+- Checksum.
+- Destination.
+- Retention status.
+- Restore-test status.
+
+## 4. Automated Health Checks
+
+### 4.1 Health-check layers
+
+A useful health check has several layers:
+
+1. Process/service availability.
+2. PostgreSQL readiness.
+3. SQL authentication.
+4. Database-level query execution.
+5. Capacity and connection thresholds.
+6. Replication and backup status.
+7. Application-level synthetic transaction.
+
+### 4.2 Basic Bash health check
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+PGHOST="${PGHOST:-127.0.0.1}"
+PGPORT="${PGPORT:-5432}"
+PGDATABASE="${PGDATABASE:-postgres}"
+PGUSER="${PGUSER:-monitoring_user}"
+
+if ! pg_isready -h "$PGHOST" -p "$PGPORT" -d "$PGDATABASE" -U "$PGUSER"; then
+    echo "CRITICAL: PostgreSQL is not accepting connections"
+    exit 2
+fi
+
+if ! psql -X -v ON_ERROR_STOP=1 \
+    -h "$PGHOST" -p "$PGPORT" \
+    -U "$PGUSER" -d "$PGDATABASE" \
+    -Atqc "SELECT 1" >/dev/null; then
+    echo "CRITICAL: SQL health check failed"
+    exit 2
+fi
+
+echo "OK: PostgreSQL readiness and SQL check passed"
+```
+
+### 4.3 Connection threshold query
+
+```sql
+SELECT
+    count(*) AS current_connections,
+    current_setting('max_connections')::int AS max_connections,
+    round(
+        100.0 * count(*) /
+        current_setting('max_connections')::int,
+        2
+    ) AS used_percent
+FROM pg_stat_activity;
+```
+
+Reserved connections and pooler capacity should be considered when defining alert thresholds.
+
+### 4.4 Long-running transaction check
+
+```sql
+SELECT
+    pid,
+    usename,
+    datname,
+    state,
+    now() - xact_start AS transaction_age,
+    left(query, 200) AS query_text
+FROM pg_stat_activity
+WHERE xact_start IS NOT NULL
+  AND xact_start < now() - interval '10 minutes'
+ORDER BY xact_start;
+```
+
+The interval is illustrative. Define workload-specific thresholds.
+
+### 4.5 Disk-space check
+
+```bash
+df -P /var/lib/postgresql
+```
+
+Use the actual data, WAL, log and backup mount points. A database can fail even when the main data filesystem has space if the WAL or backup filesystem is full.
+
+### 4.6 Health-check output contract
+
+For automation and monitoring, return a consistent result:
+
+- `OK` or exit code 0.
+- `WARNING` or an agreed warning code.
+- `CRITICAL` or exit code 2.
+- `UNKNOWN` or exit code 3.
+
+The exact exit-code convention depends on the monitoring system. Document it.
+
+## 5. Backup Verification Automation
+
+### 5.1 Why backup verification matters
+
+A successful backup command does not prove that a backup is restorable. Verification should include archive integrity, restore testing and application-level validation.
+
+### 5.2 Basic checksum verification
+
+```bash
+sha256sum -c application_db.dump.sha256
+```
+
+This checks whether the file matches the recorded checksum. It does not prove that PostgreSQL can restore the backup.
+
+### 5.3 Inspect a custom archive
+
+```bash
+pg_restore --list application_db.dump
+```
+
+A readable table of contents is a useful initial check, not a complete restore test.
+
+### 5.4 Restore into an isolated database
+
+```bash
+createdb restore_test_db
+
+pg_restore \
+  --verbose \
+  --exit-on-error \
+  -d restore_test_db \
+  application_db.dump
+```
+
+Use an isolated test cluster or database with sufficient capacity. Avoid restoring over production objects.
+
+### 5.5 Validate restored objects
+
+```sql
+SELECT count(*) FROM public.customers;
+SELECT count(*) FROM public.orders;
+
+SELECT
+    schemaname,
+    tablename
+FROM pg_tables
+WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+ORDER BY schemaname, tablename;
+```
+
+Compare against known baselines or source-side validation captured at a consistent point. Simple row counts do not prove data correctness in every case.
+
+### 5.6 Restore test automation design
+
+A robust restore verification job should:
+
+1. Select a completed backup.
+2. Verify file existence and checksum.
+3. Provision an isolated target.
+4. Restore globals and required dependencies.
+5. Restore the database.
+6. Run SQL validation.
+7. Run application smoke tests where possible.
+8. Record duration and errors.
+9. Destroy the temporary environment safely.
+10. Publish a report and alert on failure.
+
+Do not automatically delete the only known-good backup after a failed restore test.
+
+### 5.7 PITR verification
+
+For physical backups with WAL archiving, periodically test recovery to a defined timestamp or recovery target in an isolated environment. Confirm that the required WAL range is available and that the restored cluster reaches a consistent state.
+
+## 6. Ansible for PostgreSQL
+
+### 6.1 What is Ansible?
+
+Ansible is an automation tool that uses inventories and YAML playbooks to configure systems and execute repeatable tasks over SSH or other supported connection methods.
+
+For PostgreSQL DBAs, Ansible can automate:
+
+- Package installation.
+- Repository configuration.
+- Service configuration.
+- PostgreSQL configuration files.
+- User and directory setup.
+- Monitoring agents and exporters.
+- Backup scripts and schedules.
+- Controlled service restarts.
+
+### 6.2 Inventory example
+
+```ini
+[postgresql]
+pg01 ansible_host=10.10.10.11
+pg02 ansible_host=10.10.10.12
+
+[postgresql:vars]
+ansible_user=automation
+ansible_become=true
+```
+
+Use environment-specific inventories and avoid committing private credentials.
+
+### 6.3 Basic connectivity
+
+```bash
+ansible -i inventory.ini postgresql -m ping
+```
+
+### 6.4 Install PostgreSQL packages
+
+Example for a Debian-family system. Package names and repositories must be adapted to the target distribution and PostgreSQL version.
+
+```yaml
+---
+- name: Install PostgreSQL packages
+  hosts: postgresql
+  become: true
+
+  tasks:
+    - name: Install PostgreSQL server and client
+      ansible.builtin.apt:
+        name:
+          - postgresql
+          - postgresql-client
+        state: present
+        update_cache: true
+```
+
+### 6.5 Manage a configuration file
+
+```yaml
+---
+- name: Manage PostgreSQL configuration
+  hosts: postgresql
+  become: true
+
+  tasks:
+    - name: Set logging collector
+      ansible.builtin.lineinfile:
+        path: /etc/postgresql/16/main/postgresql.conf
+        regexp: '^#?logging_collector\s*='
+        line: "logging_collector = on"
+        backup: true
+      notify: Restart PostgreSQL
+
+  handlers:
+    - name: Restart PostgreSQL
+      ansible.builtin.service:
+        name: postgresql
+        state: restarted
+```
+
+The path and service name are distribution-specific. A production role should detect or explicitly define the cluster layout.
+
+### 6.6 Ansible PostgreSQL modules
+
+The `community.postgresql` collection provides modules for PostgreSQL administration, including database, role, privilege and query-related tasks. Install and pin a tested collection version.
+
+Example command:
+
+```bash
+ansible-galaxy collection install community.postgresql
+```
+
+Modules may require compatible Python PostgreSQL drivers on the managed host or execution environment. Verify the collection documentation.
+
+### 6.7 Idempotence
+
+An idempotent playbook can be run repeatedly without creating unintended changes each time.
+
+Prefer modules that model the desired state over shell commands. Use `command` or `shell` only when no suitable module exists, and define `changed_when` and `failed_when` carefully.
+
+### 6.8 Ansible production practices
+
+- Separate development, staging and production inventories.
+- Use roles for reusable PostgreSQL configuration.
+- Store secrets in Ansible Vault or an approved secret manager.
+- Use check mode where supported.
+- Review diffs before applying.
+- Limit rollout with `serial`.
+- Require approval for restart and upgrade tasks.
+- Record deployment results.
+- Test roles against supported operating-system and PostgreSQL versions.
+
+## 7. Terraform Fundamentals
+
+### 7.1 What is Terraform?
+
+Terraform is an infrastructure-as-code tool that describes and manages infrastructure through declarative configuration.
+
+For PostgreSQL environments, Terraform is commonly used to provision:
+
+- Virtual machines or cloud instances.
+- Networks and firewall rules.
+- Storage volumes.
+- DNS and load balancer resources.
+- Managed PostgreSQL services.
+- IAM and service identities.
+
+Ansible or configuration-management tools are often used for operating-system and database configuration after infrastructure provisioning.
+
+### 7.2 Core concepts
+
+| Concept | Meaning |
+|---|---|
+| Provider | Integration with an infrastructure platform |
+| Resource | Managed infrastructure object |
+| Data source | Reads existing information |
+| Variable | Input to configuration |
+| Output | Exposes a result |
+| State | Tracks managed resources |
+| Plan | Proposed changes |
+| Apply | Executes approved changes |
+| Module | Reusable Terraform configuration |
+
+### 7.3 Basic configuration
+
+```hcl
+terraform {
+  required_version = ">= 1.6.0"
+
+  required_providers {
+    example = {
+      source  = "example/example"
+      version = "~> 1.0"
+    }
+  }
+}
+```
+
+The provider above is illustrative, not a real PostgreSQL deployment provider. Replace it with the provider for the chosen infrastructure platform.
+
+### 7.4 Core workflow
+
+```bash
+terraform init
+terraform fmt -check
+terraform validate
+terraform plan -out=tfplan
+terraform apply tfplan
+```
+
+Review the plan and protect the state file. State may contain sensitive values.
+
+### 7.5 Terraform and database boundaries
+
+Terraform can provision infrastructure and, with suitable providers, some database resources. It should not be used as a replacement for backup/restore tooling or as a general SQL migration runner.
+
+For schema changes, use a migration tool and controlled CI/CD workflow.
+
+### 7.6 State security
+
+- Use a supported remote backend.
+- Enable encryption and access control.
+- Enable state locking where supported.
+- Restrict state access.
+- Avoid storing secrets in plaintext variables.
+- Review provider behavior and state contents.
+- Back up state according to platform guidance.
+
+## 8. PostgreSQL Deployment Automation
+
+### 8.1 Deployment layers
+
+A repeatable PostgreSQL deployment typically has these layers:
+
+1. Infrastructure provisioning.
+2. Operating-system baseline.
+3. Package repository and PostgreSQL installation.
+4. Filesystem and storage preparation.
+5. Cluster initialization.
+6. Configuration and authentication.
+7. TLS and network access.
+8. Roles, databases and extensions.
+9. Backup and monitoring.
+10. Application integration.
+11. Validation and handover.
+
+### 8.2 Deployment pre-checks
+
+- Supported OS and PostgreSQL version.
+- CPU and memory sizing.
+- Data and WAL storage.
+- Filesystem mount options.
+- DNS and network access.
+- Time synchronization.
+- TLS certificates.
+- Backup destination.
+- Monitoring endpoint.
+- Administrative access and recovery path.
+
+### 8.3 Example deployment pipeline
+
+```text
+Commit infrastructure/configuration
+        |
+        v
+Static validation and security checks
+        |
+        v
+Terraform plan and approval
+        |
+        v
+Provision infrastructure
+        |
+        v
+Ansible OS and PostgreSQL configuration
+        |
+        v
+Database roles, extensions and baseline schema
+        |
+        v
+Health checks and backup verification
+        |
+        v
+Application integration tests
+        |
+        v
+Production approval and controlled rollout
+```
+
+### 8.4 Separate bootstrap and application deployment
+
+Keep cluster bootstrap tasks separate from application schema migration. A database server can be provisioned once and maintained independently from the application release cycle.
+
+### 8.5 Deployment validation
+
+```bash
+pg_isready -h db.example.internal -p 5432 -d postgres
+```
+
+Then perform authenticated SQL checks:
+
+```bash
+psql -X -v ON_ERROR_STOP=1 \
+  "host=db.example.internal port=5432 dbname=postgres user=deployment_check sslmode=verify-full" \
+  -c "SELECT version(), now();"
+```
+
+Use a secure authentication method; do not embed passwords in the URI.
+
+## 9. Git for Database Configuration
+
+### 9.1 What belongs in Git?
+
+Good candidates:
+
+- Reviewed `postgresql.conf` templates.
+- `pg_hba.conf` templates without secrets.
+- Ansible roles and playbooks.
+- Terraform configuration.
+- Backup and health-check scripts.
+- Monitoring configuration.
+- Schema migration files.
+- Operational runbooks.
+- Alert rules and dashboards.
+
+Do not commit:
+
+- Passwords.
+- Private keys.
+- Unredacted production dumps.
+- `.pgpass` files.
+- Terraform state.
+- Sensitive customer data.
+- Unapproved production logs.
+
+### 9.2 Repository structure
+
+```text
+postgresql-platform/
+├── ansible/
+│   ├── inventories/
+│   ├── roles/
+│   └── playbooks/
+├── terraform/
+│   ├── modules/
+│   └── environments/
+├── config/
+│   ├── postgresql.conf.j2
+│   └── pg_hba.conf.j2
+├── migrations/
+│   ├── V001__baseline.sql
+│   └── V002__create_customer_table.sql
+├── monitoring/
+│   ├── alerts/
+│   └── dashboards/
+├── scripts/
+│   ├── backup.sh
+│   └── healthcheck.sh
+└── README.md
+```
+
+### 9.3 Branching and review
+
+A controlled workflow:
+
+1. Create a feature branch.
+2. Make a focused change.
+3. Run syntax and static checks.
+4. Review the diff.
+5. Open a pull request.
+6. Run test-environment validation.
+7. Obtain database-owner approval.
+8. Merge and deploy through the approved pipeline.
+
+### 9.4 Configuration drift
+
+Compare desired configuration in Git with effective settings in PostgreSQL. Remember that the effective value can come from multiple configuration sources, command-line options or `ALTER SYSTEM`.
+
+Use `pg_settings` and `pg_file_settings` to investigate actual settings and source files.
+
+## 10. CI/CD for Database Changes
+
+### 10.1 Why database CI/CD needs special controls
+
+Database changes can be long-running, lock tables, rewrite data or break compatibility with application versions. A successful SQL syntax check does not guarantee a safe production migration.
+
+### 10.2 Migration file naming
+
+Example:
+
+```text
+V001__create_customers.sql
+V002__create_orders.sql
+V003__add_customer_status.sql
+```
+
+Use one migration framework and follow its naming and checksum rules. Do not edit an already-applied migration in environments where the tool expects immutable migration history.
+
+### 10.3 Example migration
+
+```sql
+CREATE TABLE public.customers (
+    customer_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    customer_name text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+```
+
+### 10.4 CI stages
+
+- SQL lint and formatting checks.
+- Migration naming and checksum checks.
+- Build a disposable PostgreSQL test database.
+- Apply migrations from an empty database.
+- Apply migrations to a previous-version fixture.
+- Run schema and application tests.
+- Run security and permission checks.
+- Produce a deployment plan.
+- Require approval for production.
+- Apply migrations with a controlled deployment identity.
+- Verify the resulting schema and application health.
+
+### 10.5 Expand-and-contract pattern
+
+For changes that must support rolling application deployments:
+
+1. Add a backward-compatible schema element.
+2. Deploy application code that can use both old and new structures.
+3. Backfill data in controlled batches.
+4. Switch reads and writes.
+5. Validate all consumers.
+6. Remove the old schema element in a later release.
+
+Avoid a single deployment that simultaneously removes a column while older application instances still depend on it.
+
+### 10.6 Transactional and non-transactional migrations
+
+Some DDL can run inside a transaction; some operations have transaction restrictions. For example, `CREATE INDEX CONCURRENTLY` cannot run inside a transaction block.
+
+Check migration-tool support for non-transactional migrations and define failure recovery.
+
+### 10.7 Production migration safeguards
+
+- Review lock behavior.
+- Estimate table rewrite and WAL impact.
+- Check replication lag.
+- Set appropriate lock and statement timeouts.
+- Use batch backfills.
+- Confirm rollback or forward-fix strategy.
+- Avoid destructive DDL without explicit approval.
+- Monitor during and after deployment.
+
+### 10.8 Migration tools
+
+Common tools include:
+
+- Flyway.
+- Liquibase.
+- Sqitch.
+- Alembic for Python applications.
+- Framework-native migration systems.
+
+Choose one migration owner and avoid multiple tools independently modifying the same schema history.
+
+## 11. Prometheus PostgreSQL Exporter
+
+### 11.1 Monitoring architecture
+
+A common architecture:
+
+```text
+PostgreSQL
+    |
+    v
+postgres_exporter
+    |
+    v
+Prometheus
+    |
+    +------> Alertmanager
+    |
+    v
+Grafana
+```
+
+The exporter queries PostgreSQL statistics and exposes metrics for Prometheus to scrape.
+
+### 11.2 Exporter installation
+
+The PostgreSQL exporter project is commonly known as `postgres_exporter`. Installation method and flags vary by release. Use a pinned release from the official project and verify its checksums and release notes.
+
+Official project: https://github.com/prometheus-community/postgres_exporter
+
+### 11.3 Monitoring role
+
+Create a dedicated monitoring role with only the required privileges. The exact grants depend on PostgreSQL version and exporter collectors.
+
+A starting example for a modern PostgreSQL release may include:
+
+```sql
+CREATE ROLE postgres_exporter LOGIN;
+GRANT pg_monitor TO postgres_exporter;
+```
+
+Review the exporter documentation for additional required permissions and avoid granting superuser access.
+
+### 11.4 Exporter connection
+
+Configure the exporter using a protected environment file or secret manager. Do not expose credentials in process arguments or world-readable service files.
+
+An illustrative service environment might define:
+
+```text
+DATA_SOURCE_NAME=postgresql://postgres_exporter@127.0.0.1:5432/postgres?sslmode=verify-full
+```
+
+Use a supported password file or secret injection mechanism and configure certificate trust properly.
+
+### 11.5 Prometheus scrape configuration
+
+```yaml
+scrape_configs:
+  - job_name: postgresql
+    static_configs:
+      - targets:
+          - 127.0.0.1:9187
+```
+
+If exporter runs on a separate host, use its reachable address and secure the metrics endpoint with appropriate network controls.
+
+### 11.6 Validate metrics
+
+```bash
+curl -fsS http://127.0.0.1:9187/metrics | head
+```
+
+Review exporter logs and confirm that metrics are not missing because of permissions or connection failures.
+
+### 11.7 Custom queries
+
+Some exporter releases support custom query files. Use them for workload-specific metrics only when needed. Keep queries efficient, bounded and compatible with the target PostgreSQL version.
+
+## 12. Grafana Monitoring
+
+### 12.1 Grafana role
+
+Grafana visualizes metrics and logs from systems such as Prometheus and Loki. It does not collect PostgreSQL metrics by itself.
+
+### 12.2 PostgreSQL dashboard areas
+
+Recommended dashboard sections:
+
+1. Cluster availability.
+2. Connections and session states.
+3. Transactions and throughput.
+4. Query performance.
+5. Database and relation size.
+6. Cache and block I/O.
+7. Locks and deadlocks.
+8. Checkpoints and WAL.
+9. Replication and lag.
+10. Vacuum and transaction ID age.
+11. Backup status.
+12. Exporter health.
+
+### 12.3 Example PromQL patterns
+
+Exporter metric names vary by version and collector configuration. Inspect the live `/metrics` endpoint and Prometheus series browser before using a metric.
+
+Target availability:
+
+```promql
+up{job="postgresql"}
+```
+
+Exporter scrape duration:
+
+```promql
+scrape_duration_seconds{job="postgresql"}
+```
+
+A metric-based connection dashboard should use the actual connection metric exposed by the installed exporter rather than assuming a universal metric name.
+
+### 12.4 Dashboard design
+
+- Use consistent units.
+- Show time range and environment.
+- Add thresholds based on service objectives.
+- Separate overview from diagnostic panels.
+- Include cluster and instance variables.
+- Avoid high-cardinality labels.
+- Link alerts to runbooks.
+- Provision important dashboards from version-controlled JSON or supported provisioning files.
+
+### 12.5 Grafana access control
+
+- Use named users or identity integration.
+- Apply least-privilege roles.
+- Restrict data-source permissions.
+- Avoid public exposure of administrative dashboards.
+- Protect service accounts and API tokens.
+- Keep dashboards free of embedded credentials.
+
+## 13. Alertmanager
+
+### 13.1 Alerting architecture
+
+Prometheus evaluates alert rules and sends firing alerts to Alertmanager. Alertmanager groups, deduplicates, routes, silences and inhibits alerts before delivering notifications.
+
+### 13.2 Example Prometheus alert rules
+
+```yaml
+groups:
+  - name: postgresql
+    rules:
+      - alert: PostgreSQLExporterDown
+        expr: up{job="postgresql"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "PostgreSQL exporter is unavailable"
+          description: "The exporter target has been down for more than two minutes."
+```
+
+This detects exporter target failure, not necessarily database failure. Add independent service and SQL-level checks.
+
+### 13.3 Alertmanager configuration
+
+Illustrative configuration:
+
+```yaml
+route:
+  receiver: default-email
+  group_by: ['alertname', 'instance']
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+
+receivers:
+  - name: default-email
+    email_configs:
+      - to: 'dba-operations@example.com'
+        from: 'alerts@example.com'
+        smarthost: 'smtp.example.com:587'
+```
+
+Replace addresses and SMTP settings with approved values. Protect credentials and validate the configuration using the installed Alertmanager version.
+
+### 13.4 Alert design
+
+A useful alert includes:
+
+- What failed.
+- Affected cluster or instance.
+- Severity.
+- Duration.
+- Relevant metric.
+- Runbook link.
+- Escalation route.
+
+Avoid alerting on every transient metric fluctuation.
+
+### 13.5 Alert lifecycle
+
+- Pending: condition is true but `for` duration has not elapsed.
+- Firing: alert condition has persisted for the configured duration.
+- Resolved: condition is no longer active.
+
+Use grouping and inhibition to reduce duplicate notifications during a single incident.
+
+### 13.6 PostgreSQL alert candidates
+
+- Database availability failure.
+- Exporter unavailable.
+- Connection saturation.
+- Disk capacity exhaustion.
+- WAL filesystem pressure.
+- Replication lag.
+- Inactive replication slot retaining WAL.
+- Transaction ID age.
+- Backup failure or stale backup.
+- High lock-wait duration.
+- High deadlock rate.
+- Abnormal query latency.
+
+Thresholds must be calibrated to workload and recovery objectives.
+
+## 14. Log Monitoring
+
+### 14.1 PostgreSQL logging configuration
+
+Review:
+
+```sql
+SHOW log_destination;
+SHOW logging_collector;
+SHOW log_directory;
+SHOW log_filename;
+SHOW log_min_duration_statement;
+SHOW log_line_prefix;
+```
+
+A practical baseline may include:
+
+```conf
+logging_collector = on
+log_line_prefix = '%m [%p] %u@%d %r '
+log_min_duration_statement = 1000
+log_checkpoints = on
+log_lock_waits = on
+```
+
+The values are examples. Logging volume, privacy and performance impact must be assessed.
+
+### 14.2 Log collection architecture
+
+A typical architecture:
+
+```text
+PostgreSQL log files
+        |
+        v
+Grafana Alloy / Fluent Bit / Vector
+        |
+        v
+Loki or another log platform
+        |
+        v
+Grafana dashboards and alerts
+```
+
+Use a maintained log collector. Select labels carefully to avoid high cardinality.
+
+### 14.3 Log events to monitor
+
+- FATAL and PANIC errors.
+- Authentication failures.
+- Connection failures.
+- Deadlocks.
+- Long-running statements.
+- Lock waits.
+- Checkpoint warnings.
+- Autovacuum cancellation or failure.
+- Replication errors.
+- WAL archive failures.
+- Disk and file errors.
+- Extension load failures.
+
+### 14.4 Structured logging
+
+Where supported by the installed PostgreSQL release, consider CSV or JSON log output for machine parsing. Confirm collector compatibility and log schema before building parsing rules.
+
+### 14.5 Sensitive information
+
+SQL logs can contain personal, confidential or regulated data. Apply:
+
+- Access restrictions.
+- Retention policies.
+- Encryption in transit and at rest.
+- Redaction where required.
+- Controlled query logging thresholds.
+- Audited access to logs.
+
+### 14.6 Log alerting
+
+Create alerts for sustained patterns rather than isolated benign messages. For example, alert on repeated archive failures over a defined interval, not on one message without context.
+
+## 15. Automated Incident Detection
+
+### 15.1 What is automated incident detection?
+
+Automated incident detection combines metrics, logs, health checks and event context to identify conditions that may require operator action.
+
+It should prioritize actionable signals and reduce noise. Automation should not automatically kill database sessions, drop slots, delete files or fail over a primary without a tested safety design.
+
+### 15.2 Signal categories
+
+| Signal | Example |
+|---|---|
+| Availability | PostgreSQL stops accepting connections |
+| Saturation | Connection usage approaches capacity |
+| Storage | WAL filesystem approaches full |
+| Replication | Standby lag exceeds service objective |
+| Transaction health | Old transaction prevents cleanup |
+| Performance | Query latency rises materially |
+| Backup | No successful backup within policy |
+| Security | Repeated authentication failures |
+| Change event | Unexpected configuration or extension change |
+
+### 15.3 Rule-based detection
+
+Use Prometheus alert rules for measurable thresholds and Loki or another log platform for log-derived signals.
+
+Examples of detection logic:
+
+- Exporter target remains down for a defined duration.
+- Disk free space remains below a critical threshold.
+- Backup success timestamp becomes stale.
+- Replication lag exceeds an agreed threshold.
+- Transaction ID age approaches a safety limit.
+- Deadlock count increases unexpectedly.
+- Error log rate rises above a baseline.
+
+### 15.4 Correlation
+
+Correlate signals by:
+
+- Cluster.
+- Instance.
+- Database.
+- Application.
+- Time window.
+- Deployment or configuration change.
+- Incident identifier.
+
+For example, a deployment event followed by connection errors, lock waits and latency increases may indicate a change-related incident. Correlation suggests a hypothesis; it does not prove causation.
+
+### 15.5 Incident severity
+
+Define severity using business impact:
+
+- **Critical:** major service unavailable or data safety at risk.
+- **High:** substantial degradation or imminent capacity failure.
+- **Medium:** limited impact with a viable workaround.
+- **Low:** informational or preventive action.
+
+Use the organization's incident policy and service objectives.
+
+### 15.6 Safe automated responses
+
+Appropriate low-risk actions may include:
+
+- Open an incident ticket.
+- Notify the on-call DBA.
+- Attach diagnostic query output.
+- Capture a metrics snapshot.
+- Collect relevant log excerpts.
+- Run a read-only health check.
+- Link the relevant runbook.
+
+High-impact actions require explicit safeguards and human approval, especially:
+
+- Terminating sessions.
+- Restarting PostgreSQL.
+- Promoting a standby.
+- Dropping replication slots.
+- Removing files.
+- Changing authentication.
+- Applying schema changes.
+
+### 15.7 Incident runbook template
+
+1. Alert name and severity.
+2. Trigger condition and duration.
+3. Affected cluster and database.
+4. First-response health checks.
+5. Diagnostic SQL.
+6. Relevant logs and metrics.
+7. Immediate safety precautions.
+8. Escalation contact.
+9. Approved remediation.
+10. Validation after remediation.
+11. Evidence and timeline.
+12. Root-cause follow-up.
+
+## Practical DBA Labs
+
+Use isolated test systems. Do not test destructive automation against production.
+
+### Lab 1 – Bash DBA script
+
+1. Create a script with strict mode.
+2. Add timestamped logging.
+3. Validate required commands.
+4. Add command-line argument handling.
+5. Add a lock with `flock`.
+6. Test success and failure paths.
+
+Deliverable: reusable Bash script template.
+
+### Lab 2 – PostgreSQL shell checks
+
+1. Configure a dedicated monitoring role.
+2. Connect with `psql`.
+3. Run a SQL file with `ON_ERROR_STOP`.
+4. Export a CSV report.
+5. Test invalid credentials.
+6. Confirm errors produce a non-zero exit code.
+
+Deliverable: PostgreSQL command-line health script.
+
+### Lab 3 – Automated logical backup
+
+1. Create a custom-format `pg_dump` script.
+2. Add timestamps and locking.
+3. Add file-size validation.
+4. Generate a SHA-256 checksum.
+5. Test an interrupted backup.
+6. Review file permissions.
+
+Deliverable: backup script and log.
+
+### Lab 4 – Backup verification
+
+1. Verify a checksum.
+2. Inspect the archive with `pg_restore --list`.
+3. Restore into a disposable database.
+4. Compare table and row counts.
+5. Run application smoke tests.
+6. Record restore duration.
+
+Deliverable: backup verification report.
+
+### Lab 5 – Automated health check
+
+1. Test `pg_isready`.
+2. Run an authenticated SQL query.
+3. Check connection usage.
+4. Check long-running transactions.
+5. Check data and WAL filesystem space.
+6. Return consistent status codes.
+
+Deliverable: health-check script.
+
+### Lab 6 – Ansible PostgreSQL configuration
+
+1. Create an inventory.
+2. Verify SSH connectivity.
+3. Build a playbook for package installation.
+4. Template a PostgreSQL setting.
+5. Run in check mode.
+6. Review the diff.
+7. Apply to a test host.
+8. Verify idempotence.
+
+Deliverable: Ansible role and test results.
+
+### Lab 7 – Terraform infrastructure plan
+
+1. Configure a supported infrastructure provider.
+2. Define network and compute resources in a lab account.
+3. Run `terraform fmt` and `validate`.
+4. Generate a plan.
+5. Review state handling.
+6. Apply only in the disposable environment.
+7. Destroy resources after verification.
+
+Deliverable: reviewed Terraform configuration and plan.
+
+### Lab 8 – PostgreSQL deployment workflow
+
+1. Provision a test VM.
+2. Configure the OS using Ansible.
+3. Install PostgreSQL.
+4. Configure storage and network access.
+5. Create a monitoring role.
+6. Configure backup and health checks.
+7. Validate application connectivity.
+
+Deliverable: repeatable deployment runbook.
+
+### Lab 9 – Git database configuration
+
+1. Create a repository.
+2. Add configuration templates and scripts.
+3. Add a `.gitignore`.
+4. Create a feature branch.
+5. Make a controlled configuration change.
+6. Open and review a pull request.
+7. Validate before merge.
+
+Deliverable: database operations repository.
+
+### Lab 10 – CI migration pipeline
+
+1. Create a migration repository.
+2. Add a baseline schema migration.
+3. Start a disposable PostgreSQL service in CI.
+4. Apply migrations.
+5. Run SQL and application tests.
+6. Test migration from a prior schema.
+7. Add a manual production approval stage.
+
+Deliverable: database CI pipeline.
+
+### Lab 11 – PostgreSQL exporter and Prometheus
+
+1. Install a pinned exporter release.
+2. Create a least-privilege monitoring role.
+3. Configure credentials securely.
+4. Start the exporter.
+5. Inspect `/metrics`.
+6. Add a Prometheus scrape job.
+7. Confirm target health.
+
+Deliverable: exporter deployment and scrape configuration.
+
+### Lab 12 – Grafana dashboard
+
+1. Add Prometheus as a data source.
+2. Create an overview dashboard.
+3. Add connection and database-size panels.
+4. Add replication and WAL panels where applicable.
+5. Add environment and instance variables.
+6. Provision the dashboard from version control.
+
+Deliverable: PostgreSQL DBA dashboard.
+
+### Lab 13 – Alertmanager
+
+1. Create an exporter-down alert.
+2. Configure Alertmanager.
+3. Set a receiver.
+4. Test a firing alert.
+5. Test resolution.
+6. Configure grouping and inhibition.
+7. Link an operational runbook.
+
+Deliverable: tested PostgreSQL alert route.
+
+### Lab 14 – Log monitoring
+
+1. Configure PostgreSQL logging.
+2. Deploy a supported log collector.
+3. Send logs to a test log platform.
+4. Parse timestamps, severity and database fields.
+5. Build an error-rate panel.
+6. Create a sustained-error alert.
+7. Verify sensitive data is protected.
+
+Deliverable: PostgreSQL log dashboard and alert.
+
+### Lab 15 – Incident detection exercise
+
+1. Simulate a controlled exporter outage.
+2. Simulate a connection threshold warning.
+3. Generate a test lock wait.
+4. Trigger an alert.
+5. Capture metrics and log evidence.
+6. Open a test incident.
+7. Follow the runbook.
+8. Record resolution and lessons learned.
+
+Deliverable: automated detection and incident report.
+
+## Production DBA Checklists
+
+### Automation checklist
+
+- [ ] Scripts use safe quoting and input validation.
+- [ ] Scripts return reliable exit codes.
+- [ ] Logs include timestamps and context.
+- [ ] Duplicate execution is controlled.
+- [ ] Secrets are not exposed in process arguments or logs.
+- [ ] Scripts run under least-privilege accounts.
+- [ ] Failure paths are tested.
+- [ ] Scripts are version-controlled.
+
+### Backup automation checklist
+
+- [ ] Backup method matches recovery requirements.
+- [ ] Backup destination has sufficient capacity.
+- [ ] Backup files have restricted permissions.
+- [ ] Checksums are generated and verified.
+- [ ] Retention policy is documented.
+- [ ] Global objects are included where needed.
+- [ ] WAL archive health is monitored where required.
+- [ ] Restore tests are automated and reviewed.
+- [ ] Restore duration is measured.
+
+### Ansible and Terraform checklist
+
+- [ ] Inventory and environments are separated.
+- [ ] Secrets use an approved secret mechanism.
+- [ ] Changes are reviewed before production.
+- [ ] Terraform state is protected.
+- [ ] Provider and collection versions are pinned.
+- [ ] Playbooks are idempotent.
+- [ ] Destructive changes require approval.
+- [ ] Rollback or recovery is documented.
+
+### CI/CD checklist
+
+- [ ] Migrations are versioned.
+- [ ] Applied migrations are immutable according to tool policy.
+- [ ] Migrations are tested against representative schema states.
+- [ ] Lock and rewrite risks are reviewed.
+- [ ] Backward compatibility is considered.
+- [ ] Production deployment is approved.
+- [ ] Post-deployment validation is automated.
+- [ ] Failure and forward-fix procedures are documented.
+
+### Monitoring and incident checklist
+
+- [ ] Exporter is secured and monitored.
+- [ ] Prometheus target health is visible.
+- [ ] Grafana dashboards have useful units and labels.
+- [ ] Alertmanager routes are tested.
+- [ ] Logs are collected and access-controlled.
+- [ ] Alert thresholds reflect service objectives.
+- [ ] Alerts link to runbooks.
+- [ ] High-impact remediation requires safe approval.
+- [ ] On-call ownership is clear.
+
+## Common automation mistakes
+
+| Mistake | Risk | Better practice |
+|---|---|---|
+| Storing passwords in scripts | Credential exposure | Use protected secret storage |
+| Assuming `set -e` catches every error | Silent failures in complex shell flows | Check critical commands explicitly |
+| Using `pg_isready` as the only health check | Database may accept connections but fail SQL or app operations | Add authenticated SQL and synthetic checks |
+| Treating a dump checksum as restore proof | Backup may still be unusable | Perform isolated restore tests |
+| Deleting old backups without checking backup sets | Recovery chain may be broken | Use policy-aware retention |
+| Running Ansible shell commands for every task | Non-idempotent changes | Prefer purpose-built modules |
+| Committing Terraform state | Secret and infrastructure disclosure | Use protected remote state |
+| Running migrations without lock analysis | Production blocking | Review and rehearse DDL |
+| Assuming exporter metrics are universal | Dashboard queries may silently fail | Inspect actual exporter metrics |
+| Alerting on every transient event | Alert fatigue | Use duration, grouping and severity |
+| Automatically killing database sessions | Business transactions may be lost | Gather evidence and require approval |
+| Automatically failing over without fencing | Split-brain risk | Use tested HA coordination and fencing |
+
+## Suggested learning sequence
+
+1. Learn Bash fundamentals and safe scripting.
+2. Practice `psql`, `pg_dump`, `pg_restore` and `pg_isready` automation.
+3. Build backup and restore verification scripts.
+4. Build SQL-based health checks.
+5. Learn Ansible inventory, playbooks, roles and Vault.
+6. Learn Terraform providers, state, plan and apply.
+7. Deploy PostgreSQL using infrastructure and configuration automation.
+8. Store configuration and migrations in Git.
+9. Build a database CI/CD pipeline.
+10. Deploy Prometheus exporter and scrape metrics.
+11. Build Grafana dashboards.
+12. Configure Alertmanager and log monitoring.
+13. Create automated incident detection and response runbooks.
+
+## Official documentation and project references
+
+Use versions compatible with your PostgreSQL server and operating system.
+
+- PostgreSQL documentation: https://www.postgresql.org/docs/
+- PostgreSQL client applications: https://www.postgresql.org/docs/current/reference-client.html
+- `pg_dump`: https://www.postgresql.org/docs/current/app-pgdump.html
+- `pg_restore`: https://www.postgresql.org/docs/current/app-pgrestore.html
+- `pg_basebackup`: https://www.postgresql.org/docs/current/app-pgbasebackup.html
+- Ansible documentation: https://docs.ansible.com/
+- Ansible PostgreSQL collection: https://docs.ansible.com/ansible/latest/collections/community/postgresql/
+- Terraform documentation: https://developer.hashicorp.com/terraform/docs
+- Prometheus documentation: https://prometheus.io/docs/
+- Prometheus PostgreSQL exporter: https://github.com/prometheus-community/postgres_exporter
+- Grafana documentation: https://grafana.com/docs/grafana/latest/
+- Alertmanager documentation: https://prometheus.io/docs/alerting/latest/alertmanager/
+- Grafana Alloy documentation: https://grafana.com/docs/alloy/latest/
+- Flyway documentation: https://documentation.red-gate.com/flyway
+- Liquibase documentation: https://docs.liquibase.com/
+
+## Module completion criteria
+
+You have completed this module when you can:
+
+- Write safe Bash scripts for PostgreSQL administration.
+- Run SQL automation with reliable error handling.
+- Automate logical and physical backup workflows.
+- Verify backups by restoring them in isolation.
+- Build health checks with useful status codes.
+- Configure PostgreSQL hosts using Ansible.
+- Explain Terraform state and infrastructure lifecycle.
+- Automate PostgreSQL deployment.
+- Manage configuration and schema migrations through Git.
+- Build and test a database CI/CD pipeline.
+- Monitor PostgreSQL using Prometheus and Grafana.
+- Configure Alertmanager and log monitoring.
+- Detect operational incidents and follow safe response runbooks.

@@ -1,0 +1,435 @@
+---
+title: Module 08.01 – Transformer Architecture and Sequence-to-Sequence Models
+description: Understand the transformer architecture, encoder, decoder and sequence-to-sequence model families.
+sidebar_position: 1
+---
+
+# Transformer Architecture and Sequence-to-Sequence Models
+
+## Learning objectives
+
+By the end of this lesson, you should be able to:
+
+- Explain why transformer models became important for language tasks.
+- Describe the high-level transformer data flow.
+- Distinguish encoder-only, decoder-only and encoder-decoder architectures.
+- Explain sequence-to-sequence learning and teacher forcing.
+- Identify the responsibilities of the encoder, decoder and attention blocks.
+- Load a pretrained transformer with Hugging Face Transformers.
+
+## 1. Introduction to transformer architecture
+
+A **transformer** is a neural-network architecture designed to process sequences using attention. It was introduced in the 2017 research paper *Attention Is All You Need*. Unlike recurrent neural networks, a transformer does not need to process every token strictly one after another while building its contextual representations. Attention lets tokens exchange information across a sequence.
+
+Transformers are used in:
+
+- Language understanding and classification.
+- Text generation and chat assistants.
+- Translation and summarisation.
+- Code completion and generation.
+- Vision, speech and multimodal systems.
+
+A transformer is not itself a finished product or a synonym for an LLM. It is an architecture that can be trained for different objectives and tasks.
+
+### 1.1 Why transformers were needed
+
+Earlier sequence models included recurrent neural networks (RNNs), LSTMs and GRUs. They process a sequence as a chain of state updates. This can make long-range dependencies difficult to learn and limits parallel processing across time steps during training.
+
+Convolutional sequence models can process local regions in parallel, but information must travel through multiple layers to connect distant positions.
+
+Transformers use attention to connect positions directly within a layer. This improves parallelism and provides a flexible way to model relationships between tokens.
+
+| Architecture | Main mechanism | Typical limitation |
+|---|---|---|
+| RNN | Recurrent hidden state | Sequential processing |
+| LSTM / GRU | Gated recurrent state | Still sequential across time |
+| CNN for sequences | Local convolution | Long-range interaction needs depth |
+| Transformer | Attention and feed-forward blocks | Attention can be expensive for long sequences |
+
+## 2. High-level transformer data flow
+
+A language model generally receives text, converts it into token IDs, maps IDs to vectors, processes those vectors through transformer blocks and produces output scores.
+
+```text
+Raw text
+   |
+   v
+Tokenizer
+   |
+   v
+Token IDs
+   |
+   v
+Embedding layer + positional information
+   |
+   v
+Transformer blocks
+   |  attention
+   |  feed-forward network
+   |  residual connections
+   |  normalization
+   v
+Final hidden representations
+   |
+   v
+Language-model head
+   |
+   v
+Logits / probabilities
+   |
+   v
+Prediction or generated token
+```
+
+The exact implementation differs by model family. Some models use an encoder, some a decoder, and some use both.
+
+### 2.1 Tokens and hidden states
+
+A token is a vocabulary unit produced by a tokenizer. It may represent a word, part of a word, punctuation or another byte/subword unit.
+
+A token ID is an integer. The embedding layer maps each ID to a vector of floating-point values. After transformer processing, each position has a contextual hidden-state vector.
+
+For a batch of sequences, a common hidden-state shape is:
+
+```text
+[batch_size, sequence_length, hidden_size]
+```
+
+For example, a batch of 8 sequences, each containing 128 tokens, with hidden size 768 has shape:
+
+```text
+[8, 128, 768]
+```
+
+The hidden size is a model configuration value, not a universal constant.
+
+## 3. Sequence-to-sequence models
+
+A **sequence-to-sequence (seq2seq)** model maps an input sequence to an output sequence. The input and output may have different lengths.
+
+Examples:
+
+- English sentence to French sentence.
+- Long article to short summary.
+- Question to generated answer.
+- Speech transcription to translated text.
+
+A classic seq2seq design uses an encoder to process the source and a decoder to generate the target.
+
+```text
+Source sequence
+      |
+      v
+   Encoder
+      |
+      v
+Encoder representations
+      |
+      v
+   Decoder <---- previously generated target tokens
+      |
+      v
+Target sequence
+```
+
+The encoder creates contextual representations of the input. The decoder uses those representations and the target prefix to predict the next output token.
+
+### 3.1 Training and inference
+
+During training, the target sequence is usually shifted so the decoder predicts the next token from earlier target tokens. **Teacher forcing** supplies the correct previous target token as input during training.
+
+Example target:
+
+```text
+<BOS> I like databases <EOS>
+```
+
+The decoder inputs might be:
+
+```text
+<BOS> I like databases
+```
+
+The labels are:
+
+```text
+I like databases <EOS>
+```
+
+At inference time, the correct future target tokens are not known. The model generates one token, appends it to the prefix, and predicts again.
+
+### 3.2 Loss function
+
+For next-token prediction, training commonly uses cross-entropy loss over the target vocabulary. Padding positions are normally excluded from the loss using an ignore index or an attention/loss mask.
+
+## 4. Encoder architecture
+
+An encoder transforms an input sequence into contextual representations. In a standard transformer encoder, each block contains:
+
+1. Multi-head self-attention.
+2. A feed-forward network.
+3. Residual connections.
+4. Layer normalization.
+
+The original transformer uses post-normalization in its diagram; many modern architectures use pre-normalization. Do not assume every implementation has identical ordering.
+
+```text
+Input embeddings + positional information
+                 |
+                 v
+       Multi-head self-attention
+                 |
+          Residual + Norm
+                 |
+                 v
+          Feed-forward network
+                 |
+          Residual + Norm
+                 |
+                 v
+          Next encoder block
+                 |
+                 v
+       Contextual representations
+```
+
+Encoder self-attention can generally attend to all non-padding input positions. It is therefore useful when the task needs a representation informed by both left and right context.
+
+Examples of encoder-oriented models include BERT-style models.
+
+## 5. Decoder architecture
+
+A decoder-only transformer predicts tokens from a prefix. It uses **causal or masked self-attention** so a position cannot access future positions during next-token training.
+
+```text
+Token embeddings + positional information
+                 |
+                 v
+        Causal self-attention
+                 |
+          Residual + Norm
+                 |
+                 v
+          Feed-forward network
+                 |
+          Residual + Norm
+                 |
+                 v
+          Repeated decoder blocks
+                 |
+                 v
+             LM head
+                 |
+                 v
+             Logits
+```
+
+Decoder-only models are widely used for autoregressive text generation. GPT-style models and many open-weight LLMs follow this broad pattern.
+
+A causal mask prevents information leakage from future tokens. At position 4, the model can use positions 1 through 4, but not positions 5 onward.
+
+## 6. Encoder-decoder architecture
+
+An encoder-decoder transformer combines both components:
+
+- Encoder self-attention reads the source sequence.
+- Decoder masked self-attention reads the target prefix.
+- Decoder cross-attention reads encoder outputs.
+- Feed-forward layers process the resulting representations.
+
+```text
+Source tokens                         Target prefix
+     |                                      |
+     v                                      v
+Encoder embeddings                 Decoder embeddings
+     |                                      |
+     v                                      v
+Encoder self-attention              Masked self-attention
+     |                                      |
+     v                                      v
+Encoder feed-forward                Cross-attention <--- encoder output
+     |                                      |
+     v                                      v
+Encoder output                      Decoder feed-forward
+                                            |
+                                            v
+                                         LM head
+                                            |
+                                            v
+                                      Next target token
+```
+
+This architecture is useful for conditional generation tasks such as translation and summarisation. T5 and the original transformer are examples of encoder-decoder designs.
+
+## 7. Compare the three model families
+
+| Family | Main attention | Common use |
+|---|---|---|
+| Encoder-only | Bidirectional self-attention | Classification, retrieval representations, NER |
+| Decoder-only | Causal self-attention | Text and code generation |
+| Encoder-decoder | Encoder self-attention, decoder causal and cross-attention | Translation, summarisation |
+
+These are broad patterns. Real models may add specialised layers, routing, adapters or other components.
+
+## 8. Practical: inspect transformer configurations
+
+Install the main packages:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+# Windows: .venv\Scripts\activate
+python -m pip install --upgrade pip
+pip install torch transformers
+```
+
+Inspect a model configuration without loading the full weights:
+
+```python
+from transformers import AutoConfig
+
+model_id = "google-t5/t5-small"
+config = AutoConfig.from_pretrained(model_id)
+
+print("Model type:", config.model_type)
+print("Architecture:", config.architectures)
+print("Hidden size:", getattr(config, "d_model", None))
+print("Encoder layers:", getattr(config, "num_layers", None))
+print("Attention heads:", getattr(config, "num_heads", None))
+```
+
+Configuration field names vary between model families. Use `getattr` when comparing unrelated configurations.
+
+### 8.1 Load an encoder model
+
+```python
+import torch
+from transformers import AutoTokenizer, AutoModel
+
+model_id = "distilbert/distilbert-base-uncased"
+
+tokenizer = AutoTokenizer.from_pretrained(model_id)
+model = AutoModel.from_pretrained(model_id)
+
+inputs = tokenizer(
+    "Transformers learn relationships between tokens.",
+    return_tensors="pt"
+)
+
+with torch.no_grad():
+    outputs = model(**inputs)
+
+print("Input shape:", inputs["input_ids"].shape)
+print("Hidden-state shape:", outputs.last_hidden_state.shape)
+```
+
+`last_hidden_state` contains a vector for each input token. It is not automatically a sentence-level classification result.
+
+### 8.2 Load a text-generation model
+
+```python
+from transformers import AutoTokenizer, AutoModelForCausalLM
+
+model_id = "sshleifer/tiny-gpt2"
+
+tokenizer = AutoTokenizer.from_pretrained(model_id)
+model = AutoModelForCausalLM.from_pretrained(model_id)
+
+prompt = "A database administrator should monitor"
+inputs = tokenizer(prompt, return_tensors="pt")
+
+output_ids = model.generate(
+    **inputs,
+    max_new_tokens=40,
+    do_sample=False
+)
+
+print(tokenizer.decode(output_ids[0], skip_special_tokens=True))
+```
+
+The tiny model is suitable for a quick API demonstration, not for judging production-quality generation.
+
+## 9. Practical lab: compare architecture families
+
+**Goal:** Identify the architecture and output type of three pretrained models.
+
+1. Load an encoder model with `AutoModel`.
+2. Load a causal language model with `AutoModelForCausalLM`.
+3. Load a sequence-to-sequence model with `AutoModelForSeq2SeqLM`.
+4. Print each configuration's model type and architecture.
+5. Tokenize one suitable input for each model.
+6. Inspect output tensor names and shapes.
+
+Example loading pattern:
+
+```python
+from transformers import (
+    AutoTokenizer,
+    AutoModel,
+    AutoModelForCausalLM,
+    AutoModelForSeq2SeqLM,
+)
+
+encoder_id = "distilbert/distilbert-base-uncased"
+causal_id = "sshleifer/tiny-gpt2"
+seq2seq_id = "google-t5/t5-small"
+
+encoder = AutoModel.from_pretrained(encoder_id)
+causal = AutoModelForCausalLM.from_pretrained(causal_id)
+seq2seq = AutoModelForSeq2SeqLM.from_pretrained(seq2seq_id)
+
+print(type(encoder).__name__)
+print(type(causal).__name__)
+print(type(seq2seq).__name__)
+```
+
+## 10. Troubleshooting
+
+| Problem | Likely cause | What to check |
+|---|---|---|
+| Model download fails | Network or repository access | Connectivity, model ID, authentication |
+| Out-of-memory error | Model or batch too large | Smaller model, batch, or sequence length |
+| Wrong AutoModel class | Architecture mismatch | Use the correct task-specific class |
+| Unexpected output shape | Different model configuration | Inspect config and output fields |
+| Padding affects results | Missing attention mask | Pass tokenizer-generated attention mask |
+
+## 11. Knowledge check
+
+1. What is a transformer?
+2. Why can transformer training be more parallelisable than RNN training?
+3. What does an encoder produce?
+4. Why does a decoder use causal masking?
+5. What is a sequence-to-sequence task?
+6. What is teacher forcing?
+7. What is cross-attention used for?
+8. Which architecture family is commonly used for text generation?
+9. Does every transformer generate text?
+10. What does a hidden-state tensor represent?
+
+### Suggested answers
+
+1. A neural-network architecture based heavily on attention and feed-forward blocks.
+2. Attention can process sequence positions together rather than relying on a recurrent state chain.
+3. Contextual representations of the input tokens.
+4. To prevent a token from using future target tokens.
+5. A task mapping one sequence to another, potentially with a different length.
+6. Supplying the correct previous target token during training.
+7. It lets decoder positions use representations from the encoder input.
+8. Decoder-only models are common for autoregressive generation.
+9. No; transformers also support classification, retrieval, translation and other tasks.
+10. A vector representation for each token position after a model layer.
+
+## 12. Study checklist
+
+- [ ] Explain the high-level transformer pipeline.
+- [ ] Distinguish token IDs, embeddings and hidden states.
+- [ ] Draw encoder-only, decoder-only and encoder-decoder diagrams.
+- [ ] Explain causal masking and teacher forcing.
+- [ ] Load each model family using the correct Hugging Face class.
+- [ ] Inspect tensor shapes and model configuration.
+
+## 13. References
+
+- [Attention Is All You Need](https://arxiv.org/abs/1706.03762)
+- [Hugging Face Transformers documentation](https://huggingface.co/docs/transformers)
+- [PyTorch documentation](https://pytorch.org/docs/stable/index.html)

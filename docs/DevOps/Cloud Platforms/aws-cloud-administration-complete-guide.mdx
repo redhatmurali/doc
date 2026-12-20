@@ -1,0 +1,1119 @@
+---
+title: AWS Cloud Administration
+description: Practical AWS cloud engineering and administration covering IAM, networking, compute, storage, databases, security, monitoring, automation and operations.
+sidebar_position: 5
+---
+
+# AWS Cloud Administration
+
+This guide covers the AWS services and operational skills commonly needed by cloud engineers, DevOps engineers, system administrators and infrastructure professionals. The goal is to understand the core services, deploy secure workloads, operate infrastructure and troubleshoot real environments.
+
+AWS changes frequently. Confirm service limits, regional availability, pricing and recommended configurations in the official documentation before implementing production systems.
+
+## 1. AWS fundamentals
+
+### 1.1 What is AWS?
+
+Amazon Web Services (AWS) is a cloud platform that provides on-demand infrastructure and managed services, including compute, networking, storage, databases, security, monitoring, analytics and automation.
+
+### 1.2 Cloud service models
+
+- **IaaS:** Virtual machines, networks and storage that you configure and operate.
+- **PaaS:** Managed platforms that reduce infrastructure administration.
+- **SaaS:** Complete applications delivered as a service.
+
+### 1.3 AWS global infrastructure
+
+Understand these terms:
+
+- **Region:** A separate geographic area containing multiple Availability Zones.
+- **Availability Zone (AZ):** An isolated location within a Region, made up of one or more data centres.
+- **Edge location:** A point of presence used by services such as CloudFront.
+- **Local Zones and Wavelength Zones:** Infrastructure extensions for specific latency or location requirements.
+- **Regional service:** A service whose resources are managed within a Region.
+- **Global service:** A service with global scope, such as IAM.
+
+Choose Regions based on latency, service availability, data residency, resilience and cost.
+
+### 1.4 AWS account structure
+
+Learn:
+
+- AWS account and root user.
+- IAM users, groups, roles and policies.
+- AWS Organizations.
+- Organizational Units (OUs).
+- Service Control Policies (SCPs).
+- Account-level billing and security boundaries.
+- Multi-account landing-zone design.
+
+Use separate accounts for production, non-production, security and shared services where the operating model justifies it.
+
+## 2. AWS account setup and access
+
+### 2.1 Secure the root user
+
+- Protect root credentials with strong authentication.
+- Enable MFA.
+- Do not use the root user for daily administration.
+- Avoid creating root access keys.
+- Maintain controlled emergency access procedures.
+- Review root-user activity and security notifications.
+
+### 2.2 AWS Management Console
+
+Learn to navigate:
+
+- Services and search.
+- Region selector.
+- Account menu.
+- Resource identifiers and tags.
+- CloudShell.
+- Billing and Cost Management.
+- IAM and security dashboards.
+
+Always verify the selected account and Region before creating, modifying or deleting resources.
+
+### 2.3 AWS CLI
+
+Install and configure AWS CLI v2 using the official instructions.
+
+```bash
+aws --version
+aws configure
+aws sts get-caller-identity
+aws configure list
+aws ec2 describe-regions
+```
+
+Use named profiles for separate accounts and environments:
+
+```bash
+aws configure --profile development
+aws sts get-caller-identity --profile development
+aws s3 ls --profile development
+```
+
+Prefer IAM Identity Center, role assumption or workload identity over long-lived access keys when available.
+
+### 2.4 Credentials and authentication
+
+Understand:
+
+- IAM Identity Center.
+- Federation and SAML/OIDC.
+- Role assumption and STS.
+- Temporary security credentials.
+- Instance profiles.
+- Task roles.
+- EKS Pod Identity or IRSA, depending on the selected EKS configuration.
+- Credential providers and credential precedence.
+
+Never place access keys in source code, container images, public repositories or application logs.
+
+## 3. Identity and Access Management (IAM)
+
+IAM is one of the most important AWS topics. Learn it before deploying production infrastructure.
+
+### 3.1 IAM components
+
+| Component | Purpose |
+| --- | --- |
+| User | Identity for a person or legacy use case. |
+| Group | Collection of IAM users. |
+| Role | Assumable identity for users, services or federated principals. |
+| Policy | JSON document defining permissions. |
+| Trust policy | Defines who or what can assume a role. |
+| Permission boundary | Maximum permissions an identity-based policy can grant. |
+| SCP | Organization-level guardrail that limits permissions available in member accounts. |
+
+### 3.2 Policy structure
+
+A policy commonly contains:
+
+- `Version`
+- `Statement`
+- `Effect`
+- `Action` or `NotAction`
+- `Resource` or `NotResource`
+- Optional `Condition`
+- Optional `Principal` in resource-based policies and trust policies
+
+Example read-only S3 policy for a specific bucket:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket"
+      ],
+      "Resource": "arn:aws:s3:::example-bucket"
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject"
+      ],
+      "Resource": "arn:aws:s3:::example-bucket/*"
+    }
+  ]
+}
+```
+
+### 3.3 IAM skills to master
+
+- Identity-based and resource-based policies.
+- Trust relationships.
+- Managed and inline policies.
+- Policy evaluation logic and explicit deny.
+- Least-privilege permission design.
+- Cross-account access.
+- Role chaining and session duration.
+- Conditions using tags, source IP and other supported context keys.
+- Access Analyzer.
+- IAM credential and access-key reviews.
+- Permission boundaries and SCPs.
+
+### 3.4 IAM operational checks
+
+```bash
+aws iam list-users
+aws iam list-roles
+aws iam list-policies --scope Local
+aws iam get-account-summary
+aws sts get-caller-identity
+```
+
+Do not grant `AdministratorAccess` as a routine workaround for permission errors. Identify the missing action and resource, then grant only what is required.
+
+## 4. Virtual Private Cloud (VPC) and networking
+
+VPC networking is a core AWS administration skill.
+
+### 4.1 VPC components
+
+Understand:
+
+- VPC CIDR blocks.
+- Public and private subnets.
+- Availability Zones.
+- Route tables.
+- Internet Gateway (IGW).
+- NAT Gateway and NAT instances.
+- Elastic IP addresses.
+- Security Groups.
+- Network ACLs.
+- VPC endpoints.
+- DHCP options and DNS settings.
+- VPC peering.
+- Transit Gateway.
+- VPN and Direct Connect.
+
+### 4.2 Example network layout
+
+A common multi-AZ architecture:
+
+```text
+                         Internet
+                            |
+                     Internet Gateway
+                            |
+              +-------------+-------------+
+              |             VPC           |
+              |                           |
+          Public Subnet A             Public Subnet B
+          AZ-a                        AZ-b
+          Load Balancer               Load Balancer
+          NAT Gateway                 NAT Gateway
+              |                           |
+          Private Subnet A            Private Subnet B
+          Application                 Application
+              |                           |
+          Private Data Subnet A       Private Data Subnet B
+          Database                    Database
+```
+
+This is a conceptual pattern. Actual routing, load-balancer placement and subnet design depend on the service architecture.
+
+### 4.3 Subnet and routing administration
+
+Learn:
+
+- CIDR planning and IP address allocation.
+- Public versus private route tables.
+- Default routes.
+- Route propagation.
+- Longest-prefix route selection.
+- NAT routing and availability.
+- VPC DNS resolution and hostnames.
+- Multi-AZ subnet design.
+
+Useful commands:
+
+```bash
+aws ec2 describe-vpcs
+aws ec2 describe-subnets
+aws ec2 describe-route-tables
+aws ec2 describe-internet-gateways
+aws ec2 describe-nat-gateways
+```
+
+### 4.4 Security Groups and Network ACLs
+
+| Feature | Security Group | Network ACL |
+| --- | --- | --- |
+| Scope | Network interface/resource association | Subnet |
+| State | Stateful | Stateless |
+| Rules | Allow rules | Allow and deny rules |
+| Return traffic | Automatically allowed for tracked connections | Must be allowed by rules in both directions |
+
+Use Security Groups as the primary workload-level network control. Use Network ACLs for subnet-level controls where a clear requirement exists.
+
+### 4.5 VPC endpoints
+
+Understand:
+
+- Gateway endpoints for supported services such as S3 and DynamoDB.
+- Interface endpoints powered by AWS PrivateLink.
+- Endpoint policies.
+- Private DNS.
+- Security Group requirements for interface endpoints.
+
+Endpoints can reduce public internet dependency and support private service access.
+
+### 4.6 Hybrid and multi-VPC networking
+
+Learn:
+
+- Site-to-Site VPN.
+- Client VPN.
+- AWS Direct Connect.
+- Transit Gateway.
+- VPC peering limitations.
+- PrivateLink service and endpoint patterns.
+- Hybrid DNS resolution.
+- Route 53 Resolver endpoints.
+- Network segmentation and inspection.
+
+## 5. Compute services
+
+### 5.1 Amazon EC2
+
+EC2 provides virtual servers with configurable CPU, memory, storage and networking.
+
+Learn:
+
+- Instance families and sizing.
+- AMIs.
+- Key pairs and access methods.
+- User data and cloud-init.
+- Instance profiles.
+- Security Groups.
+- EBS volumes.
+- Elastic Network Interfaces.
+- Elastic IPs.
+- Placement groups.
+- Dedicated Hosts and tenancy options.
+- Instance lifecycle and purchasing models.
+
+Common commands:
+
+```bash
+aws ec2 describe-instances
+aws ec2 describe-images --owners self
+aws ec2 describe-instance-types
+aws ec2 start-instances --instance-ids i-EXAMPLE
+aws ec2 stop-instances --instance-ids i-EXAMPLE
+```
+
+### 5.2 EC2 administration
+
+On Linux instances, know how to:
+
+- Connect securely using approved access methods.
+- Patch operating systems.
+- Configure users, SSH and sudo.
+- Manage systemd services.
+- Monitor CPU, memory, disks and network.
+- Configure EBS filesystems and mounts.
+- Apply instance metadata service protections.
+- Use Systems Manager for fleet administration.
+- Create and test AMIs and snapshots.
+
+Prefer Systems Manager Session Manager where it fits the access model, reducing the need for inbound SSH exposure.
+
+### 5.3 Auto Scaling
+
+Learn:
+
+- Launch templates.
+- Auto Scaling Groups.
+- Desired, minimum and maximum capacity.
+- Scaling policies.
+- Health checks.
+- Instance refresh.
+- Lifecycle hooks.
+- Multi-AZ distribution.
+- Integration with load balancers.
+
+### 5.4 Load balancing
+
+| Type | Typical use |
+| --- | --- |
+| Application Load Balancer | HTTP/HTTPS and application-layer routing. |
+| Network Load Balancer | High-performance TCP, UDP and TLS use cases. |
+| Gateway Load Balancer | Deploying and scaling network virtual appliances. |
+| Classic Load Balancer | Legacy load-balancing environments. |
+
+Understand listeners, target groups, health checks, routing rules, TLS certificates, cross-zone behavior and access logs.
+
+## 6. AWS storage services
+
+### 6.1 Amazon S3
+
+S3 is object storage used for files, backups, logs, static assets, data lakes and application objects.
+
+Learn:
+
+- Buckets and objects.
+- Storage classes.
+- Versioning.
+- Lifecycle policies.
+- Encryption.
+- Bucket policies.
+- Block Public Access.
+- Object Lock and retention.
+- Replication.
+- Event notifications.
+- Access points.
+- Presigned URLs.
+- Multipart uploads.
+- Inventory and access logging.
+
+CLI examples:
+
+```bash
+aws s3 ls
+aws s3 mb s3://example-bucket
+aws s3 cp backup.tar.gz s3://example-bucket/backups/
+aws s3 sync ./site s3://example-bucket/site/
+aws s3api get-bucket-versioning --bucket example-bucket
+```
+
+Production checklist:
+
+- Block unintended public access.
+- Use least-privilege bucket and identity policies.
+- Enable appropriate encryption.
+- Define retention and lifecycle rules.
+- Enable versioning where recovery requires it.
+- Test restoration and replication assumptions.
+- Monitor requests, storage and data transfer costs.
+
+### 6.2 Amazon EBS
+
+EBS provides block storage for EC2.
+
+Understand:
+
+- Volume types and performance characteristics.
+- IOPS and throughput.
+- Encryption and KMS.
+- Snapshots.
+- Volume resizing.
+- Filesystem expansion.
+- Multi-Attach limitations and supported configurations.
+- Snapshot lifecycle and restore testing.
+
+### 6.3 Amazon EFS
+
+EFS provides managed shared file storage.
+
+Learn:
+
+- File systems and mount targets.
+- NFS access.
+- Security Groups.
+- Access points.
+- Performance and throughput modes.
+- Lifecycle management.
+- Backup and restore.
+
+### 6.4 Other storage services
+
+Understand use cases for:
+
+- FSx family for managed file systems.
+- AWS Backup for centralized backup management.
+- Storage Gateway for hybrid storage integration.
+- S3 Glacier storage classes for archive use cases.
+
+## 7. AWS database services
+
+### 7.1 Amazon RDS
+
+RDS is a managed relational database service.
+
+Learn supported engines and operational differences, including PostgreSQL, MySQL, MariaDB, Oracle and SQL Server where available.
+
+Core administration:
+
+- DB instances and instance classes.
+- Subnet groups.
+- Security Groups.
+- Parameter and option groups.
+- Storage and IOPS.
+- Automated backups and retention.
+- Manual snapshots.
+- Multi-AZ deployments.
+- Read replicas.
+- Maintenance windows.
+- Engine upgrades.
+- Monitoring and Performance Insights capabilities.
+- Encryption with KMS.
+
+### 7.2 Amazon Aurora
+
+Understand:
+
+- Aurora architecture and cluster storage.
+- Writer and reader instances.
+- Cluster and instance endpoints.
+- Failover behavior.
+- Aurora replicas.
+- Backup and recovery.
+- Serverless options and scaling behavior.
+- PostgreSQL and MySQL compatibility differences.
+
+### 7.3 Other database services
+
+| Service | Purpose |
+| --- | --- |
+| DynamoDB | Managed NoSQL key-value and document database. |
+| ElastiCache | Managed in-memory caching, including supported Redis OSS/Valkey and Memcached options. |
+| Redshift | Cloud data warehouse. |
+| DocumentDB | Managed document database service with MongoDB compatibility. |
+| Neptune | Graph database. |
+| MemoryDB | Durable in-memory database service. |
+
+Choose a database based on data model, consistency, latency, availability, operational needs and total cost—not simply because it is managed.
+
+## 8. Containers and Kubernetes on AWS
+
+### 8.1 Amazon ECR
+
+Learn:
+
+- Private and public repositories.
+- Image push and pull.
+- Repository policies.
+- Image scanning capabilities.
+- Lifecycle policies.
+- Immutable tags where appropriate.
+- Cross-account access.
+
+```bash
+aws ecr describe-repositories
+aws ecr list-images --repository-name application
+```
+
+### 8.2 Amazon ECS
+
+Understand:
+
+- Clusters.
+- Task definitions.
+- Tasks and services.
+- EC2 and Fargate launch options.
+- Service discovery.
+- Load balancer integration.
+- Task execution role versus task role.
+- Deployment and scaling.
+
+### 8.3 AWS Fargate
+
+Fargate provides serverless compute for supported container services. Learn its resource sizing, networking, storage, IAM and pricing model.
+
+### 8.4 Amazon EKS
+
+EKS is AWS's managed Kubernetes service.
+
+Learn:
+
+- EKS control plane and cluster lifecycle.
+- Managed and self-managed node groups.
+- Fargate profiles.
+- VPC CNI and Pod IP allocation.
+- Cluster access and authentication.
+- IAM integration and workload identity.
+- EKS add-ons.
+- CoreDNS and kube-proxy.
+- EBS and EFS CSI drivers.
+- Load balancer controller.
+- Cluster upgrades.
+- Logging and monitoring.
+- Backup and disaster recovery.
+
+Kubernetes fundamentals should be learned before deep EKS administration. Use the separate Kubernetes Administration guide for core Kubernetes operations.
+
+## 9. DNS, CDN and edge services
+
+### 9.1 Amazon Route 53
+
+Learn:
+
+- Hosted zones.
+- Public and private DNS.
+- Record types.
+- Alias records.
+- Health checks.
+- Routing policies: simple, weighted, latency-based, failover, geolocation and geoproximity where applicable.
+- DNSSEC.
+- Resolver endpoints and forwarding rules.
+- Domain registration and delegation.
+
+### 9.2 Amazon CloudFront
+
+Understand:
+
+- Distributions and origins.
+- Origin Access Control for private S3 origins.
+- Cache behaviors and policies.
+- TTL and invalidation.
+- HTTPS and certificates.
+- Geographic restrictions.
+- Signed URLs and cookies.
+- Origin failover.
+- Logging and monitoring.
+
+### 9.3 AWS WAF and Shield
+
+Learn how AWS WAF web ACLs, managed rule groups, custom rules, rate-based rules and logging work. Understand the DDoS protection capabilities and service tiers of AWS Shield.
+
+## 10. Security services
+
+### 10.1 AWS KMS
+
+Learn:
+
+- Customer managed keys.
+- AWS managed keys.
+- Key policies and IAM permissions.
+- Grants.
+- Rotation.
+- Encryption context.
+- Multi-Region keys.
+- Key deletion and recovery windows.
+
+### 10.2 Secrets Manager and Systems Manager Parameter Store
+
+Use these services to manage application secrets and configuration. Understand encryption, access policies, rotation, versioning, caching and application integration.
+
+### 10.3 Security monitoring services
+
+| Service | Purpose |
+| --- | --- |
+| CloudTrail | Records supported account and API activity. |
+| GuardDuty | Threat detection using supported data sources. |
+| Security Hub | Central security posture and findings management. |
+| Inspector | Vulnerability and exposure management for supported resources. |
+| Config | Resource configuration recording and compliance evaluation. |
+| Macie | Discovers and helps protect sensitive data in S3. |
+| Detective | Helps investigate and analyze security findings. |
+| IAM Access Analyzer | Identifies external access and other policy findings. |
+
+### 10.4 Security operations
+
+- Centralize security logs.
+- Protect log storage from alteration.
+- Review findings and assign owners.
+- Use least-privilege roles.
+- Enforce encryption.
+- Patch operating systems and workloads.
+- Scan container images and dependencies.
+- Review public exposure.
+- Test incident response and credential rotation.
+
+## 11. Monitoring and logging
+
+### 11.1 Amazon CloudWatch
+
+Learn:
+
+- Metrics and namespaces.
+- Dimensions.
+- Dashboards.
+- Alarms.
+- Logs and log groups.
+- Metric filters.
+- Logs Insights.
+- Agent installation and configuration.
+- Custom metrics.
+- Retention policies.
+- Event-driven integrations.
+
+CLI examples:
+
+```bash
+aws cloudwatch list-metrics
+aws logs describe-log-groups
+aws cloudwatch describe-alarms
+```
+
+### 11.2 CloudTrail
+
+Use CloudTrail to investigate who made an API call, when it occurred and which supported request details were recorded.
+
+Understand:
+
+- Event history.
+- Trails.
+- Organization trails.
+- Management and data events.
+- CloudTrail Lake.
+- Log integrity validation.
+- Centralized log storage.
+
+### 11.3 Operational observability
+
+Monitor:
+
+- EC2 CPU, disk, memory and network.
+- Load balancer request count, latency and target health.
+- RDS connections, storage, CPU and replication health.
+- S3 request and storage metrics.
+- EKS node, Pod and control-plane signals.
+- Application logs, traces and service-level indicators.
+
+Use Prometheus and Grafana where they fit the architecture, including managed AWS options or self-managed deployments.
+
+## 12. Infrastructure as Code
+
+### 12.1 AWS CloudFormation
+
+Learn:
+
+- Templates and stacks.
+- Parameters and outputs.
+- Resources and intrinsic functions.
+- Mappings and conditions.
+- Change sets.
+- Nested stacks.
+- StackSets.
+- Drift detection.
+- Rollback and failure recovery.
+
+### 12.2 Terraform for AWS
+
+Learn:
+
+- AWS provider configuration.
+- Authentication through roles and profiles.
+- VPC and subnet provisioning.
+- EC2, IAM and S3 resources.
+- RDS and load balancer resources.
+- Modules and remote state.
+- State locking.
+- Plan review and controlled apply.
+- Import and drift management.
+- CI/CD integration.
+
+Terraform should be learned as a separate IaC skill, then applied to AWS resources.
+
+### 12.3 AWS CDK
+
+Understand constructs, stacks, apps, synthesis and deployment. Learn one primary IaC approach well before trying to master all of them.
+
+## 13. Automation and systems management
+
+### 13.1 AWS Systems Manager
+
+Important capabilities:
+
+- Session Manager.
+- Run Command.
+- Automation.
+- Patch Manager.
+- State Manager.
+- Parameter Store.
+- Inventory.
+- Maintenance Windows.
+- Fleet Manager.
+
+### 13.2 EventBridge and automation
+
+Learn:
+
+- Event buses and rules.
+- Event patterns and schedules.
+- Targets and permissions.
+- Integration with Lambda, SSM and other supported services.
+- Retry behavior and dead-letter queues.
+
+### 13.3 AWS Lambda
+
+Understand:
+
+- Functions and runtimes.
+- Execution roles.
+- Environment variables.
+- Layers.
+- Event sources.
+- Concurrency.
+- Timeouts and memory.
+- VPC connectivity.
+- Logging and tracing.
+- Deployment packages and container images.
+
+### 13.4 Scripting and SDKs
+
+Use Bash, Python and Boto3 for routine operations.
+
+Example:
+
+```python
+import boto3
+
+session = boto3.Session(profile_name="development", region_name="ap-south-1")
+ec2 = session.client("ec2")
+
+response = ec2.describe_instances()
+
+for reservation in response["Reservations"]:
+    for instance in reservation["Instances"]:
+        print(
+            instance["InstanceId"],
+            instance["State"]["Name"],
+            instance.get("InstanceType")
+        )
+```
+
+Use pagination for APIs that return paginated results. Handle exceptions, retries and credentials securely.
+
+## 14. CI/CD and deployment services
+
+Understand the purpose and integration of:
+
+- CodeCommit, where available and suitable.
+- CodeBuild.
+- CodeDeploy.
+- CodePipeline.
+- ECR.
+- S3 artifact storage.
+- IAM deployment roles.
+- OIDC federation from external CI systems.
+
+Also learn how GitHub Actions, GitLab CI/CD, Jenkins or Woodpecker CI can deploy to AWS using short-lived role credentials.
+
+A typical pipeline:
+
+1. Commit source code.
+2. Run tests and security checks.
+3. Build an artifact or container image.
+4. Scan and publish the image.
+5. Deploy to a staging environment.
+6. Run validation tests.
+7. Promote through an approval-controlled production deployment.
+8. Monitor and roll back when required.
+
+## 15. Serverless and application integration
+
+Learn the purpose and basic operation of:
+
+- API Gateway.
+- Lambda.
+- Step Functions.
+- SQS.
+- SNS.
+- EventBridge.
+- AppSync where relevant.
+- Amazon Cognito where application identity is required.
+
+Understand asynchronous messaging, retries, idempotency, dead-letter queues, throttling and distributed failure handling.
+
+## 16. Backup, disaster recovery and resilience
+
+### 16.1 AWS Backup
+
+Learn:
+
+- Backup plans and rules.
+- Backup vaults.
+- Resource assignments.
+- Lifecycle and retention.
+- Cross-account and cross-Region copies.
+- Vault access policies and protection.
+- Restore testing.
+
+### 16.2 Recovery strategies
+
+Understand common disaster recovery approaches:
+
+- Backup and restore.
+- Pilot light.
+- Warm standby.
+- Multi-site active/active.
+
+Compare recovery time objective (RTO), recovery point objective (RPO), cost and operational complexity.
+
+### 16.3 Service-level recovery
+
+Plan and test recovery for:
+
+- EC2 and EBS.
+- S3 objects and bucket configuration.
+- RDS and Aurora.
+- EFS and supported file systems.
+- EKS cluster configuration and persistent application data.
+- IAM and network configuration.
+- DNS and traffic routing.
+
+A snapshot alone does not prove application consistency. Test complete service restoration, application validation and access recovery.
+
+## 17. Cost management and optimization
+
+Learn:
+
+- AWS Pricing Calculator.
+- Cost Explorer.
+- Budgets and alerts.
+- Cost and Usage Reports.
+- Savings Plans.
+- Reserved Instances where applicable.
+- Spot Instances.
+- Compute Optimizer.
+- S3 lifecycle and storage-class analysis.
+- Rightsizing.
+- Data transfer costs.
+- NAT Gateway and load balancer costs.
+- Tag-based cost allocation.
+
+Cost controls:
+
+- Apply owner, application, environment and cost-centre tags.
+- Remove unused resources.
+- Right-size instances and databases.
+- Review idle load balancers, volumes and public IP resources.
+- Set budgets and anomaly alerts.
+- Estimate costs before deploying.
+- Review cross-AZ and internet data transfer.
+
+## 18. AWS Well-Architected Framework
+
+Learn the six pillars:
+
+1. Operational Excellence.
+2. Security.
+3. Reliability.
+4. Performance Efficiency.
+5. Cost Optimization.
+6. Sustainability.
+
+Use the framework to review architectures, identify risks and prioritize improvements. A design should be evaluated against workload requirements rather than blindly applying a generic reference architecture.
+
+## 19. Production architecture patterns
+
+### 19.1 Highly available web application
+
+Typical building blocks:
+
+- Route 53.
+- CloudFront and WAF where appropriate.
+- Application Load Balancer.
+- EC2 Auto Scaling, ECS or EKS.
+- Private application subnets across multiple AZs.
+- RDS or Aurora with an appropriate HA configuration.
+- S3 for object storage.
+- CloudWatch and CloudTrail.
+- IAM roles and Secrets Manager.
+
+### 19.2 Secure multi-account environment
+
+Typical building blocks:
+
+- AWS Organizations.
+- Separate workload and security accounts.
+- IAM Identity Center.
+- SCP guardrails.
+- Centralized CloudTrail and security findings.
+- Shared networking and DNS patterns.
+- Centralized backup and logging.
+
+### 19.3 Hybrid infrastructure
+
+Typical building blocks:
+
+- VPCs and private subnets.
+- Site-to-Site VPN or Direct Connect.
+- Transit Gateway where appropriate.
+- Route 53 Resolver.
+- Centralized identity and logging.
+- Defined routing, DNS and security boundaries.
+
+## 20. Troubleshooting AWS services
+
+### 20.1 EC2 connection failure
+
+Check:
+
+- Instance state and status checks.
+- Correct public/private access path.
+- Route table and internet/NAT/VPN path.
+- Security Group rules.
+- Network ACL rules.
+- Operating system firewall.
+- SSH or Session Manager configuration.
+- Key, user and operating-system permissions.
+
+### 20.2 EC2 cannot access the internet
+
+Check:
+
+- Subnet route table.
+- Internet Gateway for public routing.
+- NAT Gateway and its public subnet route for private outbound IPv4 access.
+- Security Group egress.
+- Network ACL return traffic.
+- DNS resolution.
+- Proxy or host firewall configuration.
+
+### 20.3 S3 AccessDenied
+
+Check:
+
+- Caller identity.
+- Identity-based policy.
+- Bucket policy.
+- SCP and permissions boundary.
+- VPC endpoint policy.
+- KMS key policy and grants for encrypted objects.
+- Explicit deny conditions.
+- Object ownership and access configuration.
+
+### 20.4 RDS connectivity failure
+
+Check:
+
+- DB instance or cluster status.
+- Endpoint and port.
+- VPC and subnet group.
+- Security Group ingress.
+- Network routing and DNS.
+- TLS and database authentication.
+- Database connection limits and engine logs.
+
+### 20.5 IAM AccessDenied
+
+Use the error details and policy evaluation tools where available. Inspect identity policy, resource policy, trust policy, SCP, permission boundary, session policy and explicit denies. Avoid solving the issue by granting broad administrator permissions.
+
+## 21. AWS administration runbooks
+
+### Daily checks
+
+- Review CloudWatch alarms and service health.
+- Check critical EC2 and load balancer health.
+- Review RDS status and storage capacity.
+- Check EKS or ECS workload health.
+- Review security findings.
+- Confirm backup jobs and failures.
+- Review unexpected cost or resource changes.
+
+### Weekly checks
+
+- Review IAM access and unused credentials.
+- Check patch compliance.
+- Review public exposure and security group changes.
+- Review capacity and performance trends.
+- Check backup retention and replication.
+- Review cost anomalies and unused resources.
+
+### Monthly or scheduled checks
+
+- Test restore procedures.
+- Review architecture and Well-Architected risks.
+- Review account guardrails and SCPs.
+- Review service quotas.
+- Validate incident and disaster recovery procedures.
+- Plan OS, database and Kubernetes upgrades.
+- Review access and key rotation.
+
+## 22. Hands-on AWS labs and projects
+
+Use a sandbox account with budgets and alerts. Clean up billable resources after each lab.
+
+1. **Account security:** Secure the root user, enable MFA and configure a role-based administrator workflow.
+2. **IAM least privilege:** Create a role that can read objects from one S3 bucket only; test allowed and denied actions.
+3. **VPC design:** Create a VPC with public and private subnets across two Availability Zones.
+4. **EC2 administration:** Launch Linux instances, configure access, install a web server and monitor the host.
+5. **Load balancing:** Place application instances behind an ALB and configure health checks.
+6. **S3 operations:** Configure versioning, encryption, lifecycle and restricted access.
+7. **RDS deployment:** Deploy a test PostgreSQL or MySQL database in private subnets and connect securely from an application host.
+8. **Monitoring:** Create CloudWatch dashboards, alarms and log queries.
+9. **Systems Manager:** Register managed instances and use Session Manager and Run Command.
+10. **Infrastructure as Code:** Build a VPC and application infrastructure with Terraform or CloudFormation.
+11. **Container deployment:** Build an image, publish it to ECR and deploy using ECS or EKS.
+12. **Backup and recovery:** Back up a test workload and restore it into a separate recovery environment.
+13. **Serverless workflow:** Build an API Gateway and Lambda endpoint with logging and least-privilege access.
+14. **Cost review:** Use Cost Explorer and tags to identify and explain the cost of a test environment.
+
+## 23. What to master first
+
+### Must learn
+
+- AWS global infrastructure, accounts and Regions.
+- IAM, roles, policies, STS and MFA.
+- VPC, subnets, route tables and Security Groups.
+- EC2 and Linux instance administration.
+- S3, EBS and storage fundamentals.
+- Load balancers and Auto Scaling.
+- CloudWatch and CloudTrail.
+- AWS CLI and role-based authentication.
+- Backup, restore and cost awareness.
+
+### Next-level cloud engineering
+
+- RDS and Aurora.
+- Route 53 and CloudFront.
+- KMS, Secrets Manager and Systems Manager.
+- Terraform or CloudFormation.
+- ECR, ECS and EKS.
+- Lambda, API Gateway and EventBridge.
+- Organizations and multi-account governance.
+- Security services and incident response.
+- Hybrid networking and disaster recovery.
+
+### Suggested learning sequence
+
+1. Cloud fundamentals and account security.
+2. IAM and AWS CLI.
+3. VPC and networking.
+4. EC2 and Linux operations.
+5. S3, EBS and EFS.
+6. Load balancing and Auto Scaling.
+7. RDS and database operations.
+8. CloudWatch, CloudTrail and security.
+9. Terraform and automation.
+10. Containers, EKS and serverless.
+11. Backup, disaster recovery and cost optimization.
+
+## 24. Official AWS documentation
+
+- [AWS Documentation](https://docs.aws.amazon.com/)
+- [Getting Started with AWS](https://aws.amazon.com/getting-started/)
+- [AWS CLI User Guide](https://docs.aws.amazon.com/cli/latest/userguide/)
+- [IAM User Guide](https://docs.aws.amazon.com/IAM/latest/UserGuide/)
+- [Amazon VPC Documentation](https://docs.aws.amazon.com/vpc/)
+- [Amazon EC2 Documentation](https://docs.aws.amazon.com/ec2/)
+- [Amazon S3 Documentation](https://docs.aws.amazon.com/s3/)
+- [Amazon RDS Documentation](https://docs.aws.amazon.com/rds/)
+- [Amazon EKS Documentation](https://docs.aws.amazon.com/eks/)
+- [Amazon CloudWatch Documentation](https://docs.aws.amazon.com/cloudwatch/)
+- [AWS Well-Architected Framework](https://docs.aws.amazon.com/wellarchitected/latest/framework/welcome.html)
+- [AWS Pricing Calculator](https://calculator.aws/)
+
+---
+
+**Administration principle:** secure the account first, design the network deliberately, use roles instead of long-lived credentials, automate repeatable infrastructure, monitor every critical workload and test recovery before relying on it.

@@ -1,0 +1,1696 @@
+---
+title: Asterisk Complete Practical Guide
+description: Practical reference for Asterisk PBX, SIP, PJSIP, dialplans, extensions, trunks, voicemail, IVR, security, monitoring, high availability and troubleshooting.
+sidebar_position: 1
+---
+
+# Asterisk Complete Practical Guide
+
+## 1. Introduction to Asterisk
+
+**Asterisk** is an open-source communications framework used to build IP PBX systems, VoIP gateways, call-routing platforms, voicemail systems, IVR applications, conference services and other real-time communications solutions.
+
+It can connect SIP phones, softphones, SIP trunks, analog/digital telephony interfaces and applications through its modular architecture.
+
+### Common use cases
+
+- Business IP PBX.
+- Internal extension calling.
+- SIP trunk connectivity.
+- Inbound and outbound call routing.
+- Interactive Voice Response (IVR).
+- Voicemail and voicemail-to-email workflows.
+- Call queues and agent distribution.
+- Call recording.
+- Conference bridges.
+- Automated announcements.
+- CRM and helpdesk telephony integration.
+- Call detail records and reporting.
+
+### Asterisk is not a complete contact-centre suite by itself
+
+Asterisk provides the telephony engine and application interfaces. A production contact-centre solution may additionally require agent management, supervisor tools, reporting, CRM integration, workforce management and a web interface.
+
+## 2. Asterisk Architecture
+
+Asterisk is modular. Its core provides call handling and module infrastructure, while channel drivers, applications, codecs, resources and interfaces provide specific functions.
+
+### Main components
+
+| Component | Purpose |
+|---|---|
+| Asterisk core | Call processing and module management |
+| PJSIP | SIP signaling and endpoint/trunk support |
+| RTP | Real-time media transport |
+| Dialplan | Defines call-routing logic |
+| Channels | Represent communication sessions |
+| Applications | Perform actions such as answering, playback and dialing |
+| Codecs | Encode and decode audio |
+| Voicemail | Records and manages voice messages |
+| CDR | Call Detail Records |
+| CEL | Channel Event Logging |
+| AMI | Asterisk Manager Interface |
+| ARI | Asterisk REST Interface |
+| AGI | Application Gateway Interface |
+| CLI | Interactive administration and troubleshooting |
+
+### Simplified call flow
+
+```text
+SIP Phone / Softphone
+        |
+      SIP
+        |
+   PJSIP channel
+        |
+  Asterisk core
+        |
+     Dialplan
+        |
+  Routing decision
+    /    |     \
+ SIP   Voicemail  IVR
+Trunk    /        |
+        Queue   Playback
+```
+
+### Signaling and media
+
+- SIP handles session signaling such as registration, call setup and teardown.
+- RTP commonly carries audio media.
+- SDP negotiates media parameters.
+- SRTP can protect media when supported and configured end to end.
+- TLS can protect SIP signaling between compatible endpoints.
+
+Do not assume that enabling TLS automatically encrypts RTP. Signaling and media security are separate configuration concerns.
+
+## 3. Deployment Planning
+
+Before installing Asterisk, define the intended call volume, endpoints, trunks, security boundaries and recovery objectives.
+
+### Requirements to collect
+
+- Number of users and extensions.
+- Expected concurrent calls.
+- Inbound and outbound call volume.
+- SIP provider requirements.
+- Required codecs.
+- IVR and queue requirements.
+- Recording and retention requirements.
+- Number of sites and remote users.
+- Network topology and NAT behavior.
+- Emergency calling requirements.
+- Availability and recovery objectives.
+- Regulatory and privacy obligations.
+
+### Capacity planning
+
+Do not size a PBX only by the number of extensions. CPU demand depends on concurrent calls, codec conversion, conferencing, recording, transcoding and application logic.
+
+Network planning should account for both directions of RTP traffic, packet overhead, encryption, redundancy and peak concurrency.
+
+For a rough uncompressed network estimate, calculate:
+
+```text
+Total bandwidth =
+  concurrent calls × per-call network bandwidth
+```
+
+Use the codec's packetization interval and actual network overhead to calculate a realistic per-call value. Do not treat codec bitrate alone as the full IP bandwidth requirement.
+
+### Deployment models
+
+- Single Asterisk server for a small organization or lab.
+- Separate internal and external network interfaces with firewall controls.
+- Dedicated database or recording storage where the design requires it.
+- Multiple Asterisk nodes with an external routing and availability design.
+- Containerized deployment only when networking, persistence, security and operational requirements are understood.
+
+## 4. Linux Host Preparation
+
+Examples use Ubuntu/Debian-style commands. Package names, module availability and service behavior vary by distribution and Asterisk release.
+
+### Update the operating system
+
+```bash
+sudo apt update
+sudo apt upgrade -y
+sudo reboot
+```
+
+### Install common tools
+
+```bash
+sudo apt install -y \
+  curl wget ca-certificates git \
+  vim nano htop jq \
+  tcpdump tshark sngrep \
+  net-tools iproute2 dnsutils \
+  openssl
+```
+
+Useful VoIP troubleshooting tools include:
+
+- `sngrep` for SIP message flow.
+- `tcpdump` for packet capture.
+- Wireshark for detailed packet analysis.
+- `asterisk -rvvv` for the Asterisk CLI.
+- `pjsip show endpoints` for endpoint inspection.
+
+### Check host state
+
+```bash
+hostnamectl
+uname -a
+free -h
+df -h
+ip address
+ip route
+```
+
+Synchronize the system clock using a supported time service. Accurate time is important for logs, CDRs and incident investigation.
+
+## 5. Installing Asterisk
+
+Use a supported Asterisk release and the official installation instructions for the selected distribution and version.
+
+### Installation methods
+
+- Distribution packages.
+- Official Asterisk source release.
+- Vendor or platform packages that document their modifications.
+
+Package versions can lag behind upstream releases. Source builds require deliberate decisions about dependencies, module selection, upgrades and service integration.
+
+### Package installation example
+
+On distributions that provide an Asterisk package:
+
+```bash
+sudo apt install -y asterisk
+```
+
+Check the installed version:
+
+```bash
+asterisk -V
+```
+
+Check the service:
+
+```bash
+sudo systemctl status asterisk
+```
+
+Connect to the CLI:
+
+```bash
+sudo asterisk -rvvv
+```
+
+Exit the CLI with:
+
+```text
+exit
+```
+
+### Source installation planning
+
+If compiling from source, follow the exact release's official build instructions. Common stages include:
+
+1. Install build dependencies.
+2. Download and verify the source archive.
+3. Extract the source.
+4. Configure build options and required modules.
+5. Compile.
+6. Install binaries, modules and sample configuration as appropriate.
+7. Create or verify the service account.
+8. Configure systemd and file permissions.
+9. Apply firewall rules.
+10. Validate the service and modules.
+
+Do not combine commands from different Asterisk releases without checking their compatibility.
+
+## 6. Important Files and Directories
+
+Common paths on package-based installations include:
+
+| Path | Purpose |
+|---|---|
+| `/etc/asterisk/` | Configuration files |
+| `/var/lib/asterisk/` | Application state and data |
+| `/var/spool/asterisk/` | Voicemail and spool data |
+| `/var/log/asterisk/` | Log files, depending on logger configuration |
+| `/usr/lib/asterisk/modules/` | Loadable modules on many Linux distributions |
+| `/usr/sbin/asterisk` | Asterisk executable on common package layouts |
+
+Verify actual paths on your system:
+
+```bash
+asterisk -rx "core show settings"
+```
+
+### Key configuration files
+
+| File | Purpose |
+|---|---|
+| `asterisk.conf` | Core paths and runtime settings |
+| `modules.conf` | Module loading behavior |
+| `logger.conf` | Logging configuration |
+| `pjsip.conf` | PJSIP transports, endpoints, auth and AORs |
+| `extensions.conf` | Dialplan contexts and call routing |
+| `voicemail.conf` | Voicemail configuration |
+| `rtp.conf` | RTP port range |
+| `http.conf` | Built-in HTTP server settings |
+| `manager.conf` | AMI configuration |
+| `ari.conf` | ARI configuration |
+| `queues.conf` | Queue configuration |
+| `musiconhold.conf` | Music-on-hold classes |
+| `features.conf` | Feature codes and call features |
+| `cdr.conf` | CDR configuration |
+| `cel.conf` | CEL configuration |
+
+Not every file is required in every deployment. Configuration may also be generated or managed by a PBX platform.
+
+## 7. Asterisk CLI Essentials
+
+Connect:
+
+```bash
+sudo asterisk -rvvv
+```
+
+Useful commands:
+
+```text
+core show version
+core show uptime
+core show settings
+core show channels
+core show channels verbose
+core show channel <channel-name>
+core show applications
+core show functions
+core show codecs
+module show
+module show like pjsip
+pjsip show transports
+pjsip show endpoints
+pjsip show aors
+pjsip show auths
+pjsip show registrations
+pjsip show contacts
+dialplan show
+```
+
+Run one CLI command without entering the interactive console:
+
+```bash
+sudo asterisk -rx "core show version"
+sudo asterisk -rx "pjsip show endpoints"
+```
+
+Use `core set verbose` and `core set debug` carefully. Excessive debug output can affect performance and expose sensitive call information.
+
+## 8. SIP Fundamentals
+
+SIP is a signaling protocol used to establish, manage and terminate communication sessions.
+
+### Common SIP methods
+
+- `INVITE` — initiate a session.
+- `ACK` — acknowledge a successful INVITE response.
+- `BYE` — terminate a session.
+- `CANCEL` — cancel a pending request.
+- `REGISTER` — register a contact with a registrar.
+- `OPTIONS` — query capabilities or reachability.
+- `REFER` — request a transfer.
+- `UPDATE` — update session parameters in supported flows.
+
+### Common SIP response codes
+
+| Code | Meaning |
+|---:|---|
+| 100 | Trying |
+| 180 | Ringing |
+| 183 | Session Progress |
+| 200 | OK |
+| 401 | Unauthorized challenge |
+| 403 | Forbidden |
+| 404 | Not Found |
+| 407 | Proxy Authentication Required |
+| 408 | Request Timeout |
+| 415 | Unsupported Media Type |
+| 480 | Temporarily Unavailable |
+| 486 | Busy Here |
+| 488 | Not Acceptable Here |
+| 500 | Server Internal Error |
+| 502 | Bad Gateway |
+| 503 | Service Unavailable |
+| 603 | Decline |
+
+A SIP response code is a clue, not a complete diagnosis. Check the full signaling exchange, provider response, dialplan and media path.
+
+## 9. PJSIP Configuration Concepts
+
+PJSIP is the modern SIP stack commonly used in current Asterisk deployments. Older configurations may use `chan_sip`, which has been deprecated and removed from newer Asterisk releases. Prefer PJSIP for new deployments.
+
+### Main PJSIP object types
+
+- **Transport** — defines the signaling transport, such as UDP, TCP or TLS.
+- **Endpoint** — defines a SIP endpoint and its behavior.
+- **Authentication** — defines authentication credentials.
+- **AOR (Address of Record)** — identifies where an endpoint can be reached.
+- **Registration** — defines outbound registration to a provider.
+- **Identify** — matches incoming traffic to an endpoint, often using IP address.
+- **Domain alias** — supports domain matching behavior where configured.
+
+An endpoint, authentication object and AOR often work together, but not every endpoint requires every object.
+
+### Example: basic UDP transport
+
+Illustrative configuration for a private lab:
+
+```ini
+; pjsip.conf
+
+[transport-udp]
+type=transport
+protocol=udp
+bind=0.0.0.0:5060
+```
+
+Binding to all interfaces is not automatically safe. Restrict exposure with host and network firewalls, and consider binding to a specific address.
+
+### Example: one authenticated extension
+
+```ini
+[1001]
+type=endpoint
+context=internal
+disallow=all
+allow=ulaw
+auth=1001-auth
+aors=1001
+direct_media=no
+
+[1001-auth]
+type=auth
+auth_type=userpass
+username=1001
+password=REPLACE_WITH_A_LONG_UNIQUE_SECRET
+
+[1001]
+type=aor
+max_contacts=1
+remove_existing=yes
+```
+
+This is a teaching example, not a complete production security configuration. Use unique credentials and validate the object naming and behavior for the deployed release.
+
+### Endpoint matching
+
+Asterisk must associate an incoming SIP request with the correct endpoint. For provider trunks, IP-based identification may be appropriate when the provider supplies stable source addresses. For remote endpoints, authentication and appropriate contact matching are usually needed.
+
+Do not create broad identify rules that allow arbitrary internet sources to impersonate a trusted trunk.
+
+### Reload PJSIP
+
+From the Asterisk CLI:
+
+```text
+pjsip reload
+pjsip show endpoints
+pjsip show contacts
+```
+
+Some configuration changes require a full restart or a different reload path. Check the CLI response and actual runtime state.
+
+## 10. Building a Basic Dialplan
+
+The dialplan defines what Asterisk does when a call enters a context and matches an extension pattern.
+
+### Dialplan building blocks
+
+- Contexts organize call-routing permissions.
+- Extensions match dialed numbers or patterns.
+- Priorities define the sequence of actions.
+- Applications perform call operations.
+- Variables hold call-specific or channel-specific data.
+- Includes allow one context to reference another.
+
+### Example `extensions.conf`
+
+```ini
+[internal]
+exten => 1001,1,NoOp(Call to extension 1001)
+ same => n,Dial(PJSIP/1001,20)
+ same => n,Hangup()
+
+exten => 1002,1,NoOp(Call to extension 1002)
+ same => n,Dial(PJSIP/1002,20)
+ same => n,Hangup()
+
+exten => 600,1,Answer()
+ same => n,Playback(hello-world)
+ same => n,Hangup()
+```
+
+### Context separation
+
+A secure design uses separate contexts for different call permissions.
+
+Example:
+
+```ini
+[internal]
+include => internal-extensions
+
+[internal-extensions]
+exten => 1001,1,Dial(PJSIP/1001,20)
+ same => n,Hangup()
+
+[external-inbound]
+; Only provider-approved inbound destinations belong here.
+
+[external-outbound]
+; Outbound routes with explicit authorization belong here.
+```
+
+Do not include unrestricted outbound routes in a context used by untrusted callers.
+
+### Reload the dialplan
+
+```text
+dialplan reload
+dialplan show internal
+```
+
+## 11. Dialplan Applications and Functions
+
+Frequently used applications include:
+
+| Application | Purpose |
+|---|---|
+| `Answer()` | Answer a call |
+| `Hangup()` | End a call |
+| `Dial()` | Dial another channel |
+| `Playback()` | Play an audio prompt |
+| `Background()` | Play audio while accepting digits |
+| `WaitExten()` | Wait for extension input |
+| `Read()` | Collect digits |
+| `Goto()` | Jump to a dialplan location |
+| `GotoIf()` | Conditional jump |
+| `Set()` | Set a channel variable |
+| `NoOp()` | Write diagnostic information |
+| `Queue()` | Send a call to a queue |
+| `VoiceMail()` | Send a caller to voicemail |
+| `VoiceMailMain()` | Allow mailbox access |
+| `ConfBridge()` | Join a conference bridge |
+| `MixMonitor()` | Record call audio |
+| `Monitor()` | Legacy recording application; check current guidance |
+| `AGI()` | Execute an AGI application |
+| `Stasis()` | Hand a channel to an ARI application |
+
+Use the application documentation for the exact syntax and options of your installed version.
+
+### Useful dialplan functions
+
+- `CALLERID()` — caller ID information.
+- `CHANNEL()` — channel properties.
+- `EXTEN` — current extension.
+- `CONTEXT` — current context.
+- `DIALSTATUS` — result of a Dial operation.
+- `DB()` — Asterisk database access.
+- `CUT()` — split strings.
+- `FILTER()` — filter characters.
+- `STRFTIME()` — format time values.
+
+Do not trust caller-supplied caller ID as proof of identity or authorization.
+
+## 12. Internal Extensions and Phone Registration
+
+A typical small PBX may use extension ranges such as:
+
+- 1000–1099: office users.
+- 1100–1199: support team.
+- 1200–1299: sales team.
+- 600: IVR test number.
+- 700: conference test number.
+
+Choose a numbering plan that avoids collisions with provider numbers and feature codes.
+
+### Endpoint provisioning checklist
+
+- Assign a unique extension.
+- Generate a long, unique SIP secret.
+- Configure the endpoint's SIP server and port.
+- Select supported codecs.
+- Configure transport and NAT settings.
+- Configure voicemail if required.
+- Restrict the endpoint to the correct dialplan context.
+- Test registration and two-way audio.
+- Document ownership and device location.
+
+### Verify registration
+
+```text
+pjsip show endpoints
+pjsip show contacts
+```
+
+A configured endpoint is not necessarily registered. Inspect the contact state and registration details.
+
+## 13. SIP Trunks
+
+A SIP trunk connects Asterisk to a service provider or another PBX.
+
+### Trunk types
+
+- Registration-based trunk.
+- IP-authenticated trunk.
+- Peer-to-peer trunk.
+- Private SIP interconnect.
+
+The provider's documentation determines authentication, signaling address, port, codecs, caller ID rules, number formats and allowed source IPs.
+
+### Information required from a provider
+
+- SIP server or proxy hostname.
+- Signaling port and transport.
+- Registration username and password, if applicable.
+- Source IP ranges, if IP authenticated.
+- DID numbers and inbound routing rules.
+- Outbound caller ID requirements.
+- Supported codecs.
+- DTMF method.
+- RTP/media address ranges.
+- TLS/SRTP support.
+- Emergency calling requirements.
+
+### Registration example
+
+Illustrative PJSIP structure:
+
+```ini
+[provider-auth]
+type=auth
+auth_type=userpass
+username=PROVIDER_USERNAME
+password=REPLACE_WITH_PROVIDER_SECRET
+
+[provider-aor]
+type=aor
+contact=sip:sip.provider.example
+
+[provider-registration]
+type=registration
+outbound_auth=provider-auth
+server_uri=sip:sip.provider.example
+client_uri=sip:PROVIDER_USERNAME@sip.provider.example
+retry_interval=60
+```
+
+A complete provider configuration may also require an endpoint, identify object, transport, outbound proxy and provider-specific options. Do not copy the example as a universal trunk configuration.
+
+### Check registration
+
+```text
+pjsip show registrations
+```
+
+Registration status does not prove that inbound and outbound calls or RTP media will work. Test all call directions.
+
+## 14. Outbound Call Routing
+
+Outbound routing should validate the dialed number and enforce the organization's permissions.
+
+### Example route
+
+```ini
+[internal-outbound]
+exten => _9X.,1,NoOp(Outbound call requested)
+ same => n,Set(OUTNUM=${EXTEN:1})
+ same => n,Dial(PJSIP/${OUTNUM}@provider-endpoint,60)
+ same => n,Hangup()
+```
+
+This is a simplified example. It assumes that `provider-endpoint` exists and that the caller is authorized to use this context.
+
+### Production routing requirements
+
+- Normalize numbers to the provider's required format.
+- Block premium or restricted destinations unless explicitly approved.
+- Enforce caller permissions.
+- Apply per-user or per-site restrictions.
+- Set permitted outbound caller ID.
+- Apply time-of-day rules where required.
+- Log and monitor failed calls.
+- Protect international dialing.
+- Test emergency calling with the provider and local requirements.
+
+Never expose unrestricted international or premium-rate dialing to untrusted endpoints.
+
+## 15. Inbound Call Routing
+
+Inbound calls normally arrive from a provider trunk and enter a dedicated context.
+
+### Example inbound route
+
+```ini
+[provider-inbound]
+exten => 18005550100,1,NoOp(Inbound call to main number)
+ same => n,Goto(main-ivr,s,1)
+
+[main-ivr]
+exten => s,1,Answer()
+ same => n,Playback(custom/welcome)
+ same => n,WaitExten(5)
+ same => n,Goto(operator,s,1)
+
+exten => 1,1,Goto(internal,1001,1)
+exten => 2,1,Goto(internal,1002,1)
+exten => t,1,Goto(operator,s,1)
+exten => i,1,Playback(pbx-invalid)
+ same => n,Goto(main-ivr,s,1)
+
+[operator]
+exten => s,1,Dial(PJSIP/1001,20)
+ same => n,VoiceMail(1001@default,u)
+ same => n,Hangup()
+```
+
+Use audio prompts that comply with applicable licensing and business requirements. Test invalid input, no input, busy destinations and unavailable extensions.
+
+## 16. IVR Design
+
+An IVR allows callers to navigate a menu using DTMF input or supported speech applications.
+
+### IVR design principles
+
+- Keep the first menu short.
+- Provide an operator or fallback route.
+- Do not make callers repeat long menus unnecessarily.
+- Handle invalid and missing input.
+- Support business-hours and after-hours routing.
+- Provide accessible alternatives where possible.
+- Avoid exposing sensitive information in announcements.
+- Test DTMF across the actual provider and endpoint path.
+
+### Example menu
+
+```text
+Welcome to Example Company.
+Press 1 for Sales.
+Press 2 for Support.
+Press 3 for Accounts.
+Press 0 for the Operator.
+```
+
+### IVR test cases
+
+- Valid key press.
+- Invalid key press.
+- No key press.
+- Caller disconnects during prompt.
+- Destination busy.
+- Destination unavailable.
+- Transfer timeout.
+- After-hours call.
+- DTMF interoperability with the SIP provider.
+
+## 17. Voicemail
+
+Voicemail lets callers leave messages when a user is unavailable.
+
+### Configuration concepts
+
+- Mailbox number.
+- Mailbox owner and email address.
+- Greeting and unavailable/busy messages.
+- Message retention.
+- Notification behavior.
+- Access PIN.
+- Storage and backup.
+- User access to mailbox playback.
+
+### Example `voicemail.conf`
+
+```ini
+[default]
+1001 => 7391,Office User,office-user@example.invalid
+1002 => 8426,Support User,support-user@example.invalid
+```
+
+The PINs above are illustrative only. Generate unique, strong mailbox PINs in a real system.
+
+### Dialplan example
+
+```ini
+[internal-voicemail]
+exten => 800,1,VoiceMailMain(${CALLERID(num)}@default)
+ same => n,Hangup()
+```
+
+### Voicemail operations
+
+- Configure user greetings.
+- Test busy and unavailable behavior.
+- Test message playback and deletion.
+- Configure email notification only after securing the mail relay.
+- Set storage and retention policies.
+- Back up voicemail data and configuration.
+- Protect mailbox PINs.
+
+## 18. Call Queues
+
+Queues distribute calls among agents according to configured strategy and member availability.
+
+### Common queue concepts
+
+- Queue name.
+- Static or dynamic members.
+- Ring strategy.
+- Music on hold.
+- Agent pause/unpause.
+- Wrap-up time.
+- Maximum wait time.
+- Retry interval.
+- Join and leave behavior.
+- Queue announcements.
+- Service-level measurement.
+
+### Example `queues.conf`
+
+```ini
+[support]
+musicclass=default
+strategy=rrmemory
+timeout=20
+retry=5
+maxlen=20
+joinempty=yes
+leavewhenempty=no
+member => PJSIP/1101
+member => PJSIP/1102
+```
+
+This example is a starting point. Review the exact options and operational implications for the installed version.
+
+### Dialplan queue entry
+
+```ini
+[queue-entry]
+exten => 620,1,Answer()
+ same => n,Queue(support)
+ same => n,Hangup()
+```
+
+### Queue operational metrics
+
+- Calls offered.
+- Calls answered.
+- Abandoned calls.
+- Average speed of answer.
+- Average talk time.
+- Longest wait.
+- Service level.
+- Agent occupancy.
+- Calls transferred or returned.
+
+Queue metrics require consistent event and reporting definitions. Validate the data source before using it for staffing decisions.
+
+## 19. Music on Hold and Audio Prompts
+
+Asterisk can play music or announcements while a caller waits.
+
+### Music-on-hold concepts
+
+- Classes.
+- Audio source directory.
+- Supported file formats and codecs.
+- Random or sequential playback.
+- Streaming sources where supported.
+- Licensing of music and announcements.
+
+### Example `musiconhold.conf`
+
+```ini
+[default]
+mode=files
+directory=/var/lib/asterisk/moh
+```
+
+Confirm ownership and permissions for the Asterisk service account.
+
+### Audio preparation
+
+Use an audio tool such as FFmpeg to convert prompts to a format supported by the application and codec path. Validate sample rate, channels, encoding and playback quality.
+
+Do not assume that every source audio format is supported directly by every Asterisk module.
+
+## 20. Call Recording
+
+Call recording may be required for quality assurance, training, dispute resolution or compliance. It must be designed with privacy, consent and retention requirements in mind.
+
+### MixMonitor example
+
+```ini
+[recorded-calls]
+exten => 1001,1,Answer()
+ same => n,MixMonitor(${UNIQUEID}.wav)
+ same => n,Dial(PJSIP/1001,20)
+ same => n,StopMixMonitor()
+ same => n,Hangup()
+```
+
+This is a simplified example. In a real dialplan, place recording at the correct point in the call flow and ensure it records the intended channels.
+
+### Recording controls
+
+- Define which calls may be recorded.
+- Provide required notices or consent mechanisms.
+- Restrict access to recordings.
+- Encrypt storage and backups where appropriate.
+- Set retention and deletion schedules.
+- Protect recording filenames and metadata.
+- Monitor disk usage.
+- Audit playback and export access.
+- Avoid recording sensitive payment or authentication data unless a compliant process is in place.
+
+## 21. Conference Bridges
+
+Asterisk provides conference bridge functionality through `ConfBridge`.
+
+### Use cases
+
+- Internal team meetings.
+- Customer conference calls.
+- Support escalation bridges.
+- Temporary incident-response calls.
+
+### Conference design
+
+- Define conference profiles.
+- Define user profiles.
+- Configure PINs or access control where needed.
+- Define moderator privileges.
+- Configure entry/exit announcements.
+- Limit participant counts.
+- Decide whether recording is permitted.
+- Test audio quality and network capacity.
+
+### Dialplan example
+
+```ini
+[conference]
+exten => 700,1,Answer()
+ same => n,ConfBridge(700)
+ same => n,Hangup()
+```
+
+For production, configure explicit user and bridge profiles rather than relying on implicit defaults.
+
+## 22. NAT, Firewall and RTP
+
+VoIP problems often arise because SIP signaling and RTP media follow different network paths.
+
+### Network planning
+
+Document:
+
+- Asterisk signaling addresses.
+- Public and private addresses.
+- Endpoint network locations.
+- SIP provider source ranges.
+- RTP port range.
+- Firewall and NAT devices.
+- VPN routes for remote phones.
+- DNS names and certificates.
+
+### RTP configuration
+
+A common `rtp.conf` example:
+
+```ini
+[general]
+rtpstart=10000
+rtpend=20000
+```
+
+Use a range appropriate for your expected concurrency and network design. Ensure the firewall and NAT device permit the configured range.
+
+### Common one-way/no-audio causes
+
+- Incorrect external or local network address configuration.
+- RTP blocked by a firewall.
+- Incorrect SDP media address.
+- Symmetric NAT behavior.
+- Provider media relay restrictions.
+- Direct-media path not reachable.
+- Codec negotiation mismatch.
+- SIP ALG rewriting signaling.
+
+### Troubleshooting tools
+
+```bash
+sudo tcpdump -ni any udp
+sudo tcpdump -ni any port 5060
+sudo tcpdump -ni any portrange 10000-20000
+```
+
+A broad capture can contain sensitive call metadata and audio. Restrict capture access and retention.
+
+## 23. TLS and SRTP
+
+Protect signaling and media where supported by all relevant endpoints and providers.
+
+### SIP TLS planning
+
+- Obtain a valid certificate.
+- Configure a TLS transport using release-appropriate PJSIP options.
+- Confirm certificate chain and hostname.
+- Confirm supported TLS versions and ciphers.
+- Configure endpoint trust and verification.
+- Restrict insecure transports where feasible.
+- Test registration and call setup.
+
+### SRTP planning
+
+- Confirm endpoint and provider support.
+- Configure the required media encryption mode.
+- Validate negotiation in SDP.
+- Test all call paths.
+- Ensure recording and transcoding requirements are compatible.
+
+Encryption must be validated end to end. A secure phone-to-PBX segment does not automatically secure the PBX-to-provider segment.
+
+## 24. DTMF
+
+DTMF is used for IVR input, voicemail PINs and other interactive functions.
+
+Common methods include:
+
+- RFC 4733 telephone events (often called RTP events).
+- SIP INFO.
+- In-band audio tones.
+
+Use the method required by the provider and endpoints. Mismatches can cause IVR digits to be lost or interpreted incorrectly.
+
+Test DTMF across the entire call path, including transfers and conferencing.
+
+## 25. CDR and CEL
+
+### Call Detail Records
+
+CDR records call-level information such as:
+
+- Source and destination.
+- Start and answer times.
+- End time.
+- Duration and billable duration.
+- Disposition.
+- Unique identifiers.
+
+CDR is useful for billing, reporting and operational analysis, but it may not represent every complex channel interaction as one simple record.
+
+### Channel Event Logging
+
+CEL records more detailed channel events and can help reconstruct complex call flows.
+
+### Database integration
+
+Asterisk can be configured to write CDR/CEL data to supported backends through the appropriate modules and configuration. Verify the module and schema requirements for the release.
+
+### Reporting considerations
+
+- Define how transfers are counted.
+- Define how queue calls are counted.
+- Handle linked channels and Local channels.
+- Protect caller and destination information.
+- Define retention and access policies.
+- Reconcile provider billing records when required.
+
+## 26. AMI — Asterisk Manager Interface
+
+AMI is a TCP-based management interface used by external applications to monitor and control Asterisk.
+
+### Common use cases
+
+- Read events.
+- Originate calls.
+- Inspect channels.
+- Manage selected call operations.
+- Integrate with monitoring and CRM systems.
+
+### Security requirements
+
+- Bind only to trusted interfaces.
+- Use strong, dedicated accounts.
+- Apply read/write permissions narrowly.
+- Restrict access with firewall rules.
+- Use a secure network path.
+- Protect credentials.
+- Audit application access.
+- Avoid exposing AMI directly to the public internet.
+
+AMI configuration and action permissions must be checked against the deployed release.
+
+## 27. ARI — Asterisk REST Interface
+
+ARI exposes call-control and media resources to external applications through a REST API and WebSocket events.
+
+### Common uses
+
+- Custom IVR applications.
+- Browser or application-driven call flows.
+- Dynamic call routing.
+- Integration with business applications.
+- Custom media and conference workflows.
+
+### Main concepts
+
+- REST resources.
+- Channels.
+- Bridges.
+- Playback.
+- Recordings.
+- Applications.
+- WebSocket events.
+
+ARI requires an application that handles state, events, errors and reconnection. Do not expose the ARI HTTP interface publicly without a deliberate authentication and network security design.
+
+## 28. AGI and FastAGI
+
+AGI allows an external program to interact with a channel and execute call-control operations.
+
+### Common uses
+
+- Database lookups.
+- Customer identification.
+- Dynamic routing.
+- Custom business logic.
+- Legacy integrations.
+
+FastAGI runs the application over a network connection rather than launching a local process for every interaction.
+
+### Design principles
+
+- Keep call-path logic responsive.
+- Apply strict timeouts.
+- Handle unavailable external services.
+- Avoid blocking the call indefinitely.
+- Validate all caller input.
+- Avoid shell command construction from untrusted values.
+- Log correlation identifiers without exposing secrets.
+
+For new complex applications, evaluate ARI as well as AGI and choose based on the required control model and application architecture.
+
+## 29. HTTP and WebSocket Services
+
+Asterisk may provide an embedded HTTP server for interfaces such as ARI and WebSocket-based functions.
+
+### Security practices
+
+- Bind to a private interface where possible.
+- Use TLS for remote access.
+- Restrict access at the firewall.
+- Use strong credentials.
+- Disable unused services.
+- Keep management interfaces separate from public SIP traffic.
+- Monitor access logs.
+
+Do not expose the built-in HTTP service simply because a feature requires it. Expose only the required interfaces to trusted clients.
+
+## 30. Database and External Application Integration
+
+Asterisk can integrate with databases and business applications through supported modules and interfaces.
+
+Examples:
+
+- CDR/CEL storage.
+- Customer lookup.
+- CRM screen-pop.
+- Click-to-call.
+- Call outcome updates.
+- Queue dashboards.
+- Agent status integrations.
+- Billing and reporting.
+
+### Integration architecture
+
+```text
+CRM / Helpdesk
+      |
+ Application API
+      |
+ AMI / ARI / AGI
+      |
+   Asterisk
+      |
+ SIP endpoints and trunks
+```
+
+Keep business logic in an application service where possible. Do not give a web application unrestricted shell access to the Asterisk host.
+
+## 31. Monitoring and Observability
+
+Monitor the PBX, signaling, media, trunks, endpoints and call outcomes.
+
+### Host-level metrics
+
+- CPU utilization.
+- Memory and swap.
+- Disk usage and I/O.
+- Network throughput and errors.
+- System load.
+- Process and service health.
+- Clock synchronization.
+
+### Telephony metrics
+
+- Active channels.
+- Concurrent calls.
+- SIP registration state.
+- Trunk availability.
+- Call setup failures.
+- Call duration.
+- RTP packet loss and jitter where measurable.
+- Queue wait and abandonment.
+- Recording storage.
+- CDR ingestion delay.
+
+### Asterisk CLI checks
+
+```text
+core show uptime
+core show channels count
+pjsip show endpoints
+pjsip show registrations
+queue show
+```
+
+### Prometheus and Grafana integration
+
+Choose an exporter or integration that explicitly supports the Asterisk release and the metrics required. Verify the project's maintenance status and security model before deployment.
+
+A monitoring design can collect:
+
+- Host metrics through Node Exporter.
+- Service availability through a blackbox check.
+- Telephony data through a compatible Asterisk exporter or controlled AMI/ARI collector.
+- Database metrics from the CDR/CEL backend.
+- Logs through the organization's logging pipeline.
+
+Avoid scraping high-cardinality values such as raw phone numbers as Prometheus labels. Store sensitive call-level details in an access-controlled reporting system instead.
+
+## 32. Logging and Troubleshooting
+
+### Logging configuration
+
+Asterisk logging is controlled by `logger.conf`. Configure useful levels and destinations without generating excessive output.
+
+### Follow logs
+
+```bash
+sudo journalctl -u asterisk -f
+```
+
+If file logging is enabled:
+
+```bash
+sudo tail -f /var/log/asterisk/full
+```
+
+### SIP debugging
+
+From the Asterisk CLI:
+
+```text
+pjsip set logger on
+```
+
+Turn it off after diagnosis:
+
+```text
+pjsip set logger off
+```
+
+SIP traces may expose phone numbers, addresses, authentication challenges and other sensitive information. Limit access and redact before sharing.
+
+### RTP debugging
+
+Use packet capture and endpoint/provider diagnostics. Confirm that RTP packets flow in both directions and that negotiated addresses and ports are reachable.
+
+## 33. Common Problems and Solutions
+
+### Endpoint does not register
+
+Check:
+
+- Endpoint object exists.
+- Authentication username and secret match.
+- AOR is linked correctly.
+- Transport is active.
+- DNS resolves correctly.
+- Firewall allows signaling.
+- NAT and contact behavior are correct.
+- Provider or phone is using the expected transport.
+
+Commands:
+
+```text
+pjsip show endpoint 1001
+pjsip show aor 1001
+pjsip show contacts
+```
+
+### Calls fail with 403
+
+Possible causes include:
+
+- Provider policy rejects the caller ID.
+- Caller is not permitted by the dialplan.
+- Authentication or source IP is not authorized.
+- Destination is blocked by provider policy.
+
+Inspect the complete SIP response and provider documentation.
+
+### Calls fail with 404
+
+Possible causes include:
+
+- Wrong destination number.
+- Wrong inbound DID mapping.
+- Incorrect dialplan context.
+- Missing extension pattern.
+- Provider sends a different number format.
+
+### Phone rings but there is no audio
+
+Check:
+
+- RTP firewall rules.
+- SDP addresses.
+- NAT configuration.
+- Direct media settings.
+- Codec compatibility.
+- Provider media relay behavior.
+
+### One-way audio
+
+Capture RTP on the Asterisk host and compare both directions. Check NAT, firewall, SDP and media anchoring.
+
+### DTMF does not work
+
+Check the negotiated DTMF mode across endpoints, Asterisk and provider. Test RFC 4733, SIP INFO or in-band as appropriate.
+
+### High CPU usage
+
+Investigate:
+
+- Transcoding.
+- Conferencing.
+- Recording.
+- Excessive debug logging.
+- High concurrent call volume.
+- External AGI/application latency.
+- Host resource contention.
+
+### Disk fills up
+
+Check:
+
+- Call recordings.
+- Voicemail.
+- Logs.
+- Core dumps.
+- Temporary spool data.
+- Database storage.
+
+Implement retention, alerting and tested cleanup procedures. Do not delete active spool data blindly.
+
+## 34. Security Hardening
+
+Asterisk is a high-value target because unauthorized calling can create financial loss and expose business communications.
+
+### Network security
+
+- Do not expose AMI or ARI to the public internet.
+- Restrict SIP access to known endpoints and provider ranges where possible.
+- Use a VPN or secure remote-access design for remote phones.
+- Restrict RTP ranges to the required network paths.
+- Disable unused listeners and modules.
+- Apply host firewall rules.
+- Monitor authentication failures and unusual call patterns.
+
+### Account security
+
+- Use unique, long SIP secrets.
+- Avoid predictable extension passwords.
+- Change default voicemail PINs.
+- Use dedicated AMI/ARI credentials.
+- Apply least privilege.
+- Remove unused accounts and endpoints.
+- Rotate credentials after compromise.
+
+### Dialplan security
+
+- Separate internal, inbound and outbound contexts.
+- Never allow untrusted callers to reach privileged contexts.
+- Restrict international and premium-rate destinations.
+- Validate caller input.
+- Control caller ID.
+- Apply rate limits and fraud detection outside or within the supported call-control design.
+- Alert on unusual call volume and destinations.
+
+### System security
+
+- Keep Asterisk and the OS patched.
+- Run with appropriate service privileges.
+- Protect configuration and recording directories.
+- Restrict sudo access.
+- Use secure backups.
+- Audit administrative changes.
+- Keep secrets out of source control.
+
+## 35. SIP Fraud and Abuse Prevention
+
+Common threats include:
+
+- SIP password guessing.
+- Registration hijacking.
+- Toll fraud.
+- Unauthorized trunk use.
+- Caller ID spoofing.
+- Denial-of-service attempts.
+- Abuse of exposed management interfaces.
+
+### Defensive controls
+
+- Strong SIP authentication.
+- IP allowlists for trusted trunks.
+- Firewall rate limiting.
+- Fail2ban or equivalent controls where suitable.
+- Provider-side destination restrictions.
+- International calling controls.
+- Spending and call-duration alerts.
+- Concurrent-call limits.
+- Monitoring for unusual destinations and call patterns.
+- Incident response procedures.
+
+Do not rely on a single tool or IP blocklist as the complete fraud-prevention solution.
+
+## 36. Backup and Recovery
+
+Back up configuration, application data and any external systems required to restore service.
+
+### Important data
+
+- Asterisk configuration.
+- Custom dialplan and scripts.
+- Voicemail.
+- Recordings, where retention policy requires them.
+- Sounds and prompts.
+- CDR/CEL database.
+- TLS certificates and required keys.
+- Custom AGI/ARI applications.
+- Deployment and firewall configuration.
+
+### Example configuration backup
+
+```bash
+sudo tar -czf asterisk-config-$(date +%F).tar.gz \
+  /etc/asterisk
+```
+
+This captures the configuration directory only. It is not a complete PBX backup.
+
+### Recovery procedure
+
+1. Provision a compatible Linux host.
+2. Install the supported Asterisk release.
+3. Restore configuration and required modules.
+4. Restore voicemail and required recordings.
+5. Restore the CDR/CEL backend.
+6. Restore certificates and secure application credentials.
+7. Apply firewall and network configuration.
+8. Start Asterisk.
+9. Verify endpoints and trunks.
+10. Test inbound and outbound calls.
+11. Test two-way audio, DTMF, voicemail and queues.
+12. Confirm monitoring and backups.
+
+Test recovery regularly and document the time required to restore service.
+
+## 37. High Availability and Scaling
+
+Asterisk does not become highly available merely by installing two servers. Call state, registrations, media, trunks, routing and application dependencies must all be considered.
+
+### Design areas
+
+- SIP ingress and egress routing.
+- Endpoint registration behavior.
+- Provider failover support.
+- Shared or replicated application data.
+- CDR/CEL collection.
+- Recording storage.
+- Application service availability.
+- DNS and network failover.
+- Monitoring and alerting.
+- Disaster recovery and configuration consistency.
+
+### Common approaches
+
+- Active/standby PBX nodes with a tested failover mechanism.
+- Multiple PBX nodes with endpoints or a SIP proxy routing registrations and calls.
+- Separate media and application services where justified.
+- Externalized databases and recording storage where supported.
+- Geographic disaster recovery with documented limitations.
+
+### Important limitations
+
+- Existing calls may not survive a node failure.
+- Registrations may need to be re-established.
+- Provider failover behavior varies.
+- Shared storage can become a bottleneck or failure domain.
+- State synchronization must be explicitly designed and tested.
+
+Define recovery objectives and test real failure scenarios.
+
+## 38. Performance and Capacity Tuning
+
+Tune only after measuring real workloads.
+
+### Areas to inspect
+
+- Concurrent channel count.
+- CPU use during transcoding.
+- Conference bridge load.
+- Recording I/O.
+- Network packet loss and jitter.
+- RTP packet processing.
+- Database write latency.
+- Disk capacity and latency.
+- AGI/ARI application response time.
+- Module and codec selection.
+
+### Operational practices
+
+- Prefer a common codec where it meets quality and interoperability requirements.
+- Avoid unnecessary transcoding.
+- Use appropriate recording formats and retention.
+- Monitor host resource saturation.
+- Keep debug logging disabled during normal operation.
+- Test capacity with representative traffic in a controlled environment.
+
+Do not apply random kernel or Asterisk tuning values without evidence and a rollback plan.
+
+## 39. Upgrades and Configuration Management
+
+Before an upgrade:
+
+1. Identify the current version and modules.
+2. Read release notes and upgrade documentation.
+3. Check removed or deprecated modules.
+4. Review PJSIP and dialplan compatibility.
+5. Back up configuration and data.
+6. Test on a staging system.
+7. Validate endpoints, trunks and call flows.
+8. Plan a maintenance window.
+9. Define rollback steps.
+10. Verify monitoring after upgrade.
+
+Manage configuration in version control, but never commit unencrypted secrets, private keys or sensitive recordings.
+
+## 40. Practical Labs
+
+Use a private lab network and test SIP accounts. Do not use public emergency numbers or unauthorized provider trunks for testing.
+
+### Lab 1 — Install Asterisk
+
+- Prepare an Ubuntu/Debian VM.
+- Install a supported Asterisk release.
+- Check the version and service.
+- Connect to the CLI.
+- Inspect loaded modules.
+
+**Expected result:** Asterisk starts and the CLI is accessible.
+
+### Lab 2 — Configure two PJSIP extensions
+
+- Configure two endpoints.
+- Create unique authentication credentials.
+- Configure AORs.
+- Register two softphones.
+- Verify contacts in the CLI.
+
+**Expected result:** Both endpoints register successfully.
+
+### Lab 3 — Internal calling
+
+- Create an `internal` context.
+- Add extensions 1001 and 1002.
+- Configure `Dial()` routing.
+- Test calls in both directions.
+
+**Expected result:** The two test phones can call each other.
+
+### Lab 4 — IVR
+
+- Create a welcome prompt.
+- Configure `Background()` and `WaitExten()`.
+- Add valid and invalid options.
+- Test no-input and timeout behavior.
+
+**Expected result:** Callers can navigate the menu reliably.
+
+### Lab 5 — SIP trunk
+
+- Use a provider-approved test trunk.
+- Configure authentication or IP identification.
+- Verify registration if applicable.
+- Test inbound and outbound calls.
+- Verify caller ID and media.
+
+**Expected result:** The test trunk completes authorized calls with two-way audio.
+
+### Lab 6 — Voicemail
+
+- Configure two mailboxes.
+- Add unavailable greetings.
+- Route unanswered calls to voicemail.
+- Retrieve and delete messages.
+
+**Expected result:** Voicemail works for both test users.
+
+### Lab 7 — Queue
+
+- Configure a support queue.
+- Add two agents.
+- Configure ring strategy and timeout.
+- Test answer, pause and unavailable behavior.
+
+**Expected result:** Calls are distributed according to the queue configuration.
+
+### Lab 8 — Call recording
+
+- Configure `MixMonitor()` in a test context.
+- Make a test call.
+- Confirm recording path and playback.
+- Apply access and retention controls.
+
+**Expected result:** A test recording is generated and protected.
+
+### Lab 9 — Monitoring and troubleshooting
+
+- Collect service and host metrics.
+- Inspect PJSIP registrations.
+- Capture a test SIP exchange.
+- Investigate a deliberately misconfigured test endpoint.
+
+**Expected result:** You can identify signaling and service failures using logs and packet traces.
+
+### Lab 10 — Backup and restore
+
+- Back up configuration and required data.
+- Restore to a separate test VM.
+- Verify extensions, dialplan and voicemail.
+- Test a call and confirm monitoring.
+
+**Expected result:** A documented and tested recovery process exists.
+
+## 41. Recommended Learning Sequence
+
+1. Linux networking, DNS, firewall and systemd fundamentals.
+2. SIP, SDP, RTP and codec fundamentals.
+3. Asterisk architecture and CLI.
+4. PJSIP transports, endpoints, authentication and AORs.
+5. Dialplan contexts, patterns, priorities and applications.
+6. Internal extensions and softphones.
+7. SIP trunks and inbound/outbound routing.
+8. IVR, voicemail, queues and conference bridges.
+9. NAT, RTP, TLS, SRTP and DTMF troubleshooting.
+10. CDR, CEL, AMI, ARI and AGI integration.
+11. Monitoring, fraud prevention and security.
+12. Backup, recovery, scaling and high availability.
+
+## 42. Quick Reference
+
+| Requirement | Command or file |
+|---|---|
+| Asterisk version | `asterisk -V` |
+| Connect to CLI | `asterisk -rvvv` |
+| Run CLI command | `asterisk -rx "command"` |
+| Show endpoints | `pjsip show endpoints` |
+| Show contacts | `pjsip show contacts` |
+| Show registrations | `pjsip show registrations` |
+| Show transports | `pjsip show transports` |
+| Show dialplan | `dialplan show` |
+| Show active channels | `core show channels` |
+| Show queues | `queue show` |
+| Reload PJSIP | `pjsip reload` |
+| Reload dialplan | `dialplan reload` |
+| Follow service logs | `journalctl -u asterisk -f` |
+| SIP configuration | `pjsip.conf` |
+| Dialplan | `extensions.conf` |
+| RTP range | `rtp.conf` |
+| Voicemail | `voicemail.conf` |
+| Queue configuration | `queues.conf` |
+
+## 43. Official Documentation
+
+Use official documentation for release-specific configuration and module behavior.
+
+- [Asterisk official documentation](https://docs.asterisk.org/)
+- [Asterisk project website](https://www.asterisk.org/)
+- [Asterisk source repository](https://github.com/asterisk/asterisk)
+- [Asterisk downloads](https://downloads.asterisk.org/pub/telephony/asterisk/)
+- [PJSIP documentation](https://docs.asterisk.org/Configuration/Channel-Drivers/SIP/Configuring-res_pjsip/)
+- [Asterisk dialplan documentation](https://docs.asterisk.org/Configuration/Dialplan/)
+- [Asterisk AMI documentation](https://docs.asterisk.org/Configuration/Interfaces/Asterisk-Manager-Interface-AMI/)
+- [Asterisk ARI documentation](https://docs.asterisk.org/Configuration/Interfaces/Asterisk-REST-Interface-ARI/)
+- [Asterisk AGI documentation](https://docs.asterisk.org/Configuration/Interfaces/Asterisk-Gateway-Interface-AGI/)
+
+---
+
+## Production Readiness Checklist
+
+- [ ] Selected a supported Asterisk release.
+- [ ] Documented extensions, trunks and call flows.
+- [ ] Configured PJSIP endpoints with unique credentials.
+- [ ] Separated internal, inbound and outbound dialplan contexts.
+- [ ] Restricted outbound calling permissions.
+- [ ] Protected SIP, RTP, AMI, ARI and HTTP interfaces.
+- [ ] Configured NAT and RTP correctly.
+- [ ] Tested two-way audio and DTMF.
+- [ ] Configured TLS/SRTP where supported and required.
+- [ ] Reviewed voicemail and recording privacy.
+- [ ] Configured CDR/CEL retention and access.
+- [ ] Monitored trunks, endpoints and call outcomes.
+- [ ] Implemented toll-fraud detection and alerting.
+- [ ] Backed up configuration and required data.
+- [ ] Tested restore and failover procedures.
+- [ ] Documented upgrade and rollback plans.
+
+**Important:** Asterisk modules, PJSIP options, dialplan applications, package names and service behavior vary by release and distribution. Validate examples against the exact version you deploy. Provider trunk settings must come from the provider. Test all changes in a private lab before production use.

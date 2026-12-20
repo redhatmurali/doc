@@ -1,0 +1,2001 @@
+---
+title: Module 09 – Replication and High Availability
+description: Practical ClickHouse DBA guide to ReplicatedMergeTree, ClickHouse Keeper, ZooKeeper, replica configuration, replication queues, synchronization, recovery, distributed DDL and high availability.
+sidebar_position: 9
+---
+
+# Module 09 – Replication and High Availability
+
+## Module objectives
+
+After completing this module, you should be able to:
+
+- Explain ClickHouse replication architecture and its coordination layer.
+- Understand ReplicatedMergeTree metadata, replication logs and queues.
+- Deploy and operate a ClickHouse Keeper cluster.
+- Understand ZooKeeper fundamentals and the differences from ClickHouse Keeper.
+- Configure replicated tables and replicas safely.
+- Monitor replica health, lag, queues and synchronization.
+- Recover replicas after outages and resynchronize damaged or stale replicas.
+- Run distributed DDL and `ON CLUSTER` operations safely.
+- Design high-availability topologies and failure-recovery procedures.
+- Verify cluster health after planned and unplanned changes.
+
+> **Version and topology note:** ClickHouse configuration names, Keeper settings, system-table columns and operational commands can change between releases. Validate every configuration against the exact ClickHouse version in production. Examples below are templates, not drop-in production configuration.
+
+> **Important distinction:** Replication provides copies of table data across replicas. It is not a backup, does not automatically provide application-level failover, and does not by itself guarantee that a query can continue during every failure.
+
+# 1. ClickHouse Replication Architecture
+
+Replication in ClickHouse keeps data copies synchronized between replicas of a replicated table. Coordination metadata and replication operations are managed through ClickHouse Keeper or Apache ZooKeeper.
+
+## 1.1 Core components
+
+- **Shard:** A logical partition of a cluster's data. Different shards normally hold different portions of the dataset.
+- **Replica:** A copy of a replicated table within a shard.
+- **ReplicatedMergeTree family:** Table engines that replicate data parts and metadata.
+- **Keeper/ZooKeeper:** Coordination service used for replica registration, metadata and replication logs.
+- **Distributed table:** A routing layer that can send queries to tables across shards and replicas. It is not itself a replicated storage engine.
+
+## 1.2 Basic topology
+
+```text
+                 ClickHouse cluster
+
+        Shard 1                         Shard 2
+   +------------------+            +------------------+
+   |                  |            |                  |
+   | Replica 1        |            | Replica 1        |
+   | Replicated table |            | Replicated table |
+   |                  |            |                  |
+   | Replica 2        |            | Replica 2        |
+   | Replicated table |            | Replicated table |
+   +--------+---------+            +--------+---------+
+            |                               |
+            +---------------+---------------+
+                            |
+                            v
+                 Keeper coordination cluster
+```
+
+A common production design has multiple shards and multiple replicas per shard. The correct number depends on availability, capacity, cost and recovery objectives.
+
+## 1.3 What is replicated?
+
+For ReplicatedMergeTree-family tables, ClickHouse coordinates data-part replication and relevant metadata operations. Replicas exchange information through the coordination service and fetch parts from other replicas as needed.
+
+Replication is not the same as synchronous multi-primary transactional replication in a traditional OLTP database.
+
+## 1.4 Replication flow
+
+A simplified flow:
+
+1. An insert reaches a replica.
+2. The replica writes data locally and creates data parts.
+3. Replication metadata and operations are registered through Keeper/ZooKeeper.
+4. Other replicas observe the operation.
+5. Replicas fetch required parts or perform applicable operations.
+6. Background processing advances queues and converges replicas.
+
+Exact acknowledgment behavior depends on settings, insert path, quorum options and version.
+
+## 1.5 Shards versus replicas
+
+| Component | Purpose |
+|---|---|
+| Shard | Horizontal data distribution |
+| Replica | Redundant copy of a shard's table data |
+| Distributed table | Query and insert routing across cluster nodes |
+| Keeper | Coordination and replication metadata |
+
+Adding replicas improves redundancy and can increase read capacity, depending on workload and routing. Adding shards increases data distribution and can increase write and query parallelism, but introduces data placement and resharding complexity.
+
+## 1.6 Replication prerequisites
+
+- Stable hostnames or addresses.
+- Consistent cluster definitions.
+- Reachable Keeper endpoints.
+- Correct replica and shard identities.
+- Matching table schemas and engine definitions.
+- Adequate disk capacity.
+- Network bandwidth between replicas.
+- Clock synchronization and reliable DNS/network configuration.
+- Monitoring and tested recovery procedures.
+
+# 2. ReplicatedMergeTree Architecture
+
+`ReplicatedMergeTree` is the principal replicated table engine family for MergeTree data.
+
+## 2.1 Basic syntax
+
+```sql
+CREATE TABLE observability.events_local
+(
+    event_time DateTime,
+    service LowCardinality(String),
+    status UInt16,
+    duration_ms UInt32
+)
+ENGINE = ReplicatedMergeTree(
+    '/clickhouse/tables/{shard}/observability/events_local',
+    '{replica}'
+)
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (service, event_time);
+```
+
+The path and replica name are examples. Use unique, consistent paths for each replicated table and shard.
+
+## 2.2 Replication path
+
+The first argument identifies the Keeper/ZooKeeper path for the replicated table.
+
+The second argument identifies the replica within that table path.
+
+Common macros include:
+
+- `{shard}`
+- `{replica}`
+
+These are resolved from server configuration. They are not SQL variables.
+
+## 2.3 Example macros
+
+Illustrative server configuration:
+
+```xml
+<clickhouse>
+    <macros>
+        <shard>01</shard>
+        <replica>ch01</replica>
+    </macros>
+</clickhouse>
+```
+
+A second replica in the same shard would use the same shard macro and a different replica macro.
+
+## 2.4 Replicated engine family
+
+Common engines include:
+
+- `ReplicatedMergeTree`
+- `ReplicatedReplacingMergeTree`
+- `ReplicatedSummingMergeTree`
+- `ReplicatedAggregatingMergeTree`
+- `ReplicatedCollapsingMergeTree`
+- `ReplicatedVersionedCollapsingMergeTree`
+
+Use the engine that matches the table's data semantics. Replication does not change the underlying merge semantics of these engines.
+
+## 2.5 Replication is table-level
+
+Replication is configured for replicated tables. A database or server does not become replicated merely because one table uses a replicated engine.
+
+## 2.6 Schema consistency
+
+Replicas of a replicated table must have compatible definitions. Use controlled schema deployment and `ON CLUSTER` operations where appropriate. Avoid independently creating conflicting table definitions under the same Keeper path.
+
+# 3. ClickHouse Keeper Architecture
+
+ClickHouse Keeper is a coordination service designed to provide the coordination functionality ClickHouse needs for replication and distributed operations.
+
+## 3.1 Responsibilities
+
+Keeper maintains coordination information such as:
+
+- Replicated table metadata.
+- Replica registrations.
+- Replication logs.
+- Queue-related coordination state.
+- Distributed DDL task coordination.
+- Ephemeral session state and locks used by supported workflows.
+
+Keeper does not store the actual MergeTree data parts as a replacement for table storage. Data parts remain on ClickHouse data disks and are transferred between replicas.
+
+## 3.2 Keeper cluster
+
+A production Keeper deployment commonly uses an odd number of voting nodes to support quorum-based consensus.
+
+```text
+             Keeper cluster
+
+        +---------+  +---------+  +---------+
+        | Keeper 1|  | Keeper 2|  | Keeper 3|
+        |         |  |         |  |         |
+        +----+----+  +----+----+  +----+----+
+             \           |           /
+              \          |          /
+               +---------+---------+
+                         |
+                ClickHouse servers
+```
+
+## 3.3 Quorum
+
+A quorum is the minimum number of voting members required for the coordination cluster to make progress.
+
+For a three-voter cluster, a majority is two. Losing quorum can prevent coordination operations even if ClickHouse data files remain intact.
+
+## 3.4 Keeper availability planning
+
+Consider:
+
+- Number of voting nodes.
+- Failure domains and rack/zone placement.
+- Network latency and stability.
+- Disk latency and durability.
+- CPU and memory.
+- Snapshot and log growth.
+- Backup and restore procedures.
+- Upgrade order and compatibility.
+
+Do not place every Keeper voter in one failure domain if the goal is to survive that domain's outage.
+
+## 3.5 Dedicated versus colocated Keeper
+
+Keeper can be deployed on dedicated hosts or colocated with ClickHouse servers.
+
+Dedicated deployment can isolate coordination resource usage and failure domains. Colocation can reduce infrastructure cost but couples resource contention and host failures.
+
+Choose based on workload, scale and operational requirements.
+
+# 4. ZooKeeper Fundamentals
+
+Apache ZooKeeper is a distributed coordination service historically used by ClickHouse for replication coordination.
+
+## 4.1 Core concepts
+
+- **Znode:** A node in ZooKeeper's hierarchical namespace.
+- **Session:** A client connection with a session lifecycle.
+- **Watch:** A notification mechanism for changes to watched znodes.
+- **Ephemeral node:** A node that exists only while its creating session remains active.
+- **Persistent node:** A node that remains until explicitly removed.
+- **Quorum:** A majority of voting members required for coordination progress.
+- **Ensemble:** A group of ZooKeeper servers working together.
+
+## 4.2 Znode hierarchy
+
+A simplified example:
+
+```text
+/
+└── clickhouse
+    └── tables
+        └── 01
+            └── observability
+                └── events_local
+                    ├── metadata
+                    ├── replicas
+                    │   ├── ch01
+                    │   └── ch02
+                    └── log
+```
+
+Actual paths and internal structures are managed by ClickHouse. Do not manually edit or delete internal znodes.
+
+## 4.3 ZooKeeper role in ClickHouse
+
+ZooKeeper coordinates replicated-table metadata and operations. ClickHouse replicas store the actual data parts locally and use coordination metadata to synchronize.
+
+## 4.4 ZooKeeper operational care
+
+- Keep ensemble membership consistent.
+- Monitor quorum and server health.
+- Protect client ports.
+- Use authentication and ACLs where supported and configured.
+- Monitor disk latency and transaction-log growth.
+- Back up coordination state using supported procedures.
+- Never manually remove ClickHouse znodes to resolve a replication problem without a documented recovery plan.
+
+# 5. ClickHouse Keeper vs ZooKeeper
+
+ClickHouse Keeper provides ClickHouse-focused coordination functionality and is commonly used as the coordination layer for modern ClickHouse deployments.
+
+| Area | ClickHouse Keeper | Apache ZooKeeper |
+|---|---|---|
+| Main purpose | ClickHouse coordination | General distributed coordination |
+| Implementation | C++ | Java |
+| ClickHouse integration | Native ClickHouse project integration | Established integration |
+| Operations | Managed with ClickHouse tooling/configuration | Separate ZooKeeper service |
+| Compatibility | Designed to support required ZooKeeper-compatible behavior | Native ZooKeeper |
+| Existing deployment | Often chosen for new ClickHouse environments | May be retained in existing environments |
+
+## 5.1 Choosing a coordination service
+
+Evaluate:
+
+- ClickHouse release support.
+- Existing ZooKeeper infrastructure.
+- Operational expertise.
+- Monitoring and backup practices.
+- Compatibility requirements.
+- Migration complexity.
+- Organization's support policy.
+
+Do not migrate a healthy coordination service casually. Test the exact supported migration path and version compatibility first.
+
+## 5.2 Important distinction
+
+Keeper and ZooKeeper are coordination systems, not data replication engines. ReplicatedMergeTree performs table-level replication using the coordination service.
+
+# 6. Keeper Configuration
+
+Keeper can be configured as part of ClickHouse server configuration or as a dedicated Keeper service, depending on deployment design and release.
+
+## 6.1 Example Keeper configuration
+
+Illustrative configuration fragment:
+
+```xml
+<clickhouse>
+    <keeper_server>
+        <tcp_port>9181</tcp_port>
+        <server_id>1</server_id>
+        <log_storage_path>/var/lib/clickhouse/coordination/log</log_storage_path>
+        <snapshot_storage_path>/var/lib/clickhouse/coordination/snapshots</snapshot_storage_path>
+
+        <raft_configuration>
+            <server>
+                <id>1</id>
+                <hostname>keeper01.example.net</hostname>
+                <port>9234</port>
+            </server>
+            <server>
+                <id>2</id>
+                <hostname>keeper02.example.net</hostname>
+                <port>9234</port>
+            </server>
+            <server>
+                <id>3</id>
+                <hostname>keeper03.example.net</hostname>
+                <port>9234</port>
+            </server>
+        </raft_configuration>
+    </keeper_server>
+</clickhouse>
+```
+
+The server ID must be unique for each Keeper member and match the corresponding member definition. Validate all settings against the installed release.
+
+## 6.2 Client connection configuration
+
+ClickHouse servers need a Keeper/ZooKeeper client configuration. Example:
+
+```xml
+<clickhouse>
+    <zookeeper>
+        <node index="1">
+            <host>keeper01.example.net</host>
+            <port>9181</port>
+        </node>
+        <node index="2">
+            <host>keeper02.example.net</host>
+            <port>9181</port>
+        </node>
+        <node index="3">
+            <host>keeper03.example.net</host>
+            <port>9181</port>
+        </node>
+    </zookeeper>
+</clickhouse>
+```
+
+The `<zookeeper>` client configuration name is used for ClickHouse coordination configuration even when ClickHouse Keeper is the backend. Check current documentation for the release.
+
+## 6.3 Configuration validation
+
+Before restart:
+
+```bash
+clickhouse-server --config-file=/etc/clickhouse-server/config.xml --validate-config
+```
+
+The exact validation option and behavior can vary by version. Confirm supported flags with the installed binary.
+
+## 6.4 Network requirements
+
+Typical ports in common deployments include:
+
+| Port | Purpose | Example |
+|---|---|---|
+| 9181 | Keeper client | ClickHouse to Keeper |
+| 9234 | Keeper Raft | Keeper peer communication |
+| 9000 | Native ClickHouse | Client/server |
+| 8123 | HTTP | HTTP clients |
+| 9009 | Interserver HTTP | Replica part exchange in common configurations |
+
+Ports are configurable. Restrict them to required hosts and networks.
+
+## 6.5 Storage requirements
+
+Keeper needs reliable storage for its logs and snapshots. Monitor:
+
+- Available disk space.
+- Write latency.
+- Filesystem health.
+- Snapshot and log growth.
+- Disk errors.
+- Backup completion.
+
+Do not place Keeper data on an ephemeral filesystem.
+
+# 7. Keeper Cluster Deployment
+
+This section describes a deployment sequence, not a universal production installer.
+
+## 7.1 Planning
+
+Before deployment:
+
+1. Select three or another suitable odd number of voters.
+2. Assign a unique server ID to each voter.
+3. Assign stable hostnames.
+4. Decide whether Keeper is dedicated or colocated.
+5. Configure firewall rules.
+6. Prepare durable storage paths.
+7. Synchronize system time.
+8. Define monitoring and backup procedures.
+
+## 7.2 Example node mapping
+
+| Node | Hostname | Server ID |
+|---|---|---:|
+| Keeper 1 | keeper01.example.net | 1 |
+| Keeper 2 | keeper02.example.net | 2 |
+| Keeper 3 | keeper03.example.net | 3 |
+
+Each member must have a configuration with its own `server_id` and the same intended cluster membership.
+
+## 7.3 Deployment sequence
+
+1. Install a compatible ClickHouse package on each Keeper host.
+2. Configure Keeper service and durable paths.
+3. Configure the complete Raft membership consistently.
+4. Set each node's unique server ID.
+5. Validate configuration.
+6. Start nodes using the documented service procedure.
+7. Verify cluster formation and quorum.
+8. Configure ClickHouse clients to use the Keeper endpoints.
+9. Create a test replicated table.
+10. Verify data replication between replicas.
+
+## 7.4 Service management
+
+Common systemd commands:
+
+```bash
+sudo systemctl status clickhouse-keeper
+sudo systemctl start clickhouse-keeper
+sudo systemctl stop clickhouse-keeper
+sudo systemctl restart clickhouse-keeper
+sudo journalctl -u clickhouse-keeper -n 100 --no-pager
+```
+
+Service names may differ by package and deployment mode. Verify the unit name on the host.
+
+## 7.5 Keeper health
+
+Use the supported Keeper four-letter commands, HTTP metrics endpoint or ClickHouse Keeper client tools for the installed version. Restrict diagnostic endpoints to trusted management networks.
+
+Do not expose Keeper client or peer ports to the public internet.
+
+# 8. Replica Configuration
+
+## 8.1 Cluster definition
+
+An illustrative `remote_servers` configuration:
+
+```xml
+<clickhouse>
+    <remote_servers>
+        <analytics_cluster>
+            <shard>
+                <replica>
+                    <host>ch01.example.net</host>
+                    <port>9000</port>
+                </replica>
+                <replica>
+                    <host>ch02.example.net</host>
+                    <port>9000</port>
+                </replica>
+            </shard>
+        </analytics_cluster>
+    </remote_servers>
+</clickhouse>
+```
+
+This describes one shard with two replicas. Add additional shard blocks for a sharded cluster.
+
+## 8.2 Macros on each replica
+
+Replica 1:
+
+```xml
+<clickhouse>
+    <macros>
+        <shard>01</shard>
+        <replica>ch01</replica>
+    </macros>
+</clickhouse>
+```
+
+Replica 2:
+
+```xml
+<clickhouse>
+    <macros>
+        <shard>01</shard>
+        <replica>ch02</replica>
+    </macros>
+</clickhouse>
+```
+
+The shard value is the same for replicas of one shard; replica values are unique.
+
+## 8.3 Create a replicated table
+
+Run a consistent table definition on the replicas:
+
+```sql
+CREATE TABLE observability.events_local
+(
+    event_time DateTime,
+    service LowCardinality(String),
+    status UInt16,
+    duration_ms UInt32
+)
+ENGINE = ReplicatedMergeTree(
+    '/clickhouse/tables/{shard}/observability/events_local',
+    '{replica}'
+)
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (service, event_time);
+```
+
+## 8.4 Verify replica registration
+
+```sql
+SELECT
+    database,
+    table,
+    zookeeper_path,
+    replica_name,
+    is_leader,
+    is_readonly,
+    is_session_expired
+FROM system.replicas
+WHERE database = 'observability'
+  AND table = 'events_local';
+```
+
+Check the exact columns available in your release using:
+
+```sql
+DESCRIBE TABLE system.replicas;
+```
+
+## 8.5 Interserver communication
+
+Replicas need to exchange data parts. Ensure interserver communication is configured, reachable and secured. Check the configured interserver HTTP or HTTPS endpoint and firewall rules.
+
+# 9. Replication Queues
+
+Each replica maintains work that must be completed to catch up with replicated operations.
+
+## 9.1 Queue purpose
+
+A replication queue can contain operations such as:
+
+- Fetching a part.
+- Merging parts.
+- Applying a mutation.
+- Processing replicated metadata operations.
+- Other replication tasks appropriate to the engine and release.
+
+## 9.2 Inspect queue
+
+```sql
+SELECT
+    database,
+    table,
+    type,
+    create_time,
+    num_tries,
+    last_exception
+FROM system.replication_queue
+ORDER BY create_time;
+```
+
+Column availability can vary. Inspect the system table schema first if a query fails.
+
+## 9.3 Queue interpretation
+
+Look for:
+
+- Old tasks.
+- Repeated retries.
+- Persistent exceptions.
+- Tasks blocked by missing parts.
+- Network fetch failures.
+- Mutation or merge backlog.
+- Large queue growth.
+
+A queue with pending tasks is not automatically a fault. A growing queue that cannot drain may indicate a bottleneck or failure.
+
+## 9.4 Queue troubleshooting
+
+1. Identify the affected database and table.
+2. Inspect task type and age.
+3. Read `last_exception`.
+4. Check source replica availability.
+5. Check interserver network connectivity.
+6. Check disk capacity and I/O.
+7. Check Keeper health and sessions.
+8. Review server logs.
+9. Apply the least disruptive repair.
+10. Confirm queue depth decreases.
+
+Do not manually delete queue metadata from Keeper.
+
+# 10. Replication Log
+
+The replication log records operations that replicas need to process.
+
+## 10.1 Purpose
+
+The log coordinates operations such as new parts, merges and mutations. Replicas use it to determine what work must be performed.
+
+## 10.2 Inspect replication metadata
+
+Relevant information can be found in system tables, including:
+
+- `system.replicas`
+- `system.replication_queue`
+- `system.part_log`, if enabled
+- `system.query_log`
+- `system.text_log`, if configured
+
+## 10.3 Inspect replica status
+
+```sql
+SELECT
+    database,
+    table,
+    replica_name,
+    is_leader,
+    is_readonly,
+    is_session_expired,
+    queue_size,
+    inserts_in_queue,
+    merges_in_queue,
+    log_max_index,
+    log_pointer
+FROM system.replicas
+ORDER BY database, table, replica_name;
+```
+
+Some columns are version-dependent. Run `DESCRIBE TABLE system.replicas` before relying on a query across mixed versions.
+
+## 10.4 Log versus queue
+
+- Replication log: shared coordination record of operations.
+- Replication queue: work pending on an individual replica.
+
+The queue can lag behind the shared log when a replica is unavailable or unable to process tasks.
+
+# 11. Replication Synchronization
+
+Synchronization is the process by which replicas catch up with replicated operations and converge on the expected set of active data parts.
+
+## 11.1 Synchronization factors
+
+- Keeper availability.
+- Replica session health.
+- Network connectivity.
+- Interserver data transfer.
+- Disk capacity.
+- CPU and I/O.
+- Merge backlog.
+- Mutation backlog.
+- Source replica availability.
+
+## 11.2 Wait for synchronization
+
+ClickHouse provides synchronization-related system functions for replicated tables. One commonly used function is:
+
+```sql
+SYSTEM SYNC REPLICA observability.events_local;
+```
+
+This asks the local replica to synchronize its replication queue. Behavior and optional arguments depend on the version. It does not fix an unavailable source or broken Keeper cluster.
+
+## 11.3 Verify synchronization
+
+```sql
+SELECT
+    database,
+    table,
+    replica_name,
+    queue_size,
+    absolute_delay,
+    is_readonly,
+    is_session_expired
+FROM system.replicas
+WHERE database = 'observability'
+  AND table = 'events_local';
+```
+
+Use queue and delay values together with data validation. A low queue does not prove application-level correctness.
+
+## 11.4 Replication quorum
+
+ClickHouse supports insert quorum settings for relevant replicated table workflows. Quorum requirements affect insert acknowledgment and availability.
+
+Do not set quorum values without understanding:
+- Number of replicas.
+- Failure tolerance.
+- Insert latency.
+- Behavior when replicas are unavailable.
+- Whether the selected setting is supported by the engine and release.
+
+## 11.5 Read-after-write
+
+A client that writes to one replica and immediately reads from another may observe different visibility depending on synchronization and routing. Design application read-after-write behavior deliberately.
+
+# 12. Replica Lag Monitoring
+
+Replica lag indicates how far a replica is behind in processing replicated operations. It is not always represented by one universal metric.
+
+## 12.1 Key indicators
+
+- `queue_size`
+- `absolute_delay`
+- `log_pointer`
+- `log_max_index`
+- `is_readonly`
+- `is_session_expired`
+- Queue task age and retry count
+- Interserver fetch failures
+- Keeper session state
+
+## 12.2 Monitor replica delay
+
+```sql
+SELECT
+    database,
+    table,
+    replica_name,
+    queue_size,
+    absolute_delay,
+    log_max_index - log_pointer AS log_gap,
+    is_readonly,
+    is_session_expired
+FROM system.replicas
+ORDER BY absolute_delay DESC;
+```
+
+Check that the fields exist in the installed version.
+
+## 12.3 Monitor queue age
+
+```sql
+SELECT
+    database,
+    table,
+    count() AS queued_tasks,
+    min(create_time) AS oldest_task,
+    max(num_tries) AS max_tries
+FROM system.replication_queue
+GROUP BY database, table
+ORDER BY oldest_task;
+```
+
+## 12.4 Alerting recommendations
+
+Create alerts for:
+
+- Replica read-only state.
+- Expired Keeper session.
+- Sustained high replication delay.
+- Queue growth over a threshold.
+- Oldest queue task exceeding an agreed limit.
+- Repeated task exceptions.
+- Keeper quorum loss.
+- Disk capacity approaching critical levels.
+
+Thresholds should be based on workload and recovery objectives, not copied blindly from another cluster.
+
+## 12.5 Dashboard dimensions
+
+A useful Grafana dashboard includes:
+
+- Keeper node health and quorum.
+- Replica count by shard.
+- Replica delay.
+- Replication queue size.
+- Oldest queue task.
+- Failed fetches.
+- Disk free space.
+- Network throughput.
+- Merge and mutation backlog.
+- ClickHouse service availability.
+
+# 13. Replica Recovery
+
+Replica recovery restores a replica's ability to participate in a replicated table after an outage or local problem.
+
+## 13.1 Common failure causes
+
+- Host or service outage.
+- Keeper session expiration.
+- Network partition.
+- Disk full.
+- Corrupted or missing local parts.
+- Interserver communication failure.
+- Schema mismatch.
+- Version or configuration mismatch.
+- Excessive queue backlog.
+
+## 13.2 Initial recovery checklist
+
+1. Confirm the host is reachable.
+2. Confirm ClickHouse service status.
+3. Confirm disk and filesystem health.
+4. Confirm Keeper endpoints and quorum.
+5. Check DNS and network paths.
+6. Inspect `system.replicas`.
+7. Inspect `system.replication_queue`.
+8. Review ClickHouse logs.
+9. Determine whether local data is valid.
+10. Select a recovery action.
+
+## 13.3 Basic diagnostics
+
+```bash
+sudo systemctl status clickhouse-server
+sudo journalctl -u clickhouse-server -n 200 --no-pager
+df -h
+df -i
+free -h
+```
+
+From ClickHouse:
+
+```sql
+SELECT *
+FROM system.replicas
+WHERE database = 'observability'
+  AND table = 'events_local';
+
+SELECT *
+FROM system.replication_queue
+WHERE database = 'observability'
+  AND table = 'events_local'
+ORDER BY create_time;
+```
+
+## 13.4 Restart versus repair
+
+A restart can resolve a transient process or connection issue, but it does not repair missing parts, insufficient disk, invalid metadata or an unhealthy Keeper quorum.
+
+Identify the root cause before repeated restarts.
+
+## 13.5 Recovery safety
+
+- Do not manually copy or delete active data-part directories.
+- Do not remove Keeper paths as a troubleshooting shortcut.
+- Do not drop and recreate a replica until its data and recovery implications are understood.
+- Preserve logs and diagnostic output.
+- Confirm another healthy replica exists before destructive actions.
+- Follow a tested runbook for the exact version.
+
+# 14. Replica Resynchronization
+
+Resynchronization rebuilds or catches up a replica from the replication state and data available from healthy replicas.
+
+## 14.1 When it may be needed
+
+- A replica has been offline for an extended period.
+- Local parts are missing or invalid.
+- The replica cannot catch up through normal queue processing.
+- Local storage has been replaced.
+- A host is being rebuilt.
+
+## 14.2 Normal catch-up first
+
+Before rebuilding:
+
+1. Restore connectivity.
+2. Confirm Keeper health.
+3. Confirm source replicas are healthy.
+4. Check disk capacity.
+5. Inspect the replication queue.
+6. Allow normal queue processing.
+7. Run supported synchronization commands if appropriate.
+8. Recheck lag and data consistency.
+
+## 14.3 Rebuild decision
+
+If normal catch-up is not possible, a controlled replica reinitialization may be appropriate. The exact procedure depends on the table engine, metadata state, server version and whether the replica's local data can be trusted.
+
+Use official documentation and a tested runbook for replica removal/recreation. Do not improvise Keeper path deletion.
+
+## 14.4 Reinitialization planning
+
+- Confirm at least one authoritative healthy replica.
+- Record table DDL and macros.
+- Confirm source replica network reachability.
+- Estimate data transfer volume and duration.
+- Confirm free disk and temporary headroom.
+- Plan for network and source load.
+- Restrict application traffic if needed.
+- Recreate the replica using the documented procedure.
+- Verify parts, row counts and query behavior.
+- Confirm monitoring is green before returning it to service.
+
+## 14.5 Resynchronization validation
+
+Compare:
+- Active part counts and ranges.
+- Partition-level row counts.
+- Key aggregates.
+- Replication queue state.
+- Replica delay.
+- Read-only and session status.
+- Application query results.
+
+# 15. Distributed DDL
+
+Distributed DDL allows DDL statements to be executed across nodes in a configured cluster.
+
+## 15.1 DDL queue
+
+ClickHouse uses a coordination mechanism to distribute DDL tasks to cluster hosts. The queue and task execution state can be inspected through system metadata.
+
+## 15.2 Example
+
+```sql
+CREATE TABLE observability.events_local
+ON CLUSTER analytics_cluster
+(
+    event_time DateTime,
+    service LowCardinality(String),
+    status UInt16
+)
+ENGINE = ReplicatedMergeTree(
+    '/clickhouse/tables/{shard}/observability/events_local',
+    '{replica}'
+)
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (service, event_time);
+```
+
+The cluster name must match the `remote_servers` configuration on the nodes.
+
+## 15.3 Distributed DDL behavior
+
+- The initiating node submits a task.
+- Cluster nodes discover the task.
+- Each eligible node executes it.
+- Completion and exceptions are recorded.
+- Offline nodes may execute later depending on queue behavior and configuration.
+
+Do not assume that a successful command response means every node has completed the DDL.
+
+## 15.4 Inspect distributed DDL queue
+
+```sql
+SELECT *
+FROM system.distributed_ddl_queue
+ORDER BY entry DESC
+LIMIT 50;
+```
+
+Inspect the table schema first; columns differ across versions.
+
+## 15.5 Operational recommendations
+
+- Test DDL on a non-production cluster.
+- Verify cluster definitions on all nodes.
+- Use consistent macros.
+- Avoid conflicting concurrent schema changes.
+- Check task completion on every host.
+- Handle offline hosts.
+- Keep a rollback plan for destructive changes.
+
+# 16. ON CLUSTER Operations
+
+`ON CLUSTER` applies supported DDL statements across a named cluster.
+
+## 16.1 Example: create database
+
+```sql
+CREATE DATABASE IF NOT EXISTS observability
+ON CLUSTER analytics_cluster;
+```
+
+## 16.2 Example: create table
+
+```sql
+CREATE TABLE observability.events_local
+ON CLUSTER analytics_cluster
+(
+    event_time DateTime,
+    service String,
+    status UInt16
+)
+ENGINE = ReplicatedMergeTree(
+    '/clickhouse/tables/{shard}/observability/events_local',
+    '{replica}'
+)
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (service, event_time);
+```
+
+## 16.3 Example: alter table
+
+```sql
+ALTER TABLE observability.events_local
+ON CLUSTER analytics_cluster
+ADD COLUMN IF NOT EXISTS source String DEFAULT 'unknown';
+```
+
+Check support and execution behavior for the selected statement and version.
+
+## 16.4 Example: drop table
+
+```sql
+DROP TABLE observability.events_local
+ON CLUSTER analytics_cluster;
+```
+
+Destructive cluster-wide DDL requires change approval, verified backups and an explicit target review.
+
+## 16.5 Common problems
+
+- Cluster configuration differs between nodes.
+- One or more nodes are unreachable.
+- DDL queue tasks are stuck.
+- Macros are incorrect.
+- A table already exists with a different definition.
+- Keeper is unavailable.
+- User privileges differ between nodes.
+
+## 16.6 Verification after ON CLUSTER
+
+Run the appropriate `SHOW CREATE TABLE` or inspect system metadata on every node. Check distributed DDL queue completion and review per-host exceptions.
+
+# 17. Replica Failure Troubleshooting
+
+Use a structured approach rather than making multiple changes at once.
+
+## 17.1 Failure: replica is read-only
+
+Check:
+
+```sql
+SELECT
+    database,
+    table,
+    replica_name,
+    is_readonly,
+    is_session_expired,
+    zookeeper_exception
+FROM system.replicas;
+```
+
+Possible causes:
+- Keeper unavailable.
+- Session expired.
+- Authentication or ACL issue.
+- Network failure.
+- Keeper path or metadata issue.
+
+Actions:
+1. Check Keeper quorum.
+2. Check client connectivity.
+3. Check authentication and ACLs.
+4. Review server logs.
+5. Restore coordination connectivity.
+6. Verify the replica returns to writable state.
+
+## 17.2 Failure: replication queue is growing
+
+Possible causes:
+- Slow part fetches.
+- Network bottleneck.
+- Disk full.
+- Merge pressure.
+- Repeated failed tasks.
+- Source replica unavailable.
+
+Actions:
+- Identify oldest and most frequently retried tasks.
+- Review `last_exception`.
+- Check disk and network.
+- Verify a healthy source replica.
+- Reduce competing workload if needed.
+- Monitor queue drain after remediation.
+
+## 17.3 Failure: missing part
+
+Possible causes:
+- Source replica no longer has the required part.
+- Local disk loss.
+- Part corruption.
+- Inconsistent or damaged local metadata.
+
+Actions:
+- Preserve logs.
+- Identify the affected partition and part.
+- Check other replicas for a valid copy.
+- Review queue exceptions.
+- Use supported repair or replica rebuild procedures.
+- Do not manually manufacture or rename active parts.
+
+## 17.4 Failure: interserver fetch error
+
+Check:
+- Interserver host and port.
+- TLS configuration.
+- Firewall.
+- DNS resolution.
+- Source replica status.
+- Disk and network throughput.
+- Authentication or certificate validity where applicable.
+
+## 17.5 Failure: Keeper quorum lost
+
+When quorum is unavailable, coordination operations may stop. Data already stored on ClickHouse disks may remain readable depending on the failure and table state, but replicated operations and metadata changes can be affected.
+
+Actions:
+1. Identify failed Keeper voters.
+2. Restore a quorum using the supported procedure.
+3. Avoid creating a competing or divergent cluster.
+4. Preserve Keeper logs and snapshots.
+5. Verify Keeper health.
+6. Recheck ClickHouse sessions and replication queues.
+
+Do not delete or replace Keeper state without a documented disaster-recovery procedure.
+
+## 17.6 Failure: distributed DDL is incomplete
+
+- Inspect `system.distributed_ddl_queue`.
+- Identify nodes with exceptions or no completion.
+- Check connectivity and cluster definitions.
+- Verify whether the DDL already succeeded on some hosts.
+- Resolve the underlying issue.
+- Reconcile schema state before retrying.
+
+---
+
+# 18. High Availability Architecture
+
+High availability aims to keep the service usable despite defined failures. It requires more than replicated tables.
+
+## 18.1 HA building blocks
+
+- Multiple replicas per shard.
+- Keeper quorum across failure domains.
+- Load balancing or application-aware routing.
+- Health checks.
+- Adequate spare capacity.
+- Monitoring and alerting.
+- Backups and tested restore.
+- Documented failover and recovery procedures.
+
+## 18.2 Example two-replica shard
+
+```text
+                 Application / BI
+                        |
+                 Query endpoint
+                        |
+                +-------+-------+
+                |               |
+                v               v
+             CH 01            CH 02
+             Replica A        Replica B
+                \               /
+                 \             /
+                  +-----------+
+                  Replicated table
+                        |
+                        v
+                 Keeper quorum
+```
+
+A load balancer can route reads to healthy replicas. Writes must follow a deliberate policy that respects replicated table semantics and application requirements.
+
+## 18.3 Multi-shard HA
+
+```text
+                  Query endpoint
+                        |
+              Distributed table layer
+                 /             \
+                v               v
+             Shard 1          Shard 2
+           +---------+      +---------+
+           | CH 01   |      | CH 03   |
+           | CH 02   |      | CH 04   |
+           +---------+      +---------+
+                 \             /
+                  \           /
+                  Keeper quorum
+```
+
+Each shard has its own data subset and replica copies. Keeper coordinates replicated tables; it does not combine shard datasets.
+
+## 18.4 Failure domains
+
+Distribute replicas across independent:
+- Hosts.
+- Racks.
+- Power domains.
+- Network paths.
+- Availability zones, where supported by latency and deployment design.
+
+Do not place every replica of a shard on the same physical host or single failure domain.
+
+## 18.5 Read routing
+
+Read routing should consider:
+- Node health.
+- Replica lag.
+- Query workload.
+- Resource utilization.
+- Data locality.
+- Consistency requirements.
+
+A healthy TCP port does not prove that a replica is current or able to serve the intended workload.
+
+## 18.6 Write routing
+
+Use a documented write path. Avoid uncontrolled application writes to many independent table definitions or shard layouts. Distributed inserts, local replicated-table inserts and external routing each have different behavior.
+
+## 18.7 HA versus disaster recovery
+
+- HA addresses service continuity during expected component failures.
+- Disaster recovery addresses major outages, data loss, corruption or site-level events.
+- Backups and restore tests remain essential even with multiple replicas.
+
+# 19. Failure Recovery Strategies
+
+## 19.1 Define recovery objectives
+
+Document:
+- RTO: target time to restore service.
+- RPO: acceptable data-loss window.
+- Replica failure tolerance.
+- Keeper quorum failure tolerance.
+- Site failure assumptions.
+- Read and write availability expectations.
+
+## 19.2 Failure matrix
+
+| Failure | Likely impact | Initial response |
+|---|---|---|
+| One ClickHouse replica down | Reduced redundancy/capacity | Route around it; repair replica |
+| One Keeper voter down in a 3-voter cluster | Quorum may remain | Restore voter; monitor quorum |
+| Keeper quorum lost | Coordination unavailable | Recover quorum safely |
+| Disk full on replica | Inserts/fetches/merges may fail | Free or expand capacity safely |
+| Network partition | Replica lag or isolation | Restore network and inspect sessions |
+| Shard lost | Data subset unavailable | Restore from replica or backup |
+| Site outage | Site-level service loss | Invoke DR plan |
+
+The actual impact depends on topology, quorum, routing and application design.
+
+## 19.3 One replica failure
+
+1. Confirm remaining replica is healthy.
+2. Route reads away from failed node if needed.
+3. Check write availability and quorum requirements.
+4. Repair host or service.
+5. Allow replica to catch up.
+6. Verify lag and data.
+7. Restore normal routing.
+
+## 19.4 Keeper voter failure
+
+1. Check remaining quorum.
+2. Do not alter cluster membership casually.
+3. Restore the failed node using the supported procedure.
+4. Confirm it rejoins the existing ensemble.
+5. Verify quorum and client sessions.
+
+## 19.5 Disk failure
+
+1. Stop unsafe writes to the affected host if required.
+2. Confirm the failed device and filesystem.
+3. Protect remaining replicas.
+4. Replace storage according to the host runbook.
+5. Rebuild or resynchronize the replica using supported procedures.
+6. Validate data and monitoring.
+
+## 19.6 Site failure
+
+A second site requires a clear topology and failure model. Consider:
+- Replication topology and latency.
+- Keeper quorum placement.
+- Network partition behavior.
+- Read/write policy during site isolation.
+- DNS and application routing.
+- Backup location.
+- Recovery order.
+
+Do not distribute a simple three-voter Keeper quorum across high-latency sites without understanding consensus latency and partition behavior.
+
+## 19.7 Backups
+
+Replication does not protect against:
+- Accidental DROP or DELETE.
+- Malicious changes.
+- Logical corruption.
+- Bad application writes.
+- Deletion replicated to every replica.
+- Site-wide loss without independent copies.
+
+Maintain independent backups and periodically test restoration.
+
+# 20. Cluster Health Verification
+
+A cluster health check should evaluate Keeper, ClickHouse nodes, replicas, data, DDL and application connectivity.
+
+## 20.1 Check ClickHouse service
+
+```bash
+sudo systemctl is-active clickhouse-server
+sudo systemctl status clickhouse-server
+```
+
+## 20.2 Check cluster configuration
+
+```sql
+SELECT
+    cluster,
+    shard_num,
+    replica_num,
+    host_name,
+    port,
+    is_local
+FROM system.clusters
+ORDER BY cluster, shard_num, replica_num;
+```
+
+Inspect the schema if columns differ in your version.
+
+## 20.3 Check replica health
+
+```sql
+SELECT
+    database,
+    table,
+    replica_name,
+    is_leader,
+    is_readonly,
+    is_session_expired,
+    queue_size,
+    absolute_delay
+FROM system.replicas
+ORDER BY database, table, replica_name;
+```
+
+## 20.4 Check replication queue
+
+```sql
+SELECT
+    database,
+    table,
+    count() AS queue_tasks,
+    min(create_time) AS oldest_task,
+    max(num_tries) AS max_tries
+FROM system.replication_queue
+GROUP BY database, table
+ORDER BY queue_tasks DESC;
+```
+
+## 20.5 Check Keeper
+
+Use the supported Keeper health and metrics interface for the deployed release. Verify:
+- All expected members are visible.
+- A leader is elected.
+- Quorum is available.
+- Client connections are healthy.
+- Raft log and snapshot storage are healthy.
+- No sustained disk or network errors exist.
+
+## 20.6 Check disk space
+
+```sql
+SELECT
+    name,
+    path,
+    formatReadableSize(total_space) AS total,
+    formatReadableSize(free_space) AS free
+FROM system.disks;
+```
+
+## 20.7 Check active parts
+
+```sql
+SELECT
+    database,
+    table,
+    countIf(active) AS active_parts,
+    sumIf(rows, active) AS active_rows,
+    formatReadableSize(sumIf(bytes_on_disk, active)) AS active_data
+FROM system.parts
+GROUP BY database, table
+ORDER BY active_parts DESC;
+```
+
+## 20.8 Cluster-wide checks
+
+Use `clusterAllReplicas` or an equivalent supported cluster query when you need to inspect every replica. Ensure the cluster definition is correct and the user has the required privileges.
+
+Example:
+
+```sql
+SELECT
+    hostName() AS host,
+    database,
+    table,
+    replica_name,
+    is_readonly,
+    is_session_expired,
+    queue_size,
+    absolute_delay
+FROM clusterAllReplicas('analytics_cluster', system.replicas)
+ORDER BY database, table, host;
+```
+
+Validate function and system-table compatibility in the installed release.
+
+## 20.9 Health verification checklist
+
+- [ ] Expected ClickHouse nodes are reachable.
+- [ ] Expected shards and replicas appear in `system.clusters`.
+- [ ] Keeper quorum is healthy.
+- [ ] Every expected replicated table is registered.
+- [ ] Replicas are not unexpectedly read-only.
+- [ ] Keeper sessions are not expired.
+- [ ] Replication queues are not growing abnormally.
+- [ ] Replica delay is within the service objective.
+- [ ] Disk space is sufficient.
+- [ ] Interserver communication works.
+- [ ] Distributed DDL tasks are complete.
+- [ ] Test reads succeed.
+- [ ] Test writes succeed under the intended write policy.
+- [ ] Independent backups are available and restorable.
+
+---
+
+# Practical DBA Labs
+
+Use a disposable multi-node lab. Do not experiment with Keeper membership or replica deletion on production data.
+
+## Lab 1 – Inspect cluster topology
+
+```sql
+SELECT *
+FROM system.clusters
+ORDER BY cluster, shard_num, replica_num;
+```
+
+**Tasks**
+- Identify cluster names.
+- Count shards.
+- Count replicas per shard.
+- Identify local nodes.
+
+**Expected outcome:** You can explain the configured topology.
+
+## Lab 2 – Inspect Keeper connectivity
+
+Inspect the ClickHouse configuration and logs. Confirm that the configured Keeper endpoints resolve and are reachable from every ClickHouse node.
+
+**Expected outcome:** You can distinguish a client-to-Keeper connectivity issue from a replica-to-replica data-transfer issue.
+
+## Lab 3 – Create a replicated table
+
+Create a replicated MergeTree table with a unique Keeper path and correct macros.
+
+```sql
+CREATE DATABASE IF NOT EXISTS ha_lab;
+
+CREATE TABLE ha_lab.events
+(
+    event_time DateTime,
+    event_id UInt64,
+    message String
+)
+ENGINE = ReplicatedMergeTree(
+    '/clickhouse/tables/{shard}/ha_lab/events',
+    '{replica}'
+)
+ORDER BY (event_id, event_time);
+```
+
+**Expected outcome:** Each replica registers the same logical table using its own replica identity.
+
+## Lab 4 – Insert and verify replication
+
+On one replica:
+
+```sql
+INSERT INTO ha_lab.events
+SELECT
+    now(),
+    number,
+    concat('event-', toString(number))
+FROM numbers(10000);
+```
+
+Query the other replica and compare counts.
+
+**Expected outcome:** You observe replicated data becoming available on the other replica.
+
+## Lab 5 – Inspect system.replicas
+
+```sql
+SELECT *
+FROM system.replicas
+WHERE database = 'ha_lab'
+  AND table = 'events';
+```
+
+**Tasks**
+- Identify replica names.
+- Check read-only and session state.
+- Review queue and delay fields.
+- Record the baseline.
+
+**Expected outcome:** You can interpret replica metadata.
+
+## Lab 6 – Inspect replication queue
+
+```sql
+SELECT *
+FROM system.replication_queue
+WHERE database = 'ha_lab'
+  AND table = 'events'
+ORDER BY create_time;
+```
+
+**Expected outcome:** You understand how to inspect pending replication tasks.
+
+## Lab 7 – Test synchronization
+
+Run on a replica:
+
+```sql
+SYSTEM SYNC REPLICA ha_lab.events;
+```
+
+Then inspect `system.replicas` and `system.replication_queue`.
+
+**Expected outcome:** You can request queue synchronization and verify its outcome.
+
+## Lab 8 – Test distributed DDL
+
+Create a test database on the lab cluster:
+
+```sql
+CREATE DATABASE IF NOT EXISTS ha_lab_cluster
+ON CLUSTER analytics_cluster;
+```
+
+Verify the database on every host.
+
+**Expected outcome:** You can execute and verify a cluster-wide DDL task.
+
+## Lab 9 – Inspect distributed DDL queue
+
+```sql
+SELECT *
+FROM system.distributed_ddl_queue
+ORDER BY entry DESC
+LIMIT 20;
+```
+
+**Expected outcome:** You can identify task status and host-level exceptions.
+
+## Lab 10 – Simulate one replica outage
+
+In a lab only:
+1. Record baseline replica status.
+2. Stop one ClickHouse replica service.
+3. Check remaining replica behavior.
+4. Restore the stopped service.
+5. Observe queue catch-up.
+6. Validate data counts.
+
+**Expected outcome:** You understand the difference between service availability and replica synchronization.
+
+## Lab 11 – Simulate a network interruption
+
+In a controlled lab, block only the required test interserver path or Keeper client path. Do not block all management access.
+
+1. Record logs and replica state.
+2. Apply the controlled network fault.
+3. Observe the error.
+4. Restore connectivity.
+5. Verify recovery and queue drain.
+
+**Expected outcome:** You can identify network-related replication symptoms.
+
+## Lab 12 – Build a replica health query
+
+Create a query that reports:
+- Host.
+- Database and table.
+- Replica name.
+- Read-only state.
+- Session state.
+- Queue size.
+- Absolute delay.
+
+Run it locally and cluster-wide where supported.
+
+**Expected outcome:** You can build a basic monitoring data source.
+
+## Lab 13 – Validate a resynchronized replica
+
+After a controlled outage:
+- Compare row counts.
+- Compare key aggregates.
+- Check active parts.
+- Check replication queue.
+- Check replica delay.
+
+**Expected outcome:** You can verify data convergence, not just service startup.
+
+## Lab 14 – Recovery runbook exercise
+
+Write a runbook for a failed replica including:
+- Detection.
+- Impact assessment.
+- Keeper check.
+- Disk and network check.
+- Recovery action.
+- Validation.
+- Routing restoration.
+- Incident closure.
+
+**Expected outcome:** You can document a safe, repeatable recovery process.
+
+---
+
+# Production Troubleshooting Scenarios
+
+## Scenario 1 – Replica reports read-only
+
+**Likely causes**
+- Keeper connection unavailable.
+- Keeper session expired.
+- Authentication or ACL problem.
+- Coordination metadata issue.
+
+**Procedure**
+1. Inspect `system.replicas`.
+2. Review `zookeeper_exception` if available.
+3. Check Keeper quorum and client port.
+4. Verify DNS, firewall and authentication.
+5. Review server logs.
+6. Restore connectivity and confirm state.
+
+## Scenario 2 – Replica delay keeps increasing
+
+**Likely causes**
+- Slow interserver network.
+- Source replica unavailable.
+- Disk saturation.
+- Merge backlog.
+- Repeated queue failures.
+
+**Procedure**
+1. Inspect `system.replication_queue`.
+2. Identify old tasks and exceptions.
+3. Check disk I/O and free space.
+4. Test interserver connectivity.
+5. Review source replica health.
+6. Reduce competing load if necessary.
+7. Confirm queue depth and delay decrease.
+
+## Scenario 3 – Keeper has no quorum
+
+**Likely causes**
+- Multiple Keeper node failures.
+- Network partition.
+- Incorrect Raft membership.
+- Disk or filesystem failures.
+
+**Procedure**
+1. Preserve logs and node state.
+2. Determine which voters are reachable.
+3. Restore the existing quorum using the documented process.
+4. Avoid creating a new cluster from partial state.
+5. Verify leader and follower health.
+6. Recheck ClickHouse sessions and replication.
+
+## Scenario 4 – New replica cannot fetch parts
+
+**Likely causes**
+- Interserver port blocked.
+- Wrong endpoint or DNS.
+- Source replica lacks a requested part.
+- TLS mismatch.
+- Insufficient disk space.
+
+**Procedure**
+1. Inspect queue exception.
+2. Check source replica availability.
+3. Verify interserver endpoint.
+4. Test network and TLS.
+5. Check destination disk.
+6. Use supported resynchronization procedure if required.
+
+## Scenario 5 – ON CLUSTER command completed only on some hosts
+
+**Likely causes**
+- Host unavailable.
+- Cluster definitions differ.
+- DDL queue task exception.
+- Privilege mismatch.
+- Existing schema conflict.
+
+**Procedure**
+1. Inspect distributed DDL queue.
+2. Identify incomplete hosts.
+3. Compare cluster definitions.
+4. Check host logs and permissions.
+5. Reconcile schema state.
+6. Retry only after confirming idempotent and safe execution.
+
+## Scenario 6 – Replicas have different query results
+
+**Likely causes**
+- Replication lag.
+- Different query routing.
+- Different table definitions.
+- One replica read-only or isolated.
+- Application writes routed inconsistently.
+
+**Procedure**
+1. Compare replica status and delay.
+2. Compare table DDL.
+3. Check active parts and queues.
+4. Verify write routing.
+5. Wait for synchronization or repair the replica.
+6. Compare counts and aggregates again.
+
+---
+
+# Production Operations Checklist
+
+## Architecture and deployment
+
+- [ ] Shard and replica topology documented.
+- [ ] Keeper voter count and failure domains documented.
+- [ ] Unique Keeper server IDs assigned.
+- [ ] Unique replica macros assigned.
+- [ ] Replication paths standardized.
+- [ ] Network and firewall paths validated.
+- [ ] Interserver communication secured.
+- [ ] Durable Keeper storage configured.
+
+## Monitoring
+
+- [ ] Keeper quorum monitored.
+- [ ] Keeper node health monitored.
+- [ ] Replica read-only state monitored.
+- [ ] Session expiration monitored.
+- [ ] Queue depth and age monitored.
+- [ ] Replica delay monitored.
+- [ ] Disk capacity monitored.
+- [ ] Interserver errors monitored.
+- [ ] Distributed DDL queue monitored.
+
+## Recovery
+
+- [ ] Single-replica outage procedure tested.
+- [ ] Keeper voter recovery procedure documented.
+- [ ] Quorum-loss procedure documented.
+- [ ] Replica rebuild procedure tested.
+- [ ] Network partition response documented.
+- [ ] Backup and restore tested.
+- [ ] RTO and RPO defined.
+- [ ] Failover and routing tested.
+
+## Change management
+
+- [ ] DDL tested before production.
+- [ ] Cluster definitions consistent.
+- [ ] Schema changes reviewed.
+- [ ] Destructive operations approved.
+- [ ] Offline-node behavior understood.
+- [ ] Post-change health verification completed.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What is ClickHouse replication?
+
+It is the process of maintaining copies of replicated table data across replicas using ReplicatedMergeTree-family engines and a coordination service.
+
+## 2. What is a shard?
+
+A shard is a logical portion of a dataset. Different shards normally hold different data subsets.
+
+## 3. What is a replica?
+
+A replica is a copy of a replicated table within a shard.
+
+## 4. What is ReplicatedMergeTree?
+
+A MergeTree-family engine that coordinates table data-part replication through Keeper or ZooKeeper.
+
+## 5. Does replication happen at database level?
+
+Replication is configured for replicated tables. It does not automatically replicate every table in a database.
+
+## 6. What is ClickHouse Keeper?
+
+A ClickHouse-focused coordination service used for replicated-table coordination and other distributed operations.
+
+## 7. What is ZooKeeper?
+
+A distributed coordination service that provides hierarchical znodes, sessions, watches and quorum-based coordination.
+
+## 8. What is a Keeper quorum?
+
+The majority of voting Keeper members required for the coordination cluster to make progress.
+
+## 9. Why use an odd number of Keeper voters?
+
+An odd number provides a straightforward majority threshold and commonly supports failure tolerance with fewer voters than an equivalent even-sized group.
+
+## 10. What is a Keeper server ID?
+
+A unique identifier for a Keeper member in its Raft cluster configuration.
+
+## 11. What is a replica macro?
+
+A server configuration value, commonly `{replica}`, used to identify a replica in a replicated table path.
+
+## 12. What is the purpose of the Keeper path?
+
+It identifies the coordination namespace for a replicated table and its replicas.
+
+## 13. What is a replication queue?
+
+A per-replica list of operations that the replica must process to catch up.
+
+## 14. What is the replication log?
+
+A coordinated record of operations that replicas need to process.
+
+## 15. What is replica lag?
+
+The extent to which a replica is behind in processing replication operations. It is assessed using delay, queue and log-position information.
+
+## 16. How do you inspect replica health?
+
+Use `system.replicas`, `system.replication_queue`, server logs and Keeper health information.
+
+## 17. What does `is_readonly` indicate?
+
+It indicates that the replicated table is currently read-only on that replica, commonly because coordination is unavailable or the session is unhealthy.
+
+## 18. What does `SYSTEM SYNC REPLICA` do?
+
+It asks the local replica to synchronize its replication queue. It cannot repair an unavailable Keeper cluster or missing source data by itself.
+
+## 19. What is distributed DDL?
+
+A mechanism for distributing DDL statements to hosts in a configured ClickHouse cluster.
+
+## 20. What does `ON CLUSTER` do?
+
+It requests supported DDL operations to be executed across the named cluster.
+
+## 21. Does a successful ON CLUSTER response prove every node completed the operation?
+
+Not necessarily. Inspect the distributed DDL queue and verify schema state on all expected hosts.
+
+## 22. What happens when one replica fails?
+
+The remaining replicas may continue serving data, subject to routing, quorum and capacity. Redundancy is reduced until the failed replica recovers.
+
+## 23. What happens when Keeper loses quorum?
+
+Coordination operations may stop. Existing local data may remain available in some cases, but replicated operations and metadata changes can be affected.
+
+## 24. How do you recover a replica?
+
+Restore service, Keeper and network connectivity, inspect the queue, check disk capacity, allow catch-up and validate data. Rebuild only through a supported procedure when normal catch-up is not possible.
+
+## 25. Is replication a backup?
+
+No. Replicated deletion or corruption can affect every replica. Independent backups and restore tests are required.
+
+## 26. What is the difference between a shard and a replica?
+
+A shard distributes data; a replica provides another copy of a shard's data.
+
+## 27. What is the role of a Distributed table?
+
+It routes queries and inserts across configured shards and replicas. It is not itself the replicated storage engine.
+
+## 28. What can cause a growing replication queue?
+
+Network problems, unavailable source replicas, disk pressure, merge backlog, repeated fetch errors or other processing bottlenecks.
+
+## 29. How do you verify cluster health?
+
+Check ClickHouse node availability, Keeper quorum, cluster topology, replica state, queue depth, lag, disk space, DDL completion and application-level reads and writes.
+
+## 30. What is the difference between HA and disaster recovery?
+
+HA aims to maintain service during defined component failures. Disaster recovery addresses larger outages and data-loss scenarios using recovery plans and independent backups.
+
+---
+
+# Knowledge Assessment
+
+You should be able to:
+
+- [ ] Explain shard, replica and Distributed table roles.
+- [ ] Explain ReplicatedMergeTree architecture.
+- [ ] Explain Keeper and ZooKeeper fundamentals.
+- [ ] Compare Keeper and ZooKeeper.
+- [ ] Configure Keeper nodes and client connections.
+- [ ] Deploy a Keeper quorum.
+- [ ] Configure replica macros and paths.
+- [ ] Inspect replication queues and logs.
+- [ ] Monitor replica delay and health.
+- [ ] Synchronize a replica.
+- [ ] Recover and resynchronize a failed replica safely.
+- [ ] Execute and verify distributed DDL.
+- [ ] Troubleshoot Keeper and interserver failures.
+- [ ] Design an HA topology.
+- [ ] Explain why replication is not backup.
+- [ ] Verify full cluster health.
+
+# Recommended Learning Sequence
+
+1. Understand shards, replicas and ReplicatedMergeTree.
+2. Learn Keeper quorum and ZooKeeper fundamentals.
+3. Deploy a three-node Keeper lab.
+4. Configure two ClickHouse replicas in one shard.
+5. Create and test replicated tables.
+6. Inspect replication logs and queues.
+7. Monitor lag and synchronization.
+8. Simulate a replica outage and recovery.
+9. Practice distributed DDL and `ON CLUSTER`.
+10. Design HA and disaster-recovery runbooks.
+11. Build a cluster health dashboard and alert rules.
+
+# Official Documentation
+
+Use documentation matching your deployed ClickHouse version:
+
+- [ClickHouse Documentation](https://clickhouse.com/docs)
+- [Replicated MergeTree](https://clickhouse.com/docs/engines/table-engines/mergetree-family/replication)
+- [ClickHouse Keeper](https://clickhouse.com/docs/guides/sre/keeper/clickhouse-keeper)
+- [Keeper configuration](https://clickhouse.com/docs/guides/sre/keeper/clickhouse-keeper)
+- [System Tables](https://clickhouse.com/docs/operations/system-tables)
+- [system.replicas](https://clickhouse.com/docs/operations/system-tables/replicas)
+- [system.replication_queue](https://clickhouse.com/docs/operations/system-tables/replication_queue)
+- [Distributed DDL](https://clickhouse.com/docs/sql-reference/distributed-ddl)
+- [Distributed Table Engine](https://clickhouse.com/docs/engines/table-engines/special/distributed)
+- [Cluster Discovery and Configuration](https://clickhouse.com/docs/operations/server-configuration-parameters/settings#remote_servers)
+- [Apache ZooKeeper Documentation](https://zookeeper.apache.org/doc/current/)
+
+---
+
+**Module 09 complete – Replication and High Availability.**
+
+Next recommended module: **Module 10 – ClickHouse Distributed Tables and Clustering**, covering shard design, Distributed engine, cluster topology, data distribution, query routing, distributed joins, cluster-wide query execution and distributed performance tuning.

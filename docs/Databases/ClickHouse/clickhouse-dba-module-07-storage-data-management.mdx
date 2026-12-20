@@ -1,0 +1,2054 @@
+---
+title: Module 07 – Storage and Data Management
+description: Practical ClickHouse DBA guide to data directories, parts, partitions, primary and sorting keys, TTL, retention, compression, storage policies, disks, volumes, hot and cold data, deduplication and disk-space management.
+sidebar_position: 7
+---
+
+# Module 07 – Storage and Data Management
+
+## Module objectives
+
+After completing this module, you should be able to:
+
+- Locate and explain ClickHouse data, metadata, temporary and log directories.
+- Inspect and manage MergeTree data parts safely.
+- Design partition, primary and sorting keys around workload and retention.
+- Understand partition pruning and sampling.
+- Configure TTL and data-retention policies.
+- Measure compression and select codecs using benchmarks.
+- Configure disks, volumes and storage policies.
+- Understand JBOD and mixed SSD/HDD storage layouts.
+- Move data between volumes and implement hot/cold storage tiers.
+- Explain insert deduplication and its limits.
+- Diagnose disk pressure and plan storage capacity.
+
+> **Version note:** Directory names, storage-policy settings, system-table columns, codec support and TTL syntax can change between ClickHouse releases. Validate every configuration against the installed server version.
+
+> **Safety note:** Never manually delete, rename or move active ClickHouse data-part files. Use ClickHouse SQL and supported storage procedures. Manual changes to the data directory can corrupt metadata or make tables unavailable.
+
+# 1. ClickHouse Data Directory Structure
+
+ClickHouse stores table data, metadata, logs, temporary files and runtime state in configured locations. The default data path on many Linux package installations is `/var/lib/clickhouse`, but it can be changed.
+
+## 1.1 Important directories
+
+A common package-based installation may contain:
+
+| Path | Purpose |
+|---|---|
+| `/var/lib/clickhouse/` | Main data directory |
+| `/var/lib/clickhouse/data/` | Table data, depending on database engine and metadata layout |
+| `/var/lib/clickhouse/store/` | UUID-based table storage used by Atomic database layouts |
+| `/var/lib/clickhouse/metadata/` | Database and table metadata files |
+| `/var/lib/clickhouse/metadata_dropped/` | Metadata associated with dropped objects, depending on version and lifecycle |
+| `/var/lib/clickhouse/tmp/` | Temporary files |
+| `/var/log/clickhouse-server/` | Server logs on common package installations |
+| `/etc/clickhouse-server/` | Server configuration |
+| `/etc/clickhouse-server/config.d/` | Configuration fragments |
+| `/etc/clickhouse-server/users.d/` | User configuration fragments |
+
+Actual layout depends on installation method, database engine, configuration and version.
+
+## 1.2 Inspect configured paths
+
+Inspect configuration:
+
+```bash
+sudo grep -R -nE 'path>|tmp_path>|user_files_path>|format_schema_path>' \
+  /etc/clickhouse-server/
+```
+
+Inspect the service:
+
+```bash
+sudo systemctl status clickhouse-server
+sudo systemctl cat clickhouse-server
+```
+
+Inspect filesystem capacity:
+
+```bash
+df -h
+df -i
+lsblk -f
+```
+
+## 1.3 Inspect runtime paths
+
+Where available, inspect server settings and metadata:
+
+```sql
+SELECT name, value
+FROM system.server_settings
+WHERE name ILIKE '%path%'
+ORDER BY name;
+```
+
+Not every path is exposed as a server setting. Use the effective configuration files as the authoritative source for configured paths.
+
+## 1.4 Directory ownership
+
+ClickHouse normally runs under a dedicated service account, commonly `clickhouse`.
+
+```bash
+sudo stat /var/lib/clickhouse
+sudo find /var/lib/clickhouse -maxdepth 1 -printf '%u:%g %p\n'
+```
+
+Do not recursively change ownership or permissions without understanding the deployment. A broad `chown -R` or `chmod -R` can damage permissions and create security problems.
+
+## 1.5 DBA responsibilities
+
+- Know the data, metadata, temporary and log paths.
+- Monitor all filesystems used by ClickHouse.
+- Ensure the service account has correct access.
+- Include temporary and merge space in capacity planning.
+- Protect configuration and metadata.
+- Never treat a live data directory as an ordinary folder that can be cleaned manually.
+
+# 2. Data Parts Management
+
+MergeTree-family tables store data in immutable parts. Parts are created by inserts and data-changing operations, then merged or replaced by background processing.
+
+## 2.1 What is a data part?
+
+A part is a physical data unit associated with a partition. It contains column data, marks, primary-index information and other metadata.
+
+A simplified structure:
+
+```text
+Table
+ |
+ +-- Partition A
+ |     +-- Part 1
+ |     +-- Part 2
+ |     +-- Part 3
+ |
+ +-- Partition B
+       +-- Part 4
+       +-- Part 5
+```
+
+## 2.2 Inspect active parts
+
+```sql
+SELECT
+    database,
+    table,
+    partition,
+    name,
+    rows,
+    marks,
+    bytes_on_disk,
+    active,
+    level
+FROM system.parts
+WHERE database = 'observability'
+  AND table = 'events'
+ORDER BY partition, name;
+```
+
+Column availability varies. Check:
+
+```sql
+DESCRIBE TABLE system.parts;
+```
+
+## 2.3 Active and inactive parts
+
+- **Active:** currently participates in the table's active data set.
+- **Inactive:** has been superseded by a merge, mutation or other operation and may remain until cleanup.
+- **Temporary:** may exist while an operation is being prepared or executed; temporary storage is not necessarily represented as a normal active part.
+
+## 2.4 Part lifecycle
+
+```text
+INSERT
+  |
+  v
+New part created
+  |
+  v
+Active part
+  |
+  +------> Query reads part
+  |
+  v
+Merge / mutation / TTL rewrite
+  |
+  v
+Replacement part committed
+  |
+  v
+Old part becomes inactive
+  |
+  v
+Old files eventually cleaned up
+```
+
+## 2.5 Inspect part counts
+
+```sql
+SELECT
+    database,
+    table,
+    partition,
+    countIf(active) AS active_parts,
+    sumIf(rows, active) AS active_rows,
+    formatReadableSize(sumIf(bytes_on_disk, active)) AS active_size
+FROM system.parts
+GROUP BY database, table, partition
+ORDER BY active_parts DESC;
+```
+
+## 2.6 Detect many small parts
+
+```sql
+SELECT
+    database,
+    table,
+    partition,
+    count() AS active_parts,
+    round(avg(rows), 1) AS average_rows_per_part,
+    formatReadableSize(avg(bytes_on_disk)) AS average_part_size
+FROM system.parts
+WHERE active
+GROUP BY database, table, partition
+HAVING active_parts > 20
+ORDER BY active_parts DESC;
+```
+
+The threshold is an example, not a universal alert limit. Set alerts based on ingest volume, table size and merge capacity.
+
+## 2.7 Monitor merges
+
+```sql
+SELECT *
+FROM system.merges
+ORDER BY elapsed DESC;
+```
+
+Inspect the schema:
+
+```sql
+DESCRIBE TABLE system.merges;
+```
+
+## 2.8 Safe part-management principles
+
+- Do not remove part files with shell commands.
+- Do not rename part directories.
+- Do not copy active part files between nodes as a recovery shortcut.
+- Use supported SQL and documented replica recovery operations.
+- Check free disk before large merges and mutations.
+- Fix small-insert patterns rather than repeatedly forcing merges.
+
+# 3. Partitioning Fundamentals
+
+Partitioning divides a table's data into logical groups based on a partition expression. MergeTree parts belong to partitions.
+
+## 3.1 Why partition?
+
+Partitioning can help with:
+
+- Retention and deletion of complete time ranges.
+- Data lifecycle management.
+- Partition-level maintenance.
+- Partition pruning for queries.
+- Operational organization of large datasets.
+
+Partitioning is not a substitute for a good sorting key or primary index.
+
+## 3.2 Example monthly partitioning
+
+```sql
+CREATE TABLE observability.events
+(
+    event_time DateTime,
+    event_date Date MATERIALIZED toDate(event_time),
+    service LowCardinality(String),
+    message String
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_date)
+ORDER BY (service, event_time);
+```
+
+## 3.3 Inspect partitions
+
+```sql
+SELECT
+    partition,
+    count() AS active_parts,
+    sum(rows) AS rows,
+    formatReadableSize(sum(bytes_on_disk)) AS size
+FROM system.parts
+WHERE database = 'observability'
+  AND table = 'events'
+  AND active
+GROUP BY partition
+ORDER BY partition;
+```
+
+## 3.4 Partition cardinality
+
+Each distinct partition expression value can create a separate partition. Very high partition cardinality can result in many small partitions and parts, increasing metadata and maintenance overhead.
+
+Commonly useful partition granularities include:
+
+- Monthly for many event and log tables.
+- Daily for sufficiently large daily data volumes or operational requirements.
+- Coarser periods for long-lived historical data.
+
+Do not partition by a high-cardinality identifier such as an individual user ID or event ID.
+
+## 3.5 Partitioning versus sorting
+
+| Feature | Partition key | Sorting key |
+|---|---|---|
+| Scope | Separates data into partitions | Orders rows inside parts |
+| Main use | Lifecycle and coarse pruning | Sparse-index pruning and data locality |
+| Granularity | Partition-level | Row ordering and granule-level |
+| Typical design | Month or day | Tenant, service, time, etc. |
+
+# 4. Partition Key Design
+
+A partition key should support data lifecycle and operational management without creating excessive partition counts.
+
+## 4.1 Common patterns
+
+Monthly:
+
+```sql
+PARTITION BY toYYYYMM(event_time)
+```
+
+Daily:
+
+```sql
+PARTITION BY toDate(event_time)
+```
+
+Yearly:
+
+```sql
+PARTITION BY toYear(event_time)
+```
+
+A low-cardinality business grouping combined with time may be appropriate for some workloads, but evaluate resulting partition counts.
+
+## 4.2 Design questions
+
+1. What is the retention period?
+2. Do administrators delete data by month, day or another boundary?
+3. How much data arrives per partition?
+4. Does the query workload filter on the partition expression?
+5. Will the partition key create too many small partitions?
+6. Are data volumes balanced across partition values?
+7. Does the partition scheme support expected backfills and late-arriving data?
+
+## 4.3 Avoid high-cardinality partitions
+
+Avoid patterns such as:
+
+```sql
+-- Usually a poor design for large event tables:
+PARTITION BY customer_id
+```
+
+A large number of customers can create a large number of partitions, making management and merges inefficient.
+
+## 4.4 Partition design example
+
+For a high-volume event table with monthly retention operations:
+
+```sql
+CREATE TABLE observability.application_events
+(
+    event_time DateTime64(3),
+    event_date Date MATERIALIZED toDate(event_time),
+    tenant_id UInt32,
+    service LowCardinality(String),
+    event_type LowCardinality(String),
+    payload String
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_date)
+ORDER BY (tenant_id, service, event_time);
+```
+
+The exact key order should be validated against real query patterns.
+
+# 5. Partition Management
+
+Partition management includes inspection, deletion, detachment, attachment, movement and replacement operations.
+
+## 5.1 Inspect partition metadata
+
+```sql
+SELECT
+    partition,
+    min(min_date) AS first_date,
+    max(max_date) AS last_date,
+    sum(rows) AS rows,
+    formatReadableSize(sum(bytes_on_disk)) AS size
+FROM system.parts
+WHERE database = 'observability'
+  AND table = 'events'
+  AND active
+GROUP BY partition
+ORDER BY partition;
+```
+
+Some date metadata fields may differ by version or table. Inspect `DESCRIBE TABLE system.parts`.
+
+## 5.2 Drop a partition
+
+```sql
+ALTER TABLE observability.events
+DROP PARTITION '202501';
+```
+
+This removes the selected partition's data from the table. Confirm the exact partition identifier first.
+
+## 5.3 Detach a partition
+
+```sql
+ALTER TABLE observability.events
+DETACH PARTITION '202501';
+```
+
+A detached partition is removed from the active table but its data is retained in the detached-part area according to engine behavior.
+
+## 5.4 Attach a partition
+
+```sql
+ALTER TABLE observability.events
+ATTACH PARTITION '202501';
+```
+
+Attach operations require compatible part data and metadata. Do not treat detached data as a general-purpose backup.
+
+## 5.5 Move a partition to another table
+
+Where supported and compatible:
+
+```sql
+ALTER TABLE observability.events
+MOVE PARTITION '202501'
+TO TABLE observability.events_archive;
+```
+
+The target table must have compatible structure and engine requirements. Verify exact syntax and constraints for the release.
+
+## 5.6 Replace a partition
+
+A partition can be replaced from a staging table when schemas and partition structures are compatible:
+
+```sql
+ALTER TABLE observability.events
+REPLACE PARTITION '202501'
+FROM observability.events_staging;
+```
+
+Use this only after validating source and destination data and the operation's replication behavior.
+
+## 5.7 Partition operation safety checklist
+
+- [ ] Confirm database, table and partition identifier.
+- [ ] Check the rows and size affected.
+- [ ] Verify retention or archive approval.
+- [ ] Confirm backup or recovery requirements.
+- [ ] Check replica and cluster behavior.
+- [ ] Verify source/target compatibility for move or replace.
+- [ ] Record the operation and result.
+
+# 6. Partition Pruning
+
+Partition pruning allows ClickHouse to skip partitions that cannot satisfy a query predicate.
+
+## 6.1 Example
+
+Given:
+
+```sql
+PARTITION BY toYYYYMM(event_date)
+```
+
+A query filtering by a time range may allow ClickHouse to exclude unrelated monthly partitions:
+
+```sql
+SELECT count()
+FROM observability.events
+WHERE event_date >= '2026-11-01'
+  AND event_date < '2026-12-01';
+```
+
+## 6.2 Inspect query plan
+
+```sql
+EXPLAIN
+SELECT count()
+FROM observability.events
+WHERE event_date >= '2026-11-01'
+  AND event_date < '2026-12-01';
+```
+
+Use plan output to understand partition and index analysis. Exact output differs by version.
+
+## 6.3 Partition pruning is not row filtering
+
+Partition pruning skips whole partitions. Within selected partitions, the sorting key and sparse index may further reduce granules. The WHERE predicate still filters rows that are read.
+
+## 6.4 Good practices
+
+- Write predicates that relate clearly to the partition expression.
+- Use correct data types.
+- Avoid wrapping partition columns in unnecessary transformations that make pruning harder.
+- Confirm pruning using `EXPLAIN` and query-log read metrics.
+- Do not create excessive partitions just to improve pruning.
+
+# 7. Primary Key Design
+
+In MergeTree tables, the primary index is sparse and is built around the primary-key expression. If no separate `PRIMARY KEY` is specified, the sorting key is generally used as the primary key.
+
+## 7.1 Primary key is not a uniqueness constraint
+
+ClickHouse MergeTree primary keys do not enforce row uniqueness like a relational unique constraint.
+
+## 7.2 Example
+
+```sql
+CREATE TABLE observability.requests
+(
+    tenant_id UInt32,
+    event_time DateTime,
+    service String,
+    request_id UUID,
+    status UInt16
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+PRIMARY KEY (tenant_id, event_time)
+ORDER BY (tenant_id, event_time, service, request_id);
+```
+
+The primary key is a prefix of the sorting key in this example.
+
+## 7.3 Design principles
+
+- Put commonly filtered dimensions in useful leading positions.
+- Consider time-range filters and tenant isolation.
+- Use a primary-key expression that can prune granules.
+- Avoid overly wide primary keys without evidence.
+- Understand the relationship between primary key and full sorting key.
+- Benchmark representative queries.
+
+## 7.4 Inspect key definitions
+
+```sql
+SELECT
+    database,
+    name,
+    primary_key,
+    sorting_key,
+    partition_key
+FROM system.tables
+WHERE database = 'observability'
+  AND name = 'requests';
+```
+
+# 8. ORDER BY Key Design
+
+The MergeTree `ORDER BY` clause defines the physical sorting order within data parts. It is one of the most important physical design choices in ClickHouse.
+
+## 8.1 Example key
+
+```sql
+ORDER BY (tenant_id, service, event_time)
+```
+
+Rows are sorted by tenant first, then service, then event time.
+
+## 8.2 Leading-column importance
+
+A query filtering by `tenant_id` can benefit from the leading key column. A query filtering only by `event_time` may not benefit as much when time is the third key column.
+
+## 8.3 Query-pattern analysis
+
+Before choosing the key, collect:
+
+- Frequent WHERE predicates.
+- Common GROUP BY dimensions.
+- Time-range filters.
+- Tenant or customer filters.
+- ORDER BY requirements.
+- Data cardinality and correlation.
+- Insert ordering and merge behavior.
+
+## 8.4 Example workload
+
+If most queries filter by tenant and time:
+
+```sql
+ORDER BY (tenant_id, event_time)
+```
+
+If queries commonly filter by service within a tenant:
+
+```sql
+ORDER BY (tenant_id, service, event_time)
+```
+
+These are examples. Benchmark both with representative data and queries.
+
+## 8.5 Avoid common mistakes
+
+- Choosing the key solely by highest cardinality.
+- Placing a frequently filtered column after unrelated key columns.
+- Using every table column in the sorting key.
+- Expecting ORDER BY to enforce uniqueness.
+- Changing a large table's key without planning a rewrite or migration.
+- Confusing partition key with sorting key.
+
+# 9. Sampling Key
+
+A sampling key supports approximate or sample-based queries when the table and query are configured for sampling.
+
+## 9.1 Example
+
+```sql
+CREATE TABLE observability.sampled_events
+(
+    event_time DateTime,
+    user_id UInt64,
+    service String,
+    value Float64
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (user_id, event_time)
+SAMPLE BY user_id;
+```
+
+The sampling expression must satisfy MergeTree sampling-key requirements for the version and table definition.
+
+## 9.2 Sample query
+
+```sql
+SELECT
+    service,
+    count()
+FROM observability.sampled_events
+SAMPLE 0.1
+GROUP BY service;
+```
+
+A sample fraction of `0.1` requests approximately 10% of the sampleable data, subject to the engine's sampling behavior.
+
+## 9.3 Sampling considerations
+
+- Sampling is not automatically statistically unbiased for every metric.
+- The sampling key and data distribution matter.
+- Some aggregate calculations need scaling or specialized estimators.
+- Sampling support depends on the table definition and query.
+- Validate accuracy against full scans before using estimates for business decisions.
+
+# 10. TTL Management
+
+TTL (time-to-live) allows ClickHouse to delete, move or transform data when an expression expires. TTL work is performed asynchronously through background processing and merges.
+
+## 10.1 Table TTL
+
+```sql
+CREATE TABLE observability.retained_events
+(
+    event_time DateTime,
+    service String,
+    message String
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (service, event_time)
+TTL event_time + INTERVAL 90 DAY DELETE;
+```
+
+## 10.2 Add TTL to an existing table
+
+```sql
+ALTER TABLE observability.events
+MODIFY TTL event_time + INTERVAL 180 DAY DELETE;
+```
+
+This changes the TTL rule; it does not guarantee all expired data disappears immediately.
+
+## 10.3 Column TTL
+
+```sql
+CREATE TABLE observability.payload_events
+(
+    event_time DateTime,
+    event_id UUID,
+    payload String TTL event_time + INTERVAL 30 DAY,
+    service String
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (service, event_time, event_id);
+```
+
+Column TTL removes or expires the specified column's values according to the configured rule and engine behavior. Check exact syntax and effects for your release.
+
+## 10.4 TTL with storage movement
+
+A table can move data to a configured volume after a period:
+
+```sql
+TTL event_time + INTERVAL 30 DAY TO VOLUME 'cold'
+```
+
+The `cold` volume must exist in the table's storage policy. Configure and test the storage policy before using this TTL rule.
+
+## 10.5 TTL with deletion after movement
+
+A lifecycle can include multiple TTL actions, for example moving data to a cold volume and deleting it after a longer retention period. The exact multi-action syntax should be validated against current documentation.
+
+## 10.6 Monitor TTL
+
+Inspect table DDL:
+
+```sql
+SHOW CREATE TABLE observability.retained_events;
+```
+
+Inspect part metadata:
+
+```sql
+DESCRIBE TABLE system.parts;
+```
+
+Review active merges and background processing:
+
+```sql
+SELECT *
+FROM system.merges
+ORDER BY elapsed DESC;
+```
+
+## 10.7 TTL best practices
+
+- Align TTL with approved retention requirements.
+- Understand that expiration is asynchronous.
+- Test late-arriving and backfilled records.
+- Verify storage volumes before using movement TTL.
+- Avoid using TTL as a substitute for a documented legal retention process.
+- Monitor disk usage and background work.
+- Keep independent backups according to backup policy.
+
+# 11. Data Retention Policies
+
+A retention policy defines how long data is kept, where it is stored and how it is removed.
+
+## 11.1 Retention planning
+
+Define:
+
+- Data classification.
+- Business and legal retention requirement.
+- Hot, warm and cold periods.
+- Deletion or anonymization requirements.
+- Backup retention.
+- Replication and archive requirements.
+- Recovery expectations.
+- Ownership and approval process.
+
+## 11.2 Example lifecycle
+
+| Data age | Storage tier | Access pattern | Action |
+|---|---|---|---|
+| 0–30 days | Hot SSD | Frequent interactive queries | Keep readily accessible |
+| 31–180 days | Warm disk | Occasional queries | Move to lower-cost storage |
+| 181–365 days | Cold storage | Rare historical access | Retain according to policy |
+| Beyond 365 days | None or archive | No routine access | Delete or archive as approved |
+
+This is an illustrative policy, not a universal recommendation.
+
+## 11.3 Partition drops versus row TTL
+
+When the retention boundary aligns with complete partitions, dropping old partitions can be much more efficient than rewriting individual rows.
+
+Example:
+
+```sql
+ALTER TABLE observability.events
+DROP PARTITION '202501';
+```
+
+Only use this after confirming the partition identifier and retention approval.
+
+## 11.4 Retention and backups
+
+Data removed from the live table may remain in backups until backup retention expires. A complete deletion policy must cover:
+
+- Primary table data.
+- Replicas.
+- Snapshots.
+- Backups.
+- Export files.
+- Downstream data stores.
+- Logs or derived datasets where applicable.
+
+## 11.5 Retention audit
+
+Maintain a record of:
+
+- Table name.
+- Data classification.
+- Retention period.
+- TTL or partition policy.
+- Backup retention.
+- Storage tier.
+- Policy owner.
+- Last validation date.
+
+# 12. Data Compression
+
+Compression reduces the storage required for column data and can reduce disk I/O. ClickHouse benefits from columnar layouts because values in a column often have similar types and patterns.
+
+## 12.1 Compression trade-offs
+
+| Factor | Stronger compression | Faster compression |
+|---|---|---|
+| Storage | Usually lower | Usually higher |
+| CPU | May be higher | Often lower |
+| Read I/O | May be reduced | May be higher |
+| Decompression | Algorithm-dependent | Often faster |
+| Best fit | Storage/I/O constrained | CPU constrained |
+
+## 12.2 Inspect compressed size
+
+```sql
+SELECT
+    database,
+    table,
+    formatReadableSize(sum(data_compressed_bytes)) AS compressed,
+    formatReadableSize(sum(data_uncompressed_bytes)) AS uncompressed,
+    round(
+        sum(data_uncompressed_bytes) /
+        nullIf(sum(data_compressed_bytes), 0),
+        2
+    ) AS compression_ratio
+FROM system.columns
+WHERE database = 'observability'
+GROUP BY database, table
+ORDER BY sum(data_compressed_bytes) DESC;
+```
+
+`system.columns` metadata may be approximate or version-dependent. For MergeTree physical part detail, also inspect `system.parts_columns`.
+
+## 12.3 Inspect per-column compression
+
+```sql
+SELECT
+    name,
+    type,
+    compression_codec,
+    data_compressed_bytes,
+    data_uncompressed_bytes
+FROM system.columns
+WHERE database = 'observability'
+  AND table = 'events'
+ORDER BY data_uncompressed_bytes DESC;
+```
+
+## 12.4 Benchmarking approach
+
+1. Create a representative test table.
+2. Load a representative data sample.
+3. Measure compressed and uncompressed bytes.
+4. Run representative queries.
+5. Measure CPU and disk I/O.
+6. Compare insert and merge costs.
+7. Select a codec based on the whole workload, not just ratio.
+
+# 13. Compression Codecs
+
+ClickHouse supports codecs that compress data or transform it before compression.
+
+## 13.1 Common codecs
+
+| Codec | Typical role |
+|---|---|
+| `LZ4` | Fast general-purpose compression |
+| `ZSTD` | Stronger compression with configurable levels |
+| `Delta` | Encodes differences between numeric values |
+| `DoubleDelta` | Encodes changes between successive deltas |
+| `Gorilla` | Specialized encoding for floating-point patterns |
+| `T64` | Integer bit-width-oriented encoding |
+| `NONE` | No compression for the applicable stream, where supported |
+
+Availability and parameters depend on version.
+
+## 13.2 Apply a codec
+
+```sql
+CREATE TABLE observability.metrics_codec_test
+(
+    event_time DateTime CODEC(Delta, ZSTD(1)),
+    host LowCardinality(String),
+    metric_value Float64 CODEC(Gorilla, ZSTD(1)),
+    request_count UInt64 CODEC(T64, ZSTD(1))
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (host, event_time);
+```
+
+This is an example, not a blanket recommendation. Test each codec against real values and queries.
+
+## 13.3 Modify codec
+
+A column codec can be changed using supported ALTER operations, but changing it for existing data may require rewriting data parts. Check exact syntax and operational cost for the installed version.
+
+## 13.4 Codec selection guidelines
+
+- Timestamp sequences may benefit from delta-oriented transformations.
+- Repeated low-cardinality strings may benefit from data types and dictionary encoding as well as compression.
+- Numeric counters may benefit from integer-oriented codecs.
+- Floating-point time series may benefit from specialized encoding where data characteristics match.
+- General text may compress well with a strong general-purpose codec.
+- Benchmark CPU and latency as well as bytes.
+
+# 14. Storage Policies
+
+A storage policy defines disks and volumes that ClickHouse can use for table data. Policies can support multiple disks and lifecycle movement.
+
+## 14.1 Core concepts
+
+- **Disk:** a configured storage destination.
+- **Volume:** a group of one or more disks within a storage policy.
+- **Storage policy:** defines available volumes and placement behavior.
+- **TTL movement:** can move data to a named volume.
+- **Manual movement:** can move partitions or parts using supported SQL.
+
+## 14.2 Example policy structure
+
+```text
+Storage policy: hot_cold
+ |
+ +-- Volume: hot
+ |     +-- Disk: default
+ |
+ +-- Volume: cold
+       +-- Disk: cold_disk
+```
+
+## 14.3 Configure disks
+
+Disk definitions are commonly configured in server XML configuration fragments. The exact configuration schema is version-sensitive.
+
+Illustrative configuration:
+
+```xml
+<clickhouse>
+    <storage_configuration>
+        <disks>
+            <default>
+                <path>/var/lib/clickhouse/</path>
+            </default>
+            <cold_disk>
+                <path>/mnt/clickhouse-cold/</path>
+            </cold_disk>
+        </disks>
+        <policies>
+            <hot_cold>
+                <volumes>
+                    <hot>
+                        <disk>default</disk>
+                    </hot>
+                    <cold>
+                        <disk>cold_disk</disk>
+                    </cold>
+                </volumes>
+            </hot_cold>
+        </policies>
+    </storage_configuration>
+</clickhouse>
+```
+
+Before using this:
+
+- Ensure the filesystem is mounted persistently.
+- Ensure the ClickHouse service account has correct permissions.
+- Ensure the mount is available before ClickHouse starts.
+- Validate configuration with the exact release.
+- Plan how existing data will be handled.
+- Never point two independent disks at the same unsafe path.
+
+## 14.4 Create a table using a policy
+
+```sql
+CREATE TABLE observability.tiered_events
+(
+    event_time DateTime,
+    service String,
+    message String
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (service, event_time)
+SETTINGS storage_policy = 'hot_cold';
+```
+
+The policy must exist and be recognized by the server before table creation.
+
+## 14.5 Inspect policies
+
+```sql
+SELECT *
+FROM system.storage_policies
+ORDER BY policy_name, volume_name;
+```
+
+Inspect disks:
+
+```sql
+SELECT *
+FROM system.disks
+ORDER BY name;
+```
+
+Column names can differ by version. Use `DESCRIBE TABLE` to inspect the schema.
+
+# 15. Multiple Disk Configuration
+
+ClickHouse can use multiple configured disks under storage policies.
+
+## 15.1 Why multiple disks?
+
+- Separate hot and cold data.
+- Increase available capacity.
+- Use different media classes.
+- Separate workloads or data lifecycles.
+- Support storage movement and tiering.
+
+## 15.2 Example mount layout
+
+```text
+/dev/nvme0n1p1  -> /var/lib/clickhouse
+/dev/sdb1       -> /mnt/clickhouse-cold
+/dev/sdc1       -> /mnt/clickhouse-archive
+```
+
+This is an illustrative layout. Device names and mount points must be verified on the actual host.
+
+## 15.3 Verify mounts
+
+```bash
+lsblk -f
+findmnt
+df -hT
+```
+
+Use persistent mount configuration and verify mount ordering at boot. A missing mount can cause ClickHouse to write into an underlying directory on the root filesystem if startup is not properly guarded.
+
+## 15.4 Production checks
+
+- Monitor each disk independently.
+- Monitor inode consumption.
+- Check latency and throughput.
+- Confirm filesystem and mount options.
+- Test restart behavior when a disk is unavailable.
+- Avoid mixing unrelated filesystems under one mount path.
+- Plan temporary merge capacity.
+
+# 16. JBOD Storage
+
+JBOD means multiple disks are used as individual storage devices without traditional RAID striping or mirroring at the hardware/filesystem layer. ClickHouse can manage multiple disks through storage policies and volumes.
+
+## 16.1 JBOD concept
+
+```text
+             ClickHouse storage policy
+                       |
+             +---------+---------+
+             |                   |
+          Disk A               Disk B
+          SSD                  SSD
+             |                   |
+          Parts                 Parts
+```
+
+## 16.2 JBOD advantages
+
+- Uses capacity from multiple independent disks.
+- Can expand storage by adding devices.
+- Can provide parallel I/O opportunities depending on placement and workload.
+- Avoids some RAID controller dependencies.
+
+## 16.3 JBOD risks
+
+- A disk failure can make parts stored on that disk unavailable.
+- JBOD does not provide mirroring.
+- Recovery and replacement procedures must be planned.
+- Data placement and disk health need monitoring.
+- Backups and replication remain important.
+
+## 16.4 JBOD versus RAID
+
+| Feature | JBOD | RAID 1 | RAID 10 |
+|---|---|---|---|
+| Capacity efficiency | High, depending on placement | Lower | Lower than raw total |
+| Redundancy | None by itself | Mirroring | Mirroring plus striping |
+| Failure tolerance | Depends on data placement and replicas/backups | Can tolerate one mirror member failure | Can tolerate failures depending on mirror pairs |
+| Complexity | Storage policy and recovery planning | RAID management | More complex capacity and recovery planning |
+
+This table is conceptual. Actual behavior depends on the RAID implementation and disk layout.
+
+## 16.5 DBA recommendation
+
+Use JBOD only when you understand failure domains, replica placement and backup coverage. Do not assume that multiple disks in one volume provide redundancy.
+
+# 17. SSD and HDD Storage
+
+SSD and HDD devices have different performance and cost characteristics.
+
+## 17.1 SSD characteristics
+
+- Lower access latency.
+- Strong random-read performance.
+- Higher IOPS in many workloads.
+- Often higher cost per TB.
+- Useful for hot data and latency-sensitive queries.
+
+## 17.2 HDD characteristics
+
+- Lower cost per TB in many deployments.
+- Higher sequential capacity.
+- Higher random-access latency.
+- Useful for colder, less frequently accessed data where latency requirements permit.
+
+## 17.3 Inspect devices
+
+```bash
+lsblk -o NAME,TYPE,SIZE,ROTA,MODEL,MOUNTPOINT
+```
+
+`ROTA` is a useful rotational indicator but should not be treated as a complete performance characterization.
+
+Check I/O:
+
+```bash
+iostat -xz 1
+```
+
+## 17.4 Mixed-tier design
+
+```text
+Hot volume: SSD
+  Recent and frequently queried data
+
+Warm volume: SSD / HDD
+  Less frequently accessed data
+
+Cold volume: HDD / object storage
+  Historical data with lower access frequency
+```
+
+The appropriate design depends on query SLA, data volume, hardware and backup requirements.
+
+## 17.5 Benchmark before placement
+
+Measure:
+
+- Sequential throughput.
+- Random IOPS.
+- Read latency.
+- Write latency.
+- Concurrent workload behavior.
+- Merge performance.
+- Query performance with representative data.
+
+Do not decide solely from advertised device throughput.
+
+# 18. Volume Management
+
+A volume groups one or more disks within a storage policy. A policy can contain multiple volumes and define placement behavior.
+
+## 18.1 Example volume design
+
+```text
+Policy: tiered_policy
+ |
+ +-- hot_volume
+ |     +-- nvme_disk
+ |
+ +-- warm_volume
+ |     +-- ssd_disk
+ |
+ +-- cold_volume
+       +-- hdd_disk
+```
+
+## 18.2 Inspect volumes
+
+```sql
+SELECT *
+FROM system.storage_policies
+ORDER BY policy_name, volume_name;
+```
+
+## 18.3 Understand placement
+
+Storage policies can define volume order, disk selection and other placement behavior. Specific options such as move factors and volume priorities are version-dependent.
+
+## 18.4 Volume administration checklist
+
+- [ ] Every disk path exists.
+- [ ] Mounts are persistent.
+- [ ] Ownership and permissions are correct.
+- [ ] Capacity and free-space monitoring are configured.
+- [ ] Policy is loaded by ClickHouse.
+- [ ] Table policy assignment is verified.
+- [ ] Failure and restart behavior is tested.
+
+# 19. Moving Data Between Volumes
+
+ClickHouse supports moving data between configured storage volumes through supported operations and TTL rules.
+
+## 19.1 Move a partition
+
+Where supported:
+
+```sql
+ALTER TABLE observability.tiered_events
+MOVE PARTITION '202501'
+TO VOLUME 'cold';
+```
+
+The destination volume must exist in the table's storage policy.
+
+## 19.2 Move a partition to a disk
+
+Where supported:
+
+```sql
+ALTER TABLE observability.tiered_events
+MOVE PARTITION '202501'
+TO DISK 'cold_disk';
+```
+
+Check the exact syntax and restrictions for the installed version.
+
+## 19.3 Monitor movement
+
+Inspect parts:
+
+```sql
+SELECT
+    partition,
+    name,
+    disk_name,
+    bytes_on_disk,
+    active
+FROM system.parts
+WHERE database = 'observability'
+  AND table = 'tiered_events'
+  AND active
+ORDER BY partition, name;
+```
+
+The `disk_name` field may differ or be absent in some versions. Confirm with `DESCRIBE TABLE system.parts`.
+
+## 19.4 Movement cautions
+
+- Ensure destination free space.
+- Check active merges and mutations.
+- Understand replicated-table behavior.
+- Avoid concurrent manual operations on the same partition.
+- Verify data after movement.
+- Do not move part directories with shell commands.
+
+# 20. Cold and Hot Data Storage
+
+Tiered storage places frequently accessed data on faster devices and less frequently accessed data on lower-cost devices.
+
+## 20.1 Example architecture
+
+```text
+                 ClickHouse table
+                        |
+                  Storage policy
+                        |
+          +-------------+-------------+
+          |             |             |
+          v             v             v
+       HOT SSD       WARM SSD/HDD    COLD HDD
+       0–30 days      31–180 days    181+ days
+          |             |             |
+       Frequent       Occasional       Rare
+        queries         queries        queries
+```
+
+## 20.2 TTL-based tiering
+
+Example table:
+
+```sql
+CREATE TABLE observability.tiered_events
+(
+    event_time DateTime,
+    service String,
+    message String
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (service, event_time)
+TTL
+    event_time + INTERVAL 30 DAY TO VOLUME 'warm',
+    event_time + INTERVAL 180 DAY DELETE
+SETTINGS storage_policy = 'tiered_policy';
+```
+
+This is illustrative. Validate multi-action TTL syntax and storage-policy support for the exact release. The policy must define the `warm` volume.
+
+## 20.3 Hot/warm/cold design questions
+
+- What is the p95/p99 query latency requirement?
+- How often is historical data queried?
+- Can cold data tolerate slower scans?
+- Is the cold tier local HDD, remote disk or object storage?
+- What happens if the cold tier is unavailable?
+- Does the backup design cover every tier?
+- Is movement automatic or manually controlled?
+
+## 20.4 Cold storage is not backup
+
+Cold storage remains part of the live data architecture. It does not replace independent backup, recovery testing or off-site protection.
+
+# 21. Data Deduplication Concepts
+
+Deduplication in ClickHouse can refer to several different mechanisms. Understand which layer is involved.
+
+## 21.1 Insert deduplication
+
+Some MergeTree-family engines support insert-block deduplication, especially in replicated configurations. Deduplication uses block identity and a finite deduplication window, subject to engine and settings.
+
+It is not a universal guarantee that all duplicate business rows are removed.
+
+## 21.2 ReplacingMergeTree deduplication
+
+ReplacingMergeTree can remove duplicate sorting-key rows during merges, optionally using a version column. This is merge-time replacement, not immediate insert deduplication.
+
+## 21.3 Query-level deduplication
+
+Applications can use query logic such as:
+
+```sql
+SELECT
+    event_id,
+    argMax(status, version) AS latest_status
+FROM observability.event_updates
+GROUP BY event_id;
+```
+
+The correct aggregate depends on data semantics. `argMax` is not a universal replacement for a well-defined event model.
+
+## 21.4 Insert deduplication limitations
+
+- Deduplication windows are finite.
+- Different insert block boundaries can affect block identity.
+- Retried requests must use appropriate deduplication identifiers where supported.
+- Non-replicated and replicated engine behavior can differ.
+- Deduplication does not enforce a general unique constraint.
+- Materialized views and retries need separate testing.
+
+## 21.5 Deduplication design checklist
+
+- [ ] Is the requirement block-level retry protection or business-key uniqueness?
+- [ ] Is a stable event ID available?
+- [ ] Can the producer retry the same logical batch?
+- [ ] Are insert block boundaries deterministic?
+- [ ] Is the deduplication window sufficient?
+- [ ] Are downstream materialized views idempotent?
+- [ ] Is query-time latest-state logic required?
+- [ ] Are duplicate scenarios tested after node failure and retry?
+
+# 22. Disk Space Management
+
+Disk capacity is a critical ClickHouse operational concern. Inserts, merges, mutations, TTL rewrites, replication fetches and temporary query operations can all require space.
+
+## 22.1 Inspect disk capacity
+
+```sql
+SELECT
+    name,
+    path,
+    formatReadableSize(total_space) AS total,
+    formatReadableSize(free_space) AS free,
+    formatReadableSize(keep_free_space) AS reserved
+FROM system.disks
+ORDER BY name;
+```
+
+## 22.2 Inspect filesystem capacity
+
+```bash
+df -hT
+df -i
+du -xhd1 /var/lib/clickhouse 2>/dev/null | sort -h
+```
+
+Use `du` carefully on large production directories. It can generate significant metadata I/O. Never use it as a reason to delete files manually.
+
+## 22.3 Identify largest tables
+
+```sql
+SELECT
+    database,
+    table,
+    sum(rows) AS rows,
+    formatReadableSize(sum(bytes_on_disk)) AS disk_size,
+    countIf(active) AS active_parts
+FROM system.parts
+GROUP BY database, table
+ORDER BY sum(bytes_on_disk) DESC
+LIMIT 30;
+```
+
+## 22.4 Identify largest partitions
+
+```sql
+SELECT
+    database,
+    table,
+    partition,
+    sum(rows) AS rows,
+    formatReadableSize(sum(bytes_on_disk)) AS size
+FROM system.parts
+WHERE active
+GROUP BY database, table, partition
+ORDER BY sum(bytes_on_disk) DESC
+LIMIT 50;
+```
+
+## 22.5 Disk pressure causes
+
+- Rapid ingest growth.
+- Excessively small parts and merge backlog.
+- Large merges requiring temporary space.
+- Mutations rewriting large amounts of data.
+- TTL movement or deletion backlog.
+- Replication fetches.
+- Backups and snapshots.
+- Logs and temporary files.
+- Unexpected duplicate data or backfills.
+
+## 22.6 Safe response to low disk space
+
+1. Confirm the affected filesystem and mount.
+2. Check `system.disks` and OS-level capacity.
+3. Identify the largest tables and partitions.
+4. Inspect merges, mutations and replication queues.
+5. Determine whether backups or temporary files are consuming space.
+6. Follow approved retention or archive procedures.
+7. Add capacity or move data using supported storage operations.
+8. Validate table health and replication after remediation.
+
+Do not manually delete files under ClickHouse data directories, even if they appear to be old or inactive.
+
+## 22.7 Disk alerts
+
+Useful alert signals include:
+
+- Free disk percentage.
+- Absolute free space.
+- Inode exhaustion.
+- Rapid growth rate.
+- Merge backlog.
+- Mutation backlog.
+- Replication queue growth.
+- Temporary filesystem pressure.
+
+Set warning and critical thresholds based on expected merge size and recovery headroom, not only a fixed percentage.
+
+## 22.8 Capacity planning
+
+Estimate required capacity using:
+
+```text
+Required live capacity =
+  expected compressed daily ingest
+  × retention days
+  × replication factor
+  + merge / mutation headroom
+  + operational reserve
+```
+
+Then account separately for:
+
+- Backups.
+- Snapshots.
+- Export files.
+- Logs.
+- Temporary query spill.
+- Growth beyond the forecast.
+- Storage-policy tier distribution.
+
+This is a planning model, not an exact formula. Use measured compression ratios and workload behavior.
+
+---
+
+# Practical DBA Labs
+
+Complete these exercises on a non-production ClickHouse instance.
+
+## Lab 1 – Inspect data paths
+
+On Linux:
+
+```bash
+sudo grep -R -nE 'path>|tmp_path>' /etc/clickhouse-server/
+sudo findmnt
+df -hT
+```
+
+In ClickHouse:
+
+```sql
+SELECT name, path, total_space, free_space
+FROM system.disks;
+```
+
+**Expected outcome:** You can identify configured storage paths and available capacity.
+
+## Lab 2 – Create a partitioned table
+
+```sql
+CREATE DATABASE IF NOT EXISTS storage_lab;
+
+CREATE TABLE storage_lab.events
+(
+    event_time DateTime,
+    event_date Date MATERIALIZED toDate(event_time),
+    tenant_id UInt32,
+    service String,
+    value UInt64
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_date)
+ORDER BY (tenant_id, event_time);
+```
+
+Insert sample data:
+
+```sql
+INSERT INTO storage_lab.events
+SELECT
+    now() - toIntervalDay(number % 120),
+    number % 100,
+    number % 10,
+    if(number % 2 = 0, 'api', 'web'),
+    number
+FROM numbers(100000);
+```
+
+**Expected outcome:** The table contains data distributed across monthly partitions.
+
+## Lab 3 – Inspect parts and partitions
+
+```sql
+SELECT
+    partition,
+    count() AS active_parts,
+    sum(rows) AS rows,
+    formatReadableSize(sum(bytes_on_disk)) AS size
+FROM system.parts
+WHERE database = 'storage_lab'
+  AND table = 'events'
+  AND active
+GROUP BY partition
+ORDER BY partition;
+```
+
+**Expected outcome:** You can relate partitions to their active parts and storage.
+
+## Lab 4 – Test partition pruning
+
+```sql
+EXPLAIN
+SELECT count()
+FROM storage_lab.events
+WHERE event_date >= today() - 30;
+```
+
+Compare with a query that does not filter on the partition date. Review query-log read metrics.
+
+**Expected outcome:** You can explain how partition filters affect the candidate data scanned.
+
+## Lab 5 – Compare sorting-key filters
+
+```sql
+EXPLAIN
+SELECT count()
+FROM storage_lab.events
+WHERE tenant_id = 5;
+
+EXPLAIN
+SELECT count()
+FROM storage_lab.events
+WHERE service = 'api';
+```
+
+**Expected outcome:** You can relate key order to sparse-index pruning.
+
+## Lab 6 – Inspect compression
+
+```sql
+SELECT
+    name,
+    type,
+    compression_codec,
+    data_compressed_bytes,
+    data_uncompressed_bytes
+FROM system.columns
+WHERE database = 'storage_lab'
+  AND table = 'events'
+ORDER BY data_uncompressed_bytes DESC;
+```
+
+**Expected outcome:** You can inspect column storage and compression metadata.
+
+## Lab 7 – Test partition removal
+
+First list exact partition values:
+
+```sql
+SELECT DISTINCT partition
+FROM system.parts
+WHERE database = 'storage_lab'
+  AND table = 'events'
+  AND active
+ORDER BY partition;
+```
+
+Only after confirming a disposable partition, drop it:
+
+```sql
+ALTER TABLE storage_lab.events
+DROP PARTITION 'REPLACE_WITH_CONFIRMED_PARTITION';
+```
+
+**Expected outcome:** You understand partition-level lifecycle operations. Do not paste the placeholder as a literal.
+
+## Lab 8 – Inspect disk and policy metadata
+
+```sql
+SELECT * FROM system.disks;
+SELECT * FROM system.storage_policies;
+```
+
+**Expected outcome:** You can identify configured disks, volumes and policies.
+
+## Lab 9 – Create a codec test table
+
+```sql
+CREATE TABLE storage_lab.codec_test
+(
+    event_time DateTime CODEC(Delta, ZSTD(1)),
+    host LowCardinality(String),
+    counter UInt64 CODEC(T64, ZSTD(1)),
+    value Float64 CODEC(Gorilla, ZSTD(1))
+)
+ENGINE = MergeTree
+ORDER BY (host, event_time);
+```
+
+Insert representative data and compare storage with a baseline table using default codecs.
+
+**Expected outcome:** You can compare codecs using measured data rather than assumptions.
+
+## Lab 10 – Test TTL in a disposable table
+
+```sql
+CREATE TABLE storage_lab.ttl_test
+(
+    event_time DateTime,
+    message String
+)
+ENGINE = MergeTree
+ORDER BY event_time
+TTL event_time + INTERVAL 1 DAY DELETE;
+```
+
+Insert recent data and inspect the DDL. Do not expect immediate deletion.
+
+**Expected outcome:** You understand TTL declaration and asynchronous execution.
+
+## Lab 11 – Inspect deduplication and replacement behavior
+
+Create a ReplacingMergeTree table with a version column, insert repeated logical keys, and compare ordinary reads with `FINAL`.
+
+**Expected outcome:** You can distinguish insert-block deduplication from merge-time replacement.
+
+## Lab 12 – Clean up
+
+```sql
+DROP DATABASE IF EXISTS storage_lab;
+```
+
+Confirm that the database contains only disposable lab objects before cleanup.
+
+---
+
+# Production Troubleshooting Scenarios
+
+## Scenario 1 – Disk usage grows faster than ingest estimates
+
+**Symptoms**
+
+- Filesystem free space declines quickly.
+- Table size reports do not explain all growth.
+- Merges or mutations are active.
+
+**Investigation**
+
+```sql
+SELECT
+    database,
+    table,
+    sum(bytes_on_disk) AS bytes,
+    countIf(active) AS active_parts
+FROM system.parts
+GROUP BY database, table
+ORDER BY bytes DESC;
+```
+
+```sql
+SELECT * FROM system.merges;
+SELECT * FROM system.mutations;
+SELECT * FROM system.disks;
+```
+
+**Actions**
+
+- Compare active and inactive part space.
+- Inspect merge and mutation work.
+- Review backup, log and temporary directories.
+- Check each configured disk.
+- Confirm data retention and backfill activity.
+- Do not manually delete part files.
+
+## Scenario 2 – Too many small parts
+
+**Symptoms**
+
+- High active part count.
+- Merge queue pressure.
+- Insert or query overhead increases.
+
+**Actions**
+
+- Increase client insert batch sizes.
+- Review partition cardinality.
+- Check storage latency and CPU.
+- Review merge activity.
+- Avoid repeatedly running `OPTIMIZE ... FINAL` as routine maintenance.
+
+## Scenario 3 – Partition count is excessive
+
+**Symptoms**
+
+- Large number of partitions.
+- Many small parts.
+- Metadata overhead and slower administration.
+
+**Actions**
+
+- Review partition expression cardinality.
+- Avoid partitioning by individual entity identifiers.
+- Consider a coarser time-based partition key for new tables.
+- Plan migration to a new table if the current partition key is unsuitable.
+- Benchmark partition pruning before and after the change.
+
+## Scenario 4 – Queries scan too much data
+
+**Symptoms**
+
+- High read rows and bytes.
+- Queries return few rows but take a long time.
+
+**Actions**
+
+- Review partition key and predicate alignment.
+- Review sorting and primary key order.
+- Inspect `EXPLAIN`.
+- Consider a workload-specific projection or new table layout where justified.
+- Evaluate data-skipping indexes with representative data.
+- Compare actual query-log metrics.
+
+## Scenario 5 – TTL does not remove expired data immediately
+
+**Symptoms**
+
+- Rows older than TTL remain visible.
+- Disk space does not fall at the exact expiration time.
+
+**Actions**
+
+- Confirm the TTL expression.
+- Inspect background merge activity.
+- Check whether the table has expired data in active parts.
+- Verify disk and mutation pressure.
+- Consider partition drops when retention aligns with full partitions.
+- Do not manually remove files.
+
+## Scenario 6 – Cold volume is not receiving data
+
+**Symptoms**
+
+- Parts remain on hot storage.
+- TTL movement does not appear to occur.
+
+**Actions**
+
+- Confirm the storage policy exists.
+- Confirm the volume name matches the TTL expression.
+- Check disk mounts and free capacity.
+- Inspect table settings and `SHOW CREATE TABLE`.
+- Check background work and server logs.
+- Verify movement behavior for the exact version.
+
+## Scenario 7 – Disk is full during a merge
+
+**Symptoms**
+
+- Merge failures.
+- Inserts or mutations become delayed.
+- Free space drops sharply.
+
+**Actions**
+
+- Check active merges and part sizes.
+- Determine which filesystem is constrained.
+- Stop unnecessary large maintenance jobs through approved procedures.
+- Add capacity or move eligible data using supported operations.
+- Preserve space for recovery and background operations.
+- Never delete files from active data directories.
+
+---
+
+# DBA Operational Checklists
+
+## Daily storage checks
+
+- [ ] All ClickHouse disks are mounted and available.
+- [ ] Free space and inode availability are healthy.
+- [ ] Active part count is within expected range.
+- [ ] Merge activity is progressing.
+- [ ] Mutation queues are healthy.
+- [ ] Replication queues are healthy where applicable.
+- [ ] No unexpected rapid table growth.
+- [ ] Cold-tier and warm-tier movement is progressing.
+
+## Weekly storage checks
+
+- [ ] Review largest tables and partitions.
+- [ ] Review compression ratios.
+- [ ] Review insert batch size and part-size distribution.
+- [ ] Review retention and TTL behavior.
+- [ ] Review storage-policy utilization.
+- [ ] Review disk latency and throughput.
+- [ ] Validate backup coverage across tiers.
+- [ ] Review growth forecast and capacity headroom.
+
+## Before changing partition or sorting keys
+
+- [ ] Capture representative queries.
+- [ ] Measure current scan volume and latency.
+- [ ] Review current part and partition distribution.
+- [ ] Create a representative test table.
+- [ ] Benchmark new key order.
+- [ ] Plan data migration and cutover.
+- [ ] Verify backup and rollback approach.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What is a ClickHouse data part?
+
+A physical unit of data stored by MergeTree-family tables. Parts contain column data and metadata and are created by inserts and other data-changing operations.
+
+## 2. What is an active part?
+
+A part that currently participates in the active table data set.
+
+## 3. Why does ClickHouse merge parts?
+
+To combine smaller parts, reduce part count and perform merge-time storage-engine work.
+
+## 4. What is partitioning?
+
+Partitioning groups table data into separate logical partitions based on a partition expression.
+
+## 5. Does partitioning replace the sorting key?
+
+No. Partitioning groups data for lifecycle and coarse pruning. The sorting key orders rows within parts and supports sparse-index pruning.
+
+## 6. Why should partition cardinality be controlled?
+
+Too many partitions can create many small parts and increase metadata and maintenance overhead.
+
+## 7. What is partition pruning?
+
+Skipping entire partitions that cannot satisfy a query predicate.
+
+## 8. Does the MergeTree primary key enforce uniqueness?
+
+No. It is a sparse index structure and does not provide a general unique constraint.
+
+## 9. What does ORDER BY define?
+
+It defines the physical sorting order within MergeTree parts and influences sparse-index effectiveness.
+
+## 10. How should an ORDER BY key be designed?
+
+Use real query predicates, access patterns, data distribution and sorting requirements to select the column order, then benchmark.
+
+## 11. What is SAMPLE BY?
+
+It defines a sampling key that can support sample-based queries for eligible MergeTree tables.
+
+## 12. What is TTL?
+
+A data lifecycle rule that can delete or move data, or apply supported column-level expiration behavior, asynchronously.
+
+## 13. Is TTL deletion immediate?
+
+No. TTL processing is generally asynchronous and often occurs during background merges.
+
+## 14. When is partition DROP preferable to row TTL?
+
+When the entire partition is outside the retention period and can safely be removed as a unit.
+
+## 15. What is a storage policy?
+
+A configuration that defines disks and volumes available to a table and controls storage placement behavior.
+
+## 16. What is a volume?
+
+A group of one or more disks within a storage policy.
+
+## 17. What is JBOD?
+
+A storage arrangement using multiple independent disks without traditional RAID mirroring or striping. It does not provide redundancy by itself.
+
+## 18. Why use SSD for hot data?
+
+SSDs generally provide lower latency and stronger random I/O performance, making them suitable for frequently queried data.
+
+## 19. Why use HDD for cold data?
+
+HDDs can offer lower cost per TB and are suitable for data with less demanding access requirements.
+
+## 20. Is cold storage a backup?
+
+No. It remains part of the live data architecture and does not replace independent backups.
+
+## 21. What is insert deduplication?
+
+A mechanism that can suppress repeated insert blocks under supported engine and configuration conditions, within a finite deduplication window.
+
+## 22. Does insert deduplication enforce unique business keys?
+
+No. It is not a general unique constraint and does not guarantee removal of all duplicate business records.
+
+## 23. What is ReplacingMergeTree deduplication?
+
+Merge-time replacement of rows with matching sorting keys, optionally based on a version column.
+
+## 24. How do you inspect disk usage by table?
+
+Aggregate active and relevant part sizes from `system.parts`, while accounting separately for other engines, backups and external storage.
+
+## 25. Why should ClickHouse data files not be deleted manually?
+
+The server maintains metadata and references to parts. Manual deletion can make data unavailable or corrupt table state.
+
+## 26. What is the purpose of `system.storage_policies`?
+
+It exposes configured storage-policy and volume metadata.
+
+## 27. How do you check which disk contains a part?
+
+Inspect `system.parts` for the disk-related metadata exposed by the installed version, such as `disk_name` where available.
+
+## 28. What causes merge-related disk pressure?
+
+Large source parts, temporary merge output, concurrent merges, mutations, replication fetches and insufficient free-space headroom.
+
+## 29. How do you design hot and cold storage?
+
+Use measured access patterns, latency requirements, storage capacity and retention rules to assign data to appropriate volumes, then validate movement and recovery.
+
+## 30. What is the first response to a full ClickHouse disk?
+
+Identify the affected filesystem, inspect ClickHouse disk and part metadata, check merges and mutations, and follow supported capacity or retention actions. Never manually delete data-part files.
+
+---
+
+# Knowledge Assessment
+
+You should be able to:
+
+- [ ] Explain the ClickHouse data and metadata directory layout.
+- [ ] Inspect active and inactive data parts.
+- [ ] Design partitions with controlled cardinality.
+- [ ] Explain partition pruning.
+- [ ] Design primary and sorting keys for a workload.
+- [ ] Explain sampling keys and sampling limitations.
+- [ ] Configure and monitor TTL.
+- [ ] Define and audit data-retention policies.
+- [ ] Compare compression codecs using measurements.
+- [ ] Explain disks, volumes and storage policies.
+- [ ] Design a multi-disk and JBOD layout.
+- [ ] Compare SSD and HDD placement.
+- [ ] Move data between volumes safely.
+- [ ] Design hot, warm and cold data tiers.
+- [ ] Distinguish insert deduplication from business-key deduplication.
+- [ ] Troubleshoot disk pressure without manipulating part files manually.
+
+# Recommended Learning Sequence
+
+1. Understand data directories and part lifecycle.
+2. Learn partition fundamentals and partition operations.
+3. Design sorting and primary keys using workload evidence.
+4. Study sampling and pruning.
+5. Configure TTL and retention.
+6. Benchmark compression codecs.
+7. Configure disks, volumes and storage policies.
+8. Implement hot/cold tiering.
+9. Understand deduplication mechanisms and limitations.
+10. Build disk-capacity monitoring and incident procedures.
+
+# Official Documentation
+
+Use documentation matching the installed ClickHouse release:
+
+- [ClickHouse Documentation](https://clickhouse.com/docs)
+- [Data Parts](https://clickhouse.com/docs/parts)
+- [Partitioning](https://clickhouse.com/docs/partitions)
+- [Primary Indexes](https://clickhouse.com/docs/primary-indexes)
+- [TTL](https://clickhouse.com/docs/guides/developer/ttl)
+- [Compression Codecs](https://clickhouse.com/docs/sql-reference/statements/create/table#column_compression_codec)
+- [Storage Configuration](https://clickhouse.com/docs/operations/storing-data)
+- [Storage Policies](https://clickhouse.com/docs/operations/storing-data)
+- [System Tables](https://clickhouse.com/docs/operations/system-tables)
+- [MergeTree Table Engine](https://clickhouse.com/docs/engines/table-engines/mergetree-family/mergetree)
+
+---
+
+**Module 07 complete – Storage and Data Management.**
+
+Next recommended module: **Module 08 – ClickHouse Data Ingestion and Import**, covering INSERT formats, batch ingestion, CSV/JSON/Parquet, Kafka pipelines, materialized-view ingestion, bulk loading, deduplication, retries and ingestion monitoring.

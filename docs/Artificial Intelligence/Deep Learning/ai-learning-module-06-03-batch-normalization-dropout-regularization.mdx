@@ -1,0 +1,334 @@
+---
+title: Module 06.03 – Batch Normalization, Dropout and Regularization
+description: Learn practical techniques for stabilising neural-network training and reducing overfitting.
+sidebar_position: 3
+---
+
+# Module 06.03 – Batch Normalization, Dropout and Regularization
+
+## 1. Learning objectives
+
+- Explain why neural networks overfit.
+- Understand regularisation and weight decay.
+- Describe dropout and its training/inference behaviour.
+- Explain batch normalisation.
+- Understand training and evaluation modes.
+- Apply these techniques in PyTorch and Keras.
+- Diagnose when regularisation is too weak or too strong.
+
+## 2. Why regularisation matters
+
+A neural network may fit training examples very closely but perform poorly on unseen data. This is overfitting. Regularisation techniques aim to improve generalisation by constraining the model, perturbing training behaviour or improving optimisation stability.
+
+Common techniques include:
+- Weight decay and other parameter penalties.
+- Dropout.
+- Batch normalisation, which also has regularising effects in some settings.
+- Data augmentation.
+- Early stopping.
+- Smaller architectures.
+- More representative training data.
+
+No single technique guarantees better validation performance. Compare changes using a consistent validation protocol.
+
+## 3. Regularization
+
+Regularisation modifies training to discourage unnecessarily complex solutions.
+
+### 3.1 L1 regularisation
+
+Adds a penalty proportional to the absolute values of parameters. It can encourage sparse parameter values.
+
+```text
+Penalty = lambda * sum(abs(weights))
+```
+
+### 3.2 L2 regularisation / weight decay
+
+Adds a penalty related to squared parameter values:
+
+```text
+Penalty = lambda * sum(weights^2)
+```
+
+It discourages very large weights. In deep-learning optimizers, decoupled weight decay such as AdamW is commonly used.
+
+### 3.3 Early stopping
+
+Monitor validation performance and stop training when it stops improving for a defined patience period. Save the best checkpoint rather than automatically keeping the final epoch.
+
+### 3.4 Data augmentation
+
+Create label-preserving variations of training examples. Examples include image crops, flips, colour changes and small rotations when appropriate for the task.
+
+Augmentation must respect the semantics of the data. For example, flipping an image may change meaning in some medical or directional tasks.
+
+### 3.5 PyTorch weight decay
+
+```python
+import torch
+from torch import nn
+
+model = nn.Sequential(
+    nn.Linear(100, 128),
+    nn.ReLU(),
+    nn.Linear(128, 10)
+)
+
+optimizer = torch.optim.AdamW(
+    model.parameters(),
+    lr=1e-3,
+    weight_decay=1e-2
+)
+```
+
+Weight decay should be tuned. Some parameter groups, such as certain bias or normalisation parameters, may be treated differently in advanced training recipes.
+
+## 4. Dropout
+
+Dropout randomly disables a subset of activations during training. This discourages units from relying too strongly on specific other units and can reduce co-adaptation.
+
+### 4.1 Training and inference behaviour
+
+- During training, activations are randomly dropped according to the dropout probability.
+- During evaluation, dropout is disabled.
+- Standard implementations scale retained activations during training so no extra scaling is needed at inference.
+
+### 4.2 Dropout probability
+
+A dropout probability of `0.2` means approximately 20% of eligible activations are dropped on each training pass. The suitable value depends on architecture and data.
+
+Too much dropout can cause underfitting.
+
+### 4.3 PyTorch example
+
+```python
+import torch
+from torch import nn
+
+model = nn.Sequential(
+    nn.Linear(100, 128),
+    nn.ReLU(),
+    nn.Dropout(p=0.3),
+    nn.Linear(128, 64),
+    nn.ReLU(),
+    nn.Dropout(p=0.2),
+    nn.Linear(64, 2)
+)
+
+model.train()  # dropout active
+train_output = model(torch.randn(16, 100))
+
+model.eval()   # dropout inactive
+with torch.no_grad():
+    eval_output = model(torch.randn(16, 100))
+```
+
+Calling `model.eval()` changes modules such as Dropout and BatchNorm to evaluation behaviour. It does not disable autograd by itself; `torch.no_grad()` is a separate context.
+
+## 5. Batch Normalization
+
+Batch Normalization normalises layer activations using statistics computed from a mini-batch during training, then applies learned scale and shift parameters.
+
+It can help stabilise and speed up training in many architectures.
+
+### 5.1 Conceptual operation
+
+1. Calculate batch mean.
+2. Calculate batch variance.
+3. Normalise activations using these statistics and a small epsilon.
+4. Apply learned scale and shift.
+
+BatchNorm maintains running statistics used during evaluation.
+
+### 5.2 Training and evaluation
+
+- Training mode: uses batch statistics and updates running estimates.
+- Evaluation mode: uses stored running estimates.
+
+Forgetting `model.eval()` can produce inconsistent inference, especially with small or differently distributed batches.
+
+### 5.3 PyTorch example
+
+```python
+import torch
+from torch import nn
+
+model = nn.Sequential(
+    nn.Linear(20, 64),
+    nn.BatchNorm1d(64),
+    nn.ReLU(),
+    nn.Linear(64, 3)
+)
+
+x = torch.randn(32, 20)
+model.train()
+output = model(x)
+print(output.shape)
+
+model.eval()
+with torch.no_grad():
+    prediction = model(x)
+```
+
+BatchNorm1d expects suitable batch/channel dimensions. A batch size of one can be problematic in training for some configurations because batch statistics cannot be estimated in the usual way.
+
+## 6. BatchNorm and Dropout placement
+
+A common dense-network pattern is:
+
+```text
+Linear -> BatchNorm -> Activation -> Dropout
+```
+
+However, the best ordering depends on architecture and implementation. Some architectures use different conventions. Do not add BatchNorm and Dropout mechanically to every layer.
+
+For convolutional networks, BatchNorm2d is commonly used after convolution layers.
+
+## 7. Comparing techniques
+
+| Technique | Main purpose | Training behaviour |
+|---|---|---|
+| Weight decay | Discourage large weights | Changes optimisation objective/update |
+| Dropout | Reduce co-adaptation | Randomly drops activations |
+| BatchNorm | Normalise activations and stabilise training | Uses batch statistics and updates running estimates |
+| Early stopping | Avoid continued fitting after validation stalls | Monitors validation metric |
+| Augmentation | Increase training variation | Transforms training examples |
+
+Batch normalisation is not simply a substitute for regularisation. Its main role is to normalise activations and support training; any regularising effect is context-dependent.
+
+## 8. TensorFlow/Keras examples
+
+```python
+from tensorflow import keras
+from tensorflow.keras import layers
+
+model = keras.Sequential([
+    layers.Input(shape=(100,)),
+    layers.Dense(128, use_bias=False),
+    layers.BatchNormalization(),
+    layers.Activation("relu"),
+    layers.Dropout(0.3),
+    layers.Dense(64, activation="relu"),
+    layers.Dropout(0.2),
+    layers.Dense(2)
+])
+
+model.compile(
+    optimizer=keras.optimizers.AdamW(
+        learning_rate=1e-3,
+        weight_decay=1e-4
+    ),
+    loss=keras.losses.SparseCategoricalCrossentropy(from_logits=True),
+    metrics=["accuracy"]
+)
+```
+
+Keras automatically switches training behaviour during `fit()` and inference behaviour during `evaluate()` and `predict()`.
+
+## 9. Practical experiment
+
+Use a small MLP classification dataset and compare:
+
+1. Baseline network without regularisation.
+2. Baseline plus weight decay.
+3. Baseline plus dropout.
+4. Baseline plus BatchNorm.
+5. A selected combination.
+
+Record:
+- Training loss.
+- Validation loss.
+- Training metric.
+- Validation metric.
+- Epoch where best validation score occurs.
+- Training time.
+
+Do not change multiple variables at once in the first experiment. This makes it easier to understand which technique affected the result.
+
+## 10. Common mistakes
+
+- Forgetting to call `model.eval()` for inference.
+- Assuming `torch.no_grad()` switches dropout off.
+- Using excessive dropout and causing underfitting.
+- Assuming BatchNorm always improves accuracy.
+- Using very small batches without considering BatchNorm behaviour.
+- Applying augmentation to validation or test data incorrectly.
+- Selecting regularisation strength based on test performance.
+- Saving only the last checkpoint instead of the best validation checkpoint.
+
+## 11. Interview questions and answers
+
+**1. What is regularisation?**
+
+A set of methods that discourage overfitting and improve generalisation.
+
+**2. What is weight decay?**
+
+A method that discourages large parameter values during optimisation.
+
+**3. What is dropout?**
+
+A training-time method that randomly disables activations.
+
+**4. Is dropout active during inference?**
+
+Standard dropout is disabled during evaluation/inference.
+
+**5. What does BatchNorm do?**
+
+It normalises activations using batch statistics during training and learned running statistics during evaluation.
+
+**6. Why call model.eval() in PyTorch?**
+
+It switches modules such as Dropout and BatchNorm to evaluation behaviour.
+
+**7. Does torch.no_grad() replace model.eval()?**
+
+No. `no_grad()` disables gradient recording; `eval()` changes module behaviour.
+
+**8. What is early stopping?**
+
+Stopping training when validation performance has not improved for a defined period.
+
+**9. Can too much regularisation hurt?**
+
+Yes. It can make a model underfit.
+
+**10. Is BatchNorm always a regularisation technique?**
+
+Its primary purpose is activation normalisation and training stabilisation; any regularising effect depends on the setting.
+
+## 12. Knowledge check
+
+1. When is dropout normally active?
+2. What does `model.eval()` change?
+3. What does weight decay discourage?
+4. What does early stopping monitor?
+5. Does `torch.no_grad()` disable dropout?
+
+### Answers
+
+1. During training.
+2. Evaluation-specific module behaviour, including Dropout and BatchNorm.
+3. Excessively large weights.
+4. A validation metric or loss.
+5. No. It disables gradient recording; use `model.eval()` to disable standard dropout.
+
+## 13. Completion checklist
+
+- [ ] I can explain overfitting and regularisation.
+- [ ] I understand L1 and L2 penalties.
+- [ ] I can explain dropout behaviour.
+- [ ] I understand BatchNorm running statistics.
+- [ ] I can distinguish `train()` and `eval()`.
+- [ ] I can implement these techniques in PyTorch and Keras.
+- [ ] I can compare regularisation methods using validation data.
+
+## 14. Official references
+
+- [PyTorch Dropout](https://pytorch.org/docs/stable/generated/torch.nn.Dropout.html)
+- [PyTorch BatchNorm1d](https://pytorch.org/docs/stable/generated/torch.nn.BatchNorm1d.html)
+- [PyTorch module train/eval modes](https://pytorch.org/docs/stable/generated/torch.nn.Module.html)
+- [Keras regularizers](https://keras.io/api/layers/regularizers/)
+- [Keras dropout](https://keras.io/api/layers/regularization_layers/dropout/)

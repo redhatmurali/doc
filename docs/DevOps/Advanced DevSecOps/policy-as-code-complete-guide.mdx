@@ -1,0 +1,1057 @@
+---
+title: Policy as Code
+description: Practical Policy as Code guide covering policy fundamentals, OPA, Rego, Gatekeeper, Kyverno, Terraform, Kubernetes, CI/CD, testing, governance and production operations.
+sidebar_position: 3
+---
+
+# Policy as Code
+
+Policy as Code (PaC) is the practice of defining, testing, reviewing, versioning and enforcing rules through machine-readable policy files and automated tools.
+
+Instead of relying only on manual reviews and written standards, teams express security, compliance and operational requirements as policies that can be evaluated consistently during development, deployment and runtime.
+
+Policy as Code is commonly used for:
+
+- Kubernetes admission control.
+- Infrastructure as Code validation.
+- Cloud configuration governance.
+- CI/CD pipeline controls.
+- Identity and access governance.
+- Container and software supply-chain security.
+- Compliance evidence and audit automation.
+
+## 1. Policy as Code fundamentals
+
+### 1.1 What is a policy?
+
+A policy is a rule that defines what is allowed, required or prohibited.
+
+Examples:
+
+- Production workloads must not run privileged containers.
+- Cloud storage must not be publicly accessible.
+- Every production resource must have an owner tag.
+- Containers must use approved registries.
+- Databases must use encryption at rest.
+- Public ingress must use approved ports.
+- Workloads must define CPU and memory requests.
+- Only approved identities can create privileged resources.
+
+### 1.2 Traditional policy vs Policy as Code
+
+| Traditional manual policy | Policy as Code |
+| --- | --- |
+| Written standards and checklists | Machine-readable rules |
+| Manual review | Automated evaluation |
+| Enforcement may vary by reviewer | Repeatable policy decisions |
+| Evidence gathered manually | Results and logs can be retained automatically |
+| Updates distributed through documents | Changes reviewed and version-controlled |
+| Often detects issues late | Can detect issues before deployment |
+
+Policy as Code does not eliminate human governance. People still define acceptable risk, approve exceptions, maintain policy ownership and decide how violations are handled.
+
+### 1.3 Main policy stages
+
+1. Define the requirement.
+2. Translate it into an executable rule.
+3. Test the rule with valid and invalid examples.
+4. Store the policy in version control.
+5. Evaluate resources or requests.
+6. Report or enforce the result.
+7. Review exceptions and update the policy.
+
+## 2. Policy enforcement lifecycle
+
+Policy can be evaluated at different stages.
+
+| Stage | What is checked | Example |
+| --- | --- | --- |
+| Source | Application and infrastructure code | Prohibit insecure configuration |
+| Pull request | Proposed changes | Block public storage resources |
+| Build | Images and dependencies | Require vulnerability thresholds |
+| Deployment | Manifests and IaC plans | Require approved regions and labels |
+| Admission | Kubernetes API requests | Deny privileged Pods |
+| Runtime | Deployed resources and activity | Detect or remediate drift |
+| Audit | Historical state and evidence | Report policy compliance |
+
+A mature implementation uses preventive controls where safe, detective controls where enforcement could disrupt services, and corrective workflows for remediating violations.
+
+## 3. Policy as Code architecture
+
+A typical architecture includes:
+
+- **Policy source:** Rego, YAML-based rules or another policy language.
+- **Policy repository:** Version-controlled policy files and tests.
+- **Policy engine:** Evaluates input against policy.
+- **Input data:** Kubernetes objects, Terraform plans, cloud configuration or API requests.
+- **Enforcement point:** CI pipeline, admission controller, cloud control plane or runtime agent.
+- **Results:** Allow, deny, warn, mutate, report or remediate.
+- **Governance:** Owners, approvals, exceptions, versioning and audit records.
+
+### 3.1 Decision flow
+
+```text
+Requirement
+    |
+    v
+Policy definition
+    |
+    v
+Version control and review
+    |
+    v
+Policy tests
+    |
+    v
+Policy engine evaluates input
+    |
+    v
+Decision: allow / deny / warn / report
+    |
+    v
+CI/CD, admission or runtime enforcement
+    |
+    v
+Logs, evidence, exceptions and review
+```
+
+## 4. Policy engines and tools
+
+Understand the role and strengths of each tool before selecting one.
+
+| Tool | Policy language / approach | Common use |
+| --- | --- | --- |
+| Open Policy Agent (OPA) | Rego | General-purpose policy evaluation |
+| Gatekeeper | OPA / Rego constraints | Kubernetes admission and audit |
+| Kyverno | Kubernetes-native YAML policies | Kubernetes validation, mutation and generation |
+| HashiCorp Sentinel | Sentinel | Policy enforcement in supported HashiCorp workflows |
+| Terraform built-in checks | HCL checks and validation | Terraform configuration validation |
+| Checkov | Built-in and custom checks | IaC security and compliance scanning |
+| Conftest | Rego through OPA | Test configuration files and structured data |
+| Cloud-native policy services | Provider-specific policy definitions | Cloud governance and resource compliance |
+
+Do not deploy multiple overlapping engines without a clear reason. Select tools based on the platforms to govern, policy language skills, enforcement requirements, integrations and operational complexity.
+
+## 5. Open Policy Agent (OPA)
+
+OPA is a general-purpose policy engine. Applications and tools provide input data to OPA, and policies determine whether the input satisfies defined rules.
+
+### 5.1 OPA concepts
+
+- **Policy:** Rules written in Rego.
+- **Input:** JSON data evaluated by the policy.
+- **Data:** Supporting structured data, such as approved regions or registries.
+- **Decision:** The result returned by the policy query.
+- **Bundle:** A packaged collection of policy and data.
+- **Policy API:** An interface used by an application or integration to evaluate decisions.
+
+OPA can be used independently or integrated into systems such as Gatekeeper and Conftest.
+
+### 5.2 Install and inspect OPA
+
+Use the official installation instructions for your operating system. Verify the binary:
+
+```bash
+opa version
+opa help
+```
+
+### 5.3 First Rego policy
+
+Create `policy.rego`:
+
+```rego
+package example.authz
+
+default allow := false
+
+allow if {
+    input.user == "admin"
+}
+```
+
+Create `input.json`:
+
+```json
+{
+  "user": "admin"
+}
+```
+
+Evaluate:
+
+```bash
+opa eval \
+  --input input.json \
+  --data policy.rego \
+  "data.example.authz.allow"
+```
+
+Change the user to a different value and evaluate again. The decision should be false.
+
+### 5.4 Deny insecure configuration
+
+Create `security.rego`:
+
+```rego
+package app.security
+
+deny contains "container must not be privileged" if {
+    input.spec.containers[_].securityContext.privileged == true
+}
+```
+
+Example input:
+
+```json
+{
+  "spec": {
+    "containers": [
+      {
+        "name": "web",
+        "securityContext": {
+          "privileged": true
+        }
+      }
+    ]
+  }
+}
+```
+
+Evaluate the policy:
+
+```bash
+opa eval \
+  --input input.json \
+  --data security.rego \
+  "data.app.security.deny"
+```
+
+The result contains a violation message when the input includes a privileged container.
+
+### 5.5 Test Rego policies
+
+Create `security_test.rego`:
+
+```rego
+package app.security
+
+test_privileged_container_is_denied if {
+    count(deny) == 1 with input as {
+        "spec": {
+            "containers": [{
+                "name": "web",
+                "securityContext": {
+                    "privileged": true
+                }
+            }]
+        }
+    }
+}
+```
+
+Run:
+
+```bash
+opa test . -v
+```
+
+Use tests for both compliant and non-compliant inputs. A policy that only tests violations can accidentally reject valid workloads or miss important edge cases.
+
+## 6. Rego language essentials
+
+Rego is a declarative language used to express policy logic.
+
+Learn:
+
+- Packages and rule names.
+- `input` and `data`.
+- Variables and references.
+- Conditions and rule bodies.
+- Arrays, objects and sets.
+- Functions and built-in functions.
+- Comprehensions.
+- `some` and iteration.
+- `if`, `contains` and `every` syntax supported by the selected OPA version.
+- Undefined values and default rules.
+- Testing and coverage.
+
+### 6.1 Query policy data
+
+```bash
+opa eval --data policy.rego "data.example.authz"
+```
+
+### 6.2 Format and test
+
+```bash
+opa fmt --write .
+opa test . -v
+opa test . --coverage
+```
+
+### 6.3 Rego version awareness
+
+Rego syntax and recommended conventions have evolved. Use the syntax supported by the OPA version in your environment, and consult the current official language documentation when writing production policies.
+
+## 7. Conftest: testing configuration files
+
+Conftest uses OPA and Rego to test structured configuration such as Kubernetes YAML, Terraform plans and other JSON/YAML inputs.
+
+### 7.1 Install and inspect
+
+```bash
+conftest --version
+conftest help
+```
+
+### 7.2 Test a Kubernetes manifest
+
+Example `deployment.yaml`:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+        - name: web
+          image: nginx:stable
+          securityContext:
+            privileged: true
+```
+
+Create `policy/deployment.rego`:
+
+```rego
+package main
+
+deny contains msg if {
+    input.kind == "Deployment"
+    some container in input.spec.template.spec.containers
+    container.securityContext.privileged == true
+    msg := sprintf("container %q must not run privileged", [container.name])
+}
+```
+
+Run:
+
+```bash
+conftest test deployment.yaml --policy policy/
+```
+
+The manifest should fail because the container is privileged.
+
+### 7.3 Useful Conftest use cases
+
+- Require Kubernetes resource labels.
+- Deny privileged containers.
+- Require approved image registries.
+- Check Terraform plan JSON.
+- Validate Docker Compose configuration.
+- Enforce naming conventions.
+- Require resource limits and requests.
+
+## 8. Gatekeeper: Kubernetes policy enforcement with OPA
+
+Gatekeeper integrates OPA with Kubernetes admission control and audit.
+
+### 8.1 Gatekeeper concepts
+
+- **ConstraintTemplate:** Defines reusable policy logic and a constraint kind.
+- **Constraint:** Supplies parameters and selects resources for a policy.
+- **Admission:** Evaluates new or updated Kubernetes API objects.
+- **Audit:** Checks existing cluster resources for policy violations.
+- **Exemptions:** Explicitly excluded resources, managed under governance.
+
+### 8.2 Example policy requirements
+
+- Deny privileged containers.
+- Require approved image registries.
+- Require mandatory labels.
+- Restrict host namespaces.
+- Restrict hostPath volumes.
+- Require resource requests and limits.
+- Restrict allowed Service types.
+- Enforce namespace-specific rules.
+
+### 8.3 Example: require labels
+
+The following is an illustrative Gatekeeper template:
+
+```yaml
+apiVersion: templates.gatekeeper.sh/v1
+kind: ConstraintTemplate
+metadata:
+  name: k8srequiredlabels
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sRequiredLabels
+      validation:
+        openAPIV3Schema:
+          type: object
+          properties:
+            labels:
+              type: array
+              items:
+                type: string
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8srequiredlabels
+
+        violation[{"msg": msg}] {
+          required := input.parameters.labels[_]
+          not input.review.object.metadata.labels[required]
+          msg := sprintf("required label %q is missing", [required])
+        }
+```
+
+Example constraint:
+
+```yaml
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sRequiredLabels
+metadata:
+  name: require-owner-and-environment
+spec:
+  match:
+    kinds:
+      - apiGroups: [""]
+        kinds: ["Pod"]
+      - apiGroups: ["apps"]
+        kinds: ["Deployment"]
+  parameters:
+    labels:
+      - owner
+      - environment
+```
+
+API versions and template compatibility should be checked against the Gatekeeper release installed in the cluster.
+
+## 9. Kyverno: Kubernetes-native policy
+
+Kyverno is a Kubernetes policy engine that uses Kubernetes-style YAML resources.
+
+It supports policy actions such as:
+
+- Validate: reject or report non-compliant resources.
+- Mutate: modify resources to meet defined requirements.
+- Generate: create related resources.
+- Verify images: validate image signatures and attestations through supported features.
+- Policy reporting: expose compliance results.
+
+### 9.1 Policy and ClusterPolicy
+
+- `Policy` applies within a namespace.
+- `ClusterPolicy` applies at cluster scope in Kyverno versions that use this resource model.
+
+Check current Kyverno documentation for the resource APIs and newer policy resource options available in the installed release.
+
+### 9.2 Example: block privileged containers
+
+```yaml
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-privileged-containers
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: check-privileged
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      validate:
+        message: "Privileged containers are not allowed."
+        pattern:
+          spec:
+            containers:
+              - securityContext:
+                  privileged: "false"
+```
+
+Test the policy in a non-production cluster. Account for init containers and ephemeral containers in a complete production policy, and use the appropriate Kyverno validation syntax for the installed version.
+
+### 9.3 Example: require resource requests and limits
+
+```yaml
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-container-resources
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: require-resources
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      validate:
+        message: "CPU and memory requests and limits are required."
+        pattern:
+          spec:
+            containers:
+              - resources:
+                  requests:
+                    cpu: "?*"
+                    memory: "?*"
+                  limits:
+                    cpu: "?*"
+                    memory: "?*"
+```
+
+### 9.4 Kyverno commands
+
+```bash
+kubectl get clusterpolicies
+kubectl get policies -A
+kubectl get policyreports -A
+kubectl describe clusterpolicy disallow-privileged-containers
+```
+
+Resource names and report availability depend on the Kyverno version and installed components.
+
+## 10. OPA Gatekeeper vs Kyverno
+
+| Area | OPA Gatekeeper | Kyverno |
+| --- | --- | --- |
+| Policy language | Rego | Kubernetes-native YAML policy syntax |
+| Main focus | Kubernetes admission and audit using OPA | Kubernetes policy validation, mutation and generation |
+| Reusable policy logic | ConstraintTemplates and Constraints | Policy and ClusterPolicy resources |
+| Learning curve | Requires Rego knowledge | Often approachable for Kubernetes administrators |
+| Broader use | OPA is usable beyond Kubernetes | Primarily Kubernetes-focused |
+| Best fit | Teams standardising on OPA/Rego | Teams wanting Kubernetes-native policy authoring |
+
+Choose one primary Kubernetes policy engine initially. Running both can be justified for distinct requirements, but duplicate rules and overlapping enforcement can make operations confusing.
+
+## 11. Terraform and Infrastructure as Code policy
+
+Policy as Code can evaluate infrastructure configuration before resources are created.
+
+### 11.1 Common Terraform policy requirements
+
+- Storage must not be publicly accessible.
+- Encryption must be enabled.
+- Resources must use approved regions.
+- Required tags must be present.
+- Security groups must not expose administrative ports broadly.
+- Database backups must be enabled.
+- Public IP assignment must follow policy.
+- IAM permissions must not be excessively broad.
+
+### 11.2 Terraform validation layers
+
+| Layer | Purpose | Examples |
+| --- | --- | --- |
+| Format and syntax | Ensure valid, consistent configuration | `terraform fmt`, `terraform validate` |
+| Static security scan | Detect known insecure patterns | Checkov, Trivy, tfsec where maintained |
+| Plan evaluation | Inspect proposed changes | OPA/Conftest, Sentinel |
+| Cloud governance | Enforce resource configuration | AWS Organizations controls, Azure Policy, Google Cloud Organization Policy |
+| Runtime assessment | Detect deployed drift and violations | Cloud security posture tools and native policy services |
+
+### 11.3 Terraform workflow
+
+```bash
+terraform fmt -check -recursive
+terraform init
+terraform validate
+terraform plan -out=tfplan
+terraform show -json tfplan > tfplan.json
+conftest test tfplan.json --policy policy/
+```
+
+The plan JSON may contain sensitive values. Protect it as a sensitive artifact, restrict access and retention, and do not publish it to an untrusted job or public artifact store.
+
+### 11.4 Example: require tags in Terraform plan
+
+A simplified Rego policy for a Terraform plan JSON:
+
+```rego
+package terraform.tags
+
+deny contains msg if {
+    resource := input.resource_changes[_]
+    resource.change.actions[_] != "delete"
+    tags := object.get(resource.change.after, "tags", {})
+    not tags.owner
+    msg := sprintf("%s is missing the owner tag", [resource.address])
+}
+```
+
+This is an illustrative starting point. Real policies should account for provider-specific schemas, null values, nested resources, replacements and resources where tags are not supported.
+
+## 12. Cloud governance policies
+
+Cloud providers offer native governance services that complement general policy engines.
+
+### 12.1 AWS
+
+Understand:
+
+- AWS Organizations and Service Control Policies (SCPs).
+- AWS Config rules and conformance packs.
+- IAM policy evaluation.
+- CloudFormation Guard.
+- Resource tagging and region restrictions.
+
+SCPs set permission boundaries for accounts and organisational units; they do not grant permissions by themselves.
+
+### 12.2 Microsoft Azure
+
+Understand:
+
+- Azure Policy definitions.
+- Policy initiatives.
+- Assignments and scopes.
+- Effects such as audit, deny, modify and deployIfNotExists.
+- Remediation tasks.
+- Exemptions and compliance reports.
+
+### 12.3 Google Cloud
+
+Understand:
+
+- Organization Policy Service.
+- IAM allow and deny policies.
+- Policy constraints.
+- Resource hierarchy and inherited controls.
+- Security Command Center findings and governance integrations.
+
+### 12.4 Cloud policy design
+
+For each policy, document:
+
+- Business and security objective.
+- Resource types and scope.
+- Enforcement effect.
+- Exemption criteria.
+- Remediation owner.
+- Evidence and reporting.
+- Rollback approach.
+
+## 13. Policy testing and quality
+
+Policies are software and must be tested like software.
+
+### 13.1 Test categories
+
+- Positive tests: compliant input is accepted.
+- Negative tests: non-compliant input is rejected.
+- Boundary tests: edge cases behave as expected.
+- Regression tests: previous fixes remain effective.
+- Integration tests: policy works at its actual enforcement point.
+- Performance tests: evaluation does not create unacceptable latency.
+
+### 13.2 Test-driven policy development
+
+1. Write a test describing the desired behaviour.
+2. Create compliant and non-compliant input fixtures.
+3. Implement the policy.
+4. Run tests locally.
+5. Review the policy result and message.
+6. Add regression tests for defects.
+7. Submit the policy through pull request.
+8. Deploy to a test environment before enforcement.
+
+### 13.3 Example repository structure
+
+```text
+policy-as-code/
+├── README.md
+├── policies/
+│   ├── kubernetes/
+│   │   ├── required-labels/
+│   │   └── workload-security/
+│   ├── terraform/
+│   │   ├── storage/
+│   │   └── network/
+│   └── cloud/
+├── tests/
+│   ├── fixtures/
+│   │   ├── compliant/
+│   │   └── non-compliant/
+│   └── regression/
+├── exceptions/
+├── schemas/
+└── .github/
+    └── workflows/
+        └── policy-tests.yml
+```
+
+Keep policy source, tests and documentation together. Separate policies by platform or domain so owners can review changes clearly.
+
+## 14. CI/CD integration
+
+Run policy checks before deployment and retain the results.
+
+### 14.1 GitHub Actions example
+
+```yaml
+name: Policy Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install OPA
+        uses: open-policy-agent/setup-opa@v2
+        with:
+          version: latest
+
+      - name: Test policies
+        run: opa test policies/ -v
+
+      - name: Install Conftest
+        uses: instrumenta/conftest-action@master
+        with:
+          version: latest
+
+      - name: Test Kubernetes manifests
+        run: conftest test kubernetes/ --policy policies/kubernetes/
+```
+
+For production, pin third-party Actions to reviewed immutable commit SHAs, pin tool versions, review action permissions and avoid floating `latest` versions.
+
+### 14.2 GitLab CI example
+
+```yaml
+stages:
+  - validate
+
+policy-test:
+  stage: validate
+  image: openpolicyagent/opa:latest
+  script:
+    - opa test policies/ -v
+```
+
+Use a pinned image version or digest in production. Add a separate job or approved image for Conftest and other policy scanners.
+
+### 14.3 Pipeline controls
+
+- Fail pull requests when mandatory policy tests fail.
+- Publish readable policy results.
+- Protect policy repository branches.
+- Require code-owner review for high-impact rules.
+- Prevent untrusted contributions from accessing privileged secrets.
+- Separate policy authoring from production policy deployment where appropriate.
+- Retain test and enforcement evidence.
+
+## 15. Policy rollout and enforcement modes
+
+Do not begin with strict enforcement across every workload.
+
+| Mode | Behaviour | Suitable use |
+| --- | --- | --- |
+| Inform | Display policy guidance | Early adoption and education |
+| Audit | Record violations without blocking | Discover existing non-compliance |
+| Warn | Notify the requester or owner | Transition period |
+| Enforce | Reject non-compliant changes | Tested, mature controls |
+| Mutate | Automatically adjust supported fields | Safe, predictable defaults |
+| Remediate | Correct existing deployed resources | Carefully governed corrective actions |
+
+Names and exact behaviours vary between tools. Confirm the semantics of the selected engine.
+
+### Recommended rollout
+
+1. Inventory existing resources.
+2. Introduce policy in audit mode.
+3. Identify violations and affected owners.
+4. Fix manifests and infrastructure modules.
+5. Add tests and documentation.
+6. Enable enforcement in development.
+7. Observe impact and refine rules.
+8. Roll out to production in controlled stages.
+9. Monitor exceptions and regressions.
+
+## 16. Exceptions and governance
+
+Exceptions are sometimes necessary, but unmanaged exceptions undermine policy.
+
+Every exception should include:
+
+- Policy identifier.
+- Affected resource or scope.
+- Business justification.
+- Risk assessment.
+- Named owner.
+- Approver.
+- Compensating controls.
+- Start date and expiry date.
+- Review and removal plan.
+
+Avoid permanent global exemptions. Use the narrowest scope and shortest duration possible.
+
+## 17. Policy observability and reporting
+
+Track both policy quality and compliance outcomes.
+
+Useful metrics:
+
+- Number of policies by domain and enforcement mode.
+- Policy test pass rate.
+- Number of violations by severity and owner.
+- Time to remediate violations.
+- Number of active exceptions and their age.
+- False-positive rate.
+- Admission decision latency.
+- Number of resources compliant with mandatory controls.
+- Policy deployment failures and rollbacks.
+
+Store logs and reports centrally. Avoid treating a high pass rate as proof of security if policies are incomplete or enforcement is bypassed.
+
+## 18. Troubleshooting
+
+### 18.1 OPA policy returns undefined
+
+Check:
+
+- Package and rule names.
+- Query path.
+- Input JSON structure.
+- Whether the rule body matched.
+- Whether a default value is required.
+
+Commands:
+
+```bash
+opa eval --data policy.rego "data.example.authz"
+opa eval --input input.json --data policy.rego "data.example.authz.allow"
+```
+
+### 18.2 OPA test fails
+
+```bash
+opa test . -v
+opa test . --coverage
+opa fmt --write .
+```
+
+Review test package names, fixture structure, rule semantics and OPA version compatibility.
+
+### 18.3 Conftest does not detect a violation
+
+- Confirm the input file is being parsed.
+- Check the policy directory.
+- Confirm the Rego package is compatible with Conftest conventions.
+- Verify the rule returns the expected `deny` result.
+- Test the same input directly with OPA.
+- Check whether the input is a Kubernetes document, list or Terraform plan JSON.
+
+### 18.4 Gatekeeper or Kyverno blocks a workload
+
+- Inspect admission error messages.
+- Review the matching policy and resource selectors.
+- Check namespace and object labels.
+- Inspect controller logs and policy reports.
+- Reproduce the issue in a test namespace.
+- Correct the workload or request a documented exception.
+
+Do not disable admission enforcement as the first troubleshooting step.
+
+### 18.5 Policy causes deployment failures
+
+- Identify the exact policy and resource that failed.
+- Check whether the policy is too broad.
+- Review existing resource compatibility.
+- Add missing positive and negative tests.
+- Use audit mode during a controlled transition if needed.
+- Roll back through the approved policy release process.
+
+## 19. Practical labs and projects
+
+Use a local development environment or non-production cloud account. Never test deny policies on critical production resources without an approved rollout and recovery plan.
+
+### Lab 1: OPA fundamentals
+
+1. Install OPA.
+2. Create a Rego policy for an administrator-only action.
+3. Create allowed and denied JSON inputs.
+4. Evaluate both decisions.
+5. Document the policy behaviour.
+
+### Lab 2: Rego testing
+
+1. Create a policy directory.
+2. Write positive and negative tests.
+3. Run `opa test`.
+4. Measure coverage.
+5. Add a regression test for a discovered defect.
+
+### Lab 3: Conftest Kubernetes checks
+
+1. Create a Deployment manifest.
+2. Write a policy denying privileged containers.
+3. Run Conftest.
+4. Correct the manifest.
+5. Add a rule requiring resource requests and limits.
+
+### Lab 4: Gatekeeper required labels
+
+1. Install Gatekeeper in a test cluster.
+2. Create a ConstraintTemplate.
+3. Create a constraint requiring owner and environment labels.
+4. Test compliant and non-compliant resources.
+5. Review audit results.
+
+### Lab 5: Kyverno workload hardening
+
+1. Install Kyverno.
+2. Create a policy disallowing privileged containers.
+3. Test a compliant Pod.
+4. Test a non-compliant Pod.
+5. Review policy reports and enforcement behaviour.
+
+### Lab 6: Terraform plan policies
+
+1. Create a small Terraform configuration.
+2. Generate a plan JSON file.
+3. Write a policy requiring tags.
+4. Test compliant and non-compliant plans.
+5. Protect the plan artifact as sensitive data.
+
+### Lab 7: CI/CD policy checks
+
+1. Create a policy repository.
+2. Add OPA tests.
+3. Add Conftest checks.
+4. Run the workflow on pull requests.
+5. Confirm a failing policy blocks the pipeline.
+
+### Lab 8: Cloud governance
+
+1. Select a non-production cloud account or subscription.
+2. Define a policy requiring encryption or approved regions.
+3. Start in audit mode.
+4. Review affected resources.
+5. Enable enforcement on a limited test scope.
+
+### Lab 9: Exceptions workflow
+
+1. Create an exception record format.
+2. Assign owner and approver fields.
+3. Add an expiry date.
+4. Review an example exception.
+5. Test reporting for expired exceptions.
+
+### Lab 10: Policy operations project
+
+1. Build a repository for Kubernetes and Terraform policies.
+2. Add positive and negative test fixtures.
+3. Add CI validation.
+4. Document owners and enforcement stages.
+5. Produce a report of policy results and exceptions.
+
+## 20. Production Policy as Code checklist
+
+### Policy design
+
+- [ ] Each policy has a clear security or operational objective.
+- [ ] Policy owner and affected systems are documented.
+- [ ] Rules are scoped as narrowly as possible.
+- [ ] Denial messages explain how to fix violations.
+- [ ] Positive, negative and boundary tests exist.
+
+### Development and version control
+
+- [ ] Policies are stored in Git.
+- [ ] Changes use pull requests and review.
+- [ ] High-impact policy changes require appropriate approval.
+- [ ] Tool and policy versions are controlled.
+- [ ] Regression tests run automatically.
+- [ ] Policy documentation is maintained.
+
+### Enforcement
+
+- [ ] Policies are tested in non-production.
+- [ ] Audit mode is used before broad enforcement where appropriate.
+- [ ] Admission and CI enforcement points are understood.
+- [ ] Enforcement failures are observable.
+- [ ] Rollback procedures are documented.
+- [ ] Exceptions are narrow, approved and time-bound.
+
+### Operations and governance
+
+- [ ] Violations have assigned owners.
+- [ ] Reports and logs are retained.
+- [ ] False positives are reviewed.
+- [ ] Policy performance is monitored.
+- [ ] Policy drift is assessed.
+- [ ] Policies are periodically reviewed and retired when obsolete.
+
+## 21. Recommended learning sequence
+
+| Order | Topic | Practical outcome |
+| ---: | --- | --- |
+| 1 | Policy as Code fundamentals | Understand policy lifecycle and enforcement points |
+| 2 | OPA architecture and Rego | Write and evaluate general-purpose policies |
+| 3 | Rego testing | Build reliable positive and negative tests |
+| 4 | Conftest | Validate Kubernetes and Terraform files in CI |
+| 5 | Kyverno or Gatekeeper | Enforce Kubernetes admission policies |
+| 6 | Terraform and cloud governance | Prevent insecure infrastructure configurations |
+| 7 | CI/CD integration | Run policy tests on every proposed change |
+| 8 | Exceptions and reporting | Operate policies with accountability |
+| 9 | Runtime and drift assessment | Detect violations after deployment |
+| 10 | Enterprise policy operations | Manage policy lifecycle at scale |
+
+## 22. What to master first
+
+For a DevOps and DevSecOps engineer, prioritise these skills:
+
+1. Understand policy design, scope and enforcement.
+2. Learn OPA and basic Rego.
+3. Master Conftest for Kubernetes YAML and Terraform plan checks.
+4. Learn one Kubernetes admission engine: Kyverno or Gatekeeper.
+5. Integrate policy tests into GitHub Actions, GitLab CI or Jenkins.
+6. Understand audit, enforce, exceptions and rollback.
+7. Apply cloud-native governance policies.
+
+You do not need to master every policy engine. Learn the concepts and become effective with one general-purpose engine and one Kubernetes-focused approach.
+
+## 23. Official documentation
+
+- [Open Policy Agent](https://www.openpolicyagent.org/docs/)
+- [OPA Rego language](https://www.openpolicyagent.org/docs/latest/policy-language/)
+- [OPA policy testing](https://www.openpolicyagent.org/docs/latest/policy-testing/)
+- [Conftest](https://www.conftest.dev/)
+- [Gatekeeper](https://open-policy-agent.github.io/gatekeeper/website/docs/)
+- [Kyverno](https://kyverno.io/docs/)
+- [Terraform Sentinel](https://developer.hashicorp.com/sentinel/docs)
+- [CloudFormation Guard](https://docs.aws.amazon.com/cfn-guard/latest/ug/what-is-guard.html)
+- [Azure Policy](https://learn.microsoft.com/azure/governance/policy/overview)
+- [Google Cloud Organization Policy](https://cloud.google.com/resource-manager/docs/organization-policy/overview)
+- [Kubernetes Admission Control](https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/)
+
+---
+
+**Learning objective:** Be able to write, test, version, review and enforce security and compliance policies across Kubernetes, Terraform, cloud resources and CI/CD pipelines, with reliable reporting, exception handling and rollback procedures.

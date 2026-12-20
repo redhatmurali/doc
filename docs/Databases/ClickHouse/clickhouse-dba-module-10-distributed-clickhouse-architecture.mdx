@@ -1,0 +1,1892 @@
+---
+title: Module 10 – Distributed ClickHouse Architecture
+description: Practical ClickHouse DBA guide to cluster architecture, sharding, replicas, Distributed tables, remote_servers, distributed queries and joins, data placement, scaling, rebalancing and troubleshooting.
+sidebar_position: 10
+---
+
+# Module 10 – Distributed ClickHouse Architecture
+
+## Module objectives
+
+After completing this module, you should be able to:
+
+- Explain distributed database fundamentals and ClickHouse cluster architecture.
+- Distinguish shards, replicas, local tables and Distributed tables.
+- Configure shards and replicas using `remote_servers`.
+- Create and operate Distributed tables.
+- Understand distributed query execution and distributed joins.
+- Select sharding keys and data-distribution strategies.
+- Understand distributed inserts and background data distribution.
+- Plan cluster scaling, shard expansion and replica changes.
+- Plan data movement and rebalancing when cluster topology changes.
+- Troubleshoot distributed query, routing, connectivity and data-skew problems.
+
+> **Version note:** Configuration options, distributed-query settings, table-function behavior and system-table columns vary by ClickHouse version. Validate all examples against the installed release.
+
+> **Architecture note:** A Distributed table is a query and insert routing layer. It does not store the underlying data parts. Data is stored in local tables on the shard servers.
+
+# 1. Distributed Database Fundamentals
+
+A distributed database stores and processes data across multiple servers that communicate over a network. The purpose is to scale capacity, distribute workload and improve availability.
+
+## 1.1 Why distribute a database?
+
+A single server eventually reaches practical limits:
+
+- CPU capacity.
+- Memory capacity.
+- Disk capacity.
+- Disk throughput.
+- Network throughput.
+- Query concurrency.
+- Maintenance and availability requirements.
+
+A distributed architecture divides responsibilities across nodes.
+
+## 1.2 ClickHouse distributed building blocks
+
+| Component | Role |
+|---|---|
+| Cluster | Named group of ClickHouse nodes |
+| Shard | Holds a subset of the overall dataset |
+| Replica | Copy of a shard's data |
+| Local table | Stores data on a ClickHouse server |
+| Distributed table | Routes queries and inserts to local tables |
+| Keeper | Coordinates replicated-table operations |
+| Load balancer | Routes client connections to eligible nodes |
+
+## 1.3 Sharding versus replication
+
+Sharding divides data:
+
+```text
+Complete dataset
+      |
+      +---- Shard 1: subset A
+      |
+      +---- Shard 2: subset B
+      |
+      +---- Shard 3: subset C
+```
+
+Replication copies data within a shard:
+
+```text
+Shard 1
+  +-- Replica 1
+  +-- Replica 2
+```
+
+Shards are primarily a horizontal data-distribution mechanism. Replicas primarily provide redundancy and can also serve reads.
+
+## 1.4 Local and Distributed tables
+
+A local table stores data on the server where it is created.
+
+A Distributed table references:
+- A cluster definition.
+- A database.
+- A local table name.
+- Optionally, a sharding key for insert routing.
+
+Example:
+
+```sql
+CREATE TABLE analytics.events_all
+AS analytics.events_local
+ENGINE = Distributed(
+    analytics_cluster,
+    analytics,
+    events_local,
+    cityHash64(customer_id)
+);
+```
+
+The local table stores data. The Distributed table provides a cluster-wide logical entry point.
+
+## 1.5 Distributed database design questions
+
+Before building a cluster, define:
+
+1. Dataset size and growth.
+2. Query workload and concurrency.
+3. Insert rate and batch size.
+4. Required read and write availability.
+5. Sharding key and distribution.
+6. Replica count and failure domains.
+7. Network capacity and latency.
+8. Data movement and rebalancing requirements.
+9. Backup and disaster recovery.
+10. Operational and monitoring ownership.
+
+# 2. Cluster Architecture
+
+A ClickHouse cluster is a logical group of servers defined in configuration. Each node can participate in one or more cluster definitions.
+
+## 2.1 Two-shard, two-replica example
+
+```text
+                    Applications
+                         |
+                  Distributed table
+                         |
+              +----------+----------+
+              |                     |
+              v                     v
+           Shard 1                Shard 2
+        +-----------+          +-----------+
+        | CH01      |          | CH03      |
+        | Replica 1 |          | Replica 1 |
+        +-----------+          +-----------+
+        | CH02      |          | CH04      |
+        | Replica 2 |          | Replica 2 |
+        +-----------+          +-----------+
+              |                     |
+              +----------+----------+
+                         |
+                   Keeper quorum
+```
+
+Each shard contains a different portion of the dataset. Replicas within a shard contain copies of that shard's data.
+
+## 2.2 Node roles
+
+A ClickHouse server may:
+- Store local MergeTree tables.
+- Serve queries.
+- Receive distributed inserts.
+- Execute parts of distributed queries.
+- Fetch data from other nodes.
+- Host replicated tables.
+- Participate in more than one cluster definition.
+
+Do not assume a separate coordinator node is mandatory for every ClickHouse cluster.
+
+## 2.3 Coordinator and worker behavior
+
+A distributed query is commonly initiated on one server, which coordinates remote execution and combines results. Remote servers process assigned work and return intermediate or final data as required by the query plan.
+
+The exact execution plan depends on query structure, settings, data placement and ClickHouse version.
+
+## 2.4 Network paths
+
+A distributed deployment may require:
+- Client-to-ClickHouse connectivity.
+- ClickHouse-to-ClickHouse query connectivity.
+- Interserver part-transfer connectivity.
+- ClickHouse-to-Keeper connectivity.
+- Monitoring and management connectivity.
+
+Use private networks and firewall rules that allow only required traffic.
+
+## 2.5 Failure domains
+
+Place replicas across independent hosts and, where appropriate, racks or availability zones. Shards should be distributed to meet capacity and recovery goals.
+
+A cluster is not highly available merely because its nodes have different hostnames.
+
+# 3. Sharding Fundamentals
+
+Sharding divides a logical dataset across multiple ClickHouse servers or groups of servers.
+
+## 3.1 Why shard?
+
+- Increase total storage capacity.
+- Distribute write workload.
+- Parallelize query execution.
+- Reduce per-node data volume.
+- Scale beyond one server's practical limits.
+
+Sharding adds operational complexity. A single-node or single-shard design may be preferable until there is a measured need to scale.
+
+## 3.2 Shard key
+
+A sharding key determines which shard receives a row when the Distributed table routes inserts.
+
+Example:
+
+```sql
+cityHash64(customer_id)
+```
+
+A good key should:
+- Distribute data evenly.
+- Avoid a few extremely hot shards.
+- Be stable for the desired placement model.
+- Support common query filters where possible.
+- Avoid unnecessary cross-shard joins.
+- Fit future growth and resharding requirements.
+
+## 3.3 Hash-based sharding
+
+Hash-based distribution can spread values across shards:
+
+```sql
+cityHash64(customer_id)
+```
+
+The Distributed engine uses the sharding expression and cluster topology to choose a destination shard for inserts. Validate exact routing behavior and weights in the deployed configuration.
+
+## 3.4 Range-based sharding
+
+Range-based placement assigns value ranges to shards. It can support range locality but may create hot spots when new data concentrates in a narrow range.
+
+ClickHouse's Distributed engine uses configured shard weights and a sharding expression; a range-based design generally requires application or ingestion routing logic rather than assuming automatic range partition management.
+
+## 3.5 Shard count planning
+
+Consider:
+- Current data size.
+- Expected growth.
+- Per-node storage and compute.
+- Query parallelism.
+- Replica overhead.
+- Operational complexity.
+- Future rebalancing.
+
+Do not add shards solely because the cluster has spare hosts. Shard count affects routing, query fan-out and future data movement.
+
+# 4. Shard Configuration
+
+Cluster topology is commonly defined in the `remote_servers` configuration section.
+
+## 4.1 Example two-shard cluster
+
+```xml
+<clickhouse>
+    <remote_servers>
+        <analytics_cluster>
+            <shard>
+                <replica>
+                    <host>ch01.example.net</host>
+                    <port>9000</port>
+                </replica>
+                <replica>
+                    <host>ch02.example.net</host>
+                    <port>9000</port>
+                </replica>
+            </shard>
+
+            <shard>
+                <replica>
+                    <host>ch03.example.net</host>
+                    <port>9000</port>
+                </replica>
+                <replica>
+                    <host>ch04.example.net</host>
+                    <port>9000</port>
+                </replica>
+            </shard>
+        </analytics_cluster>
+    </remote_servers>
+</clickhouse>
+```
+
+This defines two shards, each with two replicas.
+
+## 4.2 Shard weights
+
+Shard weights influence how Distributed inserts are allocated when using the applicable routing behavior. A weight is not a guarantee that data will be balanced by bytes, CPU cost or query workload.
+
+Illustrative configuration:
+
+```xml
+<shard>
+    <weight>2</weight>
+    <replica>
+        <host>ch01.example.net</host>
+        <port>9000</port>
+    </replica>
+</shard>
+```
+
+Use weights deliberately and verify actual distribution.
+
+## 4.3 Internal replication flag
+
+Cluster definitions can indicate that replicas within a shard are internally replicated. This affects how Distributed-engine insert routing treats replicas.
+
+Illustrative configuration:
+
+```xml
+<shard>
+    <internal_replication>true</internal_replication>
+    <replica>
+        <host>ch01.example.net</host>
+        <port>9000</port>
+    </replica>
+    <replica>
+        <host>ch02.example.net</host>
+        <port>9000</port>
+    </replica>
+</shard>
+```
+
+For replicated local tables, this setting is commonly used so that the Distributed engine sends the insert to one replica and the replicated table engine propagates it. Confirm the behavior and configuration for your topology.
+
+## 4.4 Validate the cluster
+
+```sql
+SELECT
+    cluster,
+    shard_num,
+    shard_weight,
+    replica_num,
+    host_name,
+    port,
+    is_local
+FROM system.clusters
+WHERE cluster = 'analytics_cluster'
+ORDER BY shard_num, replica_num;
+```
+
+Inspect `DESCRIBE TABLE system.clusters` if a column is not present in your version.
+
+# 5. Replica Configuration
+
+A replica is a copy of a replicated local table within one shard.
+
+## 5.1 Replica macros
+
+Replica A:
+
+```xml
+<clickhouse>
+    <macros>
+        <shard>01</shard>
+        <replica>ch01</replica>
+    </macros>
+</clickhouse>
+```
+
+Replica B:
+
+```xml
+<clickhouse>
+    <macros>
+        <shard>01</shard>
+        <replica>ch02</replica>
+    </macros>
+</clickhouse>
+```
+
+The shard macro is the same for replicas in the same shard. The replica macro must be unique within the replicated table path.
+
+## 5.2 Replicated local table
+
+```sql
+CREATE TABLE analytics.events_local
+(
+    event_time DateTime,
+    customer_id UInt64,
+    event_type LowCardinality(String),
+    amount Decimal(18, 2)
+)
+ENGINE = ReplicatedMergeTree(
+    '/clickhouse/tables/{shard}/analytics/events_local',
+    '{replica}'
+)
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (customer_id, event_time);
+```
+
+## 5.3 Replica verification
+
+```sql
+SELECT
+    database,
+    table,
+    replica_name,
+    is_readonly,
+    is_session_expired,
+    queue_size,
+    absolute_delay
+FROM system.replicas
+WHERE database = 'analytics'
+  AND table = 'events_local';
+```
+
+## 5.4 Replica count
+
+More replicas can improve redundancy and read capacity, but they also increase:
+- Storage consumption.
+- Replication network traffic.
+- Coordination work.
+- Operational and maintenance cost.
+
+Choose replica count based on availability and capacity requirements.
+
+# 6. Distributed Table Engine
+
+The Distributed engine provides a logical table across a cluster. It does not store data parts locally.
+
+## 6.1 Create local table
+
+Create a compatible local table on each shard replica:
+
+```sql
+CREATE TABLE analytics.events_local
+(
+    event_time DateTime,
+    customer_id UInt64,
+    event_type LowCardinality(String),
+    amount Decimal(18, 2)
+)
+ENGINE = ReplicatedMergeTree(
+    '/clickhouse/tables/{shard}/analytics/events_local',
+    '{replica}'
+)
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (customer_id, event_time);
+```
+
+## 6.2 Create Distributed table
+
+```sql
+CREATE TABLE analytics.events_all
+AS analytics.events_local
+ENGINE = Distributed(
+    analytics_cluster,
+    analytics,
+    events_local,
+    cityHash64(customer_id)
+);
+```
+
+The Distributed table references the local table name and cluster. The local table stores the data.
+
+## 6.3 Query through Distributed table
+
+```sql
+SELECT
+    event_type,
+    count() AS total_events,
+    sum(amount) AS total_amount
+FROM analytics.events_all
+GROUP BY event_type
+ORDER BY total_events DESC;
+```
+
+ClickHouse distributes work across shards and combines the results as required.
+
+## 6.4 Inspect Distributed table definition
+
+```sql
+SHOW CREATE TABLE analytics.events_all;
+```
+
+## 6.5 Distributed table considerations
+
+- The local table must exist on participating nodes.
+- Column definitions must be compatible.
+- Cluster definitions must be consistent.
+- Query fan-out can increase network traffic.
+- Insert routing depends on the sharding expression and cluster definition.
+- A Distributed table is not a replacement for replicated local storage.
+
+# 7. Remote Servers Configuration
+
+The `remote_servers` section defines cluster topology for distributed queries and operations.
+
+## 7.1 Main elements
+
+- Cluster name.
+- Shard definitions.
+- Replica endpoints.
+- Ports.
+- Shard weights.
+- Internal replication behavior.
+- Optional security and connection settings.
+
+## 7.2 Configuration file locations
+
+Common locations include:
+- `/etc/clickhouse-server/config.xml`
+- `/etc/clickhouse-server/config.d/`
+
+Use a separate file in `config.d` where appropriate to keep custom configuration manageable.
+
+## 7.3 Example cluster fragment
+
+```xml
+<clickhouse>
+    <remote_servers>
+        <analytics_cluster>
+            <shard>
+                <internal_replication>true</internal_replication>
+                <replica>
+                    <host>ch01.example.net</host>
+                    <port>9000</port>
+                </replica>
+                <replica>
+                    <host>ch02.example.net</host>
+                    <port>9000</port>
+                </replica>
+            </shard>
+        </analytics_cluster>
+    </remote_servers>
+</clickhouse>
+```
+
+## 7.4 Configuration consistency
+
+The cluster definition should be consistent on nodes that use the cluster. A mismatch can cause different nodes to route queries to different host sets.
+
+## 7.5 Validate after changes
+
+```sql
+SELECT *
+FROM system.clusters
+WHERE cluster = 'analytics_cluster';
+```
+
+Also verify DNS, ports and authentication from each relevant ClickHouse node.
+
+# 8. Cluster Configuration
+
+## 8.1 Cluster configuration checklist
+
+- [ ] Cluster name is consistent.
+- [ ] All expected shards are present.
+- [ ] All expected replicas are present.
+- [ ] Hostnames resolve from each node.
+- [ ] Native or configured inter-node query ports are reachable.
+- [ ] TLS and authentication settings match.
+- [ ] Shard weights are intentional.
+- [ ] Internal replication behavior is correct.
+- [ ] Keeper client configuration is healthy.
+- [ ] Macros match shard and replica identities.
+
+## 8.2 Configuration deployment
+
+A controlled workflow:
+
+1. Prepare the configuration fragment.
+2. Validate XML syntax.
+3. Deploy consistently to required nodes.
+4. Apply reload or restart according to setting support.
+5. Query `system.clusters`.
+6. Test remote connectivity.
+7. Run a simple distributed query.
+8. Check logs for configuration errors.
+
+## 8.3 Configuration validation
+
+```bash
+clickhouse-server --config-file=/etc/clickhouse-server/config.xml --validate-config
+```
+
+Confirm that the installed binary supports this option.
+
+## 8.4 DNS and network
+
+Check resolution and connectivity:
+
+```bash
+getent hosts ch01.example.net
+nc -vz ch01.example.net 9000
+```
+
+Use the actual configured port and an approved network test host.
+
+# 9. Distributed Query Execution
+
+A distributed query runs across multiple servers or shards. The initiating server coordinates execution and combines results.
+
+## 9.1 Query flow
+
+```text
+Client
+  |
+  v
+Initiating ClickHouse node
+  |
+  +-------> Shard 1 local execution
+  |
+  +-------> Shard 2 local execution
+  |
+  +-------> Shard 3 local execution
+  |
+  v
+Combine intermediate results
+  |
+  v
+Return result to client
+```
+
+## 9.2 Aggregation example
+
+```sql
+SELECT
+    event_type,
+    count() AS event_count,
+    sum(amount) AS revenue
+FROM analytics.events_all
+GROUP BY event_type;
+```
+
+ClickHouse can perform partial aggregation on remote nodes and merge intermediate aggregate states.
+
+## 9.3 Query stages
+
+A simplified distributed query may involve:
+
+1. Parse and analyze query.
+2. Build execution plan.
+3. Identify remote shards.
+4. Send remote query work.
+5. Read local parts on remote nodes.
+6. Perform filtering and partial aggregation.
+7. Transfer intermediate data.
+8. Merge or finalize results.
+9. Return result to client.
+
+The exact plan depends on query optimization and settings.
+
+## 9.4 Query fan-out
+
+A query against a Distributed table can contact multiple shards and replicas. More nodes may increase parallelism but also increase:
+- Network traffic.
+- Coordination overhead.
+- Tail latency.
+- Resource consumption.
+- Failure exposure.
+
+## 9.5 Query execution inspection
+
+```sql
+SELECT
+    query_id,
+    initial_query_id,
+    hostName() AS host,
+    query_duration_ms,
+    read_rows,
+    read_bytes,
+    memory_usage,
+    query
+FROM system.query_log
+WHERE type = 'QueryFinish'
+ORDER BY event_time DESC
+LIMIT 50;
+```
+
+For remote execution, inspect query logs on the participating nodes and correlate with query IDs. Logging configuration and available fields vary.
+
+## 9.6 Distributed query settings
+
+ClickHouse has settings that influence distributed query execution, connection behavior, timeouts, external aggregation and data transfer. Change settings only after identifying a measured bottleneck.
+
+# 10. Distributed Joins
+
+A distributed join combines data that may be located on different shards or nodes.
+
+## 10.1 Join strategies
+
+The suitable strategy depends on:
+- Table sizes.
+- Data placement.
+- Join key.
+- Sharding alignment.
+- Available memory.
+- Network capacity.
+- Query frequency.
+
+Common approaches include:
+- Local joins when matching data is colocated.
+- Broadcasting a small lookup dataset.
+- Using supported distributed join algorithms.
+- Precomputing or denormalizing lookup data.
+- Repartitioning data through an ETL pipeline.
+
+## 10.2 Co-located joins
+
+If both tables are sharded by the same compatible key and corresponding rows are placed on the same shard, local joins can reduce cross-shard data movement.
+
+Example design:
+- `orders` sharded by `customer_id`.
+- `customers` sharded by the same stable customer key.
+
+The actual placement must be compatible across both tables.
+
+## 10.3 Join example
+
+```sql
+SELECT
+    o.customer_id,
+    c.customer_name,
+    sum(o.amount) AS total_amount
+FROM analytics.orders_all AS o
+INNER JOIN analytics.customers_all AS c
+    ON o.customer_id = c.customer_id
+GROUP BY
+    o.customer_id,
+    c.customer_name;
+```
+
+This query's correctness and efficiency depend on the placement and distributed join execution strategy.
+
+## 10.4 Small dimension tables
+
+A small dimension table may be copied to each shard so that each shard can perform local joins. This is a common data-modeling strategy, but changes must be propagated consistently.
+
+## 10.5 Distributed join risks
+
+- Large network shuffles.
+- Memory-heavy hash joins.
+- Duplicate rows from incorrect data placement.
+- Cross-shard data movement.
+- Different table snapshots or update timing.
+- Join-key skew.
+- Inconsistent dimension copies.
+
+## 10.6 Join tuning workflow
+
+1. Check table sizes.
+2. Check sharding keys.
+3. Confirm data co-location.
+4. Inspect query plan.
+5. Measure rows and bytes read.
+6. Measure network and memory.
+7. Test alternative join algorithms or data models.
+8. Compare result correctness and latency.
+
+# 11. Data Distribution Strategies
+
+Data distribution determines where rows are stored across shards.
+
+## 11.1 Common strategies
+
+| Strategy | Description | Main consideration |
+|---|---|---|
+| Hash | Hash a key to distribute values | Usually spreads high-cardinality keys |
+| Weighted | Use shard weights in routing | Weight is not workload-aware balancing |
+| Application routing | Producer selects target shard | Application owns routing correctness |
+| Range-oriented | Assign ranges to shards | Can create hot ranges |
+| Tenant-oriented | Keep tenant data together | Large tenants can cause skew |
+
+## 11.2 Hash distribution
+
+Example sharding expression:
+
+```sql
+cityHash64(customer_id)
+```
+
+A stable high-cardinality key can distribute rows across shards.
+
+## 11.3 Tenant distribution
+
+Sharding by tenant can simplify tenant-local queries and data management. It may produce skew if tenant sizes differ significantly.
+
+## 11.4 Random distribution
+
+Random distribution can spread writes, but may make queries that need related records across shards more expensive.
+
+## 11.5 Distribution validation
+
+```sql
+SELECT
+    hostName() AS host,
+    count() AS rows,
+    sum(amount) AS amount
+FROM analytics.events_local
+GROUP BY host;
+```
+
+Run on each shard or use a suitable cluster-wide query. The example is illustrative; local table names and cluster routing must match the deployment.
+
+# 12. Sharding Key Selection
+
+Sharding key selection is one of the most important distributed architecture decisions because changing it later can require substantial data movement.
+
+## 12.1 Selection criteria
+
+A suitable sharding key should balance:
+
+1. Cardinality.
+2. Distribution uniformity.
+3. Query locality.
+4. Insert workload.
+5. Data growth.
+6. Join locality.
+7. Tenant isolation requirements.
+8. Rebalancing cost.
+
+## 12.2 Avoid low-cardinality keys
+
+A key with only a few values can direct a large fraction of data to a small number of shards.
+
+Example of a potentially poor key:
+
+```sql
+cityHash64(country_code)
+```
+
+If only a small number of country values exist and traffic is uneven, shards may become imbalanced.
+
+## 12.3 Avoid mutable keys
+
+If a row's sharding key changes, moving the row to another shard may require explicit application or migration logic. Choose a stable key.
+
+## 12.4 Query-aware selection
+
+If most queries filter by `customer_id`, sharding by customer may improve locality. But if a few customers dominate data volume, it may create hot shards.
+
+## 12.5 Evaluate with real data
+
+Before finalizing:
+- Calculate key frequency distribution.
+- Estimate bytes per key.
+- Simulate shard assignment.
+- Test query patterns.
+- Test hot-key behavior.
+- Estimate future growth.
+- Document migration consequences.
+
+# 13. Load Distribution
+
+Load distribution includes both data placement and workload placement.
+
+## 13.1 Data balance versus workload balance
+
+A cluster can have equal row counts but unequal workload because:
+- Rows have different sizes.
+- Queries target specific tenants.
+- Some partitions are much more expensive.
+- One shard receives more writes.
+- Data compression ratios differ.
+
+## 13.2 Measure shard size
+
+```sql
+SELECT
+    hostName() AS host,
+    database,
+    table,
+    sum(rows) AS rows,
+    sum(bytes_on_disk) AS bytes_on_disk
+FROM system.parts
+WHERE active
+GROUP BY host, database, table
+ORDER BY bytes_on_disk DESC;
+```
+
+Run across nodes or use a cluster-wide query.
+
+## 13.3 Measure workload
+
+Use:
+- Query logs.
+- CPU and memory metrics.
+- Disk I/O.
+- Network throughput.
+- Insert rate.
+- Merge backlog.
+- Query latency percentiles.
+
+## 13.4 Load balancing
+
+A client-side or proxy load balancer can route queries across replicas. It should use health checks and, where necessary, lag-aware or workload-aware routing.
+
+A basic TCP health check only proves that a port accepts connections; it does not prove a node can satisfy the query correctly.
+
+# 14. Distributed Inserts
+
+Distributed inserts send data to the appropriate shard or shards through a Distributed table or another routing mechanism.
+
+## 14.1 Insert through Distributed table
+
+```sql
+INSERT INTO analytics.events_all
+(
+    event_time,
+    customer_id,
+    event_type,
+    amount
+)
+VALUES
+    (now(), 10001, 'purchase', 250.00),
+    (now(), 10002, 'refund', 50.00);
+```
+
+The sharding expression is used to route rows to shards according to the Distributed table configuration.
+
+## 14.2 Distributed insert flow
+
+```text
+Producer
+   |
+   v
+Distributed table
+   |
+   +----> Shard 1 local table
+   |
+   +----> Shard 2 local table
+   |
+   +----> Shard 3 local table
+```
+
+Within a shard, replicated-table behavior and `internal_replication` configuration determine how data reaches replicas.
+
+## 14.3 Asynchronous insert distribution
+
+The Distributed engine can use local directories to buffer data before forwarding it, depending on settings and configuration. This can decouple client acknowledgment from remote delivery.
+
+Understand:
+- Insert acknowledgment behavior.
+- Background send retries.
+- Queue persistence.
+- Disk usage.
+- Duplicate behavior.
+- Failure visibility.
+
+## 14.4 Inspect distributed directory settings
+
+Settings and system tables for pending distributed sends vary by version. Inspect server settings and system tables available in the deployed release rather than assuming a fixed schema.
+
+## 14.5 Insert best practices
+
+- Batch rows.
+- Use stable sharding expressions.
+- Avoid excessive concurrent tiny inserts.
+- Monitor pending distributed data.
+- Monitor destination shard health.
+- Define retry and duplicate handling.
+- Ensure local tables exist on every required node.
+
+# 15. Background Data Distribution
+
+The Distributed engine can queue data locally and send it to remote shards in the background when configured to do so.
+
+## 15.1 Why background distribution?
+
+It can:
+- Reduce synchronous remote-send work in the client request.
+- Buffer data during temporary remote unavailability.
+- Retry delivery.
+- Decouple producer latency from remote execution.
+
+It also introduces local disk usage and operational queues that must be monitored.
+
+## 15.2 Important risks
+
+- Pending files can accumulate.
+- Local disk can fill.
+- Remote errors can persist.
+- A client acknowledgment may precede final delivery.
+- Retrying may require duplicate-aware design.
+- Queue processing can be slower than incoming data.
+
+## 15.3 Operational monitoring
+
+Monitor:
+- Pending distributed data files.
+- Oldest pending data.
+- Send exceptions.
+- Destination shard availability.
+- Local disk free space.
+- Background send throughput.
+
+Use the system tables and metrics available in the exact release.
+
+## 15.4 Backpressure
+
+If remote shards are unavailable or slow:
+1. Detect growing pending data.
+2. Slow or pause producers if required.
+3. Restore destination health.
+4. Confirm pending data drains.
+5. Validate row counts and duplicate behavior.
+6. Resume normal throughput gradually.
+
+# 16. Cluster Scaling
+
+Scaling changes cluster resources to support more data or workload.
+
+## 16.1 Vertical scaling
+
+Increase resources on existing nodes:
+- CPU.
+- RAM.
+- Disk capacity.
+- Disk throughput.
+- Network bandwidth.
+
+Advantages:
+- Often simpler than changing shard topology.
+- Less data movement.
+- Existing sharding layout remains unchanged.
+
+Limitations:
+- Hardware ceilings.
+- Larger failure impact per node.
+- Potentially higher cost.
+
+## 16.2 Horizontal scaling
+
+Add shards or replicas.
+
+Adding replicas increases copies of existing shard data. Adding shards expands the number of data partitions and requires a data-placement strategy for new and existing records.
+
+## 16.3 Scale based on evidence
+
+Measure:
+- Storage growth.
+- CPU saturation.
+- Query concurrency.
+- Insert throughput.
+- Merge backlog.
+- Network saturation.
+- Query latency.
+- Skew between shards.
+
+Do not add shards to solve a bottleneck caused by a single inefficient query or an undersized disk.
+
+## 16.4 Scaling sequence
+
+1. Identify bottleneck.
+2. Define target capacity.
+3. Model shard and replica changes.
+4. Check Keeper and network capacity.
+5. Prepare schema and cluster configuration.
+6. Test in staging.
+7. Deploy configuration.
+8. Create or attach tables.
+9. Move or route data as planned.
+10. Validate distribution and performance.
+
+# 17. Adding and Removing Shards
+
+Adding a shard changes the cluster's data-distribution capacity. Existing data does not automatically move evenly to the new shard simply because the cluster definition changes.
+
+## 17.1 Add a shard
+
+High-level process:
+
+1. Provision ClickHouse host or hosts.
+2. Configure Keeper access and unique macros.
+3. Add the shard to `remote_servers`.
+4. Deploy consistent cluster configuration.
+5. Verify the shard in `system.clusters`.
+6. Create local replicated tables.
+7. Create or update Distributed table definitions if needed.
+8. Define how new data will route.
+9. Plan movement of existing data.
+10. Validate and monitor.
+
+## 17.2 New data versus existing data
+
+After adding a shard, new inserts may route across the expanded topology. Existing rows remain on their original shards until explicitly moved.
+
+A change in shard count can also change hash-to-shard mapping, depending on the routing scheme. Do not assume that changing the number of shards preserves existing placement.
+
+## 17.3 Removing a shard
+
+Before removal:
+- Identify all data on the shard.
+- Move or archive required data.
+- Confirm replication and backups.
+- Update routing and application dependencies.
+- Verify Distributed tables no longer depend on the shard.
+- Remove configuration in a controlled sequence.
+- Confirm no query or insert still targets it.
+
+## 17.4 Safe removal
+
+Never remove a shard merely by deleting its host from `remote_servers`. That does not migrate its data and may make data inaccessible through the cluster entry point.
+
+# 18. Adding and Removing Replicas
+
+Replica changes affect redundancy and read capacity within a shard.
+
+## 18.1 Add a replica
+
+High-level procedure:
+
+1. Provision a ClickHouse node.
+2. Configure unique `{replica}` macro.
+3. Set the correct `{shard}` macro.
+4. Configure Keeper client access.
+5. Add the node to the correct shard in cluster configuration.
+6. Create the replicated table using the same Keeper path.
+7. Allow it to fetch existing parts.
+8. Monitor replication queue and delay.
+9. Validate data and queries.
+10. Add it to routing after it is healthy.
+
+## 18.2 Replica identity
+
+The new replica must use:
+- The same replicated table Keeper path as its shard peers.
+- A unique replica name.
+- The correct shard identity.
+- A compatible table schema.
+
+## 18.3 Remove a replica
+
+Before removal:
+- Verify other replicas are healthy.
+- Check write quorum requirements.
+- Check read routing and client dependencies.
+- Confirm the target is not the only valid copy.
+- Use supported replica-removal procedures.
+- Remove it from cluster configuration in a controlled sequence.
+- Verify remaining replicas and Keeper metadata.
+
+## 18.4 Replica removal is not shard removal
+
+Removing one replica leaves the shard's logical data subset in place if other replicas remain. Removing the last copy of a shard's data can cause data loss.
+
+# 19. Cluster Rebalancing
+
+Rebalancing moves data or changes placement so that shards have a more appropriate distribution.
+
+## 19.1 Why rebalance?
+
+- Unequal storage usage.
+- Unequal query workload.
+- Hot tenants or keys.
+- New shard addition.
+- Hardware replacement.
+- Retiring a shard.
+- Changing the sharding strategy.
+
+## 19.2 Rebalancing is not automatic
+
+Changing the cluster definition does not automatically redistribute historical data. The DBA or migration system must plan and execute data movement.
+
+## 19.3 Rebalancing methods
+
+- Export and reload selected data.
+- `INSERT SELECT` between suitable tables or clusters.
+- Application or ETL pipeline.
+- Object-storage staging.
+- Controlled partition-level movement.
+- Build a new topology and migrate into it.
+
+Choose based on data volume, downtime tolerance, source consistency and available bandwidth.
+
+## 19.4 Rebalancing workflow
+
+```text
+Measure shard imbalance
+         |
+         v
+Choose target placement
+         |
+         v
+Define migration ranges
+         |
+         v
+Copy data to target
+         |
+         v
+Validate counts and aggregates
+         |
+         v
+Switch routing / stop old writes
+         |
+         v
+Remove old copies after approval
+```
+
+## 19.5 Data movement cautions
+
+- Avoid duplicate rows during overlapping writes.
+- Define a source checkpoint.
+- Capture changes during the copy.
+- Validate per-partition counts and aggregates.
+- Watch merge and mutation pressure.
+- Ensure adequate temporary disk space.
+- Preserve rollback capability.
+- Do not manually move active MergeTree part directories.
+
+## 19.6 Rebalancing metrics
+
+Compare by shard:
+- Rows.
+- Bytes on disk.
+- Partition count.
+- Active part count.
+- Insert rate.
+- Query rate.
+- CPU.
+- Memory.
+- Disk I/O.
+- Query latency.
+
+## 19.7 When not to rebalance
+
+Do not rebalance just to make row counts identical if:
+- Workloads differ by shard.
+- Data size per row varies.
+- The operation is riskier than the current imbalance.
+- A planned application change will soon alter data placement.
+- The imbalance does not affect service objectives.
+
+# 20. Distributed Query Troubleshooting
+
+Troubleshoot distributed queries by separating client, coordinator, remote execution, network, data placement and resource problems.
+
+## 20.1 Common symptoms
+
+- Query timeout.
+- Remote connection refused.
+- Authentication failure.
+- Missing table on one shard.
+- Inconsistent results.
+- One shard is much slower.
+- High memory usage.
+- Excessive network traffic.
+- Distributed insert backlog.
+- Uneven shard load.
+
+## 20.2 Check cluster membership
+
+```sql
+SELECT
+    cluster,
+    shard_num,
+    replica_num,
+    host_name,
+    port,
+    is_local
+FROM system.clusters
+ORDER BY cluster, shard_num, replica_num;
+```
+
+Confirm all expected hosts appear.
+
+## 20.3 Check remote connectivity
+
+From the initiating ClickHouse host:
+
+```bash
+getent hosts ch01.example.net
+nc -vz ch01.example.net 9000
+```
+
+Use the configured endpoint and port.
+
+## 20.4 Check table definitions
+
+```sql
+SHOW CREATE TABLE analytics.events_local;
+SHOW CREATE TABLE analytics.events_all;
+```
+
+Compare local schemas on participating nodes.
+
+## 20.5 Check query logs
+
+```sql
+SELECT
+    event_time,
+    query_id,
+    initial_query_id,
+    type,
+    query_duration_ms,
+    read_rows,
+    read_bytes,
+    memory_usage,
+    exception
+FROM system.query_log
+ORDER BY event_time DESC
+LIMIT 100;
+```
+
+Fields and logging behavior depend on version and configuration.
+
+## 20.6 One shard is slow
+
+Possible causes:
+- Data skew.
+- Hot keys.
+- Disk latency.
+- CPU saturation.
+- Merge backlog.
+- More expensive local data.
+- Network problems.
+
+Compare node-level metrics and query logs rather than tuning the coordinator first.
+
+## 20.7 Missing data
+
+Possible causes:
+- Existing data was not moved after adding a shard.
+- Incorrect sharding expression.
+- Local table missing on a node.
+- Replica lag.
+- Query routing excludes a host.
+- Source and target data ranges overlap incorrectly.
+
+Validate each shard independently and compare expected key ranges.
+
+## 20.8 Duplicate data
+
+Possible causes:
+- Retry after uncertain insert outcome.
+- Incorrect routing to more than one shard.
+- Migration overlap.
+- Application dual-write.
+- Duplicate source records.
+
+Use stable event identifiers and an explicit deduplication strategy. Do not assume a Distributed table enforces uniqueness.
+
+## 20.9 Distributed query troubleshooting workflow
+
+1. Capture query ID and error.
+2. Identify initiating node.
+3. Inspect local query log.
+4. Inspect remote query logs.
+5. Validate cluster topology.
+6. Check DNS, ports and authentication.
+7. Verify table definitions on all nodes.
+8. Check shard health and lag.
+9. Compare per-shard data and workload.
+10. Fix the root cause and rerun validation.
+
+---
+
+# Practical DBA Labs
+
+Use a disposable multi-node ClickHouse environment. The examples assume a cluster named `analytics_cluster` and a local table named `events_local`.
+
+## Lab 1 – Inspect cluster topology
+
+```sql
+SELECT *
+FROM system.clusters
+ORDER BY cluster, shard_num, replica_num;
+```
+
+**Tasks**
+- Identify all clusters.
+- Count shards.
+- Count replicas per shard.
+- Identify local nodes.
+
+**Expected outcome:** You can describe the current topology.
+
+## Lab 2 – Verify node connectivity
+
+From each ClickHouse node:
+
+```bash
+getent hosts ch01.example.net
+nc -vz ch01.example.net 9000
+```
+
+**Expected outcome:** You can validate name resolution and the configured inter-node port.
+
+## Lab 3 – Create a local replicated table
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics;
+
+CREATE TABLE analytics.events_local
+(
+    event_time DateTime,
+    customer_id UInt64,
+    event_type LowCardinality(String),
+    amount Decimal(18, 2)
+)
+ENGINE = ReplicatedMergeTree(
+    '/clickhouse/tables/{shard}/analytics/events_local',
+    '{replica}'
+)
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (customer_id, event_time);
+```
+
+Create the compatible table on the intended replicas through your controlled deployment method.
+
+**Expected outcome:** Each shard has its replicated local storage table.
+
+## Lab 4 – Create a Distributed table
+
+```sql
+CREATE TABLE analytics.events_all
+AS analytics.events_local
+ENGINE = Distributed(
+    analytics_cluster,
+    analytics,
+    events_local,
+    cityHash64(customer_id)
+);
+```
+
+**Expected outcome:** A cluster-wide logical table references the local storage table.
+
+## Lab 5 – Insert through the Distributed table
+
+```sql
+INSERT INTO analytics.events_all
+SELECT
+    now(),
+    number,
+    if(number % 2 = 0, 'purchase', 'view'),
+    toDecimal64(number % 1000, 2)
+FROM numbers(100000);
+```
+
+**Expected outcome:** Data is routed to shards using the sharding expression.
+
+## Lab 6 – Verify per-shard distribution
+
+Run a cluster-wide query against the local table:
+
+```sql
+SELECT
+    hostName() AS host,
+    count() AS rows
+FROM clusterAllReplicas('analytics_cluster', analytics.events_local)
+GROUP BY host
+ORDER BY host;
+```
+
+Interpret replica copies correctly: replicas within a shard hold copies, so do not sum all replica counts as if they were independent shards.
+
+**Expected outcome:** You can distinguish shard-level distribution from replica duplication.
+
+## Lab 7 – Compare local and Distributed query results
+
+```sql
+SELECT count()
+FROM analytics.events_all;
+```
+
+Compare with shard-level local-table counts. Avoid double-counting replicas in the comparison.
+
+**Expected outcome:** You understand how the Distributed table exposes a cluster-wide result.
+
+## Lab 8 – Test a distributed aggregation
+
+```sql
+SELECT
+    event_type,
+    count() AS rows,
+    sum(amount) AS amount
+FROM analytics.events_all
+GROUP BY event_type
+ORDER BY rows DESC;
+```
+
+**Expected outcome:** You can execute a grouped query across shards.
+
+## Lab 9 – Test a distributed join
+
+Create compatible customer and order tables with the same sharding key strategy. Insert a small dataset and compare a local/co-located join with a cluster-wide join.
+
+**Expected outcome:** You understand why sharding alignment matters for joins.
+
+## Lab 10 – Inspect query execution
+
+Review `system.query_log` on the initiating and remote nodes. Correlate `query_id` and `initial_query_id`.
+
+**Expected outcome:** You can identify where distributed query time is spent.
+
+## Lab 11 – Measure shard balance
+
+Compare active bytes and rows per shard:
+
+```sql
+SELECT
+    hostName() AS host,
+    database,
+    table,
+    sum(rows) AS rows,
+    sum(bytes_on_disk) AS bytes
+FROM system.parts
+WHERE active
+  AND database = 'analytics'
+  AND table = 'events_local'
+GROUP BY host, database, table
+ORDER BY bytes DESC;
+```
+
+**Expected outcome:** You can identify storage imbalance and distinguish it from workload imbalance.
+
+## Lab 12 – Add a test replica
+
+In a lab:
+1. Provision a new ClickHouse node.
+2. Configure Keeper.
+3. Set unique replica macro and correct shard macro.
+4. Add it to the cluster definition.
+5. Create the replicated table using the existing Keeper path.
+6. Observe part fetch and queue progress.
+7. Verify counts and replica health.
+
+**Expected outcome:** You understand replica expansion.
+
+## Lab 13 – Add a test shard
+
+In a disposable environment:
+1. Provision a new shard.
+2. Add it to the cluster definition.
+3. Create the local table.
+4. Update the Distributed table if required.
+5. Insert test data.
+6. Verify new data routing.
+7. Document how existing data would be migrated.
+
+**Expected outcome:** You understand that topology expansion does not automatically rebalance old data.
+
+## Lab 14 – Simulate a remote query failure
+
+In a controlled lab only, stop a remote ClickHouse service or block its test port. Run a distributed query, inspect the error and logs, restore the service and repeat.
+
+**Expected outcome:** You can isolate a remote connectivity failure.
+
+## Lab 15 – Rebalancing design exercise
+
+Create a plan to move a defined customer range from one shard to another. Include:
+- Consistent source boundary.
+- Copy method.
+- Incremental change capture.
+- Duplicate handling.
+- Reconciliation.
+- Cutover.
+- Rollback.
+
+**Expected outcome:** You can design a controlled data-movement operation.
+
+---
+
+# Production Troubleshooting Scenarios
+
+## Scenario 1 – Distributed query reports connection refused
+
+**Possible causes**
+- ClickHouse service stopped.
+- Wrong host or port.
+- Firewall block.
+- DNS error.
+- Incorrect cluster definition.
+
+**Actions**
+1. Identify the failed host from the exception.
+2. Check service status.
+3. Resolve hostname.
+4. Test the configured port.
+5. Compare cluster definitions.
+6. Rerun a simple remote query.
+
+## Scenario 2 – Query returns incomplete data
+
+**Possible causes**
+- A shard is not included in the cluster definition.
+- Local table missing.
+- Data was not migrated to a new shard.
+- Replica is stale or unavailable.
+- Query uses an incorrect table or database.
+
+**Actions**
+- Inspect `system.clusters`.
+- Query each shard independently.
+- Compare local table definitions.
+- Check replica lag.
+- Validate migration ranges and checkpoints.
+
+## Scenario 3 – One shard is much larger
+
+**Possible causes**
+- Poor sharding key.
+- Hot tenant.
+- Unequal shard weights.
+- Historical data loaded unevenly.
+- Routing changed over time.
+
+**Actions**
+- Measure rows and bytes by shard.
+- Analyze key frequency.
+- Compare query workload.
+- Design a data-movement plan if needed.
+- Do not assume changing shard weight moves existing data.
+
+## Scenario 4 – Distributed insert data is delayed
+
+**Possible causes**
+- Background distributed send backlog.
+- Destination shard unavailable.
+- Network errors.
+- Local disk pressure.
+- Remote insert failures.
+
+**Actions**
+- Inspect applicable distributed-send system tables and metrics.
+- Review logs.
+- Check destination health.
+- Check local disk.
+- Restore connectivity.
+- Verify pending data drains and reconcile counts.
+
+## Scenario 5 – Distributed join is slow
+
+**Possible causes**
+- Tables not co-sharded.
+- Large remote data transfer.
+- High-cardinality join.
+- Memory pressure.
+- Data skew.
+- Poor filtering.
+
+**Actions**
+- Inspect the query plan.
+- Check table sizes and sharding keys.
+- Filter earlier where semantically valid.
+- Replicate small dimensions where appropriate.
+- Test alternative join strategy.
+- Measure network and memory.
+
+## Scenario 6 – Adding a shard did not reduce query time
+
+**Possible causes**
+- Existing data remains on old shards.
+- Query is not parallelizable.
+- Coordinator or network bottleneck.
+- One shard remains hot.
+- Query scans all shards regardless of filter.
+- Additional nodes are underpowered.
+
+**Actions**
+- Confirm actual data distribution.
+- Check query fan-out.
+- Compare per-shard execution.
+- Review filtering and partition pruning.
+- Benchmark with representative workloads.
+
+---
+
+# Production Design and Operations Checklist
+
+## Architecture
+
+- [ ] Shard count is justified by measured requirements.
+- [ ] Replica count meets availability objectives.
+- [ ] Replicas are placed across suitable failure domains.
+- [ ] Keeper quorum is healthy.
+- [ ] Sharding key is documented.
+- [ ] Local and Distributed table roles are clear.
+- [ ] Query and insert routing are documented.
+
+## Configuration
+
+- [ ] `remote_servers` is consistent.
+- [ ] Shard weights are intentional.
+- [ ] Internal replication is configured correctly.
+- [ ] Hostnames and ports resolve.
+- [ ] Authentication and TLS are configured.
+- [ ] Macros are unique and correct.
+- [ ] Local table schemas are compatible.
+
+## Data distribution
+
+- [ ] Shard balance is measured by bytes and workload.
+- [ ] Hot keys and tenants are understood.
+- [ ] Existing data movement is planned for topology changes.
+- [ ] Distributed insert queues are monitored.
+- [ ] Duplicate and retry behavior is defined.
+- [ ] Backpressure is available.
+
+## Query performance
+
+- [ ] Query fan-out is understood.
+- [ ] Joins are aligned with data placement where possible.
+- [ ] Remote query failures are observable.
+- [ ] Memory and network use are monitored.
+- [ ] Slow-shard analysis is available.
+
+## Scaling and recovery
+
+- [ ] Shard addition procedure tested.
+- [ ] Shard removal procedure documented.
+- [ ] Replica addition procedure tested.
+- [ ] Replica removal procedure documented.
+- [ ] Rebalancing plan includes reconciliation.
+- [ ] Backup and rollback are available.
+- [ ] Cluster health is verified after changes.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What is a distributed database?
+
+A database architecture in which data and processing are spread across multiple networked servers.
+
+## 2. What is a ClickHouse shard?
+
+A logical portion of the dataset stored on a group of ClickHouse replicas.
+
+## 3. What is a replica?
+
+A copy of a shard's replicated table data.
+
+## 4. What is a Distributed table?
+
+A table engine that routes queries and inserts to local tables across a configured cluster. It does not store the underlying data parts.
+
+## 5. What is the difference between local and Distributed tables?
+
+A local table stores data on a server. A Distributed table provides a cluster-wide access and routing layer.
+
+## 6. Where is the cluster topology configured?
+
+Commonly in the `remote_servers` section of ClickHouse server configuration.
+
+## 7. What is a sharding key?
+
+An expression used to determine the shard to which a row is routed during a Distributed insert.
+
+## 8. What makes a good sharding key?
+
+It should be stable, distribute data adequately, avoid hot spots and support important query and join patterns.
+
+## 9. Does adding a shard automatically redistribute historical data?
+
+No. Existing data stays where it is until an explicit migration or rebalancing process moves it.
+
+## 10. What is `internal_replication`?
+
+A cluster shard setting that influences how Distributed-engine inserts are sent to replicas within a shard. It is commonly enabled when replicated local tables handle replication internally.
+
+## 11. How does a distributed query execute?
+
+An initiating node coordinates remote work across shards and combines returned results.
+
+## 12. What is query fan-out?
+
+The process of sending query work to multiple remote nodes or shards.
+
+## 13. What is a co-located join?
+
+A join where matching rows from both tables are placed on the same shard, reducing cross-shard data movement.
+
+## 14. Why is sharding-key alignment important for joins?
+
+It can keep related rows together and reduce network transfer and distributed join complexity.
+
+## 15. What is shard skew?
+
+An imbalance in data size or workload between shards.
+
+## 16. Are equal row counts enough to prove balanced shards?
+
+No. Row sizes, query costs, insert rates and hot keys can differ.
+
+## 17. What is a distributed insert?
+
+An insert through a Distributed table or routing layer that sends rows to destination shards.
+
+## 18. What is background data distribution?
+
+A mode in which Distributed-engine data is buffered locally and sent to remote shards asynchronously.
+
+## 19. What is a risk of asynchronous distributed inserts?
+
+Pending data can accumulate locally, and acknowledgment may occur before remote delivery is complete, depending on settings.
+
+## 20. How do you monitor distributed insert health?
+
+Use the system tables and metrics available for pending sends, exceptions, destination health, disk usage and logs.
+
+## 21. What is vertical scaling?
+
+Increasing resources on existing nodes, such as CPU, RAM, storage or network.
+
+## 22. What is horizontal scaling?
+
+Adding shards or replicas to increase capacity or redundancy.
+
+## 23. What is the difference between adding a shard and adding a replica?
+
+A shard adds another data subset. A replica adds another copy of an existing shard's data.
+
+## 24. What should be checked before removing a shard?
+
+Data migration, backups, query routing, insert routing, replica health and application dependencies.
+
+## 25. How do you add a replica?
+
+Provision a node, configure Keeper and unique replica macros, add it to the cluster, create the replicated table with the same path, allow it to synchronize and validate it.
+
+## 26. What is cluster rebalancing?
+
+Moving or redistributing data and workload to achieve a more suitable shard distribution.
+
+## 27. Does changing shard weights rebalance existing data?
+
+No. Routing weights affect applicable future distribution; historical data requires a separate movement process.
+
+## 28. What causes distributed query timeouts?
+
+Remote node failures, network problems, slow shards, resource saturation, expensive joins or overly restrictive timeouts.
+
+## 29. How do you troubleshoot a slow distributed query?
+
+Inspect query logs on the initiating and remote nodes, compare shard execution, check data skew, network, CPU, memory and disk.
+
+## 30. What is the most important risk when changing shard topology?
+
+Incorrect data placement or migration can lead to missing or duplicated data. Use a defined migration boundary, reconciliation and rollback plan.
+
+---
+
+# Knowledge Assessment
+
+You should be able to:
+
+- [ ] Explain distributed database fundamentals.
+- [ ] Draw a ClickHouse cluster with shards and replicas.
+- [ ] Configure `remote_servers`.
+- [ ] Explain `internal_replication`.
+- [ ] Create local replicated tables.
+- [ ] Create Distributed tables.
+- [ ] Explain distributed query execution.
+- [ ] Explain distributed join strategies.
+- [ ] Select and validate a sharding key.
+- [ ] Measure data and workload distribution.
+- [ ] Explain distributed inserts and background sending.
+- [ ] Plan vertical and horizontal scaling.
+- [ ] Add and remove shards safely.
+- [ ] Add and remove replicas safely.
+- [ ] Design a rebalancing operation.
+- [ ] Troubleshoot distributed query failures.
+
+# Recommended Learning Sequence
+
+1. Understand cluster, shard, replica and local-table roles.
+2. Read and validate `remote_servers`.
+3. Configure a two-shard, two-replica lab.
+4. Create replicated local tables.
+5. Create Distributed tables and test inserts.
+6. Study query fan-out and aggregation.
+7. Practice co-located and distributed joins.
+8. Measure shard balance and hot-key skew.
+9. Test background distributed insert behavior.
+10. Practice adding a replica and a shard.
+11. Design a rebalancing and cutover plan.
+12. Build distributed-query monitoring and troubleshooting runbooks.
+
+# Official Documentation
+
+Use documentation matching your installed ClickHouse version:
+
+- [ClickHouse Documentation](https://clickhouse.com/docs)
+- [Distributed Table Engine](https://clickhouse.com/docs/engines/table-engines/special/distributed)
+- [Distributed DDL](https://clickhouse.com/docs/sql-reference/distributed-ddl)
+- [Cluster Discovery and Configuration](https://clickhouse.com/docs/operations/server-configuration-parameters/settings#remote_servers)
+- [Distributed Subqueries](https://clickhouse.com/docs/sql-reference/operators/in)
+- [JOIN Clause](https://clickhouse.com/docs/sql-reference/statements/select/join)
+- [System Tables](https://clickhouse.com/docs/operations/system-tables)
+- [system.clusters](https://clickhouse.com/docs/operations/system-tables/clusters)
+- [Replicated MergeTree](https://clickhouse.com/docs/engines/table-engines/mergetree-family/replication)
+- [ClickHouse Keeper](https://clickhouse.com/docs/guides/sre/keeper/clickhouse-keeper)
+
+---
+
+**Module 10 complete – Distributed ClickHouse Architecture.**
+
+Next recommended module: **Module 11 – ClickHouse Performance Tuning and Query Optimization**, covering query plans, EXPLAIN, primary and skipping indexes, partition pruning, query profiling, memory and CPU tuning, caches, joins, aggregation and production workload optimization.

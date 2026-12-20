@@ -1,0 +1,885 @@
+---
+title: Infrastructure as Code Security
+description: Practical guide to securing Terraform, Ansible, CloudFormation, Bicep and other IaC workflows through policy, scanning, identity, state protection and CI/CD controls.
+sidebar_position: 11
+---
+
+# Infrastructure as Code Security
+
+## 1. What is IaC security?
+
+Infrastructure as Code (IaC) security is the practice of identifying and reducing security risks in infrastructure definitions, deployment workflows, configuration management, cloud resources and the state or artifacts used to manage them.
+
+IaC tools allow infrastructure to be defined and deployed using code. Examples include Terraform, OpenTofu, AWS CloudFormation, Azure Bicep, Pulumi and Ansible.
+
+IaC security helps ensure that infrastructure is:
+
+- Configured securely by default.
+- Reviewed and tested before deployment.
+- Deployed using least-privilege identities.
+- Consistent with organizational security policies.
+- Free from exposed credentials and sensitive values.
+- Traceable through version control and deployment records.
+- Continuously checked for configuration drift and new risks.
+
+IaC security is not only scanning template files. It includes source control, modules, providers, state files, CI/CD identities, cloud permissions, deployment approvals and the resulting infrastructure.
+
+## 2. IaC security versus related practices
+
+| Practice | Main focus |
+| --- | --- |
+| SAST | Security weaknesses in application source code |
+| SCA | Vulnerabilities and licenses in third-party dependencies |
+| Secret scanning | Exposed credentials, tokens and private keys |
+| IaC scanning | Risky infrastructure definitions and configuration |
+| Container scanning | Vulnerabilities in container images |
+| CSPM | Security posture of deployed cloud resources |
+| CI/CD security | Protection of build and deployment workflows |
+
+These practices complement each other. A secure Terraform plan does not prove that application code, container images or the deployed environment are secure.
+
+## 3. Common IaC security risks
+
+### 3.1 Public exposure
+
+Examples:
+- Publicly accessible storage buckets.
+- Databases exposed to the internet.
+- Management ports open to all IP addresses.
+- Load balancers exposing internal services unintentionally.
+
+### 3.2 Excessive permissions
+
+Examples:
+- Wildcard IAM permissions.
+- Administrator roles assigned to workloads.
+- Broad service-principal permissions.
+- Unrestricted Kubernetes RBAC.
+- Deployment identities that can modify unrelated environments.
+
+### 3.3 Missing encryption
+
+Examples:
+- Storage without encryption at rest.
+- Databases without encryption.
+- Unencrypted snapshots or backups.
+- TLS disabled for service endpoints.
+
+### 3.4 Secrets in IaC
+
+Secrets may be exposed through:
+- Terraform variables and state files.
+- CloudFormation parameters and outputs.
+- Bicep parameters.
+- Ansible variables and inventory.
+- CI/CD logs and plan output.
+- Git history and pull-request comments.
+
+Marking a value as sensitive may hide it from some CLI output, but it does not automatically remove it from Terraform state or every downstream system.
+
+### 3.5 Insecure defaults
+
+Examples:
+- Missing network restrictions.
+- No logging or audit configuration.
+- No backup policy.
+- Missing resource limits.
+- Unrestricted metadata or management endpoints.
+- Unencrypted communication between services.
+
+### 3.6 Supply-chain risks
+
+Examples:
+- Untrusted Terraform modules.
+- Unverified providers.
+- Unpinned CI actions.
+- Compromised modules or build tools.
+- Unreviewed external templates.
+- Uncontrolled provider and module upgrades.
+
+## 4. IaC security lifecycle
+
+```text
+Write infrastructure code
+          |
+Review source and modules
+          |
+Scan for secrets and misconfiguration
+          |
+Validate and test
+          |
+Create and inspect deployment plan
+          |
+Approve protected changes
+          |
+Deploy with least-privilege identity
+          |
+Verify deployed configuration
+          |
+Monitor drift and policy compliance
+```
+
+Security checks should be applied throughout this lifecycle, not only after deployment.
+
+## 5. IaC security tools
+
+| Tool | Primary use |
+| --- | --- |
+| Checkov | Static analysis for IaC and cloud configuration |
+| Trivy | IaC, filesystem, container and vulnerability scanning |
+| tfsec | Terraform security scanning; capabilities are now part of Trivy's Terraform scanning direction |
+| Terrascan | IaC security and compliance scanning |
+| KICS | Static analysis for infrastructure as code |
+| Semgrep | Custom and general static analysis rules, including infrastructure patterns |
+| TFLint | Terraform linting and provider-specific checks |
+| OPA | Policy evaluation using Rego |
+| Conftest | Test structured configuration using OPA/Rego |
+| HashiCorp Sentinel | Policy as code in supported HashiCorp workflows |
+| Infracost | Cloud cost estimation; not a security scanner |
+| Cloud security posture tools | Assess deployed cloud configuration |
+
+Choose tools based on supported IaC languages, policy coverage, CI integration, reporting, maintenance and false-positive handling. Tool capabilities change; verify current support before standardizing.
+
+## 6. Scan Terraform with Checkov
+
+Install Checkov:
+
+```bash
+python -m pip install checkov
+```
+
+Check version:
+
+```bash
+checkov --version
+```
+
+Scan the current directory:
+
+```bash
+checkov -d .
+```
+
+Scan Terraform files:
+
+```bash
+checkov -d . --framework terraform
+```
+
+Generate JSON output:
+
+```bash
+checkov -d . --framework terraform -o json --output-file-path checkov-results
+```
+
+Checkov can identify common risks such as public exposure, missing encryption, insecure access rules and policy violations.
+
+Review each finding. Confirm whether it applies to the resource, environment and actual deployment intent before suppressing it.
+
+## 7. Scan IaC with Trivy
+
+Scan a repository:
+
+```bash
+trivy config .
+```
+
+Scan a specific Terraform directory:
+
+```bash
+trivy config ./terraform
+```
+
+Filter by severity:
+
+```bash
+trivy config --severity HIGH,CRITICAL .
+```
+
+Write JSON results:
+
+```bash
+trivy config --format json --output trivy-iac.json .
+```
+
+Use a policy-defined exit code in CI:
+
+```bash
+trivy config   --severity HIGH,CRITICAL   --exit-code 1   .
+```
+
+A completed scan with no findings is different from a scan that failed to load files or vulnerability and policy data. Report scanner errors separately.
+
+## 8. Scan with Terrascan and KICS
+
+### Terrascan
+
+Install using the current official installation instructions, then scan:
+
+```bash
+terrascan scan -t terraform -i .
+```
+
+Check the installed release's command syntax and supported frameworks.
+
+### KICS
+
+A typical Docker-based scan can be run as follows:
+
+```bash
+docker run --rm   -v "$PWD":/path   checkmarx/kics:latest   scan -p /path
+```
+
+For production, pin the scanner image to a reviewed version or digest rather than relying on a mutable `latest` tag. Review the current KICS documentation for supported flags and output formats.
+
+## 9. Terraform security
+
+Terraform is widely used to provision cloud and infrastructure resources. Secure Terraform workflows must protect code, providers, modules, variables, state and deployment identities.
+
+### 9.1 Provider and module security
+
+- Use trusted providers and module sources.
+- Pin provider versions using constraints appropriate to the project.
+- Commit `.terraform.lock.hcl`.
+- Review provider and module changes.
+- Avoid unreviewed modules from unknown publishers.
+- Use immutable module references where supported.
+- Update dependencies through a controlled process.
+- Scan module code before use.
+
+Example:
+
+```hcl
+terraform {
+  required_version = ">= 1.6.0"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }
+  }
+}
+```
+
+The example version constraint is illustrative, not a recommendation to use that version in a new deployment. Select a supported version for the project and review provider upgrade guidance.
+
+### 9.2 Protect Terraform state
+
+Terraform state can contain sensitive values and infrastructure metadata.
+
+Protect state by:
+- Using a supported remote backend.
+- Enabling encryption at rest.
+- Enforcing TLS in transit.
+- Restricting read and write permissions.
+- Enabling state locking where supported.
+- Enabling versioning or recovery features where appropriate.
+- Backing up state securely.
+- Auditing access.
+- Never committing state files to Git.
+
+Add common state and local files to `.gitignore`:
+
+```gitignore
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+```
+
+Do not ignore `.terraform.lock.hcl`; it should normally be committed.
+
+### 9.3 Sensitive Terraform variables
+
+Example:
+
+```hcl
+variable "database_password" {
+  description = "Database password supplied by the deployment environment"
+  type        = string
+  sensitive   = true
+}
+```
+
+The `sensitive` flag controls display in supported Terraform output. It does not guarantee that the value is absent from state or plan files.
+
+Prefer retrieving secrets through a managed secret service or supported identity integration. Avoid putting real secrets in `.tfvars` files committed to source control.
+
+### 9.4 Terraform plan security
+
+A plan file can contain sensitive information.
+
+Use:
+
+```bash
+terraform fmt -check -recursive
+terraform init -lockfile=readonly
+terraform validate
+terraform plan -out=tfplan
+```
+
+Protect `tfplan` as sensitive data. Store it only in access-controlled CI artifacts when required, limit retention and do not publish it in public build logs.
+
+Apply the reviewed plan:
+
+```bash
+terraform apply tfplan
+```
+
+Ensure the plan being applied is the exact plan that passed review and approval, and account for changes that may make it stale.
+
+### 9.5 Terraform security workflow
+
+1. Format and validate.
+2. Scan Terraform and modules.
+3. Scan for secrets.
+4. Review provider and module changes.
+5. Generate a plan.
+6. Inspect security-sensitive changes.
+7. Obtain required approval.
+8. Apply using a restricted identity.
+9. Verify the deployed resources.
+10. Monitor drift and policy compliance.
+
+## 10. Ansible security
+
+Ansible is commonly used for operating-system configuration, application deployment and infrastructure automation.
+
+### 10.1 Protect Ansible secrets with Vault
+
+Encrypt a file:
+
+```bash
+ansible-vault encrypt group_vars/production/secrets.yml
+```
+
+Create an encrypted file:
+
+```bash
+ansible-vault create group_vars/production/secrets.yml
+```
+
+Edit:
+
+```bash
+ansible-vault edit group_vars/production/secrets.yml
+```
+
+Run a playbook:
+
+```bash
+ansible-playbook site.yml --ask-vault-pass
+```
+
+Use a controlled secret source or protected password file in automation. Do not commit the Vault password alongside encrypted data.
+
+### 10.2 Ansible security practices
+
+- Use SSH keys or approved identity mechanisms.
+- Restrict `become` privileges.
+- Use dedicated automation accounts.
+- Protect inventory and group variables.
+- Encrypt sensitive variables with Ansible Vault or use an external secret manager.
+- Avoid logging secret values.
+- Review roles and collections.
+- Pin collection versions where appropriate.
+- Use check mode and staged rollout for risky changes.
+- Restrict access to production inventories.
+
+### 10.3 Avoid unsafe logging
+
+Be careful with debug tasks and registered variables. Use `no_log: true` for tasks that handle secrets when necessary:
+
+```yaml
+- name: Configure application credential
+  ansible.builtin.command: /usr/local/bin/configure-app
+  environment:
+    APP_PASSWORD: "{{ app_password }}"
+  no_log: true
+```
+
+Prefer modules that avoid exposing credentials in process arguments. `no_log` suppresses Ansible output for the task but does not make an unsafe command or application secure by itself.
+
+## 11. CloudFormation and Bicep security
+
+### 11.1 AWS CloudFormation
+
+Security practices:
+- Use least-privilege deployment roles.
+- Protect parameters and outputs containing sensitive information.
+- Use dynamic references to supported secret services where appropriate.
+- Review IAM policies and resource exposure.
+- Enable stack drift detection where applicable.
+- Protect templates and change sets.
+- Restrict who can execute production stack changes.
+
+CloudFormation example using a dynamic reference:
+
+```yaml
+Parameters:
+  DbSecretArn:
+    Type: String
+
+Resources:
+  ExampleFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: app.handler
+      Role: !GetAtt FunctionRole.Arn
+      Environment:
+        Variables:
+          DB_SECRET_ARN: !Ref DbSecretArn
+```
+
+The application should retrieve the secret using its execution role. Do not put the secret value directly in the template.
+
+### 11.2 Azure Bicep
+
+Security practices:
+- Use managed identities.
+- Apply Azure RBAC at the narrowest practical scope.
+- Store secrets in Key Vault.
+- Avoid secret values in parameter files and outputs.
+- Restrict public network access.
+- Enable diagnostic settings.
+- Use Azure Policy to enforce configuration.
+
+Example resource pattern:
+
+```bicep
+param location string = resourceGroup().location
+
+resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
+  name: 'examplestorageacct01'
+  location: location
+  sku: {
+    name: 'Standard_LRS'
+  }
+  kind: 'StorageV2'
+  properties: {
+    supportsHttpsTrafficOnly: true
+    minimumTlsVersion: 'TLS1_2'
+    allowBlobPublicAccess: false
+  }
+}
+```
+
+Resource API versions and property availability change. Validate against the API version supported in the target Azure environment.
+
+## 12. Policy as Code
+
+Policy as Code defines security and compliance requirements in a form that can be tested automatically.
+
+Policies can check:
+- Public storage access.
+- Unrestricted ingress.
+- Missing encryption.
+- Missing tags.
+- Unapproved regions.
+- Excessive IAM permissions.
+- Required logging.
+- Required backups.
+- Approved resource types.
+- Mandatory network controls.
+
+### 12.1 Open Policy Agent
+
+OPA evaluates policies written in Rego.
+
+### 12.2 Conftest
+
+Conftest runs policy checks against structured configuration.
+
+Example command:
+
+```bash
+conftest test terraform-plan.json
+```
+
+For Terraform plan evaluation, generate JSON from a plan:
+
+```bash
+terraform show -json tfplan > terraform-plan.json
+```
+
+Protect both the binary plan and JSON output because they may contain sensitive information.
+
+### 12.3 Illustrative Rego policy
+
+The following example checks a simplified JSON representation for a storage resource with public access enabled. Real Terraform plan policies should account for the actual plan JSON schema and unknown values.
+
+```rego
+package main
+
+deny contains msg if {
+  input.resource.public_access == true
+  msg := "Public storage access is not permitted"
+}
+```
+
+Use tested policies aligned with the actual input schema. Treat unknown or computed values deliberately rather than assuming they are safe.
+
+### 12.4 Sentinel
+
+HashiCorp Sentinel provides policy-as-code capabilities in supported HashiCorp products and workflows. Confirm product edition and integration requirements before selecting it.
+
+## 13. Cloud identity and deployment permissions
+
+IaC deployment identities often have broad permissions. Compromise of a pipeline identity can result in large-scale infrastructure changes.
+
+Apply these controls:
+
+- Use separate identities for development, test and production.
+- Prefer OIDC federation and short-lived credentials.
+- Restrict permissions to required resources and actions.
+- Separate plan and apply permissions where practical.
+- Require approval for sensitive production changes.
+- Protect branch and environment settings.
+- Audit role assignments and service-principal permissions.
+- Rotate or revoke credentials after suspected exposure.
+
+Do not give every developer or CI job permanent administrator access to the cloud account or subscription.
+
+## 14. Secure IaC CI/CD pipelines
+
+A recommended pipeline:
+
+1. Checkout protected source.
+2. Validate formatting and syntax.
+3. Run IaC static analysis.
+4. Run secret scanning.
+5. Check providers, modules and dependencies.
+6. Generate a deployment plan.
+7. Evaluate plan against policy.
+8. Publish a protected review artifact.
+9. Require approval for production.
+10. Apply using a short-lived least-privilege identity.
+11. Verify deployed configuration.
+12. Record deployment and policy results.
+
+### 14.1 GitHub Actions example
+
+```yaml
+name: Terraform Security
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  terraform-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Terraform format
+        run: terraform fmt -check -recursive
+
+      - name: Terraform init
+        run: terraform init -backend=false -lockfile=readonly
+
+      - name: Terraform validate
+        run: terraform validate
+
+      - name: Checkov
+        uses: bridgecrewio/checkov-action@master
+        with:
+          directory: .
+          framework: terraform
+```
+
+For production:
+- Pin third-party actions to reviewed full commit SHAs.
+- Use maintained action versions.
+- Do not expose production credentials to untrusted pull-request workflows.
+- Add secret scanning and plan policy checks.
+- Separate validation from privileged deployment.
+- Use OIDC for cloud access where supported.
+
+### 14.2 GitLab CI example
+
+```yaml
+stages:
+  - validate
+  - security
+
+terraform-validate:
+  stage: validate
+  image: hashicorp/terraform:light
+  script:
+    - terraform fmt -check -recursive
+    - terraform init -backend=false -lockfile=readonly
+    - terraform validate
+
+iac-scan:
+  stage: security
+  image: bridgecrew/checkov:latest
+  script:
+    - checkov -d . --framework terraform
+```
+
+Pin scanner images to reviewed versions or digests in production. Configure protected deployment jobs separately and use protected identities.
+
+### 14.3 Jenkins example
+
+```groovy
+pipeline {
+    agent any
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Validate') {
+            steps {
+                sh 'terraform fmt -check -recursive'
+                sh 'terraform init -backend=false -lockfile=readonly'
+                sh 'terraform validate'
+            }
+        }
+
+        stage('IaC Scan') {
+            steps {
+                sh 'checkov -d . --framework terraform'
+            }
+        }
+    }
+}
+```
+
+Run builds on isolated agents and protect any state, plan or credential artifacts.
+
+## 15. Drift detection and deployed configuration
+
+IaC source can be secure while deployed infrastructure becomes insecure through manual changes, external automation or compromised identities.
+
+Use:
+- Terraform plan and refresh workflows.
+- Cloud-native configuration history.
+- AWS Config or Azure Policy and Resource Graph where suitable.
+- CSPM tools.
+- Kubernetes configuration monitoring.
+- Scheduled compliance assessments.
+
+Investigate drift rather than automatically overwriting every change. Some changes may be emergency fixes or managed by another approved controller.
+
+## 16. Security testing and exception management
+
+### 16.1 Validate findings
+
+For every finding:
+1. Identify the resource and source location.
+2. Understand the security impact.
+3. Confirm whether the resource is deployed.
+4. Check whether the value is known or computed.
+5. Review compensating controls.
+6. Assign an owner.
+7. Fix or request a documented exception.
+
+### 16.2 Exceptions
+
+An exception should include:
+- Finding and affected resource.
+- Business justification.
+- Risk owner.
+- Compensating controls.
+- Approval.
+- Expiry or review date.
+- Planned remediation.
+
+Do not permanently suppress a finding without ownership and review.
+
+### 16.3 False positives
+
+Common reasons:
+- Scanner does not understand a module abstraction.
+- Values are supplied dynamically.
+- A control is implemented outside the scanned template.
+- A rule does not match the actual provider behavior.
+- A resource is not deployed in the target environment.
+
+Validate the deployed configuration and tool documentation before suppressing a finding.
+
+## 17. Production IaC security checklist
+
+### Source and dependencies
+- [ ] IaC is stored in version control.
+- [ ] Changes require review.
+- [ ] Providers and modules come from trusted sources.
+- [ ] Provider lockfiles are committed where applicable.
+- [ ] Dependencies are version controlled and reviewed.
+- [ ] Secrets are not committed.
+
+### Scanning and policy
+- [ ] IaC scanning runs in CI.
+- [ ] Secret scanning runs in CI.
+- [ ] Policy as Code checks critical controls.
+- [ ] High-risk findings fail the pipeline according to policy.
+- [ ] Exceptions have owners and expiry dates.
+- [ ] Scanner failures are distinguished from clean results.
+
+### Identity and state
+- [ ] Deployment uses least-privilege identities.
+- [ ] OIDC or short-lived credentials are preferred.
+- [ ] Terraform state is remote and protected.
+- [ ] State access is restricted and audited.
+- [ ] Plan files and artifacts are protected.
+- [ ] Production apply requires suitable approval.
+
+### Deployed infrastructure
+- [ ] Public exposure is reviewed.
+- [ ] Encryption is enabled where required.
+- [ ] Logging and monitoring are enabled.
+- [ ] Backup and recovery are configured.
+- [ ] Network access is restricted.
+- [ ] Drift and compliance are monitored.
+
+## 18. Practical labs
+
+Use a disposable cloud account or local test environment. Do not test insecure configurations in production.
+
+### Lab 1 — Terraform security scan
+1. Create a small Terraform project.
+2. Add a sample storage and network resource.
+3. Run Checkov.
+4. Run Trivy config.
+5. Compare findings.
+6. Record false positives and remediation.
+
+### Lab 2 — Fix insecure Terraform
+1. Create a deliberately insecure test resource.
+2. Identify public access or missing encryption.
+3. Modify the Terraform code.
+4. Run the scanner again.
+5. Validate the resulting plan.
+
+### Lab 3 — Terraform state protection
+1. Inspect a local lab state file.
+2. Identify sensitive fields.
+3. Configure a supported remote backend.
+4. Restrict backend permissions.
+5. Enable locking and recovery features where supported.
+6. Test access and restore procedures.
+
+### Lab 4 — Terraform plan policy
+1. Generate a Terraform plan.
+2. Convert it to JSON.
+3. Create a Conftest policy.
+4. Test a prohibited resource setting.
+5. Verify that policy failure blocks the pipeline.
+
+### Lab 5 — Ansible Vault
+1. Create an encrypted variables file.
+2. Reference it from a playbook.
+3. Run the playbook with a protected Vault password source.
+4. Confirm secrets do not appear in logs.
+5. Test access restrictions.
+
+### Lab 6 — CloudFormation or Bicep review
+1. Create a small template.
+2. Add storage, network and identity resources.
+3. Review public access and encryption settings.
+4. Run available template validation and security checks.
+5. Correct the findings.
+
+### Lab 7 — CI pipeline integration
+1. Create a GitHub Actions, GitLab CI or Jenkins pipeline.
+2. Add formatting and validation.
+3. Add Checkov or Trivy.
+4. Add secret scanning.
+5. Configure a security failure threshold.
+6. Verify that a test policy violation fails the job.
+
+### Lab 8 — Deployment identity
+1. Create a dedicated non-production deployment identity.
+2. Grant only required permissions.
+3. Configure OIDC federation if supported.
+4. Deploy a test resource.
+5. Review audit logs.
+6. Remove access and confirm deployment is denied.
+
+### Lab 9 — Drift detection
+1. Deploy a test resource through IaC.
+2. Make a controlled manual change in the lab.
+3. Run a plan or configuration assessment.
+4. Identify the drift.
+5. Decide whether to revert or update source code.
+6. Record the change.
+
+### Lab 10 — Security exception workflow
+1. Select a test scanner finding.
+2. Document impact and owner.
+3. Define compensating controls.
+4. Set an expiry date.
+5. Obtain a mock approval.
+6. Verify that the exception is reviewed later.
+
+## 19. Recommended learning sequence
+
+1. Understand IaC architecture and deployment lifecycle.
+2. Learn Terraform security fundamentals.
+3. Protect Terraform state and plan artifacts.
+4. Scan Terraform using Checkov and Trivy.
+5. Learn Ansible Vault and automation identity.
+6. Understand CloudFormation and Bicep security patterns.
+7. Learn Policy as Code with OPA and Conftest.
+8. Secure CI/CD identities using OIDC.
+9. Implement approval and exception workflows.
+10. Learn drift detection and cloud posture monitoring.
+
+## 20. What you must master
+
+- [ ] Explain IaC security and its lifecycle.
+- [ ] Identify public exposure, IAM and encryption risks.
+- [ ] Scan Terraform with Checkov or Trivy.
+- [ ] Protect Terraform state and plan files.
+- [ ] Secure provider and module dependencies.
+- [ ] Manage secrets in Terraform and Ansible.
+- [ ] Apply least-privilege deployment identities.
+- [ ] Understand CloudFormation and Bicep security controls.
+- [ ] Write and test policy-as-code rules.
+- [ ] Integrate IaC scanning into CI/CD.
+- [ ] Use OIDC or short-lived credentials for deployment.
+- [ ] Review plans and protect production apply.
+- [ ] Detect and investigate infrastructure drift.
+- [ ] Manage exceptions and retain audit evidence.
+
+## 21. Official documentation
+
+- [Terraform security](https://developer.hashicorp.com/terraform/tutorials/security)
+- [Terraform state](https://developer.hashicorp.com/terraform/language/state)
+- [Terraform sensitive data](https://developer.hashicorp.com/terraform/language/manage-sensitive-data)
+- [Checkov](https://www.checkov.io/)
+- [Trivy configuration scanning](https://trivy.dev/latest/docs/scanner/misconfiguration/)
+- [Terrascan](https://runterrascan.io/)
+- [KICS](https://docs.kics.io/)
+- [Open Policy Agent](https://www.openpolicyagent.org/docs/latest/)
+- [Conftest](https://www.conftest.dev/)
+- [Ansible Vault](https://docs.ansible.com/ansible/latest/vault_guide/index.html)
+- [AWS CloudFormation security](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/security-best-practices.html)
+- [Azure Bicep](https://learn.microsoft.com/azure/azure-resource-manager/bicep/overview)
+- [Azure Policy](https://learn.microsoft.com/azure/governance/policy/overview)
+- [GitHub Actions OIDC](https://docs.github.com/en/actions/security-for-github-actions/security-hardening-your-deployments/about-security-hardening-with-openid-connect)
+- [OWASP Infrastructure as Code Security Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Infrastructure_as_Code_Security_Cheat_Sheet.html)
+
+---
+
+**Operational principle:** Treat infrastructure code, modules, state, deployment identities and resulting cloud resources as one security system. Scan before deployment, enforce policy, protect credentials and continuously verify what is running.

@@ -1,0 +1,359 @@
+---
+title: Module 12.3 – Embeddings and Document Indexing for RAG
+description: Generate document embeddings, store vectors and metadata, and build reliable RAG indexes.
+sidebar_position: 3
+---
+
+# Embeddings and Document Indexing for RAG
+
+## 1. Learning objectives
+
+- Explain how embeddings fit into RAG.
+- Generate embeddings for document chunks.
+- Understand model and vector compatibility.
+- Design metadata for traceability and authorization.
+- Integrate Qdrant and PostgreSQL with pgvector.
+- Build repeatable document indexing workflows.
+
+## 2. From chunks to vectors
+
+After parsing and chunking, each text chunk is converted into a vector using an embedding model.
+
+Example:
+
+```text
+Chunk:
+"PostgreSQL uses WAL records to support crash recovery."
+
+Embedding model:
+sentence-transformers/all-MiniLM-L6-v2
+
+Output:
+[0.12, -0.08, 0.31, ...]
+```
+
+The vector is a learned numerical representation. Similarity search compares query and document vectors in the model's vector space.
+
+## 3. Choose an embedding model
+
+Evaluate:
+
+- Retrieval quality on your own content.
+- Language coverage.
+- Maximum input tokens.
+- Output dimensions.
+- Encoding instructions for query and document.
+- Inference latency and throughput.
+- Hardware requirements.
+- Commercial licence and deployment terms.
+- Privacy and data residency.
+
+Do not choose a model only because it is popular or produces a large vector.
+
+## 4. Generate embeddings
+
+Example using Sentence Transformers:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install sentence-transformers
+```
+
+```python
+from sentence_transformers import SentenceTransformer
+
+model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+
+chunks = [
+    "PostgreSQL uses WAL for crash recovery.",
+    "Streaming replication transfers WAL records.",
+    "Linux systemd manages system services."
+]
+
+vectors = model.encode(
+    chunks,
+    normalize_embeddings=True,
+    convert_to_numpy=True
+)
+
+print(vectors.shape)
+```
+
+The example model is for learning. Verify model suitability and licence before production use.
+
+## 5. Batch embedding
+
+Avoid sending every document individually when the embedding library supports batches.
+
+```python
+vectors = model.encode(
+    chunks,
+    batch_size=32,
+    normalize_embeddings=True,
+    show_progress_bar=True
+)
+```
+
+Batch size depends on model, device memory and sequence length. Monitor GPU or CPU memory and throughput.
+
+For large ingestion jobs, use bounded batches and checkpoint progress.
+
+## 6. Model consistency
+
+The query vector and document vectors must be compatible.
+
+Store:
+
+- Model name.
+- Model revision or version.
+- Vector dimension.
+- Normalization behaviour.
+- Query/document prompt configuration where relevant.
+- Timestamp.
+- Source content hash.
+
+If the embedding model changes, plan a re-embedding and index migration. Do not silently mix incompatible vectors.
+
+## 7. Index record design
+
+A useful indexed chunk may include:
+
+```text
+chunk_id
+document_id
+tenant_id
+source_uri
+title
+section
+page_number
+content
+content_hash
+embedding_model
+embedding_version
+embedding
+created_at
+updated_at
+```
+
+Store enough metadata to:
+
+- Identify the source.
+- Display citations.
+- Enforce access permissions.
+- Update changed documents.
+- Delete obsolete chunks.
+- Trace which model created a vector.
+
+Avoid storing sensitive information in metadata unless it is required and protected.
+
+## 8. Qdrant integration
+
+Qdrant stores points in collections. A point can include an ID, vector and payload.
+
+Install a compatible client:
+
+```bash
+pip install qdrant-client
+```
+
+Example collection creation:
+
+```python
+from qdrant_client import QdrantClient, models
+
+client = QdrantClient(url="http://localhost:6333")
+
+client.create_collection(
+    collection_name="rag_documents",
+    vectors_config=models.VectorParams(
+        size=384,
+        distance=models.Distance.COSINE
+    )
+)
+```
+
+The dimension must match the actual embedding model output. Collection configuration and API details should be checked against the installed Qdrant client and server versions.
+
+Example upsert pattern:
+
+```python
+from qdrant_client import models
+
+client.upsert(
+    collection_name="rag_documents",
+    points=[
+        models.PointStruct(
+            id=1,
+            vector=[0.1] * 384,
+            payload={
+                "document_id": "doc-001",
+                "tenant_id": 10,
+                "title": "PostgreSQL Recovery",
+                "text": "WAL supports crash recovery."
+            }
+        )
+    ]
+)
+```
+
+The repeated vector values are placeholders, not a real embedding. Use the model output in an application.
+
+## 9. PostgreSQL + pgvector integration
+
+Enable the extension:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+```
+
+Create a table:
+
+```sql
+CREATE TABLE rag_chunks (
+    chunk_id       text PRIMARY KEY,
+    document_id    text NOT NULL,
+    tenant_id      bigint NOT NULL,
+    title          text,
+    section        text,
+    content        text NOT NULL,
+    source_uri     text,
+    content_hash   text NOT NULL,
+    embedding_model text NOT NULL,
+    embedding      vector(384) NOT NULL,
+    created_at     timestamptz NOT NULL DEFAULT now()
+);
+```
+
+The 384 dimension is illustrative. Match the column dimension to the selected model.
+
+Create a cosine HNSW index:
+
+```sql
+CREATE INDEX rag_chunks_embedding_hnsw
+ON rag_chunks
+USING hnsw (embedding vector_cosine_ops);
+```
+
+Search with a correctly sized query vector:
+
+```sql
+SELECT chunk_id, title, content, source_uri
+FROM rag_chunks
+WHERE tenant_id = $2
+ORDER BY embedding <=> $1::vector
+LIMIT 10;
+```
+
+Use parameterized queries. Apply authorization and tenant restrictions in trusted application or database logic.
+
+## 10. Document indexing workflow
+
+A robust indexing process:
+
+1. Discover source document.
+2. Compute content hash.
+3. Check whether the document changed.
+4. Parse and clean content.
+5. Create stable chunk identifiers.
+6. Generate embeddings in batches.
+7. Validate dimensions and numeric values.
+8. Upsert chunks and metadata.
+9. Verify indexed record counts.
+10. Mark the source version as complete.
+11. Retire old chunks safely.
+
+Use a versioned ingestion state so that a failed job does not leave an ambiguous mixture of old and new content.
+
+## 11. Idempotency and duplicate handling
+
+An ingestion job is idempotent when repeating it does not create uncontrolled duplicate results.
+
+Possible identifiers:
+
+```text
+document_id = stable source identity
+content_hash = hash of normalized source content
+chunk_id = document_id + section identity + chunk sequence
+```
+
+For changed documents, either update affected chunks or create a new document version and switch the active version after successful indexing.
+
+Do not delete the previous working version before the replacement is ready unless the application can tolerate missing content.
+
+## 12. Index lifecycle
+
+Plan for:
+
+- Initial index build.
+- Incremental upserts.
+- Updates.
+- Deletes.
+- Rebuilds.
+- Model migrations.
+- Backups and snapshots.
+- Replica recovery.
+- Capacity expansion.
+
+Vector index settings and lifecycle operations differ across platforms. Use product-specific procedures.
+
+## 13. Practical lab
+
+Build an index containing at least 500 technical chunks.
+
+Tasks:
+
+1. Generate embeddings with one model.
+2. Record model and dimension.
+3. Store source metadata.
+4. Index the chunks in Qdrant or pgvector.
+5. Search with 20 test queries.
+6. Verify returned source references.
+7. Re-ingest an unchanged document.
+8. Change one document and re-index it.
+9. Delete a document and verify removal.
+10. Record ingestion time, index size and retrieval latency.
+
+## 14. Troubleshooting
+
+| Symptom | Possible cause | Check |
+|---|---|---|
+| Dimension error | Model output and collection schema differ | Inspect vector length |
+| Poor retrieval | Model or chunking mismatch | Evaluate queries and source chunks |
+| Duplicate chunks | Unstable IDs or retry logic | Review idempotency key |
+| Stale results | Old chunks were not retired | Check document version lifecycle |
+| Missing citation | Source metadata not stored | Validate ingestion schema |
+| High embedding cost | Small batches or duplicate processing | Add hash-based change detection |
+| Cross-tenant result | Missing or incorrect filter | Test authorization boundaries |
+
+## 15. Knowledge check
+
+1. Why are chunks embedded separately?
+2. What should be stored with an embedding?
+3. Why must query and document embeddings be compatible?
+4. What is the purpose of batching?
+5. What is a Qdrant point?
+6. What does pgvector add to PostgreSQL?
+7. Why are stable chunk IDs useful?
+8. How does a content hash help ingestion?
+9. Why should old chunks not be deleted too early?
+10. What is an embedding model migration?
+
+## 16. Lesson checklist
+
+- [ ] Generate embeddings with Sentence Transformers.
+- [ ] Batch embedding work.
+- [ ] Record model and dimension metadata.
+- [ ] Create a Qdrant collection.
+- [ ] Store vectors in pgvector.
+- [ ] Build a repeatable indexing workflow.
+- [ ] Implement idempotent updates.
+- [ ] Test document deletion and re-indexing.
+
+## 17. References
+
+- [Sentence Transformers](https://www.sbert.net/)
+- [Qdrant documentation](https://qdrant.tech/documentation/)
+- [pgvector](https://github.com/pgvector/pgvector)
+- [LangChain vector stores](https://python.langchain.com/docs/integrations/vectorstores/)
+- [LlamaIndex vector stores](https://docs.llamaindex.ai/)

@@ -1,0 +1,2457 @@
+---
+title: Module 12 – PostgreSQL Monitoring and Troubleshooting
+description: Practical PostgreSQL DBA guide to log management, logging configuration, rotation, connection and statistics views, replication and WAL monitoring, pg_stat_statements, locks, deadlocks, long-running queries, idle transactions, health checks, disk and memory monitoring, alerting and incident troubleshooting.
+sidebar_position: 12
+---
+
+# Module 12 – PostgreSQL Monitoring and Troubleshooting
+
+## Module objective
+
+This module develops the operational skills required to monitor PostgreSQL databases, identify abnormal behavior and troubleshoot incidents systematically.
+
+A PostgreSQL DBA must be able to interpret logs, understand activity and statistics views, identify expensive queries, investigate locks and deadlocks, monitor replication and WAL, detect resource pressure and turn important signals into actionable alerts.
+
+Monitoring is not simply collecting metrics. It is understanding what a metric means, establishing a baseline, recognizing abnormal changes and connecting symptoms to a safe corrective action.
+
+**Lab environment:** Use a dedicated PostgreSQL lab cluster. Enable extensions only where permitted, generate controlled workloads and avoid running destructive diagnostic commands on production systems.
+
+## Learning outcomes
+
+After completing this module, you should be able to:
+
+- Configure PostgreSQL logging for operational troubleshooting.
+- Understand log destinations, prefixes and rotation.
+- Monitor connections, sessions and database activity.
+- Interpret important PostgreSQL statistics views.
+- Monitor replication and WAL activity.
+- Use `pg_stat_statements` to find expensive SQL.
+- Identify blocking sessions and deadlocks.
+- Detect long-running queries and idle transactions.
+- Build database health checks.
+- Monitor disk, memory and operating-system resources.
+- Configure useful alerts and thresholds.
+- Follow a structured incident troubleshooting process.
+
+---
+
+## 1. PostgreSQL Log Management
+
+### 1.1 Why PostgreSQL logs matter
+
+PostgreSQL logs provide evidence about server activity and failures. They are essential for diagnosing:
+
+- Startup and shutdown problems.
+- Authentication failures.
+- Connection errors.
+- SQL errors and warnings.
+- Slow queries.
+- Deadlocks and lock waits.
+- Checkpoint and WAL behavior.
+- Autovacuum activity.
+- Replication and recovery events.
+- Configuration reload and restart events.
+- Resource and storage problems.
+
+Metrics show trends and current state. Logs often explain why an event occurred.
+
+### 1.2 Log destinations
+
+PostgreSQL supports several logging destinations, including:
+
+- `stderr`
+- `csvlog`
+- `jsonlog` on supported releases
+- `syslog`
+- `eventlog` on Windows
+
+The `logging_collector` can capture messages written to stderr and manage log files. Check the installed major version for supported destinations and behavior.
+
+### 1.3 Check logging settings
+
+```sql
+SHOW log_destination;
+SHOW logging_collector;
+SHOW log_directory;
+SHOW log_filename;
+SHOW log_rotation_age;
+SHOW log_rotation_size;
+SHOW log_min_messages;
+SHOW log_min_error_statement;
+```
+
+### 1.4 Locate PostgreSQL log files
+
+The actual location depends on the package, operating system and configuration.
+
+Check:
+
+```sql
+SHOW data_directory;
+SHOW log_directory;
+SHOW log_filename;
+```
+
+If `log_directory` is relative, it is resolved relative to the data directory.
+
+On systemd-based Linux systems, logs may also be available through the service journal:
+
+```bash
+sudo journalctl -u postgresql
+```
+
+The service unit name can differ by distribution, cluster and PostgreSQL version.
+
+### 1.5 Read recent logs
+
+For a file-based log:
+
+```bash
+tail -n 100 /path/to/postgresql.log
+```
+
+Follow a log:
+
+```bash
+tail -f /path/to/postgresql.log
+```
+
+Search for errors:
+
+```bash
+grep -iE 'ERROR|FATAL|PANIC|deadlock|timeout' /path/to/postgresql.log
+```
+
+For systemd:
+
+```bash
+sudo journalctl -u postgresql --since "1 hour ago"
+```
+
+### 1.6 Log severity levels
+
+Common message levels include:
+
+- DEBUG
+- INFO
+- NOTICE
+- WARNING
+- ERROR
+- LOG
+- FATAL
+- PANIC
+
+`FATAL` terminates the current session. `PANIC` indicates a severe server-level failure and normally causes server recovery behavior.
+
+### 1.7 Log review practices
+
+- Use timestamps with a known time zone.
+- Include PID and session information.
+- Correlate logs with application and operating-system events.
+- Protect logs because they may contain sensitive information.
+- Retain enough history for incident investigation.
+- Avoid logging excessive SQL or parameter values without a privacy review.
+
+---
+
+## 2. Logging Configuration
+
+### 2.1 Main configuration file
+
+Find the active file:
+
+```sql
+SHOW config_file;
+```
+
+Inspect the effective settings:
+
+```sql
+SELECT
+    name,
+    setting,
+    unit,
+    context,
+    source,
+    pending_restart
+FROM pg_settings
+WHERE name LIKE 'log_%'
+ORDER BY name;
+```
+
+### 2.2 Example operational logging configuration
+
+Illustrative settings:
+
+```conf
+logging_collector = on
+log_destination = 'stderr'
+log_directory = 'log'
+log_filename = 'postgresql-%Y-%m-%d_%H%M%S.log'
+
+log_min_messages = warning
+log_min_error_statement = error
+log_error_verbosity = default
+
+log_line_prefix = '%m [%p] %q%u@%d app=%a client=%h '
+
+log_connections = on
+log_disconnections = on
+
+log_lock_waits = on
+deadlock_timeout = '1s'
+
+log_checkpoints = on
+log_autovacuum_min_duration = '1s'
+```
+
+These settings are examples, not universal production defaults. Consider log volume, privacy, performance and release-specific support.
+
+### 2.3 Log line prefix
+
+A useful prefix can include:
+
+| Escape | Meaning |
+|---|---|
+| `%m` | Timestamp with milliseconds |
+| `%p` | Process ID |
+| `%q` | Suppress remaining prefix for non-session processes |
+| `%u` | User name |
+| `%d` | Database name |
+| `%a` | Application name |
+| `%h` | Remote host |
+| `%r` | Remote host and port |
+| `%e` | SQLSTATE error code |
+| `%c` | Session ID |
+
+Example:
+
+```conf
+log_line_prefix = '%m [%p] %u@%d app=%a client=%h '
+```
+
+Use `application_name` in connection strings to identify applications and services.
+
+### 2.4 Log slow queries
+
+```conf
+log_min_duration_statement = '1000ms'
+```
+
+This logs statements whose duration meets or exceeds the configured threshold.
+
+Choose a threshold based on application latency objectives and log volume. A low threshold on a busy system can generate large logs.
+
+### 2.5 Log statements by category
+
+PostgreSQL provides settings such as:
+
+```conf
+log_statement = 'ddl'
+```
+
+Possible categories include `none`, `ddl`, `mod` and `all`. Logging all statements can produce high volume and may expose sensitive SQL or values.
+
+### 2.6 Log lock waits
+
+```conf
+log_lock_waits = on
+deadlock_timeout = '1s'
+```
+
+`deadlock_timeout` controls when PostgreSQL checks for a deadlock and, with lock-wait logging enabled, when a sufficiently long wait can be logged. It is not a general query timeout.
+
+### 2.7 Apply configuration safely
+
+Check whether a parameter needs reload or restart:
+
+```sql
+SELECT
+    name,
+    context,
+    setting,
+    pending_restart
+FROM pg_settings
+WHERE name IN (
+    'logging_collector',
+    'log_destination',
+    'log_min_duration_statement',
+    'log_line_prefix'
+);
+```
+
+Reload configuration where appropriate:
+
+```sql
+SELECT pg_reload_conf();
+```
+
+A parameter whose context requires restart will not become effective from reload alone.
+
+### 2.8 Configuration verification
+
+After a change:
+
+1. Read the effective setting using `SHOW` or `pg_settings`.
+2. Check `pending_restart`.
+3. Generate a controlled test event.
+4. Confirm the event appears in the expected destination.
+5. Confirm the log prefix and timestamp are useful.
+6. Review log volume and access permissions.
+
+---
+
+## 3. Log Rotation
+
+### 3.1 Why rotation is necessary
+
+Without rotation and retention, PostgreSQL logs can consume disk space and make investigation difficult.
+
+Rotation separates log files by time or size. Retention controls how long old files remain.
+
+### 3.2 PostgreSQL rotation settings
+
+```conf
+log_rotation_age = '1d'
+log_rotation_size = '100MB'
+log_truncate_on_rotation = on
+```
+
+These values are examples. PostgreSQL rotation settings do not themselves implement a complete retention policy.
+
+### 3.3 Filename pattern
+
+```conf
+log_filename = 'postgresql-%Y-%m-%d_%H%M%S.log'
+```
+
+Time format patterns are documented in PostgreSQL configuration references.
+
+### 3.4 External log rotation
+
+If logs are managed by `logrotate`, configure it carefully so PostgreSQL reopens or rotates the intended files using a supported signal or mechanism.
+
+Do not assume a generic `copytruncate` configuration is ideal; it can lose or duplicate log data under some conditions.
+
+### 3.5 Example retention policy
+
+A simple operational policy might include:
+
+- Keep recent detailed logs locally.
+- Compress older logs.
+- Retain selected incident logs longer.
+- Ship important logs to a central log platform.
+- Restrict access to database and security logs.
+- Monitor the filesystem containing logs.
+
+Retention must meet legal, security, privacy and operational requirements.
+
+### 3.6 Disk monitoring
+
+```bash
+df -h
+du -sh /path/to/postgresql/log
+```
+
+Identify large files:
+
+```bash
+find /path/to/postgresql/log -type f -printf '%s %p\n' | sort -nr | head
+```
+
+Do not delete active PostgreSQL data or WAL files to solve a log-space issue. Confirm the path and file purpose before removing anything.
+
+---
+
+## 4. Connection Monitoring
+
+### 4.1 Why monitor connections?
+
+Connections consume backend processes and memory. Excessive connection counts can increase context switching and memory pressure.
+
+Monitor:
+
+- Current connections.
+- Active and idle sessions.
+- Connections by database.
+- Connections by user.
+- Connections by application.
+- Connection age.
+- Idle-in-transaction sessions.
+- Connection failures and saturation.
+
+### 4.2 Current connection count
+
+```sql
+SELECT count(*) AS total_connections
+FROM pg_stat_activity;
+```
+
+### 4.3 Connections by state
+
+```sql
+SELECT
+    state,
+    count(*) AS sessions
+FROM pg_stat_activity
+GROUP BY state
+ORDER BY sessions DESC;
+```
+
+### 4.4 Connections by database
+
+```sql
+SELECT
+    datname,
+    count(*) AS connections
+FROM pg_stat_activity
+GROUP BY datname
+ORDER BY connections DESC;
+```
+
+### 4.5 Connections by user
+
+```sql
+SELECT
+    usename,
+    count(*) AS connections
+FROM pg_stat_activity
+GROUP BY usename
+ORDER BY connections DESC;
+```
+
+### 4.6 Connections by application
+
+```sql
+SELECT
+    application_name,
+    state,
+    count(*) AS sessions
+FROM pg_stat_activity
+GROUP BY application_name, state
+ORDER BY application_name, state;
+```
+
+### 4.7 Compare with connection limit
+
+```sql
+SHOW max_connections;
+```
+
+```sql
+SELECT
+    count(*) AS current_connections,
+    current_setting('max_connections')::int AS max_connections,
+    round(
+        100.0 * count(*) /
+        current_setting('max_connections')::int,
+        2
+    ) AS used_percent
+FROM pg_stat_activity;
+```
+
+Reserved connection slots and role-specific connection limits mean the simple percentage is an operational indicator, not a guarantee of available slots to every user.
+
+### 4.8 Connection planning
+
+- Use connection pooling where appropriate.
+- Set application pool sizes deliberately.
+- Avoid unlimited connection creation.
+- Set sensible connection timeouts.
+- Monitor pool wait queues and saturation.
+- Reserve administrative access for incidents.
+- Consider memory per backend and workload concurrency.
+
+---
+
+## 5. pg_stat_activity
+
+### 5.1 What is pg_stat_activity?
+
+`pg_stat_activity` provides one row per server process and exposes information about current sessions, query state, transaction timing, wait events and query text.
+
+It is one of the most important PostgreSQL DBA diagnostic views.
+
+### 5.2 Important columns
+
+| Column | Purpose |
+|---|---|
+| `pid` | Server process ID |
+| `datname` | Database |
+| `usename` | Connected user |
+| `application_name` | Client application |
+| `client_addr` | Client IP address |
+| `backend_start` | Session start time |
+| `xact_start` | Transaction start time |
+| `query_start` | Current query start time |
+| `state_change` | Last state change |
+| `state` | Session state |
+| `wait_event_type` | Wait category |
+| `wait_event` | Specific wait event |
+| `backend_xmin` | Oldest transaction ID horizon associated with the backend |
+| `query` | Current or most recent query text |
+
+Column details and behavior can vary by version and process type.
+
+### 5.3 View active sessions
+
+```sql
+SELECT
+    pid,
+    usename,
+    datname,
+    application_name,
+    client_addr,
+    state,
+    wait_event_type,
+    wait_event,
+    query_start,
+    left(query, 300) AS query
+FROM pg_stat_activity
+WHERE state = 'active'
+ORDER BY query_start;
+```
+
+### 5.4 View idle sessions
+
+```sql
+SELECT
+    pid,
+    usename,
+    datname,
+    application_name,
+    state,
+    state_change,
+    now() - state_change AS idle_duration
+FROM pg_stat_activity
+WHERE state = 'idle'
+ORDER BY state_change;
+```
+
+### 5.5 Understand state
+
+Common states include:
+
+- `active`
+- `idle`
+- `idle in transaction`
+- `idle in transaction (aborted)`
+- `fastpath function call`
+- `disabled` in applicable configurations
+
+An active query can also have a wait event. `active` does not necessarily mean the backend is continuously using CPU.
+
+### 5.6 Wait event types
+
+Common wait categories include:
+
+- `Lock`
+- `LWLock`
+- `IO`
+- `Client`
+- `IPC`
+- `BufferPin`
+- `Activity`
+- `Timeout`
+
+Interpret the specific wait event with the query, transaction and system context.
+
+### 5.7 Identify sessions waiting on locks
+
+```sql
+SELECT
+    pid,
+    usename,
+    datname,
+    wait_event_type,
+    wait_event,
+    query_start,
+    left(query, 300) AS query
+FROM pg_stat_activity
+WHERE wait_event_type = 'Lock'
+ORDER BY query_start;
+```
+
+### 5.8 Permissions
+
+Viewing other users' query text and session details may require elevated privileges or membership in appropriate monitoring roles such as `pg_read_all_stats`. Protect access to diagnostic information.
+
+---
+
+## 6. pg_stat_database
+
+### 6.1 Purpose
+
+`pg_stat_database` provides cumulative database-level activity statistics.
+
+It is useful for identifying changes in workload, cache behavior, transaction rates and temporary file usage.
+
+### 6.2 Inspect database statistics
+
+```sql
+SELECT
+    datname,
+    numbackends,
+    xact_commit,
+    xact_rollback,
+    blks_read,
+    blks_hit,
+    tup_returned,
+    tup_fetched,
+    tup_inserted,
+    tup_updated,
+    tup_deleted,
+    temp_files,
+    temp_bytes,
+    deadlocks,
+    conflicts,
+    stats_reset
+FROM pg_stat_database
+ORDER BY datname;
+```
+
+### 6.3 Cache hit ratio estimate
+
+```sql
+SELECT
+    datname,
+    round(
+        100.0 * blks_hit /
+        NULLIF(blks_hit + blks_read, 0),
+        2
+    ) AS shared_buffer_hit_percent
+FROM pg_stat_database
+WHERE datname IS NOT NULL;
+```
+
+This is a database-level estimate based on shared buffer block counters. It is not a complete measure of operating-system cache behavior or storage performance.
+
+### 6.4 Transaction activity
+
+Compare `xact_commit` and `xact_rollback` over time. Cumulative counters are more useful when converted into rates using two samples.
+
+### 6.5 Temporary file activity
+
+High `temp_bytes` can indicate queries spilling sort or hash operations to temporary files. Investigate query plans and workload before increasing memory settings.
+
+### 6.6 Counter reset awareness
+
+Statistics can reset after restart or explicit reset operations. Always inspect `stats_reset` and avoid interpreting a reset counter as a sudden workload collapse.
+
+---
+
+## 7. pg_stat_user_tables
+
+### 7.1 Purpose
+
+`pg_stat_user_tables` provides table-level access and modification statistics for user tables.
+
+### 7.2 Important columns
+
+- `seq_scan`
+- `seq_tup_read`
+- `idx_scan`
+- `idx_tup_fetch`
+- `n_tup_ins`
+- `n_tup_upd`
+- `n_tup_del`
+- `n_live_tup`
+- `n_dead_tup`
+- `n_mod_since_analyze`
+- `last_vacuum`
+- `last_autovacuum`
+- `last_analyze`
+- `last_autoanalyze`
+
+### 7.3 Inspect table activity
+
+```sql
+SELECT
+    schemaname,
+    relname,
+    seq_scan,
+    idx_scan,
+    n_tup_ins,
+    n_tup_upd,
+    n_tup_del,
+    n_live_tup,
+    n_dead_tup,
+    last_autovacuum,
+    last_autoanalyze
+FROM pg_stat_user_tables
+ORDER BY seq_scan DESC;
+```
+
+### 7.4 Find tables with many dead tuples
+
+```sql
+SELECT
+    schemaname,
+    relname,
+    n_live_tup,
+    n_dead_tup,
+    last_autovacuum
+FROM pg_stat_user_tables
+ORDER BY n_dead_tup DESC
+LIMIT 20;
+```
+
+### 7.5 Interpret sequential scans carefully
+
+A sequential scan is not automatically a problem. It may be optimal for small tables or queries returning a large portion of a table.
+
+Compare scan counts with row counts, query plans and application requirements.
+
+---
+
+## 8. pg_stat_user_indexes
+
+### 8.1 Purpose
+
+`pg_stat_user_indexes` exposes index usage statistics for user tables.
+
+### 8.2 Important columns
+
+- `idx_scan`
+- `idx_tup_read`
+- `idx_tup_fetch`
+
+### 8.3 Inspect index usage
+
+```sql
+SELECT
+    schemaname,
+    relname AS table_name,
+    indexrelname AS index_name,
+    idx_scan,
+    idx_tup_read,
+    idx_tup_fetch
+FROM pg_stat_user_indexes
+ORDER BY idx_scan DESC;
+```
+
+### 8.4 Identify indexes with no recorded scans
+
+```sql
+SELECT
+    s.schemaname,
+    s.relname,
+    s.indexrelname,
+    s.idx_scan,
+    pg_size_pretty(pg_relation_size(s.indexrelid)) AS index_size
+FROM pg_stat_user_indexes s
+WHERE s.idx_scan = 0
+ORDER BY pg_relation_size(s.indexrelid) DESC;
+```
+
+Do not drop an index solely because `idx_scan` is zero. Statistics may have reset, the index may support constraints, or it may serve infrequent but critical workloads.
+
+### 8.5 Index usage review
+
+Before removing an index:
+
+1. Check statistics reset time.
+2. Inspect constraints and dependencies.
+3. Review application SQL and reporting workloads.
+4. Check seasonal or infrequent usage.
+5. Examine query plans.
+6. Confirm that the index is not required for uniqueness or referential integrity.
+7. Plan a reversible change.
+
+---
+
+## 9. pg_stat_replication
+
+### 9.1 Purpose
+
+`pg_stat_replication` provides information about connected standbys from the primary server.
+
+### 9.2 Inspect replication connections
+
+```sql
+SELECT
+    pid,
+    usename,
+    application_name,
+    client_addr,
+    state,
+    sync_state,
+    sent_lsn,
+    write_lsn,
+    flush_lsn,
+    replay_lsn,
+    write_lag,
+    flush_lag,
+    replay_lag
+FROM pg_stat_replication;
+```
+
+### 9.3 Important fields
+
+- `state`: replication connection state.
+- `sync_state`: synchronous replication status.
+- `sent_lsn`: latest WAL sent to the standby.
+- `write_lsn`: latest WAL written by standby.
+- `flush_lsn`: latest WAL flushed by standby.
+- `replay_lsn`: latest WAL replayed by standby.
+- Lag fields: time-based observations where available.
+
+### 9.4 Calculate approximate byte lag
+
+```sql
+SELECT
+    application_name,
+    state,
+    pg_wal_lsn_diff(sent_lsn, replay_lsn) AS sent_to_replay_bytes
+FROM pg_stat_replication;
+```
+
+This is an approximate byte difference between the primary's sent and replay positions. Interpret it alongside current WAL generation rate and standby behavior.
+
+### 9.5 Important limitations
+
+- The view is on the primary and shows connected standbys.
+- A disconnected standby may not appear.
+- Time-based lag fields can become NULL or behave differently when the standby is caught up.
+- Byte lag and time lag answer different questions.
+- Replication slot retention and WAL disk usage need separate monitoring.
+
+### 9.6 Standby-side monitoring
+
+On a standby, inspect recovery and receiver state using the version-appropriate views, including `pg_stat_wal_receiver` where available.
+
+---
+
+## 10. pg_stat_wal
+
+### 10.1 Purpose
+
+`pg_stat_wal` provides WAL generation and write-related statistics on supported PostgreSQL versions.
+
+### 10.2 Inspect WAL statistics
+
+```sql
+SELECT *
+FROM pg_stat_wal;
+```
+
+Common fields include:
+
+- `wal_records`
+- `wal_fpi`
+- `wal_bytes`
+- `wal_buffers_full`
+- `wal_write`
+- `wal_sync`
+- `wal_write_time`
+- `wal_sync_time`
+- `stats_reset`
+
+Exact columns depend on release and statistics configuration.
+
+### 10.3 Understand WAL volume
+
+`wal_bytes` is cumulative. Sample it at intervals and calculate the difference to estimate WAL generation rate.
+
+### 10.4 WAL buffers full
+
+A rising `wal_buffers_full` count may indicate WAL buffer pressure or workload patterns requiring investigation. Interpret it over time and with WAL write behavior.
+
+### 10.5 WAL monitoring checklist
+
+- WAL bytes generated per second/minute.
+- WAL write and sync activity.
+- WAL archive success/failure.
+- Replication lag.
+- Replication slot retained WAL.
+- `pg_wal` filesystem capacity.
+- Checkpoint activity.
+- Backup and recovery requirements.
+
+### 10.6 WAL directory caution
+
+Never manually delete files from `pg_wal`. Use PostgreSQL-supported archiving, replication-slot management and recovery procedures.
+
+---
+
+## 11. pg_stat_bgwriter
+
+### 11.1 Purpose
+
+`pg_stat_bgwriter` exposes background writer and checkpoint-related statistics, with important changes across PostgreSQL versions.
+
+### 11.2 Version distinction
+
+In PostgreSQL 17 and later, checkpoint statistics are exposed through `pg_stat_checkpointer`. `pg_stat_bgwriter` continues to provide background-writer-related statistics, but do not assume older checkpoint columns remain there.
+
+For PostgreSQL 16 and earlier, checkpoint-related statistics are included in `pg_stat_bgwriter`.
+
+### 11.3 Inspect background writer statistics
+
+```sql
+SELECT *
+FROM pg_stat_bgwriter;
+```
+
+### 11.4 PostgreSQL 17+ checkpoint statistics
+
+```sql
+SELECT *
+FROM pg_stat_checkpointer;
+```
+
+Use the view that exists in the installed major release.
+
+### 11.5 What to investigate
+
+- Checkpoint frequency.
+- Requested versus timed checkpoints where exposed.
+- Buffers written by checkpoint.
+- Background writer activity.
+- Backend writes.
+- Checkpoint write and sync time where available.
+- Storage latency and throughput.
+
+### 11.6 Do not tune from one counter
+
+Collect time-series data, calculate rates and compare with storage behavior and application latency before changing checkpoint or background-writer settings.
+
+---
+
+## 12. pg_stat_statements
+
+### 12.1 What is pg_stat_statements?
+
+`pg_stat_statements` is an extension that tracks planning and execution statistics for SQL statements.
+
+It helps DBAs identify queries with high total execution time, high average latency, large call counts, I/O activity and other workload characteristics.
+
+### 12.2 Enable the extension
+
+The library generally needs to be loaded through `shared_preload_libraries`, which requires a server restart.
+
+Example:
+
+```conf
+shared_preload_libraries = 'pg_stat_statements'
+```
+
+If other libraries are already configured, preserve them in the comma-separated list.
+
+Restart PostgreSQL during a planned maintenance window, then create the extension in the target database:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+```
+
+### 12.3 Inspect extension version
+
+```sql
+SELECT extname, extversion
+FROM pg_extension
+WHERE extname = 'pg_stat_statements';
+```
+
+### 12.4 Top queries by total execution time
+
+```sql
+SELECT
+    queryid,
+    calls,
+    total_exec_time,
+    mean_exec_time,
+    rows,
+    left(query, 300) AS query
+FROM pg_stat_statements
+ORDER BY total_exec_time DESC
+LIMIT 20;
+```
+
+Column names and available metrics vary by extension/PostgreSQL version. Verify the installed view definition.
+
+### 12.5 Top queries by mean execution time
+
+```sql
+SELECT
+    queryid,
+    calls,
+    mean_exec_time,
+    max_exec_time,
+    rows,
+    left(query, 300) AS query
+FROM pg_stat_statements
+ORDER BY mean_exec_time DESC
+LIMIT 20;
+```
+
+A query with a high mean time but very few calls may have less total impact than a moderately slow query executed thousands of times.
+
+### 12.6 Top queries by calls
+
+```sql
+SELECT
+    queryid,
+    calls,
+    mean_exec_time,
+    total_exec_time,
+    left(query, 300) AS query
+FROM pg_stat_statements
+ORDER BY calls DESC
+LIMIT 20;
+```
+
+### 12.7 Top queries by shared block reads
+
+```sql
+SELECT
+    queryid,
+    calls,
+    shared_blks_read,
+    shared_blks_hit,
+    total_exec_time,
+    left(query, 300) AS query
+FROM pg_stat_statements
+ORDER BY shared_blks_read DESC
+LIMIT 20;
+```
+
+### 12.8 Reset statistics
+
+```sql
+SELECT pg_stat_statements_reset();
+```
+
+Resetting statistics removes useful history. Do not run this casually in production. Where supported, use the function's optional arguments to reset only the intended scope.
+
+### 12.9 Query optimization workflow
+
+1. Identify high-impact query IDs.
+2. Compare total time, mean time and call count.
+3. Inspect rows and block activity.
+4. Retrieve representative SQL.
+5. Run `EXPLAIN` on a safe representative statement.
+6. Use `EXPLAIN ANALYZE` only when executing the statement is safe.
+7. Review indexes, statistics, joins and filters.
+8. Test changes outside production.
+9. Compare before/after measurements.
+10. Monitor the workload after deployment.
+
+### 12.10 Privacy and permissions
+
+Query text may contain sensitive literals depending on application SQL and extension configuration. Restrict access and follow data-handling policy.
+
+---
+
+## 13. Lock Monitoring
+
+### 13.1 What is a lock?
+
+PostgreSQL uses locks to coordinate concurrent access to database objects and rows. Many lock modes are compatible; others conflict and cause sessions to wait.
+
+### 13.2 Inspect locks
+
+```sql
+SELECT
+    l.pid,
+    a.usename,
+    a.datname,
+    l.locktype,
+    l.mode,
+    l.granted,
+    l.relation::regclass AS relation,
+    a.state,
+    a.wait_event_type,
+    a.wait_event,
+    left(a.query, 250) AS query
+FROM pg_locks l
+LEFT JOIN pg_stat_activity a
+  ON a.pid = l.pid
+ORDER BY l.granted, l.pid;
+```
+
+Some lock types do not have a relation OID, so the relation column may be NULL.
+
+### 13.3 Find blocked sessions
+
+Use `pg_blocking_pids()`:
+
+```sql
+SELECT
+    a.pid AS waiting_pid,
+    a.usename AS waiting_user,
+    a.wait_event_type,
+    a.wait_event,
+    pg_blocking_pids(a.pid) AS blocking_pids,
+    left(a.query, 250) AS waiting_query
+FROM pg_stat_activity a
+WHERE cardinality(pg_blocking_pids(a.pid)) > 0;
+```
+
+### 13.4 Show blocker and waiter details
+
+```sql
+SELECT
+    waiting.pid AS waiting_pid,
+    waiting.usename AS waiting_user,
+    waiting.query AS waiting_query,
+    blocking.pid AS blocking_pid,
+    blocking.usename AS blocking_user,
+    blocking.state AS blocking_state,
+    blocking.xact_start AS blocking_xact_start,
+    blocking.query AS blocking_query
+FROM pg_stat_activity waiting
+JOIN LATERAL unnest(pg_blocking_pids(waiting.pid)) AS b(pid)
+  ON true
+JOIN pg_stat_activity blocking
+  ON blocking.pid = b.pid;
+```
+
+### 13.5 Lock investigation steps
+
+1. Identify the waiting PID.
+2. Identify blocker PIDs.
+3. Inspect blocker transaction age.
+4. Determine whether blocker is active or idle in transaction.
+5. Identify application and owner.
+6. Understand the business operation.
+7. Decide whether to wait, cancel the statement or terminate the session.
+8. Verify the blocking chain has cleared.
+
+### 13.6 Cancel versus terminate
+
+Cancel the current query:
+
+```sql
+SELECT pg_cancel_backend(<pid>);
+```
+
+Terminate a session:
+
+```sql
+SELECT pg_terminate_backend(<pid>);
+```
+
+Termination disconnects the session and can roll back its transaction. Confirm PID identity and business impact before taking action. Do not blindly terminate blockers.
+
+---
+
+## 14. Deadlock Analysis
+
+### 14.1 What is a deadlock?
+
+A deadlock occurs when transactions wait on one another in a cycle so none can proceed.
+
+PostgreSQL detects deadlocks and aborts one transaction to break the cycle.
+
+### 14.2 Simple example
+
+Session A:
+
+```sql
+BEGIN;
+
+UPDATE accounts
+SET balance = balance - 100
+WHERE account_id = 1;
+```
+
+Session B:
+
+```sql
+BEGIN;
+
+UPDATE accounts
+SET balance = balance - 50
+WHERE account_id = 2;
+```
+
+Then Session A:
+
+```sql
+UPDATE accounts
+SET balance = balance + 100
+WHERE account_id = 2;
+```
+
+Session B:
+
+```sql
+UPDATE accounts
+SET balance = balance + 50
+WHERE account_id = 1;
+```
+
+The two sessions can form a circular wait. Run this only in a disposable lab and coordinate the statements in separate sessions.
+
+### 14.3 Deadlock logging
+
+```conf
+log_lock_waits = on
+deadlock_timeout = '1s'
+```
+
+PostgreSQL logs deadlock details when a deadlock is detected. `deadlock_timeout` is not a command timeout.
+
+### 14.4 Inspect deadlock counters
+
+```sql
+SELECT
+    datname,
+    deadlocks,
+    stats_reset
+FROM pg_stat_database
+ORDER BY deadlocks DESC;
+```
+
+### 14.5 Deadlock remediation
+
+- Access tables and rows in a consistent order.
+- Keep transactions short.
+- Avoid user interaction inside open transactions.
+- Review application retry handling for SQLSTATE `40P01`.
+- Keep indexes and query plans appropriate.
+- Investigate unexpected lock acquisition order.
+- Review deadlock logs and reproduce the pattern in a lab.
+
+### 14.6 Application retry
+
+A deadlock victim transaction is aborted. Applications should retry the complete transaction when appropriate, with bounded retries and backoff. Do not retry non-idempotent external side effects without a safe design.
+
+---
+
+## 15. Long-Running Queries
+
+### 15.1 Why identify long queries?
+
+Long-running queries can consume resources, hold locks, delay cleanup, increase latency and affect application throughput.
+
+Not every long query is bad. Reporting, analytics and batch operations may legitimately take time.
+
+### 15.2 Find active queries by duration
+
+```sql
+SELECT
+    pid,
+    usename,
+    datname,
+    application_name,
+    now() - query_start AS query_duration,
+    wait_event_type,
+    wait_event,
+    left(query, 500) AS query
+FROM pg_stat_activity
+WHERE state = 'active'
+  AND query_start IS NOT NULL
+  AND pid <> pg_backend_pid()
+ORDER BY query_start;
+```
+
+### 15.3 Find queries running longer than five minutes
+
+```sql
+SELECT
+    pid,
+    usename,
+    datname,
+    now() - query_start AS duration,
+    wait_event_type,
+    wait_event,
+    left(query, 500) AS query
+FROM pg_stat_activity
+WHERE state = 'active'
+  AND now() - query_start > interval '5 minutes'
+ORDER BY query_start;
+```
+
+Adjust the threshold to workload requirements.
+
+### 15.4 Query timeout settings
+
+Inspect:
+
+```sql
+SHOW statement_timeout;
+SHOW lock_timeout;
+SHOW idle_in_transaction_session_timeout;
+```
+
+These settings serve different purposes:
+
+- `statement_timeout`: maximum statement duration.
+- `lock_timeout`: maximum time waiting to acquire a lock.
+- `idle_in_transaction_session_timeout`: maximum idle time in an open transaction.
+
+Set them at appropriate roles, databases or application scopes. Avoid global values that break legitimate workloads.
+
+### 15.5 Diagnose a slow query
+
+1. Check whether it is waiting or using CPU/I/O.
+2. Review query text and application.
+3. Inspect blocking sessions.
+4. Check execution plans.
+5. Review table statistics and indexes.
+6. Check storage and memory pressure.
+7. Compare with historical performance.
+8. Test changes safely.
+
+---
+
+## 16. Idle Transactions
+
+### 16.1 What is idle in transaction?
+
+A session in `idle in transaction` has an open transaction but is not currently executing a query.
+
+It can retain locks and an old transaction snapshot, delaying dead tuple cleanup and increasing operational risk.
+
+### 16.2 Find idle transactions
+
+```sql
+SELECT
+    pid,
+    usename,
+    datname,
+    application_name,
+    client_addr,
+    xact_start,
+    now() - xact_start AS transaction_age,
+    state_change,
+    now() - state_change AS idle_duration,
+    backend_xmin,
+    left(query, 300) AS last_query
+FROM pg_stat_activity
+WHERE state IN ('idle in transaction', 'idle in transaction (aborted)')
+ORDER BY xact_start;
+```
+
+### 16.3 Why they happen
+
+- Application opens a transaction and forgets to commit.
+- User interaction occurs inside a transaction.
+- Connection pool returns a connection before transaction completion.
+- Application exception handling misses rollback.
+- Batch process pauses while a transaction remains open.
+
+### 16.4 Reduce idle transactions
+
+- Use transaction context managers.
+- Commit or roll back promptly.
+- Keep user interaction outside database transactions.
+- Configure pool cleanup.
+- Set application and database timeouts.
+- Alert on long-lived idle transactions.
+- Investigate the application rather than repeatedly killing sessions.
+
+### 16.5 Configure idle transaction timeout
+
+Example:
+
+```conf
+idle_in_transaction_session_timeout = '5min'
+```
+
+Choose an appropriate value for the application. A timeout terminates sessions that remain idle within an open transaction and can cause application errors or rollbacks.
+
+---
+
+## 17. Database Health Checks
+
+### 17.1 What is a health check?
+
+A health check evaluates whether PostgreSQL is available and whether important operational conditions are within acceptable limits.
+
+Separate checks into:
+
+- **Liveness:** Is the PostgreSQL process responding?
+- **Readiness:** Can the application use the database for its intended role?
+- **Performance health:** Are latency and resource indicators acceptable?
+- **Data protection health:** Are backups, WAL archiving and replication functioning?
+- **Capacity health:** Is there sufficient disk, memory and connection headroom?
+
+### 17.2 Basic connectivity
+
+```bash
+pg_isready -h 127.0.0.1 -p 5432
+```
+
+Use the correct host, port and service account for the deployment.
+
+### 17.3 SQL connectivity
+
+```bash
+psql -X -d postgres -c "SELECT now(), version();"
+```
+
+### 17.4 Read-only role check
+
+```sql
+SELECT
+    current_database(),
+    current_user,
+    pg_is_in_recovery();
+```
+
+`pg_is_in_recovery()` helps distinguish primary and standby behavior.
+
+### 17.5 Check database size
+
+```sql
+SELECT
+    datname,
+    pg_size_pretty(pg_database_size(datname)) AS database_size
+FROM pg_database
+WHERE datallowconn
+ORDER BY pg_database_size(datname) DESC;
+```
+
+### 17.6 Check active sessions and waits
+
+```sql
+SELECT
+    state,
+    wait_event_type,
+    wait_event,
+    count(*) AS sessions
+FROM pg_stat_activity
+GROUP BY state, wait_event_type, wait_event
+ORDER BY sessions DESC;
+```
+
+### 17.7 Check replication health
+
+On a primary:
+
+```sql
+SELECT
+    application_name,
+    state,
+    sync_state,
+    write_lag,
+    flush_lag,
+    replay_lag
+FROM pg_stat_replication;
+```
+
+On a standby, check receiver state and replay progress using views available in that PostgreSQL release.
+
+### 17.8 Check archive status
+
+Where supported:
+
+```sql
+SELECT *
+FROM pg_stat_archiver;
+```
+
+Review failed and successful archive counts, last archive timestamps and archive command logs.
+
+### 17.9 Check backup health
+
+A successful backup command is not enough. Confirm:
+
+- Backup completion.
+- Backup integrity.
+- WAL availability for recovery.
+- Retention policy.
+- Off-host or independent copy.
+- Restore test results.
+- Recovery time objective and recovery point objective.
+
+### 17.10 Health check frequency
+
+Use different frequencies:
+
+- Seconds: process availability and basic connection.
+- 1–5 minutes: connection and replication indicators.
+- 5–15 minutes: workload and resource metrics.
+- Daily: capacity, backup and maintenance review.
+- Periodically: restore and disaster-recovery tests.
+
+Adjust cadence to the service's criticality and monitoring overhead.
+
+---
+
+## 18. Disk and Memory Monitoring
+
+### 18.1 Why operating-system monitoring matters
+
+PostgreSQL performance depends on CPU, memory, storage latency, IOPS, filesystem capacity and network behavior.
+
+A database-only view can miss the actual bottleneck.
+
+### 18.2 Disk space
+
+```bash
+df -h
+```
+
+Inspect PostgreSQL data directory size:
+
+```bash
+du -sh /path/to/PGDATA
+```
+
+Use the actual `data_directory` value and appropriate permissions.
+
+### 18.3 Disk I/O
+
+Useful Linux commands:
+
+```bash
+iostat -xz 1
+```
+
+```bash
+vmstat 1
+```
+
+```bash
+pidstat -d 1
+```
+
+Install the required system monitoring utilities for the distribution.
+
+Review:
+
+- Read/write throughput.
+- IOPS.
+- Average request latency.
+- Queue depth.
+- Device utilization.
+- Filesystem capacity.
+- Storage errors.
+
+### 18.4 Memory
+
+Linux:
+
+```bash
+free -h
+```
+
+```bash
+vmstat 1
+```
+
+Inspect PostgreSQL memory-related configuration:
+
+```sql
+SHOW shared_buffers;
+SHOW work_mem;
+SHOW maintenance_work_mem;
+SHOW effective_cache_size;
+SHOW huge_pages;
+```
+
+`effective_cache_size` is a planner estimate, not memory allocated by PostgreSQL. `work_mem` can be used by multiple plan operations and concurrent sessions, so total consumption can be much higher than one setting value.
+
+### 18.5 Shared buffers
+
+`shared_buffers` controls PostgreSQL's shared buffer cache. It is not the entire database memory footprint.
+
+### 18.6 Work memory
+
+`work_mem` is used by operations such as sorts and hashes. A single query can have multiple operations, and many sessions can run concurrently.
+
+Do not increase it globally without understanding concurrency and memory limits.
+
+### 18.7 Swap
+
+Check:
+
+```bash
+swapon --show
+```
+
+Persistent swap activity can indicate memory pressure, but the correct response depends on workload and system design. Investigate memory allocation and concurrency before changing swap settings.
+
+### 18.8 WAL and data filesystem
+
+Monitor separately where possible:
+
+- PGDATA filesystem.
+- WAL filesystem if separated.
+- Backup destination.
+- Log filesystem.
+- Temporary tablespace filesystem.
+- Archive destination.
+
+A full WAL or data filesystem can cause severe database availability problems.
+
+### 18.9 PostgreSQL relation sizes
+
+```sql
+SELECT
+    schemaname,
+    relname,
+    pg_size_pretty(pg_relation_size(relid)) AS heap_size,
+    pg_size_pretty(pg_indexes_size(relid)) AS indexes_size,
+    pg_size_pretty(pg_total_relation_size(relid)) AS total_size
+FROM pg_catalog.pg_statio_user_tables
+ORDER BY pg_total_relation_size(relid) DESC
+LIMIT 20;
+```
+
+---
+
+## 19. PostgreSQL Alerting
+
+### 19.1 Why alerting matters
+
+Monitoring without alerting requires someone to notice every dashboard. Alerting should notify the right person when an actionable condition occurs.
+
+Good alerts are:
+
+- Actionable.
+- Based on a clear threshold or rate.
+- Persistent enough to avoid noise.
+- Routed to an owner.
+- Supported by a runbook.
+- Tested periodically.
+
+### 19.2 Important alert categories
+
+| Category | Example signal |
+|---|---|
+| Availability | Database endpoint unreachable |
+| Connections | Connection usage approaching capacity |
+| Latency | Query or transaction latency above objective |
+| Locks | Persistent blocked sessions |
+| Deadlocks | Deadlock count increases |
+| Transactions | Long-running or idle transactions |
+| Replication | Lag above service threshold |
+| WAL | Archive failures or retained WAL growth |
+| Storage | Filesystem approaching capacity |
+| Memory | Sustained memory pressure or swap activity |
+| Vacuum | Dead tuples growing and maintenance falling behind |
+| XID age | Transaction ID age approaching warning limit |
+| Backups | Missing or failed scheduled backup |
+| Logs | Repeated FATAL, PANIC or storage errors |
+
+### 19.3 Example connection usage query
+
+```sql
+SELECT
+    count(*) AS current_connections,
+    current_setting('max_connections')::int AS max_connections,
+    100.0 * count(*) /
+        current_setting('max_connections')::int AS percent_used
+FROM pg_stat_activity;
+```
+
+### 19.4 Example long transaction query
+
+```sql
+SELECT
+    pid,
+    usename,
+    datname,
+    state,
+    now() - xact_start AS transaction_age,
+    left(query, 200) AS query
+FROM pg_stat_activity
+WHERE xact_start IS NOT NULL
+  AND now() - xact_start > interval '10 minutes';
+```
+
+### 19.5 Example blocked-session query
+
+```sql
+SELECT
+    pid,
+    pg_blocking_pids(pid) AS blocking_pids,
+    wait_event,
+    left(query, 200) AS query
+FROM pg_stat_activity
+WHERE cardinality(pg_blocking_pids(pid)) > 0;
+```
+
+### 19.6 Alert severity
+
+- **Critical:** Service unavailable, imminent storage exhaustion, wraparound emergency, severe replication or recovery risk.
+- **Warning:** Elevated connection usage, growing lag, stale maintenance or sustained resource pressure.
+- **Informational:** Routine maintenance completion or expected failover event.
+
+Severity should reflect business impact and urgency.
+
+### 19.7 Prometheus and Grafana
+
+Common monitoring architecture:
+
+```text
+PostgreSQL
+    |
+    v
+PostgreSQL Exporter
+    |
+    v
+Prometheus
+    |
+    +------> Grafana dashboards
+    |
+    +------> Alert rules
+                 |
+                 v
+             Alertmanager
+                 |
+       Email / Chat / Webhook
+```
+
+Exporter metric names and collectors vary by version. Verify actual metrics before writing alert expressions.
+
+### 19.8 Alert lifecycle
+
+1. Define the operational risk.
+2. Identify a reliable metric or query.
+3. Establish a baseline.
+4. Set warning and critical conditions.
+5. Add a suitable `for` duration.
+6. Add labels and ownership.
+7. Link a runbook.
+8. Test the alert.
+9. Tune noisy thresholds.
+10. Review incidents and update the rule.
+
+---
+
+## 20. Incident Troubleshooting
+
+### 20.1 A structured troubleshooting method
+
+Avoid random configuration changes. Use a repeatable process:
+
+1. Confirm the symptom and scope.
+2. Establish when it started.
+3. Check whether the database is reachable.
+4. Review PostgreSQL logs.
+5. Inspect active sessions and wait events.
+6. Check connections and transaction age.
+7. Inspect database statistics.
+8. Check replication and WAL where relevant.
+9. Check CPU, memory, disk and network.
+10. Identify the most likely cause.
+11. Apply the smallest safe corrective action.
+12. Validate recovery and monitor for recurrence.
+
+### 20.2 PostgreSQL is not accepting connections
+
+Check:
+
+```bash
+pg_isready -h 127.0.0.1 -p 5432
+```
+
+Then:
+
+```bash
+sudo systemctl status postgresql
+```
+
+Check logs, port binding, disk space, authentication, connection limits and recovery state. Service unit names vary by distribution.
+
+### 20.3 Connection limit reached
+
+Inspect:
+
+```sql
+SELECT
+    usename,
+    application_name,
+    state,
+    count(*)
+FROM pg_stat_activity
+GROUP BY usename, application_name, state
+ORDER BY count(*) DESC;
+```
+
+Review application pool sizing, leaked sessions, idle sessions and `max_connections`. Do not immediately increase `max_connections` without checking memory and process capacity.
+
+### 20.4 Database is slow
+
+Check in this order:
+
+1. Active queries and wait events.
+2. Blocking sessions and locks.
+3. `pg_stat_statements`.
+4. Execution plans.
+5. Table and index statistics.
+6. Temporary file activity.
+7. CPU and memory pressure.
+8. Disk latency and I/O saturation.
+9. Replication or synchronous commit waits.
+10. Recent configuration or application changes.
+
+### 20.5 High CPU
+
+Possible causes:
+
+- Expensive query plans.
+- High query concurrency.
+- Excessive parsing/planning.
+- Repeated application queries.
+- Large sorts or hashes.
+- Background maintenance.
+- Connection churn.
+
+Use operating-system process tools and PostgreSQL activity/statistics views to correlate CPU consumers with SQL.
+
+### 20.6 High disk I/O
+
+Investigate:
+
+- Sequential scans and large reads.
+- Cache hit trends.
+- Temporary files.
+- Checkpoints and WAL.
+- Autovacuum activity.
+- Backup jobs.
+- Storage latency and queue depth.
+
+Do not assume a low cache hit ratio alone proves a problem.
+
+### 20.7 Disk space is full
+
+1. Identify the full filesystem.
+2. Determine whether it contains data, WAL, logs, temporary files or backups.
+3. Review PostgreSQL logs and archive status.
+4. Check replication slots and retained WAL.
+5. Check active transactions and workload.
+6. Expand storage or safely remove unrelated obsolete files according to policy.
+7. Never manually delete files inside `pg_wal` or relation storage.
+8. Confirm PostgreSQL can write and recover.
+
+### 20.8 Replication lag
+
+On the primary, inspect:
+
+```sql
+SELECT
+    application_name,
+    state,
+    sent_lsn,
+    write_lsn,
+    flush_lsn,
+    replay_lsn,
+    pg_wal_lsn_diff(sent_lsn, replay_lsn) AS bytes_behind
+FROM pg_stat_replication;
+```
+
+Investigate network throughput, standby disk I/O, replay workload, long-running standby queries, WAL retention and standby receiver state.
+
+### 20.9 Deadlocks
+
+- Read the deadlock log entry.
+- Identify involved PIDs and SQL.
+- Determine the lock acquisition order.
+- Review application transaction boundaries.
+- Reproduce in a test environment.
+- Fix ordering or transaction design.
+- Add safe application retries.
+
+### 20.10 PostgreSQL service restart
+
+Check:
+
+- PostgreSQL logs before and after restart.
+- Operating-system OOM events.
+- Disk and filesystem errors.
+- Kernel messages.
+- Recent configuration changes.
+- Crash recovery progress.
+- Replication and application reconnect behavior.
+
+Do not repeatedly restart a database without understanding why it is failing.
+
+### 20.11 Incident record template
+
+For every significant incident, record:
+
+- Incident ID and time.
+- Affected service and database.
+- User impact.
+- Symptoms and alerts.
+- Timeline.
+- Evidence and logs.
+- Root cause.
+- Immediate mitigation.
+- Permanent corrective action.
+- Validation.
+- Follow-up owner and date.
+
+---
+
+# 21. Practical DBA SQL Reference
+
+## 21.1 Current session summary
+
+```sql
+SELECT
+    state,
+    wait_event_type,
+    wait_event,
+    count(*) AS sessions
+FROM pg_stat_activity
+GROUP BY state, wait_event_type, wait_event
+ORDER BY sessions DESC;
+```
+
+## 21.2 Active queries
+
+```sql
+SELECT
+    pid,
+    usename,
+    application_name,
+    now() - query_start AS duration,
+    wait_event_type,
+    wait_event,
+    left(query, 300) AS query
+FROM pg_stat_activity
+WHERE state = 'active'
+ORDER BY query_start;
+```
+
+## 21.3 Idle in transaction
+
+```sql
+SELECT
+    pid,
+    usename,
+    application_name,
+    now() - xact_start AS transaction_age,
+    now() - state_change AS idle_age,
+    left(query, 300) AS query
+FROM pg_stat_activity
+WHERE state LIKE 'idle in transaction%';
+```
+
+## 21.4 Blocking sessions
+
+```sql
+SELECT
+    pid,
+    pg_blocking_pids(pid) AS blockers,
+    wait_event,
+    left(query, 300) AS query
+FROM pg_stat_activity
+WHERE cardinality(pg_blocking_pids(pid)) > 0;
+```
+
+## 21.5 Database statistics
+
+```sql
+SELECT *
+FROM pg_stat_database
+WHERE datname = current_database();
+```
+
+## 21.6 Table statistics
+
+```sql
+SELECT *
+FROM pg_stat_user_tables
+ORDER BY n_dead_tup DESC
+LIMIT 20;
+```
+
+## 21.7 Index statistics
+
+```sql
+SELECT *
+FROM pg_stat_user_indexes
+ORDER BY idx_scan DESC
+LIMIT 20;
+```
+
+## 21.8 Replication status
+
+```sql
+SELECT *
+FROM pg_stat_replication;
+```
+
+## 21.9 WAL statistics
+
+```sql
+SELECT *
+FROM pg_stat_wal;
+```
+
+## 21.10 Checkpoint/background writer statistics
+
+```sql
+SELECT *
+FROM pg_stat_bgwriter;
+```
+
+On PostgreSQL 17+, also inspect:
+
+```sql
+SELECT *
+FROM pg_stat_checkpointer;
+```
+
+## 21.11 Archive status
+
+```sql
+SELECT *
+FROM pg_stat_archiver;
+```
+
+## 21.12 Extension availability
+
+```sql
+SELECT
+    name,
+    default_version,
+    installed_version
+FROM pg_available_extensions
+WHERE name = 'pg_stat_statements';
+```
+
+---
+
+# 22. Practical DBA Labs
+
+Use a dedicated PostgreSQL lab cluster. Record results and compare before/after measurements.
+
+## Lab 1 – Configure PostgreSQL logging
+
+**Objective:** Enable useful operational logging.
+
+Tasks:
+
+1. Inspect current logging settings.
+2. Locate the active configuration file.
+3. Configure a useful log prefix.
+4. Enable connection and disconnection logging in the lab.
+5. Enable lock-wait logging.
+6. Reload or restart as required.
+7. Generate a controlled login and SQL error.
+8. Find the corresponding log records.
+
+**Deliverable:** Logging configuration and verification notes.
+
+## Lab 2 – Configure log rotation
+
+**Objective:** Prevent unbounded log growth.
+
+Tasks:
+
+1. Inspect current log directory and naming pattern.
+2. Configure time-based rotation in the lab.
+3. Configure size-based rotation.
+4. Generate sufficient log activity.
+5. Verify new log files.
+6. Inspect disk usage.
+7. Document retention and compression strategy.
+
+**Deliverable:** Log rotation procedure.
+
+## Lab 3 – Connection monitoring
+
+**Objective:** Understand connection states.
+
+Tasks:
+
+1. Open multiple sessions.
+2. Leave one idle.
+3. Run a query in another.
+4. Open an idle transaction in a third.
+5. Query `pg_stat_activity`.
+6. Group connections by state, user and application.
+7. Compare with `max_connections`.
+
+**Deliverable:** Connection health report.
+
+## Lab 4 – Explore pg_stat_database
+
+**Objective:** Understand cumulative database counters.
+
+Tasks:
+
+1. Capture initial statistics.
+2. Run SELECT, INSERT, UPDATE and DELETE workloads.
+3. Generate a query that creates temporary files in a controlled environment.
+4. Capture statistics again.
+5. Compare transaction, tuple, block and temporary-file counters.
+6. Record `stats_reset`.
+
+**Deliverable:** Database statistics report.
+
+## Lab 5 – Explore pg_stat_user_tables
+
+**Objective:** Understand table activity and maintenance.
+
+Tasks:
+
+1. Create two lab tables.
+2. Run sequential and index-based queries.
+3. Insert, update and delete rows.
+4. Run ANALYZE and VACUUM.
+5. Compare table counters.
+6. Explain why sequential scans are not always bad.
+
+**Deliverable:** Table statistics analysis.
+
+## Lab 6 – Explore pg_stat_user_indexes
+
+**Objective:** Review index usage.
+
+Tasks:
+
+1. Create multiple indexes.
+2. Run queries that use selected indexes.
+3. Inspect index statistics.
+4. Identify indexes with no recorded scans.
+5. Check constraints and dependencies.
+6. Document why a zero scan count does not justify automatic deletion.
+
+**Deliverable:** Index usage assessment.
+
+## Lab 7 – Monitor streaming replication
+
+**Objective:** Understand primary-side replication statistics.
+
+Tasks:
+
+1. Configure a lab primary and standby.
+2. Query `pg_stat_replication`.
+3. Generate WAL activity.
+4. Compare sent, write, flush and replay LSNs.
+5. Calculate byte lag.
+6. Observe standby catch-up.
+7. Record limitations of time-based lag fields.
+
+**Deliverable:** Replication monitoring report.
+
+## Lab 8 – Monitor WAL and checkpoints
+
+**Objective:** Understand WAL and checkpoint metrics.
+
+Tasks:
+
+1. Capture `pg_stat_wal`.
+2. Generate controlled write workload.
+3. Sample WAL counters at intervals.
+4. Calculate WAL generation rate.
+5. Inspect checkpoint statistics using the correct version-specific view.
+6. Correlate with operating-system I/O.
+7. Document observations.
+
+**Deliverable:** WAL and checkpoint report.
+
+## Lab 9 – Install and use pg_stat_statements
+
+**Objective:** Identify high-impact SQL.
+
+Tasks:
+
+1. Check extension availability.
+2. Configure `shared_preload_libraries`.
+3. Restart the lab server.
+4. Create the extension.
+5. Run a controlled SQL workload.
+6. Rank queries by total time, mean time and calls.
+7. Inspect block activity.
+8. Optimize one query and compare.
+
+**Deliverable:** Top SQL report.
+
+## Lab 10 – Lock monitoring
+
+**Objective:** Identify blocking sessions.
+
+Tasks:
+
+1. Create a test table.
+2. Open a transaction in session A and lock a row.
+3. Attempt a conflicting update in session B.
+4. Inspect `pg_stat_activity`.
+5. Inspect `pg_locks`.
+6. Use `pg_blocking_pids()`.
+7. Commit session A and observe session B.
+
+**Deliverable:** Blocking-session investigation.
+
+## Lab 11 – Deadlock analysis
+
+**Objective:** Reproduce and diagnose a deadlock.
+
+Tasks:
+
+1. Create two rows in a lab table.
+2. Start two sessions.
+3. Lock the rows in opposite order.
+4. Trigger a circular wait.
+5. Inspect the server log.
+6. Identify the aborted transaction.
+7. Change the access order and repeat.
+
+**Deliverable:** Deadlock report and prevention strategy.
+
+## Lab 12 – Long-running query investigation
+
+**Objective:** Identify expensive or waiting SQL.
+
+Tasks:
+
+1. Run a controlled long query.
+2. Inspect duration and wait events.
+3. Identify whether it is CPU-, I/O- or lock-bound.
+4. Review query plan.
+5. Inspect `pg_stat_statements`.
+6. Test a safe optimization.
+7. Compare measurements.
+
+**Deliverable:** Query troubleshooting report.
+
+## Lab 13 – Idle transaction investigation
+
+**Objective:** Understand idle transaction impact.
+
+Tasks:
+
+1. Open a transaction.
+2. Execute a SELECT and leave the transaction open.
+3. Inspect session state and transaction age.
+4. Generate updates from another session.
+5. Observe cleanup implications.
+6. Commit or roll back the idle transaction.
+7. Review timeout configuration.
+
+**Deliverable:** Idle transaction runbook.
+
+## Lab 14 – Build database health checks
+
+**Objective:** Create a repeatable health assessment.
+
+Tasks:
+
+1. Check endpoint availability.
+2. Check SQL connectivity.
+3. Check primary/standby role.
+4. Check connection usage.
+5. Check active and blocked sessions.
+6. Check replication and archiving.
+7. Check disk capacity.
+8. Check backup status.
+9. Document pass/warning/fail criteria.
+
+**Deliverable:** Database health-check script or procedure.
+
+## Lab 15 – Disk and memory monitoring
+
+**Objective:** Correlate database metrics with Linux resources.
+
+Tasks:
+
+1. Inspect filesystem usage.
+2. Inspect PostgreSQL relation sizes.
+3. Run `iostat`, `vmstat` and `free`.
+4. Generate controlled read/write activity.
+5. Compare database and OS metrics.
+6. Identify any resource bottleneck.
+7. Document safe corrective actions.
+
+**Deliverable:** Resource monitoring report.
+
+## Lab 16 – Configure alerting
+
+**Objective:** Create actionable PostgreSQL alerts.
+
+Tasks:
+
+1. Select a PostgreSQL exporter.
+2. Verify available metrics.
+3. Configure Prometheus scraping.
+4. Build a Grafana overview.
+5. Create connection and replication alerts.
+6. Create long-transaction and storage alerts.
+7. Route alerts through Alertmanager.
+8. Test alert delivery.
+9. Link a runbook to each critical alert.
+
+**Deliverable:** PostgreSQL monitoring dashboard and alert rules.
+
+## Lab 17 – Database incident simulation
+
+**Objective:** Follow a complete troubleshooting process.
+
+Scenario: An application reports slow responses and intermittent database timeouts.
+
+Tasks:
+
+1. Confirm the symptom and impact.
+2. Check PostgreSQL availability.
+3. Inspect logs.
+4. Inspect connections and active queries.
+5. Identify blocking sessions.
+6. Check `pg_stat_statements`.
+7. Review disk and memory.
+8. Check replication if relevant.
+9. Apply a safe mitigation.
+10. Validate recovery.
+11. Write a root-cause report.
+
+**Deliverable:** Incident report and corrective-action plan.
+
+---
+
+# 23. Production DBA Monitoring Checklist
+
+## Availability and connections
+
+- [ ] PostgreSQL endpoint health checked.
+- [ ] Connection usage monitored.
+- [ ] Connections grouped by application and user.
+- [ ] Pool utilization and wait queues monitored.
+- [ ] Reserved administrative access available.
+
+## Logs
+
+- [ ] Useful log prefix configured.
+- [ ] Log destination verified.
+- [ ] Rotation configured.
+- [ ] Retention and compression defined.
+- [ ] Log filesystem monitored.
+- [ ] Sensitive log data protected.
+- [ ] Deadlock and lock-wait logging reviewed.
+
+## Query and transaction health
+
+- [ ] Active queries monitored.
+- [ ] Long-running transactions monitored.
+- [ ] Idle-in-transaction sessions monitored.
+- [ ] Blocking sessions monitored.
+- [ ] Deadlock counters and logs reviewed.
+- [ ] `pg_stat_statements` enabled where appropriate.
+- [ ] Expensive SQL reviewed regularly.
+
+## Database statistics
+
+- [ ] `pg_stat_database` reviewed.
+- [ ] `pg_stat_user_tables` reviewed.
+- [ ] `pg_stat_user_indexes` reviewed.
+- [ ] Statistics reset timestamps considered.
+- [ ] Temporary file growth monitored.
+- [ ] Vacuum and analyze activity reviewed.
+
+## Replication and WAL
+
+- [ ] Replication connections healthy.
+- [ ] LSN lag monitored.
+- [ ] Standby receiver and replay state checked.
+- [ ] WAL generation monitored.
+- [ ] Archive success and failures monitored.
+- [ ] Replication slot retention monitored.
+- [ ] WAL filesystem capacity monitored.
+
+## Infrastructure
+
+- [ ] CPU usage monitored.
+- [ ] Memory and swap monitored.
+- [ ] Disk capacity monitored.
+- [ ] Disk latency and I/O monitored.
+- [ ] Network throughput and errors monitored.
+- [ ] Backup destination monitored.
+
+## Alerting and incidents
+
+- [ ] Critical alerts tested.
+- [ ] Alert owners defined.
+- [ ] Runbooks linked.
+- [ ] Alert noise reviewed.
+- [ ] Incident timeline documented.
+- [ ] Root cause and corrective actions recorded.
+
+---
+
+# 24. What You Must Master
+
+Prioritize these DBA capabilities:
+
+1. Configure and interpret PostgreSQL logs.
+2. Manage log rotation and retention.
+3. Monitor connections and session states.
+4. Use `pg_stat_activity` effectively.
+5. Interpret database, table and index statistics.
+6. Monitor primary-side replication and WAL.
+7. Understand version-specific checkpoint statistics.
+8. Use `pg_stat_statements` to find high-impact SQL.
+9. Diagnose locks and deadlocks.
+10. Identify long-running and idle transactions.
+11. Build useful database health checks.
+12. Correlate PostgreSQL behavior with Linux disk and memory metrics.
+13. Create actionable alerts.
+14. Follow a structured production incident process.
+
+## Suggested study sequence
+
+| Stage | Topics | Suggested effort |
+|---|---|---:|
+| 1 | PostgreSQL logs and configuration | 2 days |
+| 2 | Rotation and retention | 1 day |
+| 3 | Connections and `pg_stat_activity` | 2 days |
+| 4 | Database, table and index statistics | 2 days |
+| 5 | Replication, WAL and checkpoint monitoring | 2 days |
+| 6 | `pg_stat_statements` and query analysis | 2 days |
+| 7 | Locks, deadlocks and long transactions | 3 days |
+| 8 | Health checks and infrastructure monitoring | 2 days |
+| 9 | Alerting and incident troubleshooting | 3 days |
+| 10 | Practical labs and production review | 2–3 days |
+
+**Suggested total:** Approximately 19–20 focused study days, including practical labs.
+
+## Next module
+
+**Module 13 – PostgreSQL Security and Access Control**
+
+Suggested topics:
+
+1. PostgreSQL security architecture.
+2. Roles and users.
+3. Role attributes and membership.
+4. Role inheritance.
+5. Database privileges.
+6. Schema and object privileges.
+7. GRANT and REVOKE.
+8. Object ownership.
+9. Row-Level Security.
+10. pg_hba.conf.
+11. SCRAM authentication.
+12. TLS and SSL.
+13. Client certificate authentication.
+14. Password and secret management.
+15. Auditing and logging.
+16. Security hardening and access review.
+
+---
+
+# Official Documentation and References
+
+Use the documentation for the PostgreSQL major version installed in the environment.
+
+- [PostgreSQL Documentation](https://www.postgresql.org/docs/)
+- [Error Reporting and Logging](https://www.postgresql.org/docs/current/runtime-config-logging.html)
+- [Monitoring Database Activity](https://www.postgresql.org/docs/current/monitoring-stats.html)
+- [Monitoring Statistics](https://www.postgresql.org/docs/current/monitoring-stats.html)
+- [Progress Reporting](https://www.postgresql.org/docs/current/progress-reporting.html)
+- [pg_stat_statements](https://www.postgresql.org/docs/current/pgstatstatements.html)
+- [Explicit Locking](https://www.postgresql.org/docs/current/explicit-locking.html)
+- [Server Configuration](https://www.postgresql.org/docs/current/runtime-config.html)
+- [Client Connection Defaults](https://www.postgresql.org/docs/current/runtime-config-client.html)
+- [PostgreSQL Utilities](https://www.postgresql.org/docs/current/reference-client.html)
+
+## Version and operational notes
+
+- Statistics view columns can change between PostgreSQL major versions.
+- PostgreSQL 17 and later expose checkpoint statistics in `pg_stat_checkpointer`; PostgreSQL 16 and earlier include checkpoint-related fields in `pg_stat_bgwriter`.
+- `pg_stat_wal` and `pg_stat_statements` columns and behavior should be checked against the installed release.
+- `pg_stat_statements` normally requires `shared_preload_libraries` and a server restart before use.
+- Statistics are cumulative and may reset; always review `stats_reset`.
+- Some monitoring data is restricted to privileged users or monitoring roles.
+- Query text and logs may contain sensitive information.
+- Do not terminate sessions or reset statistics without understanding the impact.
+- Do not manually delete files from `pg_wal` or PostgreSQL relation directories.
+- Treat exporter metric names as implementation-specific; verify them before creating alert rules.

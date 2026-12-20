@@ -1,0 +1,330 @@
+---
+title: Module 08.02 – Attention Mechanisms in Transformers
+description: Learn self-attention, scaled dot-product attention, Q K V, multi-head attention, masking and cross-attention.
+sidebar_position: 2
+---
+
+# Attention Mechanisms in Transformers
+
+## Learning objectives
+
+- Explain the purpose of attention.
+- Understand Query, Key and Value projections.
+- Calculate scaled dot-product attention.
+- Explain multi-head, masked and cross-attention.
+- Implement a small attention operation in PyTorch.
+- Inspect attention masks and tensor dimensions.
+
+## 1. What is attention?
+
+Attention is a mechanism that lets a model combine information from different positions in a sequence. For each token position, the model calculates how strongly it should use information from other positions.
+
+Consider:
+
+> The server restarted because it ran out of memory.
+
+To interpret “it”, a language model benefits from relating that token to “server”. Attention provides a learnable mechanism for representing such relationships.
+
+Attention weights are not guaranteed to be human-readable explanations of model reasoning. They show how a particular attention layer combines value vectors, not the complete causal explanation for an output.
+
+## 2. Query, Key and Value
+
+For an input hidden-state matrix X, learned linear projections produce:
+
+- **Query (Q):** what a position is looking for.
+- **Key (K):** what a position offers for matching.
+- **Value (V):** the information that can be combined.
+
+The projections are:
+
+```text
+Q = X W_Q
+K = X W_K
+V = X W_V
+```
+
+`W_Q`, `W_K` and `W_V` are learned parameter matrices. Bias terms may be included depending on implementation.
+
+For each query, the model compares it with keys. Similarity scores are converted into weights, then used to combine value vectors.
+
+## 3. Scaled dot-product attention
+
+The standard formula is:
+
+```text
+Attention(Q, K, V) = softmax((Q K^T) / sqrt(d_k)) V
+```
+
+Where:
+
+- `Q K^T` calculates query-key similarity scores.
+- `d_k` is the key dimension per attention head.
+- Division by `sqrt(d_k)` controls the scale of dot products.
+- `softmax` converts scores into weights.
+- Multiplication by `V` combines value vectors.
+
+### 3.1 Why scale by square root of key dimension?
+
+As vector dimension increases, dot-product magnitudes can become large. Large logits can make softmax distributions extremely peaked and gradients less useful. Scaling by the square root of the key dimension helps control the magnitude.
+
+### 3.2 Shape example
+
+For one attention head:
+
+```text
+Q: [batch, query_length, head_dim]
+K: [batch, key_length, head_dim]
+V: [batch, key_length, value_dim]
+
+Q @ K.transpose(-2, -1):
+   [batch, query_length, key_length]
+
+Attention weights @ V:
+   [batch, query_length, value_dim]
+```
+
+Query length and key length do not have to be identical in cross-attention.
+
+## 4. Softmax in attention
+
+Softmax normalizes each score row into non-negative values that sum to one.
+
+For scores `[2.0, 1.0, 0.0]`, softmax gives a larger weight to the first score. The exact values depend on exponentiation and normalization.
+
+Numerically stable implementations subtract the maximum score before exponentiation.
+
+## 5. Multi-head attention
+
+Instead of computing one attention operation over the entire hidden dimension, multi-head attention divides the representation into multiple heads. Each head has its own learned projections and can learn different relationships.
+
+```text
+Input X
+  |
+  +--> Head 1: Q1, K1, V1 --> Attention 1 --+
+  +--> Head 2: Q2, K2, V2 --> Attention 2 --+
+  +--> Head 3: Q3, K3, V3 --> Attention 3 --+
+  +--> Head N: QN, KN, VN --> Attention N --+
+                                            |
+                                      Concatenate
+                                            |
+                                      Output projection
+                                            |
+                                         Output
+```
+
+A common configuration has hidden size 768 and 12 heads, giving head dimension 64 when dimensions are evenly split. This is only an example.
+
+The output of each head is concatenated and passed through an output projection.
+
+## 6. Masked attention
+
+A mask controls which key positions a query may attend to.
+
+### 6.1 Causal mask
+
+Causal masking prevents access to future tokens. In a sequence of four positions, the allowed pattern is:
+
+```text
+Position 1:  1  0  0  0
+Position 2:  1  1  0  0
+Position 3:  1  1  1  0
+Position 4:  1  1  1  1
+```
+
+A disallowed score is typically set to a very negative value before softmax, so its resulting weight is effectively zero.
+
+### 6.2 Padding mask
+
+A padding mask prevents attention to padding tokens added to make batch sequences the same length. Padding masks and causal masks solve different problems and may be combined.
+
+Always inspect the conventions of the library API: some masks use `1` for allowed positions, while others use `True` or different semantics.
+
+## 7. Cross-attention
+
+Cross-attention combines information from two sequences.
+
+- Queries come from the decoder's current hidden states.
+- Keys and values come from encoder outputs.
+
+This lets the decoder use source information while generating a target sequence.
+
+```text
+Decoder hidden states --> Query
+Encoder outputs -------> Key and Value
+                            |
+                            v
+                       Cross-attention
+                            |
+                            v
+                    Updated decoder states
+```
+
+Cross-attention is common in encoder-decoder models. A decoder-only model normally uses causal self-attention rather than encoder-decoder cross-attention.
+
+## 8. Self-attention versus cross-attention
+
+| Property | Self-attention | Cross-attention |
+|---|---|---|
+| Q source | Same sequence | Usually decoder sequence |
+| K/V source | Same sequence | Usually encoder output |
+| Purpose | Relate positions within a sequence | Relate one sequence to another |
+| Common use | Encoder and decoder blocks | Encoder-decoder decoder |
+
+## 9. PyTorch: implement scaled dot-product attention
+
+```python
+import math
+import torch
+
+torch.manual_seed(7)
+
+batch = 2
+sequence_length = 4
+head_dim = 8
+
+q = torch.randn(batch, sequence_length, head_dim)
+k = torch.randn(batch, sequence_length, head_dim)
+v = torch.randn(batch, sequence_length, head_dim)
+
+scores = q @ k.transpose(-2, -1)
+scores = scores / math.sqrt(head_dim)
+
+weights = torch.softmax(scores, dim=-1)
+output = weights @ v
+
+print("Scores:", scores.shape)
+print("Weights:", weights.shape)
+print("Output:", output.shape)
+print("Row sums:", weights.sum(dim=-1))
+```
+
+Expected shapes:
+
+```text
+Scores:  [2, 4, 4]
+Weights: [2, 4, 4]
+Output:  [2, 4, 8]
+```
+
+Each attention-weight row should sum approximately to 1.
+
+## 10. PyTorch: apply a causal mask
+
+```python
+import torch
+import math
+
+length = 4
+scores = torch.randn(1, length, length)
+
+causal_mask = torch.triu(
+    torch.ones(length, length, dtype=torch.bool),
+    diagonal=1
+)
+
+masked_scores = scores.masked_fill(causal_mask, float("-inf"))
+weights = torch.softmax(masked_scores, dim=-1)
+
+print(weights)
+```
+
+The upper-right future positions should have zero attention weight.
+
+## 11. Use PyTorch scaled dot-product attention
+
+Modern PyTorch provides a built-in function:
+
+```python
+import torch
+import torch.nn.functional as F
+
+batch, heads, length, head_dim = 2, 4, 16, 32
+
+q = torch.randn(batch, heads, length, head_dim)
+k = torch.randn(batch, heads, length, head_dim)
+v = torch.randn(batch, heads, length, head_dim)
+
+result = F.scaled_dot_product_attention(
+    q, k, v,
+    is_causal=True
+)
+
+print(result.shape)
+```
+
+Depending on hardware, dtype and input layout, PyTorch may select an optimized attention kernel. Do not assume every environment uses FlashAttention.
+
+## 12. Practical lab: visualise attention weights
+
+1. Create random Q, K and V tensors.
+2. Calculate the attention scores.
+3. Apply softmax.
+4. Verify each row sums to one.
+5. Add a causal mask.
+6. Compare the weights before and after masking.
+7. Explain why future positions receive zero weight.
+
+Optional visualisation:
+
+```python
+import matplotlib.pyplot as plt
+
+plt.imshow(weights[0].detach().numpy(), aspect="auto")
+plt.xlabel("Key position")
+plt.ylabel("Query position")
+plt.title("Causal attention weights")
+plt.colorbar()
+plt.show()
+```
+
+## 13. Troubleshooting
+
+| Symptom | Likely cause | Check |
+|---|---|---|
+| Matrix multiplication error | Incorrect tensor dimensions | Q/K head dimensions must match |
+| NaN after softmax | A complete row was masked | Ensure each query has at least one allowed key |
+| Future tokens visible | Causal mask not applied correctly | Inspect mask orientation |
+| Wrong output shape | Incorrect transpose or head split | Print every intermediate shape |
+| Attention memory is high | Long sequence or many heads | Reduce length or use efficient attention |
+
+## 14. Knowledge check
+
+1. What are Q, K and V?
+2. Why is the dot product scaled?
+3. What does softmax do in attention?
+4. Why use multiple heads?
+5. What does a causal mask prevent?
+6. What is a padding mask for?
+7. Where do Q, K and V come from in cross-attention?
+8. Can query length differ from key length?
+9. What does the attention output represent?
+10. Are attention weights complete explanations of a model's decisions?
+
+### Suggested answers
+
+1. Learned query, key and value representations.
+2. To control score magnitude as key dimension grows.
+3. Converts scores into normalized weights.
+4. To let different heads learn different relationships or representation subspaces.
+5. Access to future tokens.
+6. Attention to padding positions.
+7. Q from decoder states; K and V from encoder outputs.
+8. Yes, particularly in cross-attention.
+9. A weighted combination of value vectors for each query.
+10. No. They describe one information-combination operation, not the full reasoning process.
+
+## 15. Study checklist
+
+- [ ] Explain Q, K and V without relying on memorised words alone.
+- [ ] Derive the scaled dot-product attention shape.
+- [ ] Explain why the scaling factor is used.
+- [ ] Draw multi-head attention.
+- [ ] Implement causal and padding masks.
+- [ ] Distinguish self-attention and cross-attention.
+- [ ] Run PyTorch scaled dot-product attention.
+
+## 16. References
+
+- [Attention Is All You Need](https://arxiv.org/abs/1706.03762)
+- [PyTorch scaled_dot_product_attention](https://pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html)
+- [Hugging Face attention interface](https://huggingface.co/docs/transformers/attention_interface)

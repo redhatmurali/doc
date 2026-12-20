@@ -1,0 +1,2018 @@
+---
+title: Module 07 – Backup and Recovery
+description: Practical MySQL and MariaDB DBA guide to logical and physical backups, backup utilities, incremental strategies, binary logs, point-in-time recovery, restore operations, automation, validation, retention and disaster recovery.
+sidebar_position: 7
+---
+
+# Module 07 – Backup and Recovery
+
+## Module objectives
+
+This module develops the practical skills required to design, execute, validate and restore MySQL and MariaDB backups.
+
+After completing this module, you should be able to:
+
+- Explain database backup architecture and consistency requirements.
+- Choose between logical and physical backup methods.
+- Use `mysqldump`, `mariadb-dump` and other supported backup utilities.
+- Understand the role and lifecycle of MySQL Enterprise Backup, Percona XtraBackup and MariaDB Backup.
+- Plan full, incremental and differential-style backup strategies.
+- Compress and encrypt backup data.
+- Protect and retain binary logs for point-in-time recovery.
+- Restore databases, selected tables and backups onto another server.
+- Automate backups with scheduling, monitoring and failure handling.
+- Validate backup integrity and perform restore tests.
+- Define retention, disaster recovery, RPO and RTO requirements.
+
+> **Critical principle:** A backup job reporting success does not prove that the database can be recovered. A backup strategy is only trustworthy when backups are protected, monitored, validated and regularly restored in controlled tests.
+
+> **Version and product note:** MySQL and MariaDB backup utilities are not interchangeable in every version or configuration. Physical backup tools must match the server family and supported release. Check the tool's compatibility matrix before using it on production systems.
+
+> **Safety:** Never test restore procedures against the only copy of production data. Restore into an isolated target, preserve the original backup, and verify the target before cutover.
+
+# 1. Database Backup Architecture
+
+## 1.1 What is database backup architecture?
+
+Database backup architecture is the complete design for protecting database data and recovering it after failures.
+
+It includes:
+- Backup method and tooling.
+- Full and incremental backup schedules.
+- Binary-log or transaction-log retention.
+- Backup storage locations.
+- Compression and encryption.
+- Backup transfer and replication.
+- Retention and deletion rules.
+- Validation and restore testing.
+- Recovery runbooks.
+- Monitoring and alerting.
+
+## 1.2 Backup architecture components
+
+```text
++---------------------------+
+|     MySQL / MariaDB       |
+|                           |
+| Data + Indexes            |
+| Redo / Undo               |
+| Binary Logs               |
++-------------+-------------+
+              |
+       Backup Process
+              |
+     +--------+---------+
+     |                  |
++----v------+     +-----v------+
+| Logical   |     | Physical   |
+| Backup    |     | Backup     |
++----+------+     +-----+------+
+     |                  |
+     +--------+---------+
+              |
+       Compress / Encrypt
+              |
+       Transfer / Upload
+              |
++-------------v-------------+
+| Protected Backup Storage  |
+| Local / Remote / Object   |
++-------------+-------------+
+              |
+      Validation / Catalog
+              |
+       Restore Test System
+              |
+       Recovery Readiness
+```
+
+## 1.3 Backup consistency
+
+A backup must represent a recoverable database state.
+
+Consistency depends on:
+- Transaction boundaries.
+- Storage engine.
+- Concurrent writes.
+- DDL operations.
+- Backup method.
+- Locking or snapshot mechanism.
+- Binary-log coordinates or GTID information.
+- Inclusion of all required schemas and objects.
+
+For transactional InnoDB tables, logical tools can use a consistent transaction snapshot. Non-transactional tables may require locks or a maintenance window for consistency.
+
+## 1.4 Backup scope
+
+Define what must be protected:
+- Application databases.
+- System and privilege metadata.
+- Users, roles and grants.
+- Stored procedures and functions.
+- Triggers and events.
+- Views.
+- Server configuration.
+- TLS certificates and key material, where applicable.
+- Encryption keys and key-management dependencies.
+- Binary logs.
+- Replication configuration and recovery metadata.
+
+A database dump may not include all server configuration or external secrets.
+
+## 1.5 Backup architecture patterns
+
+### Pattern A – Logical backup
+
+```text
+Database -> SQL dump -> Compress -> Encrypt -> Remote storage
+```
+
+Suitable for portability, selected object restores and smaller databases.
+
+### Pattern B – Physical backup
+
+```text
+Database files -> Consistent physical backup -> Prepare -> Encrypt -> Storage
+```
+
+Suitable for larger databases and faster recovery where the tool and version are supported.
+
+### Pattern C – Full backup plus incrementals and binary logs
+
+```text
+Full backup
+    |
+Incremental 1
+    |
+Incremental 2
+    |
+Incremental 3
+    |
+Binary logs to recovery target
+```
+
+The exact chain and apply procedure depend on the backup tool.
+
+## 1.6 Backup design questions
+
+Before implementation, answer:
+1. What is the database size?
+2. What is the daily change rate?
+3. What is the acceptable data-loss window?
+4. How quickly must service be restored?
+5. Is table-level recovery required?
+6. Is cross-version or cross-server recovery required?
+7. Where are backups stored?
+8. Are backups encrypted?
+9. Who can access or delete them?
+10. How frequently are restores tested?
+
+# 2. Logical Backup
+
+## 2.1 What is a logical backup?
+
+A logical backup exports database objects and data into a logical representation, commonly SQL statements or delimited data.
+
+Examples:
+- `mysqldump`
+- `mariadb-dump`
+- Selected application-specific export processes
+
+## 2.2 Advantages
+
+- Portable and inspectable.
+- Can restore selected databases or tables.
+- Useful for migration and development copies.
+- Can be restored into a compatible server with different physical layout.
+- Can selectively include schema or data.
+
+## 2.3 Limitations
+
+- Restore can be slow for large databases.
+- SQL files can be large.
+- Restore performance depends on indexes, constraints, storage and server configuration.
+- A consistent snapshot requires correct options and engine support.
+- Logical exports may not capture all server-level configuration.
+
+## 2.4 Logical backup example
+
+MySQL:
+
+```bash
+mysqldump \
+  --single-transaction \
+  --routines \
+  --triggers \
+  --events \
+  --databases application_db \
+  > application_db.sql
+```
+
+MariaDB:
+
+```bash
+mariadb-dump \
+  --single-transaction \
+  --routines \
+  --triggers \
+  --events \
+  --databases application_db \
+  > application_db.sql
+```
+
+Use protected credential configuration rather than placing passwords on the command line.
+
+## 2.5 Consistency considerations
+
+`--single-transaction` provides a consistent transaction snapshot for transactional engines such as InnoDB. It does not guarantee a consistent export of non-transactional tables while writes continue.
+
+Concurrent DDL can also affect logical backup behavior. Coordinate schema changes and use the tool's documented locking options.
+
+## 2.6 Logical backup use cases
+
+- Small and medium databases.
+- Selected table recovery.
+- Schema migration.
+- Development and test environments.
+- Cross-server data movement.
+- Portable archival exports.
+
+# 3. Physical Backup
+
+## 3.1 What is a physical backup?
+
+A physical backup copies database storage structures and related files using a database-aware backup method.
+
+Depending on the tool, it may capture:
+- Data files.
+- Tablespaces.
+- Redo information.
+- Metadata required for prepare and recovery.
+- Backup coordinates and consistency information.
+
+## 3.2 Advantages
+
+- Often faster for large databases.
+- Can reduce restore time compared with replaying a large SQL dump.
+- Preserves physical data structures.
+- Supports full and incremental workflows in supported tools.
+
+## 3.3 Limitations
+
+- Strong product and version compatibility requirements.
+- Backup may require a prepare or recovery phase.
+- Physical backups are less portable across server versions and distributions.
+- Table-level recovery can be more involved.
+- Storage and file permissions must be handled carefully.
+
+## 3.4 Physical backup workflow
+
+```text
+1. Start backup using supported tool
+2. Capture data and recovery metadata
+3. Complete backup
+4. Prepare backup if required
+5. Validate backup
+6. Transfer to protected storage
+7. Restore to isolated target
+8. Start database and validate
+```
+
+## 3.5 Physical backup planning
+
+Record:
+- Server family and exact version.
+- Backup tool version.
+- Storage engine and tablespace configuration.
+- Encryption dependencies.
+- Backup options.
+- Required prepare steps.
+- Restore compatibility.
+- Binary-log or GTID recovery coordinates.
+
+# 4. mysqldump
+
+## 4.1 Overview
+
+`mysqldump` is the traditional MySQL logical backup utility. It generates SQL statements that can recreate database objects and insert data.
+
+## 4.2 Verify version
+
+```bash
+mysqldump --version
+mysql --version
+```
+
+Use the client tools appropriate for the server and target restore version.
+
+## 4.3 Backup one database
+
+```bash
+mysqldump \
+  --single-transaction \
+  --routines \
+  --triggers \
+  --events \
+  application_db \
+  > application_db.sql
+```
+
+## 4.4 Backup multiple databases
+
+```bash
+mysqldump \
+  --single-transaction \
+  --routines \
+  --triggers \
+  --events \
+  --databases app1 app2 app3 \
+  > selected_databases.sql
+```
+
+## 4.5 Backup all databases
+
+```bash
+mysqldump \
+  --single-transaction \
+  --routines \
+  --triggers \
+  --events \
+  --all-databases \
+  > all_databases.sql
+```
+
+Review system schemas and account-management requirements for the target MySQL release. Do not assume a full dump is a complete server disaster-recovery image.
+
+## 4.6 Schema-only backup
+
+```bash
+mysqldump \
+  --no-data \
+  --routines \
+  --triggers \
+  --events \
+  application_db \
+  > application_db_schema.sql
+```
+
+## 4.7 Data-only backup
+
+```bash
+mysqldump \
+  --no-create-info \
+  --single-transaction \
+  application_db \
+  > application_db_data.sql
+```
+
+## 4.8 Exclude tables
+
+```bash
+mysqldump \
+  --single-transaction \
+  application_db \
+  --ignore-table=application_db.large_log_table \
+  > application_db_without_log.sql
+```
+
+Repeat `--ignore-table` for each excluded table as supported by the client.
+
+## 4.9 Compression
+
+```bash
+mysqldump --single-transaction application_db \
+  | gzip -1 > application_db.sql.gz
+```
+
+## 4.10 Restore a dump
+
+```bash
+mysql < application_db.sql
+```
+
+For a compressed dump:
+
+```bash
+gzip -dc application_db.sql.gz | mysql
+```
+
+If the dump does not create or select the database, create the target database first and specify it during restore.
+
+## 4.11 Important options
+
+| Option | Purpose |
+|---|---|
+| `--single-transaction` | Transaction snapshot for transactional tables |
+| `--routines` | Include stored procedures and functions |
+| `--triggers` | Include triggers |
+| `--events` | Include scheduled events |
+| `--databases` | Include database creation and selection statements |
+| `--all-databases` | Dump all databases |
+| `--no-data` | Export schema only |
+| `--no-create-info` | Export data without table creation |
+| `--quick` | Stream rows rather than buffering full result sets |
+| `--hex-blob` | Export binary columns safely in hexadecimal form |
+| `--set-gtid-purged` | MySQL GTID-related dump behavior; check version and replication requirements |
+
+Exact option availability and defaults vary by client version.
+
+## 4.12 Backup metadata
+
+Where supported, record binary-log file and position or GTID information. Verify the exact options for the installed client and server release.
+
+# 5. mysqlpump – MySQL 8.0 legacy tool overview
+
+## 5.1 Overview
+
+`mysqlpump` was introduced as a parallel logical backup utility for MySQL. It supported parallel processing and filtering options.
+
+It is a legacy tool in the MySQL 8.0 line and is deprecated in newer MySQL 8.0 releases. Do not select it for a new backup architecture without checking the exact release documentation and lifecycle status.
+
+## 5.2 Verify availability
+
+```bash
+mysqlpump --version
+```
+
+If the binary is not present, do not assume it can be installed from every current MySQL package.
+
+## 5.3 Illustrative usage
+
+```bash
+mysqlpump \
+  --default-parallelism=4 \
+  --databases application_db \
+  > application_db.sql
+```
+
+Options and behavior are version-specific.
+
+## 5.4 DBA considerations
+
+- Treat it as a legacy MySQL tool.
+- Review deprecation and removal status for the exact release.
+- Do not assume MariaDB provides an equivalent compatible utility.
+- Test output and restore behavior before relying on existing scripts.
+- For new MySQL logical backup workflows, evaluate currently supported tools and documented alternatives.
+
+# 6. mariadb-dump
+
+## 6.1 Overview
+
+`mariadb-dump` is MariaDB's logical backup utility. It is the MariaDB successor naming for the familiar `mysqldump`-style command-line workflow.
+
+## 6.2 Verify version
+
+```bash
+mariadb-dump --version
+mariadb --version
+```
+
+## 6.3 Backup a database
+
+```bash
+mariadb-dump \
+  --single-transaction \
+  --routines \
+  --triggers \
+  --events \
+  --databases application_db \
+  > application_db.sql
+```
+
+## 6.4 Backup all databases
+
+```bash
+mariadb-dump \
+  --single-transaction \
+  --routines \
+  --triggers \
+  --events \
+  --all-databases \
+  > all_databases.sql
+```
+
+## 6.5 Restore
+
+```bash
+mariadb < application_db.sql
+```
+
+Compressed restore:
+
+```bash
+gzip -dc application_db.sql.gz | mariadb
+```
+
+## 6.6 Compatibility considerations
+
+- Check MariaDB version and target version.
+- Review SQL modes, collations, character sets and authentication changes.
+- Check definers on views, routines and triggers.
+- Review system-table and privilege migration requirements.
+- Do not assume MySQL-specific dump options or metadata behave identically.
+
+# 7. mysqlbackup – MySQL Enterprise Backup
+
+## 7.1 Overview
+
+MySQL Enterprise Backup (MEB) is Oracle's commercial physical backup product for supported MySQL Enterprise environments. Its command-line utility is commonly named `mysqlbackup`.
+
+It is not the same product as `mysqldump`.
+
+## 7.2 Capabilities
+
+Depending on product version and license, it can provide:
+- Physical full backups.
+- Incremental backups.
+- Backup preparation and restore workflows.
+- Compression and encryption features.
+- Backup to local or remote destinations.
+- Integration with MySQL Enterprise environments.
+
+## 7.3 Verify tool
+
+```bash
+mysqlbackup --version
+```
+
+Availability requires the appropriate product distribution and entitlement.
+
+## 7.4 Conceptual workflow
+
+```text
+Full physical backup
+        |
+Incremental backup(s)
+        |
+Prepare backup chain
+        |
+Copy back / restore
+        |
+Start MySQL and validate
+```
+
+## 7.5 Operational requirements
+
+- Use the MEB release supported for the MySQL server version.
+- Follow the product-specific backup and prepare sequence.
+- Protect encryption keys and credentials.
+- Preserve backup metadata.
+- Test restore procedures on an isolated host.
+- Consult the official MEB manual for exact command syntax.
+
+Do not copy commands from another MEB version without checking its manual.
+
+# 8. Percona XtraBackup
+
+## 8.1 Overview
+
+Percona XtraBackup is a physical backup tool designed for supported MySQL-family servers. Compatibility depends on XtraBackup release and the target server family/version.
+
+It is commonly used for full and incremental backups of InnoDB-based databases.
+
+## 8.2 Verify version
+
+```bash
+xtrabackup --version
+```
+
+## 8.3 Full backup – conceptual example
+
+A common XtraBackup workflow uses a target directory:
+
+```bash
+xtrabackup \
+  --backup \
+  --target-dir=/backup/full \
+  --user=backup_user
+```
+
+Authentication should be supplied using a protected configuration or supported credential mechanism.
+
+## 8.4 Prepare a full backup
+
+```bash
+xtrabackup \
+  --prepare \
+  --target-dir=/backup/full
+```
+
+The exact prepare sequence and options depend on XtraBackup version.
+
+## 8.5 Incremental backup – conceptual example
+
+```bash
+xtrabackup \
+  --backup \
+  --target-dir=/backup/inc1 \
+  --incremental-basedir=/backup/full \
+  --user=backup_user
+```
+
+## 8.6 Apply incremental backups
+
+Incremental backups generally need to be applied to a prepared base in the correct sequence. The prepare procedure is version-specific. Preserve the original backup chain and follow the exact tool manual.
+
+## 8.7 Restore
+
+A typical prepared physical backup restore involves:
+1. Stop the target database.
+2. Ensure the target data directory is empty or safely staged.
+3. Confirm ownership and permissions.
+4. Use the supported copy-back or move-back operation.
+5. Restore required configuration and key material.
+6. Start the database.
+7. Validate logs, data and replication.
+
+Example command family:
+
+```bash
+xtrabackup --copy-back --target-dir=/backup/full
+```
+
+Do not run against a live or non-empty production data directory without a documented recovery plan.
+
+## 8.8 Compatibility caution
+
+XtraBackup versions support specific MySQL and Percona Server versions. MariaDB compatibility has changed over time and must not be assumed. Use MariaDB Backup for supported MariaDB deployments unless the exact XtraBackup release explicitly documents the required compatibility.
+
+# 9. MariaDB Backup
+
+## 9.1 Overview
+
+MariaDB Backup is MariaDB's physical backup utility for supported MariaDB Server versions. It is based on the XtraBackup lineage but has MariaDB-specific development and compatibility.
+
+## 9.2 Verify tool
+
+```bash
+mariadb-backup --version
+```
+
+## 9.3 Full backup – conceptual example
+
+```bash
+mariadb-backup \
+  --backup \
+  --target-dir=/backup/full \
+  --user=backup_user
+```
+
+Use a protected authentication configuration. Exact options depend on release.
+
+## 9.4 Prepare backup
+
+```bash
+mariadb-backup \
+  --prepare \
+  --target-dir=/backup/full
+```
+
+A physical backup generally needs its prepare phase before restore.
+
+## 9.5 Incremental backup – conceptual example
+
+```bash
+mariadb-backup \
+  --backup \
+  --target-dir=/backup/inc1 \
+  --incremental-basedir=/backup/full \
+  --user=backup_user
+```
+
+## 9.6 Incremental chain
+
+```text
+Full backup
+    |
+Incremental 1 (based on full)
+    |
+Incremental 2 (based on incremental 1)
+    |
+Prepare base and apply incrementals in order
+    |
+Restore prepared backup
+```
+
+Use the exact MariaDB Backup procedure for the installed release.
+
+## 9.7 Restore workflow
+
+```text
+Stop MariaDB
+    |
+Prepare backup chain
+    |
+Ensure target datadir is ready
+    |
+Copy back using mariadb-backup
+    |
+Set ownership and permissions
+    |
+Start MariaDB
+    |
+Validate databases and logs
+```
+
+## 9.8 Compatibility
+
+Confirm:
+- MariaDB server version.
+- MariaDB Backup version.
+- Storage engine support.
+- Encryption configuration.
+- Compression support.
+- Replication and GTID metadata.
+- Required prepare and restore steps.
+
+# 10. Full Database Backup
+
+## 10.1 Definition
+
+A full backup captures the defined backup scope at a point in time. It can be logical or physical.
+
+A full backup does not automatically mean the entire server environment is protected.
+
+## 10.2 Full logical backup
+
+```bash
+mariadb-dump \
+  --single-transaction \
+  --routines \
+  --triggers \
+  --events \
+  --all-databases \
+  | gzip -1 > /backup/full/all-databases.sql.gz
+```
+
+Use `mysqldump` for the corresponding MySQL environment.
+
+## 10.3 Full physical backup
+
+Use a supported physical tool such as MySQL Enterprise Backup, Percona XtraBackup or MariaDB Backup, depending on the server family and version.
+
+## 10.4 Full backup checklist
+
+- Confirm backup scope.
+- Confirm enough destination capacity.
+- Confirm database health.
+- Record server and tool versions.
+- Capture required replication metadata.
+- Protect credentials.
+- Run the backup.
+- Check exit status and logs.
+- Generate a checksum.
+- Encrypt and transfer.
+- Verify remote object or file.
+- Record backup catalog metadata.
+
+# 11. Incremental Backup
+
+## 11.1 Definition
+
+An incremental backup captures changes since a specified earlier backup or backup state, according to the tool's implementation.
+
+## 11.2 Example chain
+
+```text
+Sunday: Full
+Monday: Incremental 1
+Tuesday: Incremental 2
+Wednesday: Incremental 3
+```
+
+To recover Wednesday, the recovery process may need the full backup and every required incremental in the correct order.
+
+## 11.3 Advantages
+
+- Reduced backup data volume for low-change workloads.
+- Shorter backup windows in suitable environments.
+- Reduced transfer and storage consumption.
+
+## 11.4 Risks
+
+- More complex restore chain.
+- Dependency on every required incremental.
+- Chain corruption or missing backup can block recovery.
+- Tool-specific prepare requirements.
+- Retention must preserve complete chains.
+
+## 11.5 DBA practices
+
+- Monitor chain completeness.
+- Catalog each backup's parent.
+- Keep a known-good full backup.
+- Test the complete chain.
+- Avoid deleting a base backup while dependent incrementals remain.
+
+# 12. Differential Backup Concepts
+
+## 12.1 Definition
+
+A differential backup captures changes since the last full backup.
+
+Example:
+
+```text
+Sunday: Full
+Monday: Differential (changes since Sunday)
+Tuesday: Differential (changes since Sunday)
+Wednesday: Differential (changes since Sunday)
+```
+
+A restore typically needs the full backup plus the latest differential.
+
+## 12.2 Incremental versus differential
+
+| Area | Incremental | Differential |
+|---|---|---|
+| Change baseline | Previous backup or tool-defined state | Last full backup |
+| Backup size | Often grows with each chain step depending on workload | Often grows until next full |
+| Restore dependencies | Full plus required incrementals | Full plus selected differential |
+| Chain complexity | Usually higher | Usually simpler |
+| Tool support | Tool-specific | Not universally supported as a named mode |
+
+## 12.3 MySQL-family tool caution
+
+Do not assume a tool has a native differential mode simply because differential backups are a general backup concept. Some tools implement full and incremental workflows rather than a separate differential mode.
+
+# 13. Backup Compression
+
+## 13.1 Why compress backups?
+
+Compression can reduce:
+- Storage consumption.
+- Network transfer volume.
+- Backup archive size.
+
+It can increase:
+- CPU usage.
+- Backup duration.
+- Restore duration.
+
+## 13.2 Compress logical dump
+
+```bash
+mysqldump --single-transaction application_db \
+  | gzip -1 > application_db.sql.gz
+```
+
+For MariaDB:
+
+```bash
+mariadb-dump --single-transaction application_db \
+  | gzip -1 > application_db.sql.gz
+```
+
+## 13.3 Compression levels
+
+For gzip, lower compression levels usually favor speed, while higher levels favor smaller output. Benchmark using the actual workload and storage link.
+
+## 13.4 Verify compressed archive
+
+```bash
+gzip -t application_db.sql.gz
+```
+
+This checks gzip stream integrity, not whether the SQL can successfully restore.
+
+## 13.5 Physical backup compression
+
+Physical tools may provide built-in compression. Review tool documentation for:
+- Compression algorithm.
+- CPU overhead.
+- Parallelism.
+- Encryption interaction.
+- Restore compatibility.
+
+Do not double-compress already compressed backup data without measuring the benefit.
+
+# 14. Backup Encryption
+
+## 14.1 Why encrypt backups?
+
+Backups often contain complete production data, credentials, personal information and business records. Protect them at rest and in transit.
+
+## 14.2 Encryption layers
+
+- Database-native or backup-tool encryption.
+- File or archive encryption.
+- Object-storage server-side encryption.
+- Encrypted transport such as TLS or SSH.
+- Key-management and access-control policies.
+
+## 14.3 Example: encrypt a compressed logical dump
+
+Using GPG symmetric encryption:
+
+```bash
+gpg --symmetric \
+  --cipher-algo AES256 \
+  --output application_db.sql.gz.gpg \
+  application_db.sql.gz
+```
+
+Use a strong passphrase supplied securely. Avoid storing the passphrase in shell history or in the same directory as the backup.
+
+## 14.4 Decrypt
+
+```bash
+gpg --output application_db.sql.gz \
+  --decrypt application_db.sql.gz.gpg
+```
+
+Then test and restore the decompressed SQL through a controlled process.
+
+## 14.5 Key management
+
+- Store keys separately from backup data.
+- Restrict key access.
+- Maintain recovery access for authorized personnel.
+- Back up key material securely.
+- Test key recovery.
+- Rotate keys using a documented process.
+- Record key identifiers, not secret values, in the backup catalog.
+
+## 14.6 Encryption cautions
+
+If the encryption key is lost, a valid backup can become unrecoverable. If keys are stored beside backups without access separation, encryption may offer limited protection against storage compromise.
+
+# 15. Binary Log Backup
+
+## 15.1 What are binary logs?
+
+Binary logs record database events used for replication and point-in-time recovery. They are separate from InnoDB redo logs.
+
+Binary-log format, event content and retention behavior depend on server configuration and version.
+
+## 15.2 Check binary logging
+
+```sql
+SHOW VARIABLES LIKE 'log_bin';
+SHOW VARIABLES LIKE 'binlog_format';
+SHOW BINARY LOGS;
+```
+
+Some variables and output details vary by release.
+
+## 15.3 Identify current binary log
+
+```sql
+SHOW MASTER STATUS;
+```
+
+On newer MySQL releases, terminology and available commands may differ; use the version-matched documentation. MariaDB and MySQL commands are not guaranteed to be identical.
+
+## 15.4 Protect binary logs
+
+Binary logs must be:
+- Retained for the required recovery window.
+- Copied or archived to protected storage.
+- Kept in sequence.
+- Associated with the correct full backup.
+- Protected from accidental purge.
+- Monitored for disk consumption.
+
+## 15.5 Copying binary logs
+
+Use a controlled process that identifies completed log files and preserves ordering. Avoid copying a file while it is actively being written unless the selected capture method explicitly supports it.
+
+## 15.6 Binary log versus redo log
+
+| Feature | Binary log | InnoDB redo log |
+|---|---|---|
+| Primary purpose | Replication and point-in-time recovery | InnoDB crash recovery |
+| Scope | Server-level logged events | InnoDB page changes |
+| Typical retention | Configurable retention and archival | Managed internally by InnoDB |
+| Used as SQL event stream | Yes, with event-format considerations | No |
+| Manual deletion | Only through supported lifecycle controls | Never manually delete active files |
+
+# 16. Point-in-Time Recovery
+
+## 16.1 What is PITR?
+
+Point-in-time recovery restores a database to a selected moment by combining a suitable backup with subsequent binary-log events.
+
+It is useful when:
+- An application accidentally deletes records.
+- An incorrect update changes data.
+- A faulty deployment corrupts logical data.
+- Recovery to a time before an incident is required.
+
+## 16.2 PITR architecture
+
+```text
+Full Backup
+    |
+    +---- Binary Log 001
+    |
+    +---- Binary Log 002
+    |
+    +---- Binary Log 003
+              |
+        Recovery Target
+              |
+     Replay events up to target
+```
+
+## 16.3 Requirements
+
+- A valid full backup.
+- Complete binary logs from the backup recovery point.
+- Correct time, position or GTID information.
+- Compatible server and tool versions.
+- A controlled isolated restore target.
+- A known recovery target.
+- A tested event replay process.
+
+## 16.4 Restore full backup first
+
+Restore the chosen backup using the relevant logical or physical procedure. Confirm that the base backup is ready before replaying binary logs.
+
+## 16.5 Inspect binary logs
+
+MySQL and MariaDB commonly provide `mysqlbinlog`:
+
+```bash
+mysqlbinlog binlog.000123
+```
+
+Review output carefully. Binary logs can contain sensitive SQL and row data.
+
+## 16.6 Replay logs
+
+A simplified example:
+
+```bash
+mysqlbinlog binlog.000123 binlog.000124 \
+  | mysql
+```
+
+Use the correct client and event sequence for the target server family.
+
+## 16.7 Stop at a time
+
+Illustrative MySQL-style example:
+
+```bash
+mysqlbinlog \
+  --stop-datetime="2026-12-20 10:30:00" \
+  binlog.000123 binlog.000124 \
+  | mysql
+```
+
+Use the correct time zone and verify the utility's time interpretation. For precise recovery, position-based or GTID-aware procedures may be safer.
+
+## 16.8 Stop before a destructive event
+
+An event can be isolated using `mysqlbinlog` inspection and supported position/time filters. Do not guess positions. Verify event boundaries and test the replay on an isolated copy first.
+
+## 16.9 PITR checklist
+
+- Confirm backup start/end and coordinates.
+- Confirm all required binary logs exist.
+- Verify log sequence and integrity.
+- Determine the recovery target.
+- Restore to an isolated instance.
+- Replay only the required events.
+- Validate data and application behavior.
+- Document the final recovery point.
+
+# 17. Database Restore
+
+## 17.1 Restore planning
+
+Before restoring:
+- Confirm target server version and compatibility.
+- Confirm database name and destination.
+- Confirm sufficient disk and temporary space.
+- Confirm application downtime or isolation.
+- Preserve existing data.
+- Confirm backup integrity.
+- Confirm required credentials and keys.
+- Define validation and rollback steps.
+
+## 17.2 Restore logical SQL
+
+```bash
+mysql < application_db.sql
+```
+
+MariaDB:
+
+```bash
+mariadb < application_db.sql
+```
+
+## 17.3 Restore compressed SQL
+
+```bash
+gzip -dc application_db.sql.gz | mysql
+```
+
+## 17.4 Restore to a selected database
+
+If the dump contains statements that create or select a database, review them first. If it contains only table statements, create the destination database and specify it:
+
+```bash
+mysql application_db < application_db.sql
+```
+
+## 17.5 Physical restore
+
+Follow the exact tool workflow:
+1. Prepare backup.
+2. Stop target server.
+3. Stage or empty the target data directory safely.
+4. Copy back using the backup utility.
+5. Set correct ownership and permissions.
+6. Restore required configuration and keys.
+7. Start the database.
+8. Inspect error logs.
+9. Validate data and application access.
+
+## 17.6 Restore validation
+
+- Server starts cleanly.
+- Expected databases and tables exist.
+- Critical row counts are plausible.
+- Constraints and indexes are present.
+- Routines, triggers and events exist.
+- Application smoke tests pass.
+- Replication state is correct if applicable.
+- No unexplained errors appear in logs.
+
+# 18. Table-Level Restore
+
+## 18.1 Why table-level restore is useful
+
+A table-level restore can recover a selected object without replacing the entire database, depending on backup type and dependencies.
+
+## 18.2 Logical backup approach
+
+A logical backup can include a selected table:
+
+```bash
+mysqldump \
+  --single-transaction \
+  application_db orders \
+  > orders.sql
+```
+
+MariaDB:
+
+```bash
+mariadb-dump \
+  --single-transaction \
+  application_db orders \
+  > orders.sql
+```
+
+## 18.3 Restore to a staging database
+
+A safer approach is to restore into a separate database or isolated instance, validate the table, then copy or exchange data using a controlled method.
+
+Example:
+
+```sql
+CREATE DATABASE recovery_stage;
+```
+
+Restore the dump into the staging database by using a dump whose statements are appropriate for that target.
+
+## 18.4 Copy data into production
+
+A controlled SQL approach may use `INSERT INTO ... SELECT`, but first verify:
+- Column order and data types.
+- Primary and unique keys.
+- Foreign keys.
+- Triggers.
+- Generated columns.
+- Auto-increment behavior.
+- Application writes during recovery.
+
+## 18.5 Physical backup table recovery
+
+Physical table recovery may require extracting or importing a tablespace and is highly dependent on engine, server version and backup tool. It is not equivalent to copying an `.ibd` file.
+
+Use documented transportable-tablespace or tool-specific extraction procedures.
+
+## 18.6 Table restore caution
+
+Restoring a table may not restore related tables, routines, triggers, grants or application state. Validate dependencies before cutover.
+
+# 19. Cross-Server Restore
+
+## 19.1 Common use cases
+
+- Hardware replacement.
+- Data-center migration.
+- Disaster recovery site.
+- Development refresh.
+- Server consolidation.
+- Version upgrade or platform migration.
+
+## 19.2 Compatibility checks
+
+Check:
+- MySQL versus MariaDB family.
+- Source and target versions.
+- Storage engines.
+- Character sets and collations.
+- SQL modes.
+- Authentication plugins.
+- Definers and privileges.
+- Time zones.
+- Tablespace and encryption settings.
+- GTID and replication configuration.
+- Operating-system and filesystem constraints.
+
+## 19.3 Logical cross-server restore
+
+Logical dumps are often more portable than physical backups, but SQL syntax and feature compatibility still matter.
+
+## 19.4 Physical cross-server restore
+
+Use only supported source/target combinations documented by the physical backup tool. Do not assume a physical backup can be restored to a different major release or database family.
+
+## 19.5 Cross-server migration checklist
+
+1. Record source configuration and versions.
+2. Build the target server.
+3. Install compatible server and backup tools.
+4. Verify storage and security configuration.
+5. Restore to an isolated target.
+6. Validate schema and data.
+7. Test application connectivity.
+8. Rehearse replication or cutover.
+9. Define rollback.
+10. Cut over during the approved window.
+
+# 20. Backup Automation
+
+## 20.1 Automation objectives
+
+A backup automation process should:
+- Run on schedule.
+- Prevent overlapping jobs.
+- Fail clearly when a command fails.
+- Log start and completion.
+- Validate output.
+- Calculate checksums.
+- Encrypt and transfer.
+- Update backup catalog.
+- Alert on failure.
+- Enforce retention safely.
+
+## 20.2 Example logical backup script
+
+This example is a starting point for a MariaDB logical backup. It assumes a protected client option file, such as `/root/.my.cnf`, with appropriate permissions. Adapt paths, monitoring and retention to your environment.
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+BACKUP_DIR="/backup/mysql"
+DB_NAME="application_db"
+STAMP="$(date +'%Y%m%d_%H%M%S')"
+TMP_FILE="${BACKUP_DIR}/${DB_NAME}_${STAMP}.sql.gz.tmp"
+FINAL_FILE="${BACKUP_DIR}/${DB_NAME}_${STAMP}.sql.gz"
+LOG_FILE="/var/log/mysql-backup.log"
+
+mkdir -p "$BACKUP_DIR"
+chmod 700 "$BACKUP_DIR"
+
+exec >> "$LOG_FILE" 2>&1
+
+echo "[$(date -Is)] Backup started: ${DB_NAME}"
+
+cleanup() {
+    if [[ -f "$TMP_FILE" ]]; then
+        rm -f -- "$TMP_FILE"
+    fi
+}
+trap cleanup ERR INT TERM
+
+mariadb-dump \
+    --defaults-extra-file=/root/.my.cnf \
+    --single-transaction \
+    --routines \
+    --triggers \
+    --events \
+    "$DB_NAME" \
+    | gzip -1 > "$TMP_FILE"
+
+gzip -t "$TMP_FILE"
+test -s "$TMP_FILE"
+
+mv -- "$TMP_FILE" "$FINAL_FILE"
+sha256sum "$FINAL_FILE" > "${FINAL_FILE}.sha256"
+
+echo "[$(date -Is)] Backup completed: ${FINAL_FILE}"
+```
+
+Review shell behavior and error handling in your environment. In particular, `pipefail` is important so a failed dump command is not hidden by a successful compressor process.
+
+## 20.3 Protect credentials
+
+Use a restricted option file or supported secret-management system.
+
+Example file permissions:
+
+```bash
+sudo chown root:root /root/.my.cnf
+sudo chmod 600 /root/.my.cnf
+```
+
+Example option-file structure:
+
+```ini
+[client]
+user=backup_user
+password=REPLACE_WITH_SECRET
+host=localhost
+```
+
+Do not commit real passwords to source control or expose them in process arguments.
+
+## 20.4 Schedule with cron
+
+Example: run daily at 01:30.
+
+```cron
+30 1 * * * /usr/local/sbin/mysql-backup.sh
+```
+
+Ensure cron has the required environment, path and permissions. Use systemd timers or an orchestration platform if they better fit operational standards.
+
+## 20.5 Prevent overlapping jobs
+
+Use `flock` where available:
+
+```bash
+flock -n /run/lock/mysql-backup.lock \
+  /usr/local/sbin/mysql-backup.sh
+```
+
+## 20.6 Monitor backup jobs
+
+Monitor:
+- Last successful backup.
+- Backup duration.
+- Backup size.
+- Exit status.
+- Destination capacity.
+- Transfer completion.
+- Checksum validation.
+- Retention status.
+- Restore-test age.
+
+A file existing in the backup directory is not enough to prove success.
+
+# 21. Backup Validation
+
+## 21.1 Why validation matters
+
+Validation identifies incomplete, corrupted, missing or unusable backups before an incident.
+
+## 21.2 Validation layers
+
+1. Command exit status.
+2. File existence and non-zero size.
+3. Compression integrity.
+4. Checksum verification.
+5. Encryption/decryption test.
+6. Backup metadata review.
+7. Tool-specific prepare validation.
+8. Isolated restore test.
+9. Application-level validation.
+
+## 21.3 Check file
+
+```bash
+test -s /backup/application_db.sql.gz
+```
+
+## 21.4 Check gzip integrity
+
+```bash
+gzip -t /backup/application_db.sql.gz
+```
+
+## 21.5 Generate checksum
+
+```bash
+sha256sum /backup/application_db.sql.gz \
+  > /backup/application_db.sql.gz.sha256
+```
+
+Verify:
+
+```bash
+sha256sum -c /backup/application_db.sql.gz.sha256
+```
+
+Store checksum metadata in a protected location separate from the backup where practical.
+
+## 21.6 Validate encrypted backup
+
+Test decryption using authorized key access and verify the decrypted archive. Do not expose decrypted production data to an insecure temporary location.
+
+## 21.7 Restore testing
+
+At a defined interval:
+- Restore to an isolated host.
+- Confirm server startup.
+- Verify databases and key objects.
+- Run application checks.
+- Measure recovery time.
+- Record issues and remediation.
+
+## 21.8 Backup catalog
+
+Maintain:
+- Backup ID.
+- Source server.
+- Product and version.
+- Tool and version.
+- Backup type.
+- Start and finish time.
+- Size.
+- Checksum.
+- Encryption key identifier.
+- Base and incremental relationship.
+- Binary-log coordinates or GTID metadata.
+- Storage location.
+- Validation result.
+- Retention expiry.
+
+# 22. Backup Retention Policies
+
+## 22.1 What is retention?
+
+Retention defines how long backups and related logs must be preserved before they can be deleted under approved policy.
+
+## 22.2 Example retention schedule
+
+Illustrative policy only:
+
+| Backup type | Example retention |
+|---|---|
+| Daily backups | 14 days |
+| Weekly backups | 8 weeks |
+| Monthly backups | 12 months |
+| Binary logs | 14 days or required PITR window |
+| Pre-upgrade backups | Until upgrade validation and policy approval |
+| Legal or compliance archives | As defined by applicable policy |
+
+Actual retention must follow business, regulatory, legal and recovery requirements.
+
+## 22.3 Retention design
+
+Consider:
+- RPO and RTO.
+- Data growth.
+- Backup frequency.
+- Full/incremental dependencies.
+- Binary-log recovery window.
+- Legal hold.
+- Off-site copies.
+- Storage cost.
+- Encryption-key lifecycle.
+
+## 22.4 Safe deletion
+
+Before deleting a backup:
+- Confirm retention expiry.
+- Confirm no incremental depends on it.
+- Confirm another recovery path exists.
+- Confirm the backup catalog.
+- Confirm deletion authorization.
+- Preserve required logs and metadata.
+
+Do not use a simple age-based deletion rule that can remove a base backup still required by an incremental chain.
+
+# 23. Disaster Recovery Planning
+
+## 23.1 What is disaster recovery?
+
+Disaster recovery (DR) is the coordinated process of restoring database services after a major disruption.
+
+Potential events:
+- Server failure.
+- Storage failure.
+- Data-center outage.
+- Accidental deletion.
+- Corruption.
+- Ransomware.
+- Network isolation.
+- Human error.
+- Failed upgrade or migration.
+
+## 23.2 DR architecture options
+
+### Backup-based recovery
+
+Restore from protected backups and replay logs as required.
+
+### Replica-based recovery
+
+Promote a healthy replica when the architecture and failure conditions permit. Replication is not a substitute for backups because logical mistakes can replicate.
+
+### Secondary-site recovery
+
+Maintain a recovery environment in another location with protected backups and, where required, replication.
+
+## 23.3 DR runbook
+
+1. Declare the incident and assign an incident lead.
+2. Identify affected systems and recovery objective.
+3. Preserve evidence and avoid overwriting recoverable data.
+4. Select a verified backup and recovery point.
+5. Confirm binary-log availability.
+6. Prepare the recovery host.
+7. Restore and replay logs.
+8. Validate database consistency and application behavior.
+9. Update DNS, routing or application endpoints as approved.
+10. Monitor service and replication.
+11. Record recovery time and data-loss window.
+12. Complete a post-incident review.
+
+## 23.4 Backup security and ransomware resilience
+
+- Keep an off-site or isolated copy.
+- Use immutable or object-lock storage where appropriate.
+- Separate backup credentials from database administrator credentials.
+- Restrict delete permissions.
+- Encrypt backups.
+- Monitor unusual deletion and access activity.
+- Test recovery with clean systems and trusted software.
+- Protect keys and recovery documentation.
+
+## 23.5 DR testing
+
+Conduct tabletop exercises and technical restore tests. Test the actual recovery path, not only the backup creation job.
+
+# 24. RPO and RTO
+
+## 24.1 Recovery Point Objective (RPO)
+
+RPO is the maximum acceptable amount of data loss measured in time.
+
+Example:
+- RPO = 15 minutes.
+- A failure must not cause more than 15 minutes of data loss.
+
+RPO is influenced by backup frequency, binary-log archiving, replication and the ability to recover to a precise point.
+
+## 24.2 Recovery Time Objective (RTO)
+
+RTO is the target time to restore the service after an outage.
+
+Example:
+- RTO = 2 hours.
+- The service should be restored within two hours.
+
+RTO depends on infrastructure readiness, backup size, restore throughput, log replay, validation and application cutover.
+
+## 24.3 RPO versus RTO
+
+| Metric | Question | Example |
+|---|---|---|
+| RPO | How much data can we lose? | 15 minutes |
+| RTO | How long can the service be unavailable? | 2 hours |
+
+## 24.4 How backup design affects RPO
+
+- Daily full backup alone may imply a large potential data-loss window.
+- Frequent binary-log archival can support a smaller PITR window.
+- Replication can reduce recovery-point exposure but does not replace historical backups.
+- Missing or delayed log archival increases the real RPO.
+
+## 24.5 How restore design affects RTO
+
+- Larger databases take longer to restore.
+- Logical imports may be slower than physical restore.
+- Incremental chains can add preparation time.
+- Binary-log replay can be time-consuming.
+- Network and storage throughput matter.
+- Validation and application cutover must be included in RTO measurement.
+
+## 24.6 Define recovery targets
+
+Document targets for each service:
+
+| Service tier | Example RPO | Example RTO |
+|---|---:|---:|
+| Critical | 5–15 minutes | 1–2 hours |
+| Important | 1 hour | 4 hours |
+| Standard | 24 hours | 1 business day |
+
+These are illustrative planning examples, not recommended universal targets. Business owners must approve service-specific objectives.
+
+## 24.7 Measure actual recovery
+
+Record:
+- Incident start.
+- Recovery decision time.
+- Backup retrieval time.
+- Restore start and finish.
+- Log replay duration.
+- Validation duration.
+- Application cutover.
+- Service restored time.
+- Actual data-loss interval.
+
+Compare measured results with approved RPO and RTO.
+
+---
+
+# Practical DBA Labs
+
+Use a disposable MySQL or MariaDB environment. Never overwrite the only copy of production data.
+
+## Lab 1 – Build a backup inventory
+
+Record server family, exact version, database size, storage engines, binary-log status and backup destination.
+
+**Expected outcome:** A baseline backup architecture worksheet.
+
+## Lab 2 – Logical backup with mysqldump
+
+Create a test database and export it using `mysqldump`.
+
+**Expected outcome:** A readable SQL dump and documented options.
+
+## Lab 3 – Logical backup with mariadb-dump
+
+On MariaDB, export a test database with routines, triggers and events.
+
+**Expected outcome:** A MariaDB logical backup and tool-version record.
+
+## Lab 4 – Schema-only and data-only backup
+
+Create separate schema and data exports.
+
+**Expected outcome:** Understand logical dump filtering.
+
+## Lab 5 – Test mysqlpump lifecycle
+
+On a compatible MySQL 8.0 lab release, check whether `mysqlpump` is available and review its lifecycle status and options.
+
+**Expected outcome:** Document whether it is appropriate for an existing legacy environment.
+
+## Lab 6 – Compare physical backup tools
+
+Review the supported version matrices for MySQL Enterprise Backup, Percona XtraBackup and MariaDB Backup.
+
+**Expected outcome:** A compatibility matrix for the lab server.
+
+## Lab 7 – Full physical backup
+
+Run the physical backup tool supported by the lab server and record duration and size.
+
+**Expected outcome:** A completed physical backup with metadata.
+
+## Lab 8 – Prepare a physical backup
+
+Run the tool-specific prepare phase.
+
+**Expected outcome:** A backup ready for the documented restore process.
+
+## Lab 9 – Incremental backup chain
+
+Create a full backup and at least two incremental backups using a supported tool.
+
+**Expected outcome:** A complete and documented chain.
+
+## Lab 10 – Compression benchmark
+
+Create the same test logical dump using two gzip compression levels.
+
+**Expected outcome:** Compare elapsed time, CPU use and archive size.
+
+## Lab 11 – Encrypt a backup
+
+Encrypt a test archive using GPG and decrypt it in an isolated location.
+
+**Expected outcome:** Verify that key handling and decryption work.
+
+## Lab 12 – Binary-log inventory
+
+List binary logs, record current coordinates and inspect a test log with `mysqlbinlog`.
+
+**Expected outcome:** A log inventory and recovery metadata record.
+
+## Lab 13 – Point-in-time recovery
+
+Restore a test backup and replay binary logs to a selected time before a controlled test change.
+
+**Expected outcome:** Recover a known earlier database state.
+
+## Lab 14 – Table-level logical restore
+
+Dump one table, restore it to a staging database and compare schema and row counts.
+
+**Expected outcome:** A validated selected-table recovery workflow.
+
+## Lab 15 – Cross-server restore
+
+Restore a logical backup to a compatible second server.
+
+**Expected outcome:** A documented cross-server compatibility and validation checklist.
+
+## Lab 16 – Automate a backup
+
+Create a protected backup script with logging, error handling, compression and checksum generation.
+
+**Expected outcome:** A repeatable scheduled backup job.
+
+## Lab 17 – Backup validation
+
+Test file size, compression integrity and checksum, then perform a restore test.
+
+**Expected outcome:** A validation report that distinguishes archive checks from restore success.
+
+## Lab 18 – Retention simulation
+
+Create test backup files with dependency metadata and design a safe retention process.
+
+**Expected outcome:** A retention policy that preserves required incremental chains.
+
+## Lab 19 – DR tabletop exercise
+
+Simulate a database host failure and walk through the recovery runbook.
+
+**Expected outcome:** Identify missing credentials, dependencies and operational steps.
+
+## Lab 20 – Measure RPO and RTO
+
+Perform a test restore and record the recovery point and elapsed recovery time.
+
+**Expected outcome:** Measured recovery metrics compared with target objectives.
+
+---
+
+# Production DBA Backup Checklist
+
+## Architecture
+
+- [ ] Backup scope documented.
+- [ ] Logical and physical methods selected appropriately.
+- [ ] Tool compatibility checked against server version.
+- [ ] Backup schedule approved.
+- [ ] Binary-log retention supports the required PITR window.
+- [ ] Backup storage is separate from primary database storage where practical.
+
+## Execution
+
+- [ ] Backup account follows least privilege.
+- [ ] Credentials are protected.
+- [ ] Jobs prevent overlapping execution.
+- [ ] Exit status and logs are checked.
+- [ ] Backup files are non-empty.
+- [ ] Backup metadata and coordinates are recorded.
+- [ ] Checksums are generated.
+
+## Security
+
+- [ ] Backups encrypted at rest and in transit.
+- [ ] Keys stored separately and recoverably.
+- [ ] Backup access restricted.
+- [ ] Deletion rights restricted.
+- [ ] Off-site or isolated copy maintained.
+- [ ] Immutable retention considered for ransomware resilience.
+
+## Validation
+
+- [ ] Compression integrity checked.
+- [ ] Checksums verified.
+- [ ] Physical backup prepared where required.
+- [ ] Restore test performed on an isolated target.
+- [ ] Application-level checks completed.
+- [ ] Restore duration measured.
+- [ ] Recovery evidence retained.
+
+## Retention and DR
+
+- [ ] Retention policy approved.
+- [ ] Incremental dependencies protected.
+- [ ] Binary logs retained for required recovery period.
+- [ ] RPO and RTO defined by service.
+- [ ] DR runbook documented.
+- [ ] DR exercise scheduled.
+- [ ] Recovery contacts and escalation path available.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What is a database backup?
+
+A recoverable copy of database data and required metadata created to support restoration after loss, corruption or operational error.
+
+## 2. What is the difference between logical and physical backup?
+
+Logical backup exports database objects and data in a logical format. Physical backup captures database storage structures using a database-aware tool.
+
+## 3. What is mysqldump?
+
+A MySQL logical backup utility that exports SQL statements for database objects and data.
+
+## 4. What is mariadb-dump?
+
+MariaDB's logical dump utility for exporting databases and objects in a SQL-oriented format.
+
+## 5. What is mysqlpump?
+
+A parallel logical backup utility from the MySQL 8.0 tool family. It is a legacy/deprecated tool in newer MySQL 8.0 releases; check exact lifecycle status before use.
+
+## 6. What is MySQL Enterprise Backup?
+
+Oracle's commercial physical backup product for supported MySQL Enterprise environments.
+
+## 7. What is Percona XtraBackup?
+
+A physical backup tool for supported MySQL-family versions, with full and incremental backup workflows.
+
+## 8. What is MariaDB Backup?
+
+MariaDB's physical backup utility for supported MariaDB Server releases.
+
+## 9. What does `--single-transaction` do?
+
+It uses a transaction snapshot for a consistent logical backup of transactional tables such as InnoDB, subject to documented limitations including concurrent DDL and non-transactional tables.
+
+## 10. Does a logical dump include all server configuration?
+
+No. Server configuration, external keys, certificates and other host-level dependencies need separate protection.
+
+## 11. What is a full backup?
+
+A backup containing the complete defined backup scope at the backup point.
+
+## 12. What is an incremental backup?
+
+A backup containing changes since a prior backup state, as defined by the tool.
+
+## 13. What is a differential backup?
+
+A backup containing changes since the last full backup.
+
+## 14. What is the difference between incremental and differential backups?
+
+Incremental backups depend on a previous backup state or chain step. Differential backups are based on the last full backup.
+
+## 15. Why is backup compression used?
+
+To reduce backup storage and transfer size, trading CPU and potentially restore time.
+
+## 16. Why encrypt backups?
+
+They contain sensitive production information and must be protected against unauthorized access.
+
+## 17. What is a binary log?
+
+A server-level event log used for replication and point-in-time recovery workflows.
+
+## 18. What is the difference between redo and binary logs?
+
+Redo logs support InnoDB crash recovery. Binary logs record server events for replication and PITR.
+
+## 19. What is point-in-time recovery?
+
+Restoring a backup and replaying subsequent binary-log events to a selected recovery point.
+
+## 20. What is required for PITR?
+
+A valid base backup, complete required binary logs, recovery metadata and a tested replay procedure.
+
+## 21. Why should restore tests be performed?
+
+They prove that backups are usable and reveal missing keys, dependencies, compatibility problems and restore-time constraints.
+
+## 22. What is table-level restore?
+
+Recovering a selected table or object, often by restoring a logical dump or extracting data from a physical recovery environment.
+
+## 23. Can an `.ibd` file simply be copied to another server?
+
+No. Physical tablespace movement requires documented compatibility and import procedures.
+
+## 24. What should be checked before cross-server restore?
+
+Product family, version, storage engine, SQL features, collations, authentication, encryption, GTID and physical backup compatibility.
+
+## 25. Why automate backups?
+
+Automation improves consistency, scheduling, logging, monitoring and repeatability, provided failures are detected and restore tests are performed.
+
+## 26. What is a backup checksum?
+
+A cryptographic digest used to detect file changes or corruption during storage and transfer.
+
+## 27. Does a successful checksum prove a database backup is restorable?
+
+No. It proves the file matches the checksum. A restore test is still required.
+
+## 28. What is backup retention?
+
+The policy defining how long backups and related logs are kept.
+
+## 29. Why must incremental backup dependencies be tracked?
+
+A missing base or intermediate incremental can make the chain unusable.
+
+## 30. Why is replication not a backup?
+
+Logical mistakes and unwanted changes can replicate to replicas. Historical backups provide recovery points outside the live replication stream.
+
+## 31. What is disaster recovery?
+
+The coordinated process for restoring database services after a major disruption.
+
+## 32. What is RPO?
+
+Recovery Point Objective: the maximum acceptable data-loss interval measured in time.
+
+## 33. What is RTO?
+
+Recovery Time Objective: the target time to restore service after an outage.
+
+## 34. How do you reduce RPO?
+
+Use appropriate backup frequency, protect binary logs, archive logs reliably and consider replication while retaining independent backups.
+
+## 35. How do you reduce RTO?
+
+Improve restore throughput, maintain tested recovery infrastructure, automate procedures, reduce unnecessary restore-chain complexity and rehearse cutover.
+
+## 36. What is the danger of keeping backups only on the database server?
+
+A host, storage or ransomware incident can destroy both production data and backups.
+
+## 37. Why should encryption keys be stored separately?
+
+To reduce the chance that an attacker or unauthorized user who obtains the backup can also obtain its decryption key.
+
+## 38. What should be included in a backup catalog?
+
+Source, version, tool, backup type, timestamps, size, checksum, encryption metadata, chain dependencies, recovery coordinates and validation status.
+
+## 39. How do you recover from accidental deletion?
+
+Restore a suitable backup to an isolated environment, replay binary logs to a point before the deletion, validate the recovered data and transfer only the required objects or data.
+
+## 40. What proves disaster recovery readiness?
+
+A tested and documented recovery process that meets approved RPO and RTO objectives, not merely the existence of backup files.
+
+---
+
+# Recommended Learning Sequence
+
+1. Understand backup architecture and recovery requirements.
+2. Learn logical backup with `mysqldump` and `mariadb-dump`.
+3. Review `mysqlpump` as a legacy MySQL tool.
+4. Compare MySQL Enterprise Backup, Percona XtraBackup and MariaDB Backup.
+5. Practice full physical backup and prepare workflows.
+6. Build and restore incremental chains.
+7. Understand differential backup concepts.
+8. Compress and encrypt backups.
+9. Protect binary logs and recovery metadata.
+10. Perform point-in-time recovery.
+11. Practice database and table-level restore.
+12. Test cross-server restore compatibility.
+13. Automate, validate and monitor backups.
+14. Define retention and disaster recovery policies.
+15. Measure RPO and RTO through restore exercises.
+
+# Official Documentation and References
+
+## MySQL
+
+- [MySQL Reference Manual](https://dev.mysql.com/doc/refman/en/)
+- [mysqldump – A Database Backup Program](https://dev.mysql.com/doc/refman/en/mysqldump.html)
+- [mysqlpump – A Database Backup Program](https://dev.mysql.com/doc/refman/8.0/en/mysqlpump.html)
+- [MySQL Enterprise Backup](https://dev.mysql.com/doc/mysql-enterprise-backup/8.0/en/)
+- [Binary Log](https://dev.mysql.com/doc/refman/en/binary-log.html)
+- [mysqlbinlog – Utility for Processing Binary Log Files](https://dev.mysql.com/doc/refman/en/mysqlbinlog.html)
+- [Point-in-Time Recovery](https://dev.mysql.com/doc/refman/en/point-in-time-recovery.html)
+
+## Percona
+
+- [Percona XtraBackup Documentation](https://docs.percona.com/percona-xtrabackup/)
+
+## MariaDB
+
+- [MariaDB Server Documentation](https://mariadb.com/docs/server/)
+- [mariadb-dump](https://mariadb.com/docs/server/clients-and-utilities/backup-restore-and-import-clients/mariadb-dump/)
+- [MariaDB Backup](https://mariadb.com/docs/server/server-usage/backup-and-restore/mariadb-backup/)
+- [Binary Log](https://mariadb.com/docs/server/server-management/server-monitoring-logs/binary-log/)
+- [Point-in-Time Recovery](https://mariadb.com/docs/server/server-usage/backup-and-restore/point-in-time-recovery/)
+
+---
+
+**Module 07 complete – Backup and Recovery.**
+
+Next recommended module: **Module 08 – Replication and High Availability**, covering binary logging, replication architecture, source/replica setup, GTID, replication filters, lag monitoring, failover, semi-synchronous replication and recovery.

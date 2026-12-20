@@ -1,0 +1,1889 @@
+---
+title: Module 16 – PostgreSQL Advanced Administration
+description: Advanced PostgreSQL DBA reference covering partitioning, partition pruning and maintenance, foreign data wrappers, postgres_fdw, extensions, pgvector, full-text search, JSONB, large database operations, capacity planning and internals diagnostics.
+sidebar_position: 16
+---
+
+# Module 16 – PostgreSQL Advanced Administration
+
+## Module objectives
+
+This module develops the skills needed to administer PostgreSQL systems with complex data models, large data volumes, advanced search requirements and cross-database access.
+
+After completing this module, you should be able to:
+
+- Design and administer range, list and hash partitioned tables.
+- Explain partition pruning and validate it using execution plans.
+- Automate partition creation, retention and maintenance safely.
+- Configure and troubleshoot foreign data wrappers, especially `postgres_fdw`.
+- Manage extension lifecycle and compatibility.
+- Install and operate pgvector for vector search workloads.
+- Configure PostgreSQL full-text search.
+- Design JSONB storage and indexing strategies.
+- Operate and troubleshoot large PostgreSQL databases.
+- Estimate capacity and plan growth.
+- Use PostgreSQL system catalogs, statistics and diagnostic tools to investigate internals.
+
+> **Version note:** PostgreSQL features, catalog columns, extension versions and administrative commands vary by major release. Verify all procedures against the exact source and target versions. Examples assume a modern supported PostgreSQL release unless stated otherwise.
+
+## 1. Partitioning Architecture
+
+### 1.1 What is table partitioning?
+
+Partitioning divides one logical table into multiple physical child tables called partitions. Applications normally query and modify the parent table, while PostgreSQL routes rows to the appropriate partition according to the partition key and partition bounds.
+
+Partitioning can improve manageability and query performance for suitable workloads. It is not automatically faster than a well-designed non-partitioned table.
+
+### 1.2 Declarative partitioning
+
+PostgreSQL supports declarative partitioning using:
+
+- `RANGE`
+- `LIST`
+- `HASH`
+
+A partitioned parent table stores the partitioning definition. The actual rows are stored in child partitions.
+
+Example:
+
+```sql
+CREATE TABLE sales (
+    sale_id      bigint GENERATED ALWAYS AS IDENTITY,
+    sale_date    date NOT NULL,
+    customer_id  bigint NOT NULL,
+    amount       numeric(12,2) NOT NULL
+) PARTITION BY RANGE (sale_date);
+```
+
+Create partitions:
+
+```sql
+CREATE TABLE sales_2026_q1
+PARTITION OF sales
+FOR VALUES FROM ('2026-01-01') TO ('2026-04-01');
+
+CREATE TABLE sales_2026_q2
+PARTITION OF sales
+FOR VALUES FROM ('2026-04-01') TO ('2026-07-01');
+```
+
+Range lower bounds are inclusive and upper bounds are exclusive.
+
+### 1.3 Parent and child behavior
+
+- Queries can target the parent and access matching partitions.
+- Inserts into the parent are routed to the correct partition.
+- A row that does not match any partition causes an error unless a default partition is configured.
+- Indexes created on a partitioned parent are represented by corresponding indexes on partitions.
+- Each partition has its own physical storage and statistics.
+- Maintenance operations can be performed on individual partitions.
+
+### 1.4 Partition key design
+
+Choose a key that aligns with common query filters and data lifecycle.
+
+Typical examples:
+
+| Workload | Possible key |
+|---|---|
+| Time-series events | Event timestamp |
+| Billing records | Invoice date |
+| Regional records | Region code |
+| Tenant data | Tenant identifier |
+| Large uniformly distributed key space | Hash of tenant or entity ID |
+
+Evaluate:
+
+- Query predicates.
+- Insert distribution.
+- Data retention.
+- Partition count.
+- Index requirements.
+- Uniqueness requirements.
+- Operational maintenance.
+- Partition movement and archival.
+
+### 1.5 Partitioning limitations and design considerations
+
+- A query that does not constrain the partition key may scan many partitions.
+- Too many partitions increase planning and operational overhead.
+- Unique and primary-key constraints on partitioned tables have partition-key restrictions. In common declarative partitioning designs, a unique constraint must include all partition-key columns.
+- Foreign keys and partitioned-table capabilities have evolved across PostgreSQL releases; verify the exact target version.
+- Global unique indexes spanning all partitions are not generally provided in the same way as a conventional non-partitioned table.
+- Partitioning does not replace appropriate indexes within partitions.
+
+### 1.6 Inspect partition hierarchy
+
+```sql
+SELECT
+    parent.relname AS parent_table,
+    child.relname AS partition_name,
+    pg_get_expr(child.relpartbound, child.oid) AS partition_bound
+FROM pg_inherits AS inh
+JOIN pg_class AS parent ON parent.oid = inh.inhparent
+JOIN pg_class AS child ON child.oid = inh.inhrelid
+WHERE parent.relname = 'sales'
+ORDER BY child.relname;
+```
+
+A recursive hierarchy query may be required for nested partitioning.
+
+## 2. Range Partitioning
+
+### 2.1 When to use range partitioning
+
+Range partitioning is useful when rows are naturally grouped by an ordered value, such as:
+
+- Daily or monthly event timestamps.
+- Transaction dates.
+- Invoice dates.
+- Sequential numeric ranges.
+- Time-based telemetry.
+
+### 2.2 Monthly range partitions
+
+```sql
+CREATE TABLE application_events (
+    event_id      bigint GENERATED ALWAYS AS IDENTITY,
+    occurred_at   timestamptz NOT NULL,
+    tenant_id     bigint NOT NULL,
+    event_type    text NOT NULL,
+    payload       jsonb
+) PARTITION BY RANGE (occurred_at);
+```
+
+Create monthly partitions:
+
+```sql
+CREATE TABLE application_events_2026_01
+PARTITION OF application_events
+FOR VALUES FROM ('2026-01-01 00:00:00+00')
+TO ('2026-02-01 00:00:00+00');
+
+CREATE TABLE application_events_2026_02
+PARTITION OF application_events
+FOR VALUES FROM ('2026-02-01 00:00:00+00')
+TO ('2026-03-01 00:00:00+00');
+```
+
+Use a consistent timezone convention. For time-based partitioning, UTC boundaries are often easier to reason about across regions and daylight-saving transitions.
+
+### 2.3 Insert and query
+
+```sql
+INSERT INTO application_events
+    (occurred_at, tenant_id, event_type, payload)
+VALUES
+    ('2026-01-15 10:30:00+00', 101, 'login',
+     '{"source":"web"}');
+```
+
+Query with a partition-key predicate:
+
+```sql
+SELECT event_id, tenant_id, event_type
+FROM application_events
+WHERE occurred_at >= '2026-01-01 00:00:00+00'
+  AND occurred_at <  '2026-02-01 00:00:00+00';
+```
+
+### 2.4 Default partition
+
+A default partition stores rows that do not match an explicit partition:
+
+```sql
+CREATE TABLE application_events_default
+PARTITION OF application_events DEFAULT;
+```
+
+A default partition can prevent insert failures, but it can also hide missing future partitions. It must be monitored and drained before adding a new partition whose range overlaps rows in the default partition.
+
+### 2.5 Create a future partition safely
+
+A production partition-creation job should:
+
+1. Calculate the required boundary using a consistent timezone.
+2. Check whether the partition already exists.
+3. Verify the intended range does not overlap another partition.
+4. Check default-partition contents if one exists.
+5. Create the partition.
+6. Verify the partition bound and indexes.
+7. Alert if creation fails.
+
+Do not rely on an unreviewed script that blindly creates partitions.
+
+## 3. List Partitioning
+
+### 3.1 When to use list partitioning
+
+List partitioning separates rows by a finite set of values.
+
+Examples:
+
+- Country or region code.
+- Business unit.
+- Tenant group.
+- Transaction category.
+- Data classification.
+
+### 3.2 Example
+
+```sql
+CREATE TABLE customer_accounts (
+    account_id   bigint NOT NULL,
+    region_code  text NOT NULL,
+    customer_name text NOT NULL
+) PARTITION BY LIST (region_code);
+```
+
+Create partitions:
+
+```sql
+CREATE TABLE customer_accounts_apac
+PARTITION OF customer_accounts
+FOR VALUES IN ('IN', 'SG', 'AU');
+
+CREATE TABLE customer_accounts_europe
+PARTITION OF customer_accounts
+FOR VALUES IN ('DE', 'FR', 'NL');
+
+CREATE TABLE customer_accounts_other
+PARTITION OF customer_accounts DEFAULT;
+```
+
+### 3.3 Query and routing
+
+```sql
+INSERT INTO customer_accounts
+VALUES (1001, 'IN', 'Example Customer');
+
+SELECT *
+FROM customer_accounts
+WHERE region_code = 'IN';
+```
+
+### 3.4 List partition design risks
+
+- A high-cardinality key can create too many partitions.
+- New values may route to a default partition.
+- Changing a row's partition key can move it between partitions.
+- Region or tenant changes need clear business rules.
+- Default partition data must be checked before adding new list values.
+
+## 4. Hash Partitioning
+
+### 4.1 When to use hash partitioning
+
+Hash partitioning distributes rows across a fixed number of partitions based on a hash of the partition key.
+
+It can help spread data and write activity when there is no natural range or list boundary.
+
+### 4.2 Example
+
+```sql
+CREATE TABLE tenant_activity (
+    activity_id  bigint GENERATED ALWAYS AS IDENTITY,
+    tenant_id    bigint NOT NULL,
+    activity_at  timestamptz NOT NULL,
+    details      jsonb
+) PARTITION BY HASH (tenant_id);
+```
+
+Create four partitions:
+
+```sql
+CREATE TABLE tenant_activity_p0
+PARTITION OF tenant_activity
+FOR VALUES WITH (MODULUS 4, REMAINDER 0);
+
+CREATE TABLE tenant_activity_p1
+PARTITION OF tenant_activity
+FOR VALUES WITH (MODULUS 4, REMAINDER 1);
+
+CREATE TABLE tenant_activity_p2
+PARTITION OF tenant_activity
+FOR VALUES WITH (MODULUS 4, REMAINDER 2);
+
+CREATE TABLE tenant_activity_p3
+PARTITION OF tenant_activity
+FOR VALUES WITH (MODULUS 4, REMAINDER 3);
+```
+
+### 4.3 Hash partition characteristics
+
+- The modulus and remainders define the partition layout.
+- All partitions in a complete hash partition set must use a compatible modulus/remainder scheme.
+- Hash partitioning does not naturally support time-based retention.
+- A query filtering on the hash key can allow pruning.
+- Choosing a partition count requires workload and operational testing.
+
+### 4.4 Choosing a partition count
+
+Consider:
+
+- Total table size.
+- Expected growth.
+- Number of active tenants or keys.
+- Query planning overhead.
+- Maintenance concurrency.
+- Index count and size.
+- Operational tooling.
+
+Do not choose a large partition count merely because the server has many CPU cores.
+
+## 5. Partition Pruning
+
+### 5.1 What is partition pruning?
+
+Partition pruning allows PostgreSQL to skip partitions that cannot contain rows matching a query predicate.
+
+Pruning can happen during planning and, for suitable parameterized execution, during execution.
+
+### 5.2 Query with pruning opportunity
+
+```sql
+EXPLAIN
+SELECT *
+FROM application_events
+WHERE occurred_at >= '2026-02-01 00:00:00+00'
+  AND occurred_at <  '2026-03-01 00:00:00+00';
+```
+
+Inspect the plan for the partitions accessed and any `Subplans Removed` information where shown.
+
+### 5.3 Query without a useful partition predicate
+
+```sql
+EXPLAIN
+SELECT count(*)
+FROM application_events
+WHERE event_type = 'login';
+```
+
+If the partition key is not constrained, PostgreSQL may need to consider or scan many partitions.
+
+### 5.4 Runtime pruning
+
+Parameterized queries and prepared statements can sometimes use execution-time pruning. Validate the actual plan using representative parameter values.
+
+```sql
+PREPARE event_range(timestamptz, timestamptz) AS
+SELECT count(*)
+FROM application_events
+WHERE occurred_at >= $1
+  AND occurred_at < $2;
+
+EXPLAIN EXECUTE event_range(
+    '2026-02-01 00:00:00+00',
+    '2026-03-01 00:00:00+00'
+);
+```
+
+### 5.5 Pruning troubleshooting
+
+Check:
+
+- Whether the query constrains the partition key.
+- Whether data types match.
+- Whether implicit casts prevent useful reasoning.
+- Whether functions wrap the partition key.
+- Whether the query uses a broad range.
+- Whether prepared-statement behavior differs from literal SQL.
+- Whether the plan is custom or generic.
+- Whether all partitions are genuinely needed.
+
+Avoid rewriting a correct query solely to force pruning without measuring the result.
+
+### 5.6 Partition pruning settings
+
+```sql
+SHOW enable_partition_pruning;
+```
+
+Partition pruning is normally enabled. Disabling it is not a normal tuning solution.
+
+## 6. Partition Maintenance
+
+### 6.1 Maintenance activities
+
+- Create partitions before they are needed.
+- Verify future partition coverage.
+- Monitor default partition rows.
+- Analyze newly populated partitions.
+- Create and verify indexes.
+- Detach or archive expired partitions.
+- Drop expired partitions only after retention approval.
+- Monitor partition count and planning overhead.
+
+### 6.2 Inspect partition sizes
+
+```sql
+SELECT
+    c.oid::regclass AS partition_name,
+    pg_size_pretty(pg_total_relation_size(c.oid)) AS total_size,
+    pg_size_pretty(pg_relation_size(c.oid)) AS table_size,
+    pg_size_pretty(pg_indexes_size(c.oid)) AS index_size
+FROM pg_inherits AS i
+JOIN pg_class AS c ON c.oid = i.inhrelid
+WHERE i.inhparent = 'application_events'::regclass
+ORDER BY pg_total_relation_size(c.oid) DESC;
+```
+
+### 6.3 Analyze a partition
+
+```sql
+ANALYZE application_events_2026_01;
+```
+
+Autovacuum and auto-analyze also operate on partition relations, but partitioned parents and child partitions have distinct statistics considerations. Monitor both the parent and individual partitions.
+
+### 6.4 Detach a partition
+
+A partition can be detached from its parent and then archived or managed separately.
+
+```sql
+ALTER TABLE application_events
+DETACH PARTITION application_events_2026_01;
+```
+
+Where supported, `DETACH PARTITION ... CONCURRENTLY` can reduce blocking but has restrictions and transaction requirements. Consult the exact release documentation before using it.
+
+After detaching, verify that the table is no longer part of the parent hierarchy and that application queries no longer depend on it.
+
+### 6.5 Drop an expired partition
+
+```sql
+DROP TABLE application_events_2026_01;
+```
+
+This is destructive. Confirm retention, backup, legal hold and downstream reporting requirements before dropping.
+
+### 6.6 Partition maintenance automation
+
+A reliable automation design should include:
+
+- Idempotent creation.
+- Boundary validation.
+- Duplicate detection.
+- Default-partition checks.
+- Index verification.
+- Logging and alerting.
+- Least-privilege execution.
+- Dry-run support.
+- Failure notification.
+- A documented manual recovery procedure.
+
+## 7. Foreign Data Wrappers
+
+### 7.1 What is a Foreign Data Wrapper?
+
+A Foreign Data Wrapper (FDW) provides an interface for accessing data outside the local PostgreSQL table storage system.
+
+A foreign table resembles a regular table to SQL clients, but its data is accessed through an FDW implementation.
+
+Use cases include:
+
+- Accessing another PostgreSQL database.
+- Querying remote relational systems.
+- Integrating external data sources.
+- Migration and reporting.
+- Federated query patterns.
+
+### 7.2 Core FDW objects
+
+| Object | Purpose |
+|---|---|
+| Foreign data wrapper | Defines the access implementation |
+| Foreign server | Describes a remote data source |
+| User mapping | Maps local users to remote credentials |
+| Foreign table | Defines the remote table interface |
+| Foreign schema import | Creates local definitions from remote metadata |
+
+### 7.3 Inspect FDW objects
+
+```sql
+SELECT * FROM pg_foreign_data_wrapper;
+SELECT * FROM pg_foreign_server;
+SELECT * FROM pg_user_mappings;
+```
+
+Be careful when inspecting user mappings: credentials are sensitive and should not be exposed in operational reports.
+
+### 7.4 FDW performance considerations
+
+- Network latency.
+- Remote server load.
+- Predicate and join pushdown.
+- Row estimate quality.
+- Batch and fetch size.
+- Transaction behavior.
+- Connection lifecycle.
+- Remote indexing.
+- Data transfer volume.
+
+An FDW query is not automatically equivalent in performance to a local table query.
+
+## 8. postgres_fdw
+
+### 8.1 What is postgres_fdw?
+
+`postgres_fdw` is PostgreSQL's built-in extension for accessing tables in other PostgreSQL databases.
+
+It can push suitable filters, projections and joins to the remote server, reducing data transfer when the query is planned appropriately.
+
+### 8.2 Install the extension
+
+```sql
+CREATE EXTENSION IF NOT EXISTS postgres_fdw;
+```
+
+The extension must be available in the PostgreSQL installation.
+
+### 8.3 Create a foreign server
+
+```sql
+CREATE SERVER reporting_source
+FOREIGN DATA WRAPPER postgres_fdw
+OPTIONS (
+    host 'remote-db.example.internal',
+    port '5432',
+    dbname 'source_db',
+    sslmode 'verify-full'
+);
+```
+
+Configure TLS trust and hostname validation correctly. The remote host must present a certificate trusted by the client and valid for the hostname.
+
+### 8.4 Create a user mapping
+
+```sql
+CREATE USER MAPPING FOR reporting_user
+SERVER reporting_source
+OPTIONS (
+    user 'remote_readonly',
+    password 'REPLACE_WITH_SECRET'
+);
+```
+
+Use a secret-management process for credentials. Avoid committing passwords to SQL files or shell history. Restrict remote privileges to the minimum required.
+
+### 8.5 Create a foreign table manually
+
+```sql
+CREATE FOREIGN TABLE remote_customers (
+    customer_id bigint,
+    customer_name text,
+    region_code text
+)
+SERVER reporting_source
+OPTIONS (
+    schema_name 'public',
+    table_name 'customers'
+);
+```
+
+The local column definitions must match the remote table's types and semantics.
+
+### 8.6 Import a foreign schema
+
+```sql
+CREATE SCHEMA remote_public;
+
+IMPORT FOREIGN SCHEMA public
+LIMIT TO (customers, orders)
+FROM SERVER reporting_source
+INTO remote_public;
+```
+
+Review imported definitions and permissions before granting application access.
+
+### 8.7 Query remote data
+
+```sql
+SELECT customer_id, customer_name
+FROM remote_public.customers
+WHERE region_code = 'IN';
+```
+
+Use `EXPLAIN (VERBOSE)` to inspect remote SQL where supported by the plan output:
+
+```sql
+EXPLAIN (VERBOSE, COSTS)
+SELECT customer_id, customer_name
+FROM remote_public.customers
+WHERE region_code = 'IN';
+```
+
+### 8.8 Pushdown and performance
+
+`postgres_fdw` can push down supported operations, but not every expression or join is eligible.
+
+Improve performance by:
+
+- Filtering remote data early.
+- Selecting only required columns.
+- Creating suitable indexes on the remote database.
+- Checking remote query plans directly.
+- Reviewing network latency.
+- Tuning fetch and batch behavior based on measurement.
+- Avoiding unnecessary repeated remote scans.
+
+### 8.9 Important operational considerations
+
+- Remote availability affects local query availability.
+- Remote credentials need rotation and secure storage.
+- Network partitions can cause query failures or delays.
+- Transaction semantics and isolation across servers need careful review.
+- Foreign tables are not a substitute for a data replication architecture.
+- Avoid unbounded remote queries from interactive application paths.
+
+### 8.10 Remove FDW objects
+
+Drop foreign tables before removing dependent server objects:
+
+```sql
+DROP FOREIGN TABLE IF EXISTS remote_public.customers;
+DROP USER MAPPING IF EXISTS FOR reporting_user SERVER reporting_source;
+DROP SERVER IF EXISTS reporting_source CASCADE;
+```
+
+`CASCADE` can remove dependent objects. Review dependencies before using it.
+
+## 9. Database Extensions
+
+### 9.1 Extension architecture
+
+An extension packages related database objects and, in some cases, native shared libraries.
+
+An extension may provide:
+
+- Functions and operators.
+- Data types.
+- Index access methods or operator classes.
+- Background workers.
+- Hooks into PostgreSQL.
+- Additional monitoring or search capabilities.
+
+### 9.2 Common extensions
+
+| Extension | Typical purpose |
+|---|---|
+| `pg_stat_statements` | SQL workload statistics |
+| `pgcrypto` | Cryptographic functions |
+| `pg_trgm` | Trigram similarity and indexing |
+| `uuid-ossp` | UUID generation functions |
+| `hstore` | Key/value storage |
+| `postgres_fdw` | Remote PostgreSQL access |
+| PostGIS | Spatial and geographic data |
+| pgvector | Vector data and similarity search |
+
+### 9.3 Inventory installed extensions
+
+```sql
+SELECT
+    e.extname,
+    e.extversion,
+    n.nspname AS schema_name
+FROM pg_extension AS e
+JOIN pg_namespace AS n ON n.oid = e.extnamespace
+ORDER BY e.extname;
+```
+
+### 9.4 Available extensions
+
+```sql
+SELECT
+    name,
+    default_version,
+    installed_version,
+    comment
+FROM pg_available_extensions
+ORDER BY name;
+```
+
+Availability does not mean the extension is approved or compatible with the application's workload.
+
+### 9.5 Extension lifecycle
+
+Typical lifecycle:
+
+1. Review purpose and security.
+2. Verify PostgreSQL major-version support.
+3. Install compatible operating-system packages if needed.
+4. Review required shared libraries and preload settings.
+5. Create the extension in the intended database.
+6. Validate ownership and privileges.
+7. Monitor resource and query impact.
+8. Apply supported extension updates.
+9. Remove only after dependency review.
+
+### 9.6 Security controls
+
+- Install only approved extensions.
+- Restrict who can create extensions.
+- Review extension source and package provenance.
+- Keep native libraries patched.
+- Review `SECURITY DEFINER` functions.
+- Use least-privilege roles.
+- Monitor extension changes.
+- Test upgrades in a representative environment.
+
+## 10. pgvector Administration
+
+### 10.1 What is pgvector?
+
+pgvector is a PostgreSQL extension that adds a vector data type and similarity-search capabilities. It allows applications to store embeddings alongside relational data.
+
+Typical use cases:
+
+- Semantic search.
+- Retrieval-augmented generation (RAG).
+- Similar document retrieval.
+- Product or content recommendations.
+- Similarity matching.
+
+pgvector is an extension, not a complete embedding-generation or RAG platform. Applications or external services typically generate embeddings.
+
+### 10.2 Installation and activation
+
+Install a pgvector package compatible with the PostgreSQL major version and operating system. Then enable it in the target database:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+
+SELECT extname, extversion
+FROM pg_extension
+WHERE extname = 'vector';
+```
+
+### 10.3 Create a vector table
+
+Example using a 3-dimensional vector for demonstration:
+
+```sql
+CREATE TABLE document_embeddings (
+    document_id bigint PRIMARY KEY,
+    content text NOT NULL,
+    embedding vector(3)
+);
+```
+
+Production embedding dimensions must match the selected model and application contract.
+
+### 10.4 Insert sample vectors
+
+```sql
+INSERT INTO document_embeddings
+    (document_id, content, embedding)
+VALUES
+    (1, 'PostgreSQL database administration', '[1,2,3]'),
+    (2, 'Linux system administration', '[2,3,4]'),
+    (3, 'Database query optimization', '[1,1,2]');
+```
+
+These vectors are illustrative only and are not meaningful model embeddings.
+
+### 10.5 Similarity operators
+
+Common pgvector operators include:
+
+| Operator | Meaning |
+|---|---|
+| `<->` | L2 (Euclidean) distance |
+| `<#>` | Negative inner product |
+| `<=>` | Cosine distance |
+| `<+>` | L1 distance |
+
+Example nearest-neighbor query:
+
+```sql
+SELECT
+    document_id,
+    content,
+    embedding <=> '[1,2,3]' AS cosine_distance
+FROM document_embeddings
+ORDER BY embedding <=> '[1,2,3]'
+LIMIT 5;
+```
+
+Choose the distance operator that matches the embedding model and retrieval design.
+
+### 10.6 Exact search and approximate search
+
+Exact search evaluates distances across the candidate rows. Approximate nearest-neighbor indexes can reduce latency for large datasets, with a trade-off involving recall, index size and build/maintenance cost.
+
+Common index methods:
+
+- HNSW
+- IVFFlat
+
+### 10.7 HNSW index
+
+```sql
+CREATE INDEX document_embeddings_hnsw
+ON document_embeddings
+USING hnsw (embedding vector_cosine_ops);
+```
+
+HNSW uses a graph structure to support approximate nearest-neighbor search. It can provide strong recall/latency characteristics but may require substantial memory and build time.
+
+Review parameters supported by the installed pgvector release, including `m` and `ef_construction`. Query-time search behavior can be influenced by `hnsw.ef_search`.
+
+Example:
+
+```sql
+SET hnsw.ef_search = 100;
+```
+
+Higher search effort can improve recall but may increase query latency.
+
+### 10.8 IVFFlat index
+
+```sql
+CREATE INDEX document_embeddings_ivfflat
+ON document_embeddings
+USING ivfflat (embedding vector_cosine_ops)
+WITH (lists = 100);
+```
+
+IVFFlat divides vectors into lists. Its effectiveness depends on representative data and appropriate list/probe settings.
+
+Example query setting:
+
+```sql
+SET ivfflat.probes = 10;
+```
+
+The correct list and probe values depend on dataset size, workload and recall targets. Benchmark them using representative vectors.
+
+### 10.9 Vector index operations
+
+Monitor:
+
+- Index size.
+- Build duration.
+- Insert/update rate.
+- Query latency.
+- Recall against exact search.
+- Memory usage.
+- Vacuum and reindex needs.
+- Data distribution and embedding-model changes.
+
+Use `EXPLAIN (ANALYZE, BUFFERS)` carefully. It executes the query and can consume production resources.
+
+### 10.10 Vector data lifecycle
+
+Maintain metadata with each embedding:
+
+- Model name and version.
+- Embedding dimension.
+- Creation timestamp.
+- Source document version.
+- Tenant or access scope.
+- Chunking strategy.
+- Status and deletion policy.
+
+When the embedding model changes, vectors from different models or dimensions may not be comparable. Plan re-embedding and index migration.
+
+### 10.11 Multi-tenant vector search
+
+Always enforce tenant and authorization filters. A nearest-neighbor result must not expose another tenant's private content.
+
+Test how filters interact with approximate index scans and recall. For highly selective filters, consider partitioning, partial indexes or other designs supported by the installed pgvector release. Validate with real query plans and security tests.
+
+## 11. Full-Text Search Administration
+
+### 11.1 PostgreSQL full-text search
+
+PostgreSQL full-text search (FTS) provides tokenization, normalization, dictionaries, ranking and indexed text retrieval.
+
+Core types:
+
+- `tsvector`: normalized searchable document representation.
+- `tsquery`: normalized search query.
+
+### 11.2 Basic search
+
+```sql
+SELECT
+    to_tsvector('english', 'PostgreSQL provides full text search')
+    @@ to_tsquery('english', 'postgresql & search');
+```
+
+### 11.3 Search table design
+
+```sql
+CREATE TABLE knowledge_articles (
+    article_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    title text NOT NULL,
+    body text NOT NULL,
+    search_vector tsvector
+);
+```
+
+Populate a search vector:
+
+```sql
+UPDATE knowledge_articles
+SET search_vector =
+    setweight(to_tsvector('english', coalesce(title, '')), 'A')
+    ||
+    setweight(to_tsvector('english', coalesce(body, '')), 'B');
+```
+
+### 11.4 GIN index
+
+```sql
+CREATE INDEX knowledge_articles_search_idx
+ON knowledge_articles
+USING gin (search_vector);
+```
+
+GIN is commonly used for full-text search. Index choice should be tested against update rate, index size and query patterns.
+
+### 11.5 Query and ranking
+
+```sql
+SELECT
+    article_id,
+    title,
+    ts_rank(search_vector, query) AS rank
+FROM knowledge_articles,
+     plainto_tsquery('english', 'postgres database tuning') AS query
+WHERE search_vector @@ query
+ORDER BY rank DESC
+LIMIT 20;
+```
+
+### 11.6 Search query functions
+
+- `to_tsquery`: accepts PostgreSQL tsquery syntax.
+- `plainto_tsquery`: converts plain terms into an AND-style query.
+- `phraseto_tsquery`: creates phrase-oriented query semantics.
+- `websearch_to_tsquery`: accepts a web-search-like syntax.
+
+Example:
+
+```sql
+SELECT websearch_to_tsquery(
+    'english',
+    '"database performance" OR PostgreSQL -mysql'
+);
+```
+
+### 11.7 Dictionaries and configurations
+
+Inspect configurations:
+
+```sql
+SELECT cfgname
+FROM pg_ts_config
+ORDER BY cfgname;
+```
+
+Inspect dictionaries:
+
+```sql
+SELECT dictname, dictinitoption
+FROM pg_ts_dict
+ORDER BY dictname;
+```
+
+Language configuration affects stemming, stop words and token normalization. Test with actual content and user search terms.
+
+### 11.8 Generated search vector
+
+A stored generated column can keep a search vector synchronized:
+
+```sql
+CREATE TABLE articles (
+    article_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    title text NOT NULL,
+    body text NOT NULL,
+    search_vector tsvector GENERATED ALWAYS AS (
+        setweight(to_tsvector('english', coalesce(title, '')), 'A')
+        ||
+        setweight(to_tsvector('english', coalesce(body, '')), 'B')
+    ) STORED
+);
+
+CREATE INDEX articles_search_idx
+ON articles USING gin (search_vector);
+```
+
+Check generated-column restrictions for the target version and ensure the chosen expressions are immutable.
+
+### 11.9 FTS operations and tuning
+
+- Monitor index size and write overhead.
+- Use the correct language configuration.
+- Keep search expressions consistent with indexed expressions.
+- Review ranking and result quality.
+- Consider highlighting only after matching rows are selected.
+- Test phrase and punctuation behavior.
+- Avoid building huge search vectors from unnecessary fields.
+
+## 12. JSONB Storage and Indexing
+
+### 12.1 JSON and JSONB
+
+PostgreSQL provides `json` and `jsonb` types.
+
+- `json` stores the original JSON text representation.
+- `jsonb` stores a decomposed binary representation designed for efficient processing and indexing.
+
+For many query-heavy applications, JSONB is the practical default. JSONB does not preserve whitespace or object-key order in the same way as the original input text.
+
+### 12.2 Create a JSONB table
+
+```sql
+CREATE TABLE application_documents (
+    document_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    tenant_id bigint NOT NULL,
+    document_type text NOT NULL,
+    attributes jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+```
+
+### 12.3 Insert JSONB
+
+```sql
+INSERT INTO application_documents
+    (tenant_id, document_type, attributes)
+VALUES
+    (101, 'profile',
+     '{"name":"Example","skills":["PostgreSQL","Linux"],"active":true}');
+```
+
+### 12.4 Extract values
+
+```sql
+SELECT
+    document_id,
+    attributes ->> 'name' AS name,
+    attributes -> 'skills' AS skills
+FROM application_documents;
+```
+
+Operators:
+
+| Operator | Purpose |
+|---|---|
+| `->` | Get JSON/JSONB object field or array element |
+| `->>` | Get field or element as text |
+| `#>` | Get JSON value at a path |
+| `#>>` | Get text value at a path |
+| `@>` | Contains |
+| `?` | Top-level key or array element exists |
+| `?|` | Any listed key/element exists |
+| `?&` | All listed keys/elements exist |
+
+### 12.5 Containment query
+
+```sql
+SELECT *
+FROM application_documents
+WHERE attributes @> '{"active":true}'::jsonb;
+```
+
+### 12.6 GIN index
+
+```sql
+CREATE INDEX application_documents_attributes_gin
+ON application_documents
+USING gin (attributes);
+```
+
+The default JSONB GIN operator class supports a broad set of operations. `jsonb_path_ops` can provide a smaller or more efficient index for supported containment/path operations but supports fewer operators.
+
+```sql
+CREATE INDEX application_documents_attributes_path_gin
+ON application_documents
+USING gin (attributes jsonb_path_ops);
+```
+
+Do not create both indexes automatically. Select based on the actual query operators and benchmark results.
+
+### 12.7 Expression index
+
+For frequent lookup of a particular key:
+
+```sql
+CREATE INDEX application_documents_name_idx
+ON application_documents ((attributes ->> 'name'));
+```
+
+Query using a matching expression:
+
+```sql
+SELECT *
+FROM application_documents
+WHERE attributes ->> 'name' = 'Example';
+```
+
+### 12.8 JSONB design principles
+
+Use JSONB for flexible or semi-structured attributes, not as a reason to put every relational field into one document.
+
+Prefer ordinary columns for:
+
+- Frequently filtered identifiers.
+- Join keys.
+- Strongly constrained business attributes.
+- Frequently updated fields.
+- Fields requiring conventional foreign keys and uniqueness.
+
+Avoid unbounded JSON documents and uncontrolled schema variation. Define validation at the application or database boundary.
+
+### 12.9 JSONB update behavior
+
+An update to a JSONB value creates a new row version and can generate substantial WAL and index maintenance. Frequently changing a large JSONB document may be expensive.
+
+Example:
+
+```sql
+UPDATE application_documents
+SET attributes = jsonb_set(
+    attributes,
+    '{active}',
+    'false'::jsonb,
+    true
+)
+WHERE document_id = 1;
+```
+
+Measure update frequency, row size, TOAST behavior and GIN index write cost.
+
+## 13. Large Database Management
+
+### 13.1 Large database challenges
+
+Large databases introduce operational complexity in:
+
+- Backup and restore duration.
+- WAL generation and retention.
+- Vacuum and index maintenance.
+- Replication lag.
+- Query planning and execution.
+- Storage throughput and latency.
+- Schema changes.
+- Major upgrades.
+- Capacity and growth management.
+
+### 13.2 Database and relation inventory
+
+Database sizes:
+
+```sql
+SELECT
+    datname,
+    pg_size_pretty(pg_database_size(datname)) AS size
+FROM pg_database
+WHERE datallowconn
+ORDER BY pg_database_size(datname) DESC;
+```
+
+Largest relations:
+
+```sql
+SELECT
+    schemaname,
+    relname,
+    pg_size_pretty(pg_total_relation_size(relid)) AS total_size,
+    pg_size_pretty(pg_relation_size(relid)) AS heap_size,
+    pg_size_pretty(pg_indexes_size(relid)) AS indexes_size
+FROM pg_stat_user_tables
+ORDER BY pg_total_relation_size(relid) DESC
+LIMIT 50;
+```
+
+### 13.3 Table and index growth
+
+Capture periodic size snapshots in a monitoring database or external time-series system. Current size alone does not provide a growth rate.
+
+Track:
+
+- Total database size.
+- Largest table and index sizes.
+- Daily and weekly growth.
+- WAL generation.
+- Temporary-file volume.
+- Backup size and duration.
+- Archive storage.
+- Replication slot retention.
+
+### 13.4 Vacuum and transaction ID safety
+
+Monitor transaction ID age:
+
+```sql
+SELECT
+    datname,
+    age(datfrozenxid) AS xid_age,
+    current_setting('autovacuum_freeze_max_age')::bigint
+        AS autovacuum_freeze_max_age
+FROM pg_database
+ORDER BY age(datfrozenxid) DESC;
+```
+
+Inspect relation-level freeze age:
+
+```sql
+SELECT
+    n.nspname,
+    c.relname,
+    age(c.relfrozenxid) AS xid_age
+FROM pg_class AS c
+JOIN pg_namespace AS n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'm')
+ORDER BY age(c.relfrozenxid) DESC
+LIMIT 30;
+```
+
+Transaction ID wraparound protection is critical. Never disable autovacuum globally as a workaround. Investigate long-running transactions, old snapshots, replication slots and vacuum progress.
+
+### 13.5 Vacuum progress
+
+```sql
+SELECT *
+FROM pg_stat_progress_vacuum;
+```
+
+For other operations, inspect the appropriate progress views supported by the installed release, such as index creation, analyze, base backup and copy progress views.
+
+### 13.6 WAL and replication slot retention
+
+```sql
+SELECT
+    slot_name,
+    slot_type,
+    active,
+    restart_lsn,
+    confirmed_flush_lsn,
+    wal_status
+FROM pg_replication_slots;
+```
+
+Some columns vary by PostgreSQL version. Check the installed version's catalog documentation.
+
+A replication slot can retain WAL and consume disk when a consumer is inactive. Do not drop a slot until its purpose and downstream recovery implications are understood.
+
+### 13.7 Large-table operations
+
+For large tables:
+
+- Prefer controlled, measured maintenance.
+- Schedule blocking DDL carefully.
+- Use concurrent index operations where appropriate.
+- Monitor WAL and replication during bulk operations.
+- Consider partitioning when lifecycle or query patterns justify it.
+- Use batching for large data changes.
+- Avoid long transactions.
+- Verify backup and restore throughput.
+
+### 13.8 Large database backup planning
+
+Plan for:
+
+- Backup throughput and parallelism.
+- WAL archive throughput.
+- Restore hardware capacity.
+- Network bandwidth.
+- Object-storage request and retrieval time.
+- Temporary space.
+- Backup verification.
+- Restore rehearsal at realistic scale.
+
+A backup that completes successfully but cannot be restored within the RTO is not an adequate recovery design.
+
+## 14. Capacity Planning
+
+### 14.1 Capacity planning inputs
+
+Gather:
+
+- Current database and relation sizes.
+- Daily/weekly growth.
+- Peak connection count.
+- Query throughput and latency.
+- CPU utilization.
+- Memory usage.
+- Storage latency and IOPS.
+- WAL generation rate.
+- Replication lag.
+- Backup and restore performance.
+- Retention policy.
+- Planned application growth.
+
+### 14.2 Storage projection
+
+A simple estimate:
+
+```text
+Projected data size =
+Current data size + (Average daily growth × Number of days)
+```
+
+Include more than heap data:
+
+- Indexes.
+- TOAST.
+- WAL.
+- Temporary files.
+- Backups.
+- Logs.
+- Replication retention.
+- Maintenance workspace.
+- Filesystem reserve.
+
+Example: if measured database growth averages 8 GB/day, a 90-day linear estimate adds approximately 720 GB. This is a planning estimate, not a guaranteed forecast.
+
+### 14.3 Growth calculation
+
+```sql
+SELECT
+    pg_size_pretty(pg_database_size(current_database()))
+        AS current_database_size;
+```
+
+Store this value periodically. Calculate growth from timestamped samples outside the single query.
+
+### 14.4 Connection capacity
+
+```sql
+SHOW max_connections;
+
+SELECT
+    count(*) AS current_connections,
+    current_setting('max_connections')::int AS max_connections
+FROM pg_stat_activity;
+```
+
+Plan connections across applications, pools, monitoring, administration, replication and reserved access. Increasing `max_connections` increases resource requirements and is not a substitute for pooling.
+
+### 14.5 Memory planning
+
+Review:
+
+- `shared_buffers`
+- `work_mem`
+- `maintenance_work_mem`
+- `autovacuum_work_mem`
+- `effective_cache_size`
+- Backend process count
+- Parallel workers
+- Operating-system page cache
+
+`work_mem` can be allocated per sort or hash operation and can multiply across concurrent queries and workers. Do not calculate memory as if each connection can use only one `work_mem` allocation.
+
+### 14.6 CPU planning
+
+Measure:
+
+- Peak CPU utilization.
+- Run queue and load.
+- Query parallelism.
+- Context switching.
+- CPU time by top SQL.
+- Background maintenance activity.
+
+High CPU can be caused by inefficient queries, excessive concurrency, poor estimates, unnecessary serialization or expensive expressions—not only insufficient cores.
+
+### 14.7 Storage planning
+
+Evaluate:
+
+- Random read IOPS.
+- Sequential throughput.
+- Latency percentiles.
+- Queue depth.
+- Filesystem capacity.
+- WAL write behavior.
+- Data and WAL separation where beneficial.
+- Backup network and storage performance.
+
+Use representative workload tests. Synthetic sequential throughput alone does not predict database performance.
+
+### 14.8 Capacity alerting
+
+Set warning and critical thresholds for:
+
+- Filesystem free space.
+- WAL filesystem free space.
+- Database growth.
+- Connection saturation.
+- Replication slot retained WAL.
+- Backup storage.
+- CPU and memory pressure.
+- Storage latency.
+- Transaction ID age.
+
+Alert thresholds should include time-to-exhaustion estimates where possible.
+
+## 15. PostgreSQL Internals and Diagnostics
+
+### 15.1 Internal architecture review
+
+Important PostgreSQL internals include:
+
+- Postmaster and backend processes.
+- Shared memory and local memory.
+- Shared buffers.
+- WAL buffers and WAL files.
+- Heap pages and tuples.
+- Index pages.
+- TOAST storage.
+- Free Space Map (FSM).
+- Visibility Map (VM).
+- System catalogs.
+- MVCC snapshots and transaction IDs.
+- Background writer, checkpointer and WAL writer.
+- Autovacuum launcher and workers.
+
+### 15.2 Process inspection
+
+```bash
+ps -ef | grep '[p]ostgres'
+```
+
+Review process activity and operating-system resource usage:
+
+```bash
+top -H
+pidstat -p ALL 1 5
+```
+
+Map database sessions to process IDs:
+
+```sql
+SELECT
+    pid,
+    backend_type,
+    usename,
+    datname,
+    state,
+    wait_event_type,
+    wait_event,
+    left(query, 200) AS query_text
+FROM pg_stat_activity
+ORDER BY backend_type, pid;
+```
+
+The exact columns available depend on the PostgreSQL release.
+
+### 15.3 Wait-event diagnostics
+
+```sql
+SELECT
+    wait_event_type,
+    wait_event,
+    count(*) AS sessions
+FROM pg_stat_activity
+WHERE wait_event IS NOT NULL
+GROUP BY wait_event_type, wait_event
+ORDER BY sessions DESC;
+```
+
+Wait events describe what a backend is waiting for. Interpret them together with query, transaction age, locks and system metrics.
+
+### 15.4 Query diagnostics
+
+```sql
+EXPLAIN (COSTS, VERBOSE)
+SELECT *
+FROM public.orders
+WHERE customer_id = 1001;
+```
+
+For runtime analysis:
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, VERBOSE)
+SELECT *
+FROM public.orders
+WHERE customer_id = 1001;
+```
+
+`EXPLAIN ANALYZE` executes the statement. For modifying statements, use a controlled transaction only when rollback is safe and side effects are understood.
+
+### 15.5 Statistics views
+
+Useful views include:
+
+- `pg_stat_activity`
+- `pg_stat_database`
+- `pg_stat_user_tables`
+- `pg_stat_user_indexes`
+- `pg_stat_replication`
+- `pg_stat_wal_receiver`
+- `pg_stat_archiver`
+- `pg_stat_bgwriter` on releases where it contains relevant background-writer/checkpoint statistics
+- `pg_stat_checkpointer` on PostgreSQL 17 and later
+- `pg_stat_progress_vacuum`
+- `pg_stat_progress_create_index`
+
+Check the exact version's monitoring documentation because view definitions change.
+
+### 15.6 System catalog inspection
+
+Examples:
+
+```sql
+SELECT
+    oid,
+    relname,
+    relkind,
+    relpages,
+    reltuples
+FROM pg_class
+WHERE relname = 'orders';
+```
+
+Inspect columns:
+
+```sql
+SELECT
+    attnum,
+    attname,
+    format_type(atttypid, atttypmod) AS data_type,
+    attnotnull
+FROM pg_attribute
+WHERE attrelid = 'public.orders'::regclass
+  AND attnum > 0
+  AND NOT attisdropped
+ORDER BY attnum;
+```
+
+Inspect constraints:
+
+```sql
+SELECT
+    conname,
+    contype,
+    pg_get_constraintdef(oid)
+FROM pg_constraint
+WHERE conrelid = 'public.orders'::regclass;
+```
+
+System catalog fields are implementation details. Prefer documented catalog interfaces and avoid relying on undocumented internal fields in long-lived automation.
+
+### 15.7 Page-level diagnostics
+
+The `pageinspect` extension provides functions for examining PostgreSQL page structures. It is intended for advanced diagnostics and should be used carefully.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pageinspect;
+```
+
+Example inspection of a relation's first heap page:
+
+```sql
+SELECT *
+FROM heap_page_items(
+    get_raw_page('public.orders', 0)
+);
+```
+
+Page inspection can expose low-level storage details and may require elevated privileges. Do not use it as a routine substitute for supported monitoring views.
+
+### 15.8 Relation file mapping
+
+```sql
+SELECT
+    'public.orders'::regclass AS relation,
+    pg_relation_filepath('public.orders'::regclass) AS relation_path;
+```
+
+This returns a PostgreSQL-managed path relative to the data directory. Do not modify or delete relation files directly.
+
+### 15.9 WAL inspection
+
+Use supported PostgreSQL tools and functions for WAL diagnostics. `pg_waldump` can inspect WAL records from appropriate WAL files, but it is a specialist tool and output depends on PostgreSQL version and record type.
+
+Never edit or remove WAL files manually.
+
+### 15.10 Internals troubleshooting approach
+
+Use a layered diagnostic method:
+
+1. Confirm user-visible symptoms.
+2. Identify affected databases and sessions.
+3. Inspect query and wait events.
+4. Check locks and transaction age.
+5. Review planner estimates and execution.
+6. Check memory, CPU, disk and network.
+7. Review WAL, checkpoints and replication.
+8. Check vacuum and transaction ID age.
+9. Review logs and recent changes.
+10. Form a testable hypothesis.
+11. Apply the smallest safe correction.
+12. Measure before and after.
+
+## Practical DBA Labs
+
+Use a disposable lab cluster. Do not use destructive examples against production.
+
+### Lab 1 – Build a range-partitioned table
+
+1. Create a range-partitioned event table.
+2. Create monthly partitions.
+3. Insert rows across multiple months.
+4. Query one month.
+5. Inspect the plan with `EXPLAIN`.
+6. Confirm which partitions are accessed.
+
+Deliverable: partition DDL and query-plan evidence.
+
+### Lab 2 – Create list partitions
+
+1. Create a table partitioned by region.
+2. Create partitions for selected region codes.
+3. Add a default partition.
+4. Insert known and unknown region codes.
+5. Query each region.
+6. Document how new region values will be introduced.
+
+Deliverable: list-partition design and change procedure.
+
+### Lab 3 – Create hash partitions
+
+1. Create a hash-partitioned tenant table.
+2. Create four partitions.
+3. Insert a representative sample.
+4. Inspect row distribution.
+5. Query using the partition key.
+6. Compare with a query that does not constrain the key.
+
+Deliverable: distribution and pruning report.
+
+### Lab 4 – Test partition pruning
+
+1. Run a query with a narrow partition-key range.
+2. Run a query without the partition key.
+3. Compare `EXPLAIN` output.
+4. Test a prepared statement.
+5. Record planning and execution time.
+6. Explain why partitions were or were not pruned.
+
+Deliverable: partition-pruning analysis.
+
+### Lab 5 – Partition lifecycle management
+
+1. Create future partitions.
+2. Inspect partition bounds and sizes.
+3. Analyze a partition.
+4. Detach an expired test partition.
+5. Verify hierarchy changes.
+6. Drop only the disposable test partition.
+
+Deliverable: partition lifecycle runbook.
+
+### Lab 6 – Configure postgres_fdw
+
+1. Create two test PostgreSQL databases.
+2. Enable `postgres_fdw` on the local database.
+3. Create a remote server.
+4. Create a least-privilege remote user.
+5. Create a user mapping.
+6. Import selected foreign tables.
+7. Query remote data.
+8. Inspect `EXPLAIN VERBOSE`.
+9. Test remote unavailability.
+
+Deliverable: secure FDW configuration and troubleshooting notes.
+
+### Lab 7 – Extension inventory
+
+1. List installed extensions.
+2. List available extensions.
+3. Record versions.
+4. Identify extensions requiring shared preload.
+5. Review compatibility with a target major version.
+6. Create an extension register.
+
+Deliverable: extension governance register.
+
+### Lab 8 – pgvector search
+
+1. Install a compatible pgvector package in the lab.
+2. Enable the extension.
+3. Create a vector table.
+4. Insert sample vectors.
+5. Run exact cosine-distance search.
+6. Create an HNSW index.
+7. Compare exact and approximate query plans.
+8. Measure latency and recall using a representative dataset.
+
+Deliverable: vector search benchmark. Use real model-generated embeddings for meaningful application evaluation.
+
+### Lab 9 – Full-text search
+
+1. Create an article table.
+2. Populate a `tsvector`.
+3. Create a GIN index.
+4. Search using `plainto_tsquery`.
+5. Test phrase and web-search query functions.
+6. Compare ranking.
+7. Review language dictionary behavior.
+
+Deliverable: FTS design and query examples.
+
+### Lab 10 – JSONB indexing
+
+1. Create a JSONB table.
+2. Insert representative documents.
+3. Test containment and key extraction.
+4. Create a GIN index.
+5. Create an expression index.
+6. Compare query plans.
+7. Measure update cost.
+
+Deliverable: JSONB indexing recommendation.
+
+### Lab 11 – Large database diagnostics
+
+1. Inventory database and relation sizes.
+2. Identify largest tables and indexes.
+3. Inspect transaction ID age.
+4. Review vacuum progress.
+5. Inspect replication slots.
+6. Review WAL and disk usage.
+7. Prepare a risk summary.
+
+Deliverable: large-database health report.
+
+### Lab 12 – Capacity forecast
+
+1. Capture database size.
+2. Record repeated daily measurements.
+3. Calculate observed growth.
+4. Estimate 30-, 90- and 365-day storage needs.
+5. Include WAL, backups and maintenance space.
+6. Review CPU, memory and I/O metrics.
+7. Propose alert thresholds.
+
+Deliverable: capacity forecast with assumptions.
+
+### Lab 13 – Internals diagnostics
+
+1. Inspect active sessions and wait events.
+2. Identify a controlled blocking transaction.
+3. Inspect the blocker and blocked session.
+4. Capture an execution plan.
+5. Inspect relation and index metadata.
+6. Review vacuum and checkpoint statistics.
+7. Write a diagnostic summary.
+
+Deliverable: evidence-based incident analysis.
+
+## Production DBA Checklists
+
+### Partitioning checklist
+
+- [ ] Partition key matches query and lifecycle requirements.
+- [ ] Partition boundaries are correct and non-overlapping.
+- [ ] Future partitions are created in advance.
+- [ ] Default partition is monitored.
+- [ ] Indexes exist on required partitions.
+- [ ] Partition pruning is validated.
+- [ ] Retention and archival are approved.
+- [ ] Partition count is monitored.
+
+### FDW checklist
+
+- [ ] Remote endpoint and TLS verified.
+- [ ] Least-privilege remote role configured.
+- [ ] Credentials stored securely.
+- [ ] User mappings reviewed.
+- [ ] Foreign table definitions validated.
+- [ ] Pushdown and query plans inspected.
+- [ ] Remote failure behavior tested.
+- [ ] Network latency and timeouts monitored.
+
+### pgvector checklist
+
+- [ ] Extension build matches PostgreSQL version.
+- [ ] Embedding dimension and model version recorded.
+- [ ] Distance metric matches model design.
+- [ ] Index type selected by benchmark.
+- [ ] Recall and latency measured.
+- [ ] Tenant and authorization filters enforced.
+- [ ] Re-embedding process documented.
+- [ ] Backup and restore tested.
+
+### Large database checklist
+
+- [ ] Database and relation growth tracked.
+- [ ] WAL and replication slot retention monitored.
+- [ ] Transaction ID age monitored.
+- [ ] Vacuum health reviewed.
+- [ ] Backup and restore duration measured.
+- [ ] Storage latency and capacity monitored.
+- [ ] Large DDL and maintenance rehearsed.
+- [ ] Capacity forecast reviewed regularly.
+
+## Common advanced administration mistakes
+
+| Mistake | Risk | Better practice |
+|---|---|---|
+| Partitioning without a workload reason | More complexity without benefit | Benchmark against a non-partitioned design |
+| Creating excessive partitions | Planning and maintenance overhead | Choose a measured partition granularity |
+| Relying on default partitions indefinitely | Missing future partitions go unnoticed | Alert on default-partition rows |
+| Assuming partition pruning always happens | Queries may scan many partitions | Validate representative plans |
+| Treating FDW as local storage | Remote latency and failure affect queries | Design for network and remote availability |
+| Using broad remote credentials | Excessive access | Use dedicated least-privilege mappings |
+| Installing unreviewed extensions | Security and upgrade risk | Govern extension packages and versions |
+| Assuming pgvector generates embeddings | Missing application capability | Generate embeddings with an appropriate model |
+| Building ANN indexes without recall tests | Poor retrieval quality | Compare with exact search |
+| Indexing every JSONB document with GIN | Write and storage overhead | Index only measured query patterns |
+| Treating JSONB as a replacement for relational design | Weak constraints and expensive updates | Keep stable business fields relational |
+| Ignoring transaction ID age | Wraparound risk | Monitor freeze age and vacuum |
+| Deleting PostgreSQL files manually | Data corruption | Use PostgreSQL-supported operations |
+| Forecasting only table heap size | Underestimates capacity | Include indexes, WAL, backups and reserve |
+
+## Suggested learning sequence
+
+1. Learn declarative partitioning architecture.
+2. Build range, list and hash partitions.
+3. Validate partition pruning with execution plans.
+4. Automate partition lifecycle in a test environment.
+5. Configure `postgres_fdw` between two lab clusters.
+6. Review extension lifecycle and compatibility.
+7. Install and benchmark pgvector.
+8. Build a full-text search design.
+9. Compare JSONB GIN and expression indexes.
+10. Perform large-database diagnostics.
+11. Build a capacity forecast from measured data.
+12. Use system views and catalogs to investigate a simulated performance issue.
+
+## Official documentation
+
+Always select the documentation version matching your PostgreSQL installation.
+
+- PostgreSQL documentation: https://www.postgresql.org/docs/
+- Table partitioning: https://www.postgresql.org/docs/current/ddl-partitioning.html
+- Foreign data: https://www.postgresql.org/docs/current/ddl-foreign-data.html
+- `postgres_fdw`: https://www.postgresql.org/docs/current/postgres-fdw.html
+- Extension packaging: https://www.postgresql.org/docs/current/extend-extensions.html
+- Monitoring statistics: https://www.postgresql.org/docs/current/monitoring-stats.html
+- JSON types: https://www.postgresql.org/docs/current/datatype-json.html
+- Full-text search: https://www.postgresql.org/docs/current/textsearch.html
+- System catalogs: https://www.postgresql.org/docs/current/catalogs.html
+- pgvector project: https://github.com/pgvector/pgvector
+
+## Module completion criteria
+
+You have completed this module when you can:
+
+- Design and operate range, list and hash partitioned tables.
+- Demonstrate partition pruning with execution plans.
+- Perform partition creation, detachment and retention safely.
+- Configure and troubleshoot `postgres_fdw`.
+- Inventory and manage PostgreSQL extensions.
+- Operate pgvector and measure approximate-search quality.
+- Configure full-text search and ranking.
+- Design JSONB indexes based on real query patterns.
+- Diagnose large-database vacuum, WAL and storage risks.
+- Produce a capacity forecast.
+- Use PostgreSQL statistics and catalogs to investigate internals.

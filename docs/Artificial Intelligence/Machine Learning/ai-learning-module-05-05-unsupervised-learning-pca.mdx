@@ -1,0 +1,378 @@
+---
+title: Module 05.05 – Unsupervised Learning and Dimensionality Reduction
+description: Learn K-Means, hierarchical clustering, DBSCAN and Principal Component Analysis with practical examples.
+sidebar_position: 5
+---
+
+# Module 05.05 – Unsupervised Learning and Dimensionality Reduction
+
+## 1. Learning objectives
+
+- Explain clustering and the role of similarity measures.
+- Understand K-Means and its limitations.
+- Interpret hierarchical clustering and dendrograms.
+- Explain DBSCAN, density, noise and core points.
+- Understand PCA and principal components.
+- Scale and prepare data appropriately.
+- Evaluate unsupervised results without assuming clusters are ground truth.
+
+## 2. Unsupervised learning overview
+
+Unsupervised learning identifies structure in data without a supplied target label. It is useful for exploration, segmentation, anomaly discovery and representation learning.
+
+This module covers:
+- Clustering: grouping similar observations.
+- Dimensionality reduction: representing observations with fewer dimensions.
+
+Clustering results depend on feature selection, scaling, distance measure and algorithm settings. A cluster is a mathematical grouping, not automatically a meaningful business category.
+
+## 3. K-Means Clustering
+
+K-Means partitions observations into `k` clusters. It represents each cluster by a centroid and assigns each observation to the nearest centroid.
+
+### 3.1 Algorithm steps
+
+1. Choose the number of clusters `k`.
+2. Initialise `k` centroids.
+3. Assign each observation to its nearest centroid.
+4. Recalculate each centroid as the mean of its assigned observations.
+5. Repeat assignment and update until convergence or an iteration limit.
+
+The algorithm seeks to minimise within-cluster sum of squared distances.
+
+```text
+Choose k -> Initialise centroids -> Assign points
+     ^                                  |
+     |                                  v
+     +--------- Update centroids <------+
+                  |
+                  v
+              Converged?
+```
+
+### 3.2 Important parameters
+
+- `n_clusters`: number of clusters.
+- `init`: centroid initialisation method.
+- `n_init`: number of initialisations.
+- `max_iter`: maximum iterations.
+- `random_state`: reproducibility.
+
+K-Means can converge to a local solution. Multiple initialisations help reduce sensitivity to initial centroids.
+
+### 3.3 Choosing k
+
+Common exploratory methods:
+- **Elbow method:** plot within-cluster sum of squares against k and look for a bend.
+- **Silhouette score:** compare within-cluster cohesion with separation from other clusters.
+- **Domain usefulness:** inspect whether groups lead to meaningful and actionable segments.
+
+The elbow may not be clear. A high silhouette score does not guarantee business usefulness.
+
+### 3.4 Python example
+
+```python
+from sklearn.datasets import load_iris
+from sklearn.preprocessing import StandardScaler
+from sklearn.cluster import KMeans
+from sklearn.metrics import silhouette_score
+
+X, _ = load_iris(return_X_y=True)
+X_scaled = StandardScaler().fit_transform(X)
+
+for k in range(2, 7):
+    model = KMeans(n_clusters=k, n_init="auto", random_state=42)
+    labels = model.fit_predict(X_scaled)
+    print(k, model.inertia_, silhouette_score(X_scaled, labels))
+```
+
+In a real evaluation, fit the scaler only on the data being analysed. If using a pipeline for a repeatable workflow, include preprocessing and clustering together.
+
+### 3.5 Limitations
+
+- Requires choosing k in advance.
+- Sensitive to feature scale and outliers.
+- Works best when clusters are reasonably compact and roughly spherical under the chosen distance.
+- Can struggle with clusters of different densities or non-convex shapes.
+- Results can vary with initialisation.
+
+## 4. Hierarchical Clustering
+
+Hierarchical clustering creates a nested grouping structure. Agglomerative clustering starts with each observation as its own cluster and repeatedly merges clusters.
+
+### 4.1 Linkage methods
+
+| Linkage | How cluster distance is defined |
+|---|---|
+| Single | Minimum pairwise distance |
+| Complete | Maximum pairwise distance |
+| Average | Average pairwise distance |
+| Ward | Merge that produces the smallest increase in within-cluster variance |
+
+Single linkage can create chaining. Complete linkage tends to favour compact clusters. Ward linkage is commonly used with Euclidean geometry and variance-based grouping.
+
+### 4.2 Dendrogram
+
+A dendrogram is a tree diagram showing the sequence and distance of merges. Cutting the dendrogram at a chosen height produces a set of clusters.
+
+The cut height should be chosen with domain understanding and validation, not merely by appearance.
+
+### 4.3 Python example
+
+```python
+from sklearn.datasets import load_iris
+from sklearn.preprocessing import StandardScaler
+from sklearn.cluster import AgglomerativeClustering
+from sklearn.metrics import silhouette_score
+
+X, _ = load_iris(return_X_y=True)
+X_scaled = StandardScaler().fit_transform(X)
+
+model = AgglomerativeClustering(
+    n_clusters=3,
+    linkage="ward"
+)
+labels = model.fit_predict(X_scaled)
+
+print("Silhouette:", silhouette_score(X_scaled, labels))
+```
+
+For a dendrogram, SciPy's `scipy.cluster.hierarchy.linkage` and `dendrogram` functions can be used. Be mindful that a full pairwise-distance structure can become expensive for large datasets.
+
+## 5. DBSCAN
+
+DBSCAN (Density-Based Spatial Clustering of Applications with Noise) groups observations in dense regions and marks points in sparse regions as noise.
+
+Unlike K-Means, DBSCAN does not require a fixed number of clusters and can discover non-spherical cluster shapes.
+
+### 5.1 Key concepts
+
+- **Epsilon (`eps`):** neighbourhood radius.
+- **Min samples (`min_samples`):** minimum number of observations in an epsilon neighbourhood for a point to be considered core.
+- **Core point:** has enough nearby observations.
+- **Border point:** lies within the neighbourhood of a core point but is not itself core.
+- **Noise point:** does not belong to a density-connected cluster.
+
+### 5.2 Python example
+
+```python
+from sklearn.datasets import make_moons
+from sklearn.preprocessing import StandardScaler
+from sklearn.cluster import DBSCAN
+import numpy as np
+
+X, _ = make_moons(n_samples=500, noise=0.06, random_state=42)
+X_scaled = StandardScaler().fit_transform(X)
+
+model = DBSCAN(eps=0.25, min_samples=5)
+labels = model.fit_predict(X_scaled)
+
+print("Cluster labels:", np.unique(labels))
+print("Noise points:", np.sum(labels == -1))
+```
+
+DBSCAN label `-1` means noise. It does not mean a normal business class with a negative identifier.
+
+### 5.3 Parameter selection
+
+`eps` is sensitive to scale. Standardise or otherwise transform features where appropriate. A k-distance plot can help investigate candidate `eps` values. Try a range and inspect cluster count, noise proportion and domain usefulness.
+
+### 5.4 Limitations
+
+- A single density threshold can struggle when clusters have very different densities.
+- Results can be sensitive to `eps` and `min_samples`.
+- High-dimensional distances can become less informative.
+- Scaling and feature selection are important.
+
+## 6. Comparing clustering algorithms
+
+| Property | K-Means | Hierarchical | DBSCAN |
+|---|---|---|---|
+| Must specify cluster count? | Yes | Often choose a cut or count | No |
+| Cluster shape | Compact, centroid-based | Depends on linkage | Density-connected shapes |
+| Noise handling | No explicit noise class | No standard noise class | Yes |
+| Scale sensitivity | High | Depends on distance | High |
+| Large dataset suitability | Often good | Can be expensive | Depends on implementation/data |
+| Main tuning | k, initialisation | Linkage, distance, cut | eps, min_samples |
+
+## 7. Principal Component Analysis (PCA)
+
+PCA is a linear dimensionality-reduction method. It transforms correlated features into a new set of orthogonal directions called principal components.
+
+The first component captures the greatest possible variance under the linear projection constraint. Each following component captures the greatest remaining variance while being orthogonal to earlier components.
+
+### 7.1 Why use PCA?
+
+- Reduce the number of dimensions.
+- Compress correlated features.
+- Visualise high-dimensional observations in two or three dimensions.
+- Reduce noise in some settings.
+- Create compact inputs for downstream models.
+
+PCA is not a feature-selection method in the ordinary sense: components are combinations of original features.
+
+### 7.2 Variance explained
+
+Each principal component explains a proportion of the dataset's variance. Cumulative explained variance helps decide how many components to retain.
+
+A high retained variance percentage does not guarantee that predictive information is preserved. Low-variance directions can sometimes contain important target information.
+
+### 7.3 Scaling before PCA
+
+PCA is affected by feature variance. If features have different units or scales, standardisation is often appropriate. If all features are naturally comparable and their scale is meaningful, scaling decisions should be made deliberately.
+
+### 7.4 Python example
+
+```python
+from sklearn.datasets import load_iris
+from sklearn.preprocessing import StandardScaler
+from sklearn.decomposition import PCA
+
+X, y = load_iris(return_X_y=True)
+
+X_scaled = StandardScaler().fit_transform(X)
+pca = PCA(n_components=2)
+X_2d = pca.fit_transform(X_scaled)
+
+print("Original shape:", X.shape)
+print("Reduced shape:", X_2d.shape)
+print("Explained variance:", pca.explained_variance_ratio_)
+print("Cumulative:", pca.explained_variance_ratio_.sum())
+```
+
+For a production predictive pipeline, place StandardScaler and PCA inside a Scikit-learn Pipeline so they are fitted only on the training fold.
+
+## 8. Clustering evaluation
+
+Unsupervised evaluation is more difficult because true labels may not exist.
+
+Internal metrics:
+- **Silhouette score:** compares how close a point is to its own cluster versus other clusters.
+- **Davies-Bouldin index:** compares within-cluster scatter with separation; lower is generally better.
+- **Calinski-Harabasz index:** ratio of between-cluster dispersion to within-cluster dispersion; higher is generally better.
+
+External metrics can be used when trusted reference labels exist, but labels must not be used to tune a supposedly unsupervised result without clearly stating that evaluation design.
+
+Also inspect:
+- Cluster sizes.
+- Feature profiles.
+- Stability across samples and seeds.
+- Business actionability.
+- Sensitivity to scaling and outliers.
+
+## 9. Practical labs
+
+### Lab 1 – Customer segmentation with K-Means
+
+Use a customer dataset with numeric purchase behaviour.
+1. Remove identifiers from clustering features.
+2. Inspect missing values and skew.
+3. Scale numeric features.
+4. Test several k values.
+5. Compare inertia and silhouette score.
+6. Profile each cluster using original feature units.
+7. Give each segment a descriptive name only after inspecting its behaviour.
+
+### Lab 2 – Compare K-Means and DBSCAN
+
+Use the `make_moons` dataset:
+1. Scale the features.
+2. Run K-Means with two clusters.
+3. Run DBSCAN with several `eps` values.
+4. Compare cluster shapes and noise points.
+5. Explain why the algorithms produce different results.
+
+### Lab 3 – PCA exploration
+
+1. Load the Iris features.
+2. Standardise them.
+3. Fit PCA with two components.
+4. Report explained variance.
+5. Plot the two-dimensional representation.
+6. Explain what information may be lost.
+
+## 10. Common mistakes
+
+- Running distance-based clustering without considering scale.
+- Treating cluster IDs as ordered or meaningful labels.
+- Choosing k only because a chart has a visible bend.
+- Assuming PCA components correspond to single original variables.
+- Using a PCA plot as proof that clusters are real.
+- Ignoring noise points in DBSCAN.
+- Applying a clustering algorithm to irrelevant identifiers.
+- Reporting a single metric without examining cluster profiles.
+
+## 11. Interview questions and answers
+
+**1. What is clustering?**
+
+An unsupervised task that groups observations according to a similarity or distance definition.
+
+**2. How does K-Means work?**
+
+It alternates between assigning observations to the nearest centroid and updating centroids to the mean of assigned observations.
+
+**3. What is inertia in K-Means?**
+
+The sum of squared distances of observations to their assigned cluster centres.
+
+**4. What is a dendrogram?**
+
+A tree diagram showing hierarchical cluster merges and their distances.
+
+**5. What is DBSCAN's eps parameter?**
+
+The radius used to define a point's neighbourhood.
+
+**6. What is a core point in DBSCAN?**
+
+A point with at least the required number of observations in its eps neighbourhood.
+
+**7. Does DBSCAN require the number of clusters?**
+
+No. It discovers density-connected groups using neighbourhood parameters.
+
+**8. What is PCA?**
+
+A linear transformation that projects data onto orthogonal directions ordered by captured variance.
+
+**9. Does PCA select original features?**
+
+No. It creates components that are combinations of original features.
+
+**10. Does high explained variance guarantee good predictions?**
+
+No. Predictive information may exist in low-variance directions, and PCA is not target-aware.
+
+## 12. Knowledge check
+
+1. Which algorithm represents clusters using centroids?
+2. Which algorithm can explicitly mark noise points?
+3. What does a dendrogram show?
+4. What is the first principal component designed to capture?
+5. Why is feature scaling often used before PCA?
+
+### Answers
+
+1. K-Means.
+2. DBSCAN.
+3. Hierarchical merge structure and merge distances.
+4. The greatest possible variance under the first linear projection.
+5. To prevent features with large numeric scales from dominating variance-based components.
+
+## 13. Completion checklist
+
+- [ ] I can explain K-Means assignment and centroid updates.
+- [ ] I understand hierarchical linkage and dendrograms.
+- [ ] I can explain DBSCAN core, border and noise points.
+- [ ] I can compare clustering algorithms.
+- [ ] I understand PCA and explained variance.
+- [ ] I can scale data appropriately.
+- [ ] I can profile and validate clusters.
+
+## 14. Official references
+
+- [Scikit-learn clustering](https://scikit-learn.org/stable/modules/clustering.html)
+- [Scikit-learn PCA](https://scikit-learn.org/stable/modules/decomposition.html#pca)
+- [SciPy hierarchical clustering](https://docs.scipy.org/doc/scipy/reference/cluster.hierarchy.html)
+- [Scikit-learn preprocessing](https://scikit-learn.org/stable/modules/preprocessing.html)

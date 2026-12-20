@@ -1,0 +1,2158 @@
+---
+title: Module 09 – PostgreSQL Replication and High Availability
+description: Practical PostgreSQL DBA guide to physical and logical replication, streaming, synchronous and asynchronous modes, replication slots, lag monitoring, failover, Patroni, etcd, HAProxy, PgBouncer, Keepalived and split-brain prevention.
+sidebar_position: 9
+---
+
+# Module 09 – PostgreSQL Replication and High Availability
+
+## Module objective
+
+This module explains how PostgreSQL maintains standby databases, streams WAL, replicates selected tables, monitors replication health and provides high availability through controlled failover and switchover.
+
+It also introduces the supporting components commonly used in production HA designs: Patroni, etcd, HAProxy, PgBouncer and Keepalived.
+
+The focus is on DBA operations: architecture, configuration, monitoring, failure diagnosis, recovery and safe role transitions.
+
+**Lab environment:** Use at least two disposable PostgreSQL instances on separate VMs or hosts. For Patroni labs, use an isolated multi-node environment. Never test forced failover, quorum manipulation or split-brain scenarios against production.
+
+## Learning outcomes
+
+After completing this module, you should be able to:
+
+- Explain PostgreSQL replication models and their trade-offs.
+- Configure physical streaming replication.
+- Understand asynchronous and synchronous replication.
+- Configure and monitor replication slots.
+- Explain WAL sender and WAL receiver roles.
+- Measure replication lag and diagnose bottlenecks.
+- Configure logical publications and subscriptions.
+- Understand cascading replication.
+- Perform planned switchover and controlled failover.
+- Explain Patroni and distributed consensus through etcd.
+- Understand HAProxy, PgBouncer and Keepalived roles.
+- Design an HA topology and prevent split-brain.
+- Build operational checks and failover runbooks.
+
+## 1. Replication Fundamentals
+
+### 1.1 What is replication?
+
+Replication maintains another database copy or change stream based on changes made to a source PostgreSQL instance.
+
+Replication is used for:
+
+- High availability.
+- Disaster recovery.
+- Read scaling.
+- Geographic distribution.
+- Reporting workloads.
+- Data integration and change-data-capture.
+- Planned maintenance with reduced downtime.
+
+Replication is not a substitute for backups. Replication can copy accidental deletes, application corruption and unwanted schema changes to replicas.
+
+### 1.2 PostgreSQL replication models
+
+| Model | Replicated unit | Common use |
+|---|---|---|
+| Physical replication | WAL and physical cluster changes | HA standby and DR |
+| Logical replication | Logical row changes for selected publications | Selective replication and integration |
+| Streaming replication | Continuous WAL transport | Keeping physical standby current |
+| Archive-based recovery | Archived WAL files | DR and PITR |
+
+Streaming replication is a mechanism commonly used by physical replication; it is not a completely separate data model.
+
+### 1.3 Primary and standby
+
+A primary accepts normal read/write transactions. A physical standby receives and replays WAL and is normally read-only while in standby mode.
+
+```text
+             Applications
+                  |
+                  v
+              Primary
+          (read and write)
+                  |
+             WAL stream
+                  |
+          +-------+-------+
+          |               |
+          v               v
+       Standby 1       Standby 2
+       (read-only)     (read-only)
+```
+
+### 1.4 Replication versus backup
+
+| Replication | Backup |
+|---|---|
+| Maintains another copy or change stream | Preserves recoverable historical data |
+| Often continuously updated | Created on a schedule or continuously |
+| Can replicate user mistakes | Can recover to an earlier valid state |
+| Supports HA and read scaling | Supports restore and disaster recovery |
+| May share infrastructure failure domains | Should be protected in an independent failure domain |
+
+A production design needs both.
+
+### 1.5 Important replication concepts
+
+- **LSN:** Log Sequence Number identifying a WAL position.
+- **WAL sender:** Primary-side process sending WAL.
+- **WAL receiver:** Standby-side process receiving WAL.
+- **Replay:** Applying received WAL on the standby.
+- **Replication slot:** Tracks WAL required by a replication consumer.
+- **Lag:** Difference or delay between primary WAL progress and standby progress.
+- **Promotion:** Making a standby a writable primary.
+- **Timeline:** WAL history branch identifier used across recovery and promotion.
+
+## 2. Physical Replication
+
+### 2.1 What is physical replication?
+
+Physical replication copies changes at the WAL/block level so the standby maintains a physical copy of the primary cluster.
+
+It replicates the PostgreSQL cluster, not just selected tables.
+
+### 2.2 Characteristics
+
+- Replicates the entire physical cluster.
+- Requires compatible PostgreSQL major-version and platform arrangements.
+- Uses WAL transport and replay.
+- Supports standby read-only queries.
+- Is a common foundation for HA and DR.
+- Is not designed for selective table-level replication.
+
+### 2.3 Physical replication prerequisites
+
+Review:
+
+- Network connectivity between primary and standby.
+- Compatible PostgreSQL major version and build/platform requirements.
+- Sufficient storage and I/O on standby.
+- Replication authentication.
+- `wal_level` set appropriately.
+- `max_wal_senders` capacity.
+- Replication slot and WAL retention strategy.
+- Firewall rules and TLS requirements.
+- Backup and recovery plan.
+
+### 2.4 Primary configuration
+
+Example settings in `postgresql.conf`:
+
+```conf
+listen_addresses = '*'
+wal_level = replica
+max_wal_senders = 10
+max_replication_slots = 10
+```
+
+Use restrictive network access and firewall rules. Do not expose PostgreSQL to all networks simply because `listen_addresses` is set to `*`.
+
+### 2.5 Create a replication role
+
+On the primary:
+
+```sql
+CREATE ROLE replicator
+WITH LOGIN REPLICATION PASSWORD 'use-a-strong-secret';
+```
+
+Use a secret manager or protected authentication mechanism in production. Do not store real credentials in source control or training files.
+
+### 2.6 Configure pg_hba.conf
+
+Example:
+
+```conf
+# Replace the subnet with the trusted standby network.
+host    replication    replicator    10.20.30.0/24    scram-sha-256
+```
+
+Reload configuration:
+
+```sql
+SELECT pg_reload_conf();
+```
+
+Check authentication rules and PostgreSQL logs if connection attempts fail.
+
+### 2.7 Create a standby base backup
+
+On the standby host, use a suitable PostgreSQL installation and an empty target data directory.
+
+Example:
+
+```bash
+pg_basebackup \
+  -h primary.example.internal \
+  -p 5432 \
+  -U replicator \
+  -D "$PGDATA" \
+  -Fp \
+  -Xs \
+  -P \
+  -R
+```
+
+`-R` writes standby connection settings and creates the standby signal file as appropriate for the installed version. Confirm command options with the installed `pg_basebackup --help`.
+
+Protect the password using `.pgpass` or another supported secure method rather than placing it in shell history.
+
+### 2.8 Start the standby
+
+After validating ownership, permissions and configuration, start the standby using the service manager appropriate to the operating system and package.
+
+Check logs for connection and recovery messages.
+
+### 2.9 Verify standby state
+
+On the standby:
+
+```sql
+SELECT pg_is_in_recovery();
+```
+
+Expected result for a standby:
+
+```text
+t
+```
+
+On the primary:
+
+```sql
+SELECT
+    application_name,
+    client_addr,
+    state,
+    sync_state,
+    sent_lsn,
+    write_lsn,
+    flush_lsn,
+    replay_lsn
+FROM pg_stat_replication;
+```
+
+## 3. Logical Replication
+
+### 3.1 What is logical replication?
+
+Logical replication publishes row-level changes from selected tables and applies them to subscribed tables on another PostgreSQL database.
+
+It is useful when the target should receive selected data rather than a full physical cluster copy.
+
+### 3.2 Characteristics
+
+- Table-level publication and subscription model.
+- Can replicate selected tables.
+- Uses logical decoding of WAL.
+- Supports data integration and migrations.
+- Subscriber can be independently writable, subject to conflict and application design.
+- Does not automatically replicate every database object or all DDL.
+
+### 3.3 Logical replication prerequisites
+
+Typical configuration includes:
+
+```conf
+wal_level = logical
+max_replication_slots = 10
+max_wal_senders = 10
+max_logical_replication_workers = 10
+max_worker_processes = 20
+```
+
+Values are illustrative. Account for physical replicas, logical subscriptions, parallel workers and other background processes.
+
+Changing `wal_level` requires a restart. Check the exact release documentation and `pg_settings`.
+
+### 3.4 Table prerequisites
+
+- Publisher and subscriber tables should have compatible schemas.
+- Tables generally need a replica identity for UPDATE and DELETE.
+- Primary keys are the common replica identity.
+- Data types and column definitions must be compatible.
+- Initial table synchronization needs sufficient capacity and time.
+
+### 3.5 What logical replication does not automatically copy
+
+Do not assume logical replication copies:
+
+- DDL changes.
+- Roles and permissions.
+- Database-wide configuration.
+- Sequences in the same way as table rows.
+- Large objects as a general automatic feature.
+- Every extension's internal state.
+
+Manage schema and supporting objects separately.
+
+## 4. Streaming Replication
+
+### 4.1 What is streaming replication?
+
+Streaming replication continuously transfers WAL from the primary to a physical standby over a replication connection.
+
+It reduces the delay compared with waiting for completed WAL segments to be archived and retrieved.
+
+### 4.2 Streaming flow
+
+```text
+Primary backend generates WAL
+            |
+            v
+       WAL buffers
+            |
+            v
+       WAL segment
+            |
+            v
+       WAL sender
+            |
+       Network stream
+            |
+            v
+      WAL receiver
+            |
+            v
+     Standby WAL files
+            |
+            v
+       Startup/replay
+            |
+            v
+    Standby data becomes current
+```
+
+### 4.3 Streaming configuration
+
+The primary needs replication connections and WAL sender capacity. The standby needs connection settings, a valid standby signal and access to the primary.
+
+`pg_basebackup -R` can prepare the standby connection configuration.
+
+### 4.4 Verify streaming state
+
+Primary:
+
+```sql
+SELECT
+    application_name,
+    state,
+    sync_state,
+    sent_lsn,
+    write_lsn,
+    flush_lsn,
+    replay_lsn
+FROM pg_stat_replication;
+```
+
+Standby:
+
+```sql
+SELECT
+    status,
+    receive_start_lsn,
+    written_lsn,
+    flushed_lsn,
+    latest_end_lsn,
+    latest_end_time
+FROM pg_stat_wal_receiver;
+```
+
+View columns vary by PostgreSQL version. Inspect the installed view definition.
+
+## 5. Asynchronous Replication
+
+### 5.1 How asynchronous replication works
+
+In asynchronous replication, the primary does not wait for a standby to confirm receipt or flush before acknowledging a normal commit.
+
+The primary can continue operating even when a standby is delayed or disconnected, subject to its own WAL and storage health.
+
+### 5.2 Advantages
+
+- Lower commit latency.
+- Primary availability is less dependent on standby response time.
+- Suitable for many DR and read-scaling designs.
+- Standby network latency has less direct impact on commit acknowledgment.
+
+### 5.3 Risks
+
+If the primary fails before WAL reaches the standby, recent acknowledged transactions may be absent from that standby.
+
+The potential data-loss window depends on workload, network, standby health and WAL transport progress.
+
+### 5.4 When to use
+
+Asynchronous replication is common when low write latency is important and the business accepts a non-zero potential data-loss window.
+
+Document the expected RPO and monitor lag continuously.
+
+## 6. Synchronous Replication
+
+### 6.1 How synchronous replication works
+
+With synchronous replication configured, commit acknowledgment can wait for confirmation from one or more synchronous standbys according to the configured `synchronous_commit` mode.
+
+This can reduce the risk of losing acknowledged transactions if the primary fails, but it introduces standby availability and network latency into commit behavior.
+
+### 6.2 Configure synchronous standby
+
+Example:
+
+```conf
+synchronous_standby_names = 'FIRST 1 (standby_a, standby_b)'
+```
+
+The standby names must match the connected standby `application_name` values.
+
+Example standby connection setting:
+
+```conf
+primary_conninfo = 'host=primary.example.internal port=5432 user=replicator application_name=standby_a'
+```
+
+Protect credentials and use secure authentication.
+
+### 6.3 synchronous_commit modes
+
+Common modes include:
+
+- `remote_write`
+- `on`
+- `remote_apply`
+- `local`
+- `off`
+
+Their exact acknowledgment and durability semantics differ. `remote_apply` waits for the synchronous standby to apply the transaction, not merely receive or flush it.
+
+Read the documentation for the installed release before selecting a mode.
+
+### 6.4 Synchronous replication trade-offs
+
+| Benefit | Cost or risk |
+|---|---|
+| Stronger commit protection | Higher commit latency |
+| Can reduce acknowledged data loss | Depends on standby and network availability |
+| Remote apply can support read-after-write visibility | Additional replay delay |
+| Explicit durability policy | Poor configuration can block commits |
+
+### 6.5 Design considerations
+
+- Decide how many synchronous standbys are required.
+- Understand quorum versus priority-based selection.
+- Test standby outage behavior.
+- Monitor synchronous state.
+- Document whether writes should block when no synchronous standby is available.
+- Avoid choosing a mode without matching it to business RPO/RTO.
+
+## 7. Primary and Standby Architecture
+
+### 7.1 Single primary with one standby
+
+```text
+       Application
+            |
+            v
+         Primary
+            |
+         WAL stream
+            |
+            v
+         Standby
+```
+
+Simple and common, but a single standby is a single replica failure point.
+
+### 7.2 Primary with multiple standbys
+
+```text
+                 Primary
+                /       \
+          WAL stream   WAL stream
+             /             \
+            v               v
+        Standby A        Standby B
+        Local DR         Remote DR
+```
+
+Use different failure domains where possible.
+
+### 7.3 Read scaling
+
+Read-only application traffic can be directed to standbys, but:
+
+- Standbys can lag.
+- Some queries may conflict with WAL replay.
+- Long-running queries can delay cleanup or be canceled.
+- Read-after-write consistency may not be guaranteed.
+- Application routing must distinguish read and write transactions.
+
+### 7.4 DR architecture
+
+A remote standby can protect against site-level failure. Consider network bandwidth, replication lag, storage performance, archive access and the time needed to promote and redirect clients.
+
+### 7.5 Failure domains
+
+Separate primary and standby across:
+
+- Hosts.
+- Racks.
+- Power domains.
+- Storage systems.
+- Availability zones or sites.
+- Network paths.
+
+A replica on the same host or shared storage may not protect against the failure it is intended to survive.
+
+## 8. Standby Configuration
+
+### 8.1 Standby signal
+
+Modern PostgreSQL versions use `standby.signal` to indicate standby operation.
+
+`pg_basebackup -R` typically creates the required signal and connection settings for supported versions.
+
+### 8.2 Primary connection information
+
+Example:
+
+```conf
+primary_conninfo = 'host=primary.example.internal port=5432 user=replicator application_name=standby_a'
+```
+
+The exact location of this setting depends on the configuration arrangement and PostgreSQL release.
+
+### 8.3 Primary slot name
+
+Where using a physical replication slot:
+
+```conf
+primary_slot_name = 'standby_a_slot'
+```
+
+Ensure the slot exists on the primary and is monitored.
+
+### 8.4 Restore command and archive recovery
+
+A standby may use archive retrieval as part of recovery where configured. Archive-based recovery and streaming can complement one another.
+
+Do not configure a restore command that can return success without actually providing the requested WAL file.
+
+### 8.5 Hot standby
+
+`hot_standby` allows read-only queries during standby recovery when enabled and supported by the configuration.
+
+Inspect:
+
+```sql
+SHOW hot_standby;
+```
+
+### 8.6 Standby conflicts
+
+Long-running standby queries can conflict with WAL replay. PostgreSQL may cancel queries to allow recovery to continue, depending on settings.
+
+Inspect:
+
+```sql
+SHOW max_standby_streaming_delay;
+SHOW hot_standby_feedback;
+```
+
+`hot_standby_feedback` can reduce cleanup conflicts but may contribute to bloat on the primary. Evaluate the trade-off.
+
+## 9. Replication Slots
+
+### 9.1 What is a replication slot?
+
+A replication slot tracks the WAL position required by a replication consumer. PostgreSQL retains WAL needed by the slot until the consumer advances or the slot is removed.
+
+Slots help prevent a consumer from missing WAL, but they can cause disk growth.
+
+### 9.2 Physical slot
+
+Create a physical slot:
+
+```sql
+SELECT pg_create_physical_replication_slot('standby_a_slot');
+```
+
+A physical standby can use the slot through `primary_slot_name`.
+
+### 9.3 Logical slot
+
+Logical slots are used by logical decoding and logical replication. A subscription commonly manages its own slot on the publisher.
+
+### 9.4 Inspect slots
+
+```sql
+SELECT
+    slot_name,
+    slot_type,
+    active,
+    restart_lsn,
+    confirmed_flush_lsn,
+    wal_status,
+    safe_wal_size
+FROM pg_replication_slots;
+```
+
+Some columns are version-dependent.
+
+### 9.5 Slot retention risk
+
+An inactive slot may retain large amounts of WAL. If the filesystem fills, the primary can be disrupted.
+
+Monitor slot activity and retained WAL. Do not drop a slot without identifying its consumer and assessing the consequences.
+
+### 9.6 Slot limits
+
+Where supported:
+
+```conf
+max_slot_wal_keep_size = '20GB'
+```
+
+This is an illustrative limit, not a universal recommendation. A limit can protect disk capacity but may cause a lagging consumer to lose required WAL and need reinitialization.
+
+### 9.7 Slot operational checklist
+
+- Identify the application or standby that owns each slot.
+- Monitor `active`.
+- Monitor `restart_lsn`.
+- Monitor retained WAL.
+- Alert on prolonged inactivity.
+- Set a deliberate retention limit where appropriate.
+- Document safe recreation procedures.
+
+## 10. WAL Sender and WAL Receiver
+
+### 10.1 WAL sender
+
+The WAL sender runs on the primary and streams WAL to a standby or replication consumer.
+
+Inspect active senders:
+
+```sql
+SELECT
+    pid,
+    usename,
+    application_name,
+    client_addr,
+    state,
+    sent_lsn,
+    write_lsn,
+    flush_lsn,
+    replay_lsn,
+    sync_state
+FROM pg_stat_replication;
+```
+
+### 10.2 WAL receiver
+
+The WAL receiver runs on a standby and receives WAL from the upstream server.
+
+Inspect:
+
+```sql
+SELECT *
+FROM pg_stat_wal_receiver;
+```
+
+The view may return no rows if the standby is not currently connected through streaming replication.
+
+### 10.3 Capacity settings
+
+Review:
+
+```sql
+SHOW max_wal_senders;
+SHOW max_replication_slots;
+SHOW wal_level;
+```
+
+Set capacity for physical standbys, logical replication, backup connections and operational headroom.
+
+### 10.4 Diagnose sender/receiver problems
+
+Check:
+
+- Network reachability and DNS.
+- Firewall and routing.
+- `pg_hba.conf`.
+- Replication credentials.
+- Sender process capacity.
+- Slot existence and state.
+- WAL availability.
+- TLS configuration.
+- PostgreSQL logs on both sides.
+
+## 11. Replication Lag Monitoring
+
+### 11.1 What is replication lag?
+
+Replication lag describes how far behind a standby or logical consumer is relative to the publisher.
+
+Lag can be measured by WAL position distance, time since a recent replay or application-level freshness. These measures are related but not identical.
+
+### 11.2 Primary-side lag query
+
+```sql
+SELECT
+    application_name,
+    state,
+    sync_state,
+    pg_size_pretty(
+        pg_wal_lsn_diff(sent_lsn, replay_lsn)::bigint
+    ) AS send_to_replay_bytes,
+    write_lag,
+    flush_lag,
+    replay_lag
+FROM pg_stat_replication;
+```
+
+Lag interval fields are estimates and may become NULL when no recent activity is available. LSN distance is not necessarily a precise wall-clock delay.
+
+### 11.3 Standby replay position
+
+```sql
+SELECT
+    pg_last_wal_receive_lsn() AS receive_lsn,
+    pg_last_wal_replay_lsn() AS replay_lsn,
+    pg_last_xact_replay_timestamp() AS last_replay_time;
+```
+
+A time difference based on last replay timestamp can be misleading when the primary is idle. Use it with WAL position and workload context.
+
+### 11.4 Replication lag causes
+
+- Network latency or packet loss.
+- Insufficient standby I/O.
+- CPU saturation on standby.
+- Large transactions.
+- Heavy WAL generation.
+- Long-running standby queries.
+- Recovery conflicts.
+- Slow storage or archive retrieval.
+- Sender/receiver interruptions.
+
+### 11.5 Monitoring strategy
+
+Monitor separately:
+
+- Send lag.
+- Write lag.
+- Flush lag.
+- Replay lag.
+- LSN byte distance.
+- Standby connection state.
+- Slot retained WAL.
+- WAL receiver status.
+- Primary and standby disk/CPU/I/O.
+
+### 11.6 Alerting
+
+Create warning and critical thresholds based on service objectives. Alert on both lag and disconnected state. A low lag value does not prove the replica is healthy if it is disconnected during an idle period.
+
+## 12. Cascading Replication
+
+### 12.1 What is cascading replication?
+
+Cascading replication allows a standby to send WAL to downstream standbys.
+
+```text
+             Primary
+                |
+             Standby A
+             /       \
+            v         v
+        Standby B  Standby C
+```
+
+This can reduce direct connection and network load on the primary.
+
+### 12.2 Benefits
+
+- Reduces primary fan-out.
+- Supports remote or regional standby layouts.
+- Can simplify network topology.
+- Allows downstream replicas to receive WAL from an intermediate standby.
+
+### 12.3 Risks
+
+- Additional replication hop latency.
+- Intermediate standby failure affects downstream nodes.
+- More complex monitoring and recovery.
+- WAL retention and slot planning at each level.
+
+### 12.4 Configuration considerations
+
+- Ensure upstream standby can serve WAL to downstream consumers.
+- Configure downstream `primary_conninfo`.
+- Configure slots where appropriate.
+- Verify WAL sender capacity.
+- Monitor each hop independently.
+- Test recovery when an intermediate standby is unavailable.
+
+## 13. Logical Replication Publications
+
+### 13.1 What is a publication?
+
+A publication defines the set of tables and operations made available for logical replication from a publisher.
+
+### 13.2 Create a publication
+
+On the publisher:
+
+```sql
+CREATE PUBLICATION app_publication
+FOR TABLE public.customers, public.orders;
+```
+
+### 13.3 Publish all tables
+
+```sql
+CREATE PUBLICATION app_all_publication
+FOR ALL TABLES;
+```
+
+This requires appropriate privileges and should be used only when the scope is intentional.
+
+### 13.4 Configure published operations
+
+Example:
+
+```sql
+CREATE PUBLICATION app_changes
+FOR TABLE public.orders
+WITH (publish = 'insert, update, delete');
+```
+
+The supported options and publication behavior depend on the PostgreSQL version.
+
+### 13.5 Inspect publications
+
+```sql
+SELECT *
+FROM pg_publication;
+```
+
+List publication tables:
+
+```sql
+SELECT *
+FROM pg_publication_tables;
+```
+
+### 13.6 Publication management
+
+Add a table:
+
+```sql
+ALTER PUBLICATION app_publication
+ADD TABLE public.products;
+```
+
+Remove a table:
+
+```sql
+ALTER PUBLICATION app_publication
+DROP TABLE public.products;
+```
+
+Manage schema changes separately on the subscriber.
+
+## 14. Logical Replication Subscriptions
+
+### 14.1 What is a subscription?
+
+A subscription defines a connection to a publication and controls how the subscriber receives and applies changes.
+
+### 14.2 Create a subscription
+
+On the subscriber:
+
+```sql
+CREATE SUBSCRIPTION app_subscription
+CONNECTION 'host=publisher.example.internal port=5432 dbname=appdb user=replicator password=REDACTED'
+PUBLICATION app_publication;
+```
+
+For production, avoid putting plaintext credentials into shell history or shared scripts. Use an approved secure credential workflow.
+
+### 14.3 Initial table synchronization
+
+When enabled, a new subscription normally performs an initial copy of table data and then applies ongoing changes.
+
+Initial synchronization can consume significant network, CPU, disk and I/O resources.
+
+### 14.4 Inspect subscriptions
+
+```sql
+SELECT *
+FROM pg_stat_subscription;
+```
+
+Inspect subscription configuration:
+
+```sql
+SELECT *
+FROM pg_subscription;
+```
+
+Some catalog fields are restricted or version-dependent.
+
+### 14.5 Subscription management
+
+Disable:
+
+```sql
+ALTER SUBSCRIPTION app_subscription DISABLE;
+```
+
+Enable:
+
+```sql
+ALTER SUBSCRIPTION app_subscription ENABLE;
+```
+
+Remove:
+
+```sql
+DROP SUBSCRIPTION app_subscription;
+```
+
+Understand slot cleanup and publisher impact before dropping or disabling a subscription.
+
+### 14.6 Logical replication limitations
+
+- DDL is not automatically replicated as a general schema migration system.
+- Sequence state needs separate consideration.
+- Conflicting writes on subscriber can cause apply errors.
+- Identity and permissions must be managed.
+- Large initial table copies need planning.
+- Data type and schema differences must be validated.
+
+## 15. Replication Failures
+
+### 15.1 Common failure categories
+
+- Authentication failure.
+- Network interruption.
+- DNS or routing failure.
+- WAL sender capacity exhausted.
+- Replication slot missing or invalid.
+- Required WAL no longer available.
+- Standby storage full.
+- Primary storage full.
+- Standby recovery error.
+- Version or configuration mismatch.
+- Logical apply conflict.
+- TLS or certificate failure.
+
+### 15.2 Initial diagnostics
+
+Primary:
+
+```sql
+SELECT * FROM pg_stat_replication;
+SELECT * FROM pg_replication_slots;
+SELECT * FROM pg_stat_archiver;
+```
+
+Standby:
+
+```sql
+SELECT pg_is_in_recovery();
+SELECT * FROM pg_stat_wal_receiver;
+```
+
+Host:
+
+```bash
+df -hT
+free -h
+uptime
+ss -tnp
+```
+
+Review PostgreSQL logs on both systems.
+
+### 15.3 Authentication failure
+
+Check:
+
+- Replication role login and REPLICATION privilege.
+- `pg_hba.conf` network and authentication method.
+- Password or certificate.
+- DNS and client address.
+- Whether configuration reload succeeded.
+
+### 15.4 Missing WAL
+
+If a standby requires WAL that is no longer available, it may not be able to resume from its previous position.
+
+Possible recovery paths include restoring WAL from archive or rebuilding the standby from a fresh base backup. Determine the exact missing WAL and timeline before acting.
+
+### 15.5 Logical apply failure
+
+Investigate:
+
+- Error message and relation.
+- Schema mismatch.
+- Conflicting subscriber data.
+- Missing table or column.
+- Permission problems.
+- Unsupported or incompatible data types.
+- Publisher slot and subscription state.
+
+Do not skip transactions blindly; doing so can silently create inconsistent data.
+
+### 15.6 Incident response sequence
+
+1. Identify primary and standby roles.
+2. Determine whether the primary is healthy and writable.
+3. Check network and authentication.
+4. Check sender and receiver state.
+5. Check slot and WAL availability.
+6. Check storage and resource pressure.
+7. Review logs on both sides.
+8. Select a documented recovery path.
+9. Validate replication resumes.
+10. Confirm application consistency and update incident records.
+
+## 16. Failover and Switchover
+
+### 16.1 Failover
+
+Failover promotes a standby to become the new primary after the old primary is considered unavailable or unsafe.
+
+It is generally an unplanned role transition.
+
+### 16.2 Switchover
+
+Switchover is a planned role transition, usually performed while the existing primary is healthy and can be coordinated with the standby.
+
+### 16.3 Differences
+
+| Failover | Switchover |
+|---|---|
+| Usually unplanned | Planned |
+| Old primary may be unavailable | Old primary is normally available |
+| Potential data-loss assessment required | Can wait for standby to catch up |
+| Requires fencing and role validation | Can coordinate application writes |
+| Recovery/rejoin often required | Former primary can often be reconfigured as standby |
+
+### 16.4 Manual promotion
+
+A physical standby can be promoted using the supported promotion command or SQL function.
+
+SQL:
+
+```sql
+SELECT pg_promote();
+```
+
+Command-line alternative:
+
+```bash
+pg_ctl promote -D "$PGDATA"
+```
+
+Use one supported method and verify the result. Do not promote a standby while another primary may still accept writes.
+
+### 16.5 Verify promotion
+
+```sql
+SELECT pg_is_in_recovery();
+```
+
+Expected result on the promoted primary:
+
+```text
+f
+```
+
+Also verify application writes, timeline, replication state and client routing.
+
+### 16.6 Rejoin old primary
+
+After failover, the former primary must not simply be started as an independent writable primary.
+
+Use `pg_rewind` when prerequisites are satisfied, or take a fresh base backup and rebuild it as a standby. Validate timeline and WAL requirements.
+
+### 16.7 Planned switchover sequence
+
+A safe high-level process:
+
+1. Confirm both nodes healthy.
+2. Verify replication is current.
+3. Stop or quiesce application writes as required.
+4. Wait for standby to receive and replay the required WAL.
+5. Promote the intended standby through the HA manager or documented process.
+6. Redirect clients to the new primary.
+7. Validate application writes.
+8. Reconfigure the former primary as standby.
+9. Confirm replication and monitoring.
+10. Record the new topology.
+
+Exact steps depend on the HA manager and architecture.
+
+## 17. Automatic Failover
+
+### 17.1 What is automatic failover?
+
+Automatic failover uses a management system to detect primary failure, coordinate leadership decisions and promote an eligible standby.
+
+It reduces manual response time but introduces automation and consensus requirements.
+
+### 17.2 Components
+
+A typical HA system includes:
+
+- PostgreSQL primary.
+- One or more standbys.
+- Cluster manager.
+- Distributed consensus or coordination store.
+- Health checks.
+- Client routing layer.
+- Fencing or isolation mechanism.
+- Monitoring and alerting.
+
+### 17.3 Why health checks are not enough
+
+A node that cannot be reached from one monitor may still be serving clients elsewhere. Promoting another node without fencing or a reliable leadership decision can create two writable primaries.
+
+### 17.4 Failover policy
+
+Document:
+
+- Failure detection thresholds.
+- Eligible promotion candidates.
+- Synchronous/asynchronous data-loss policy.
+- Quorum requirements.
+- Fencing strategy.
+- Client routing behavior.
+- Rejoin procedure.
+- Manual override and escalation.
+
+### 17.5 Test failure scenarios
+
+Test in a lab:
+
+- PostgreSQL process failure.
+- Host failure.
+- Network partition.
+- DCS outage.
+- Standby failure.
+- HAProxy failure.
+- Loss of quorum.
+- Slow or stalled storage.
+
+A test should verify that only one node becomes writable.
+
+## 18. Patroni
+
+### 18.1 What is Patroni?
+
+Patroni is an open-source HA solution for PostgreSQL. It manages PostgreSQL nodes and coordinates leader election and failover through a distributed configuration store (DCS).
+
+It can manage:
+
+- Cluster initialization.
+- Primary/standby roles.
+- Health and leadership state.
+- Automatic failover.
+- Planned switchover.
+- PostgreSQL configuration.
+- Replication and reinitialization workflows.
+
+### 18.2 Patroni architecture
+
+```text
+          Applications
+               |
+         HAProxy / VIP
+               |
+        +------+------+
+        |             |
+        v             v
+     Patroni A     Patroni B
+        |             |
+     PostgreSQL    PostgreSQL
+        |             |
+        +------+------+
+               |
+               v
+          etcd cluster
+       (DCS / consensus)
+```
+
+Each PostgreSQL node runs Patroni. Patroni uses the DCS to coordinate cluster state and leadership.
+
+### 18.3 Patroni configuration concepts
+
+A Patroni YAML configuration commonly defines:
+
+- Node name.
+- REST API listener.
+- PostgreSQL data directory.
+- PostgreSQL parameters.
+- Authentication.
+- Replication credentials.
+- DCS connection.
+- Bootstrap settings.
+- Failover and timing parameters.
+
+Example structure only:
+
+```yaml
+scope: pg-ha
+name: pg-node-a
+
+restapi:
+  listen: 0.0.0.0:8008
+  connect_address: 10.20.30.11:8008
+
+etcd3:
+  hosts:
+    - 10.20.30.21:2379
+    - 10.20.30.22:2379
+    - 10.20.30.23:2379
+
+postgresql:
+  listen: 0.0.0.0:5432
+  connect_address: 10.20.30.11:5432
+  data_dir: /var/lib/postgresql/data
+  authentication:
+    replication:
+      username: replicator
+      password: REPLACE_WITH_SECRET
+    superuser:
+      username: postgres
+      password: REPLACE_WITH_SECRET
+```
+
+This is an architectural example, not a complete production configuration. Validate exact syntax and supported DCS driver against the installed Patroni version.
+
+### 18.4 Patroni CLI
+
+Common operational commands include:
+
+```bash
+patronictl -c /etc/patroni/patroni.yml list
+patronictl -c /etc/patroni/patroni.yml status
+```
+
+Use the installed version's help:
+
+```bash
+patronictl --help
+```
+
+### 18.5 Switchover and failover
+
+Patroni provides controlled cluster operations through `patronictl`, including switchover and failover.
+
+Before executing either operation:
+
+- Confirm current leader.
+- Check candidate health and lag.
+- Understand synchronous mode.
+- Confirm application routing.
+- Follow change approval and incident procedures.
+
+Do not run promotion commands independently behind Patroni's back.
+
+### 18.6 Patroni operational practices
+
+- Run Patroni on every PostgreSQL cluster member.
+- Use a reliable DCS with an odd number of voting members.
+- Protect REST API access.
+- Protect DCS credentials and network.
+- Monitor leader state and replication lag.
+- Test failover and rejoin.
+- Keep configuration consistent and version controlled.
+- Maintain independent backups.
+
+## 19. etcd
+
+### 19.1 What is etcd?
+
+etcd is a distributed key-value store that uses the Raft consensus algorithm. Patroni can use etcd as its distributed configuration store for cluster coordination and leader state.
+
+### 19.2 Why Patroni needs a DCS
+
+The DCS provides a shared coordination mechanism so Patroni nodes can agree on leadership and cluster state.
+
+A local health check alone cannot safely determine that a primary is globally unavailable.
+
+### 19.3 etcd cluster design
+
+Use an odd number of voting members, commonly three or five, across suitable failure domains.
+
+A three-member cluster can tolerate one member failure while retaining quorum. A five-member cluster can tolerate two member failures, assuming the remaining members can communicate.
+
+### 19.4 Quorum
+
+A majority of voting members is required to make progress. Loss of quorum prevents safe consensus operations.
+
+Do not force quorum or delete cluster state as a shortcut during an incident.
+
+### 19.5 etcd health checks
+
+Use the etcd client tools available in the installed release:
+
+```bash
+etcdctl endpoint health
+etcdctl endpoint status --write-out=table
+etcdctl member list
+```
+
+The required API version and TLS flags depend on deployment.
+
+### 19.6 etcd security
+
+- Enable TLS for client and peer traffic.
+- Restrict client network access.
+- Protect certificates and keys.
+- Use authentication and authorization where appropriate.
+- Back up etcd according to its documented procedures.
+- Monitor disk latency, database size and peer health.
+
+### 19.7 DCS outage behavior
+
+When etcd loses quorum, Patroni cannot safely perform normal leadership coordination. Existing PostgreSQL behavior depends on Patroni state and configuration, but new leader decisions must not be forced without a safe recovery plan.
+
+## 20. HAProxy
+
+### 20.1 What is HAProxy?
+
+HAProxy is a TCP/HTTP load balancer often used to route application connections to the current PostgreSQL primary or to read-only standbys.
+
+HAProxy does not itself manage PostgreSQL replication or elect a leader.
+
+### 20.2 Role-aware routing
+
+Patroni exposes REST API endpoints that can report node role and health. HAProxy can use suitable health checks to route traffic to the correct role.
+
+Common conceptual endpoints include:
+
+- `/primary` or `/leader` for the leader.
+- `/replica` for eligible replicas.
+- `/health` for general health.
+
+Confirm endpoint behavior and availability against the installed Patroni version.
+
+### 20.3 Example HAProxy configuration concept
+
+```conf
+frontend postgres_write
+    bind *:5000
+    mode tcp
+    default_backend postgres_primary
+
+backend postgres_primary
+    mode tcp
+    option httpchk GET /primary
+    http-check expect status 200
+    default-server inter 3s fall 3 rise 2 on-marked-down shutdown-sessions
+    server pg1 10.20.30.11:5432 check port 8008
+    server pg2 10.20.30.12:5432 check port 8008
+    server pg3 10.20.30.13:5432 check port 8008
+```
+
+This is an illustrative pattern. Confirm that the HAProxy version supports the syntax and that health-check traffic reaches the Patroni REST API port. Production configuration should include secure access, timeouts, logging and tested behavior.
+
+### 20.4 Read-only routing
+
+A separate backend can target Patroni replicas. Read routing should account for replica lag and query consistency requirements.
+
+Do not route writes to a standby.
+
+### 20.5 HAProxy monitoring
+
+Inspect:
+
+- Backend health.
+- Server state.
+- Connection counts.
+- Queue depth.
+- Session errors.
+- Health-check failures.
+- Client connection resets.
+
+Use the HAProxy stats interface or supported exporter with authentication and restricted access.
+
+## 21. PgBouncer
+
+### 21.1 What is PgBouncer?
+
+PgBouncer is a lightweight PostgreSQL connection pooler. It reduces the number of direct database connections and can improve connection management for applications that open many short-lived connections.
+
+PgBouncer is not a replication manager or leader-election system.
+
+### 21.2 Pooling modes
+
+- **Session pooling:** A server connection is assigned for the client session.
+- **Transaction pooling:** A server connection is assigned for a transaction.
+- **Statement pooling:** A server connection is assigned for a single statement, with restrictions.
+
+### 21.3 Example configuration
+
+```ini
+[databases]
+appdb = host=127.0.0.1 port=5000 dbname=appdb
+
+[pgbouncer]
+listen_addr = 0.0.0.0
+listen_port = 6432
+auth_type = scram-sha-256
+pool_mode = transaction
+max_client_conn = 1000
+default_pool_size = 50
+```
+
+This is a simplified example. Configure authentication, TLS, user lists or query-based authentication, timeouts and limits according to the installed version and security model.
+
+### 21.4 Pooling and HA
+
+A common path is:
+
+```text
+Application
+    |
+    v
+PgBouncer
+    |
+    v
+HAProxy write endpoint
+    |
+    v
+Current PostgreSQL primary
+```
+
+Depending on the design, PgBouncer can connect to HAProxy or use another supported routing arrangement.
+
+### 21.5 Transaction pooling cautions
+
+Transaction pooling changes session semantics. Applications relying on session-level state, temporary tables, session advisory locks or other session-bound features may need changes or a different pooling mode.
+
+Review PgBouncer compatibility documentation before enabling transaction pooling.
+
+### 21.6 PgBouncer monitoring
+
+Use the administrative console:
+
+```sql
+SHOW POOLS;
+SHOW STATS;
+SHOW CLIENTS;
+SHOW SERVERS;
+```
+
+Monitor waiting clients, active server connections, pool saturation and query latency.
+
+## 22. Keepalived
+
+### 22.1 What is Keepalived?
+
+Keepalived provides VRRP-based virtual IP failover and health-check capabilities on Linux systems.
+
+It is commonly used to move a virtual IP address between load balancer nodes. It does not replace Patroni's PostgreSQL leader coordination.
+
+### 22.2 Typical role
+
+```text
+Applications
+     |
+ Virtual IP
+     |
+ +---+---+
+ |       |
+ v       v
+LB-A   LB-B
+Active Standby
+ |       |
+ +---+---+
+     |
+ PostgreSQL HA endpoints
+```
+
+### 22.3 Keepalived and HAProxy
+
+Keepalived can manage a VIP in front of redundant HAProxy instances. Health checks should verify that the load balancer is actually able to serve traffic.
+
+### 22.4 VRRP design considerations
+
+- Unique router IDs and appropriate priorities.
+- Network support for VRRP.
+- Firewall allowance.
+- Correct interface binding.
+- Health tracking.
+- Gratuitous ARP behavior.
+- Failback policy.
+- Avoidance of duplicate VIP ownership.
+
+### 22.5 Keepalived is not database fencing
+
+A VIP transition does not prove the old PostgreSQL primary has stopped accepting writes. Database role coordination and fencing must be handled by the HA design.
+
+## 23. High Availability Architecture
+
+### 23.1 Reference architecture
+
+```text
+                    Applications
+                         |
+                    Virtual IP
+                         |
+                 +-------+-------+
+                 |               |
+              HAProxy A       HAProxy B
+                 |               |
+                 +-------+-------+
+                         |
+                    PgBouncer
+                         |
+                 Primary endpoint
+                         |
+              +----------+----------+
+              |                     |
+              v                     v
+          PostgreSQL A          PostgreSQL B
+            Primary               Standby
+              |                     ^
+              +------ WAL ----------+
+                         |
+                    Patroni agents
+                         |
+                  +------+------+
+                  |             |
+                etcd A        etcd B
+                  \             /
+                   \           /
+                     etcd C
+```
+
+This is a conceptual reference. Exact component placement, connection flow and redundancy depend on the deployment.
+
+### 23.2 Component responsibilities
+
+| Component | Responsibility |
+|---|---|
+| PostgreSQL | Database engine and replication |
+| Patroni | PostgreSQL HA management and role coordination |
+| etcd | Distributed coordination and consensus |
+| HAProxy | Route connections to eligible database nodes |
+| PgBouncer | Pool application database connections |
+| Keepalived | Move a virtual IP between load balancers |
+| Prometheus/Grafana | Monitoring and visualization |
+| Backup system | Independent backup and recovery |
+
+### 23.3 Example three-node design
+
+- Three PostgreSQL nodes with Patroni.
+- Three etcd voting members.
+- Two HAProxy nodes.
+- Keepalived VIP across HAProxy nodes.
+- PgBouncer deployed redundantly or integrated into the connection tier.
+- Independent backup repository.
+- Monitoring and alerting.
+
+Do not place all components in one failure domain.
+
+### 23.4 HA and DR are different
+
+HA aims to restore service quickly after component failure. DR addresses larger failures such as site loss, corruption or regional outage.
+
+A local HA cluster does not automatically provide site-level DR.
+
+### 23.5 RPO and RTO
+
+- **RPO:** Maximum acceptable data loss measured in time.
+- **RTO:** Maximum acceptable time to restore service.
+
+Synchronous replication can support a low data-loss objective but does not alone guarantee service availability. RTO also depends on detection, promotion, routing and application reconnection.
+
+### 23.6 Capacity planning
+
+Plan for:
+
+- Primary workload.
+- Standby replay capacity.
+- Failover workload on surviving nodes.
+- Network throughput.
+- Storage IOPS and latency.
+- WAL retention.
+- Connection pool capacity.
+- DCS and load balancer redundancy.
+- Backup and restore throughput.
+
+## 24. Split-Brain Prevention
+
+### 24.1 What is split-brain?
+
+Split-brain occurs when two or more nodes believe they are the writable primary and accept conflicting writes.
+
+This can cause divergent database histories and serious data loss.
+
+### 24.2 Common causes
+
+- Network partition.
+- Incorrect manual promotion.
+- DCS quorum loss or unsafe recovery.
+- Stale or incorrect health checks.
+- Starting a former primary independently after failover.
+- Incorrect VIP or routing behavior.
+- Multiple independent HA managers.
+- Unsafe force operations.
+
+### 24.3 Prevention principles
+
+1. Use one authoritative HA manager per cluster.
+2. Use a reliable DCS with quorum.
+3. Ensure only a valid leader can be promoted.
+4. Fence or isolate the old primary before allowing another writable primary.
+5. Do not force quorum casually.
+6. Do not promote a standby based only on a failed ping.
+7. Control manual promotion privileges.
+8. Verify role before routing writes.
+9. Rejoin former primaries using a supported process.
+10. Test network partition and failure scenarios.
+
+### 24.4 Fencing
+
+Fencing prevents a failed or isolated former primary from continuing to accept writes. Depending on infrastructure, it may involve power fencing, hypervisor controls, storage fencing or network isolation.
+
+A design must explain how fencing is achieved and how its success is verified.
+
+### 24.5 Quorum and leader lease
+
+Patroni and its DCS use coordination state and leader-lock behavior. The DCS must retain quorum to make safe leadership decisions.
+
+Do not delete DCS keys, force a leader or bypass Patroni state without a documented recovery procedure.
+
+### 24.6 Split-brain incident response
+
+If two nodes appear writable:
+
+1. Stop application writes through the routing layer.
+2. Identify all nodes and their actual PostgreSQL roles.
+3. Isolate the node that must not accept writes.
+4. Preserve logs and WAL for investigation.
+5. Establish the authoritative data history.
+6. Do not merge physical timelines by copying files.
+7. Rebuild or rewind the non-authoritative node using a supported method.
+8. Validate data and replication.
+9. Restore application traffic only after one primary is confirmed.
+10. Conduct a root-cause review.
+
+### 24.7 Never do this
+
+- Never promote multiple standbys simultaneously.
+- Never start an old primary as writable after another node has been promoted.
+- Never force DCS quorum without a complete recovery plan.
+- Never delete Patroni or etcd state as a guess.
+- Never assume a VIP guarantees single-primary safety.
+
+---
+
+# 25. Operational SQL and Command Reference
+
+## 25.1 Primary or standby role
+
+```sql
+SELECT pg_is_in_recovery();
+```
+
+## 25.2 Primary replication status
+
+```sql
+SELECT
+    application_name,
+    client_addr,
+    state,
+    sync_state,
+    sent_lsn,
+    write_lsn,
+    flush_lsn,
+    replay_lsn
+FROM pg_stat_replication;
+```
+
+## 25.3 Standby receiver status
+
+```sql
+SELECT *
+FROM pg_stat_wal_receiver;
+```
+
+## 25.4 Replication slots
+
+```sql
+SELECT
+    slot_name,
+    slot_type,
+    active,
+    restart_lsn,
+    confirmed_flush_lsn
+FROM pg_replication_slots;
+```
+
+## 25.5 WAL receive and replay
+
+```sql
+SELECT
+    pg_last_wal_receive_lsn(),
+    pg_last_wal_replay_lsn(),
+    pg_last_xact_replay_timestamp();
+```
+
+## 25.6 Approximate replay distance
+
+On a standby:
+
+```sql
+SELECT pg_size_pretty(
+    pg_wal_lsn_diff(
+        pg_last_wal_receive_lsn(),
+        pg_last_wal_replay_lsn()
+    )::bigint
+) AS receive_replay_distance;
+```
+
+## 25.7 Create physical slot
+
+```sql
+SELECT pg_create_physical_replication_slot('standby_a_slot');
+```
+
+## 25.8 Promote standby
+
+```sql
+SELECT pg_promote();
+```
+
+Only after confirming that the old primary cannot continue accepting writes.
+
+## 25.9 Patroni status
+
+```bash
+patronictl -c /etc/patroni/patroni.yml list
+```
+
+## 25.10 etcd health
+
+```bash
+etcdctl endpoint health
+etcdctl endpoint status --write-out=table
+```
+
+Use the correct TLS and API options for the deployment.
+
+---
+
+# 26. Practical DBA Labs
+
+Perform all labs in isolated environments.
+
+## Lab 1 – Build physical streaming replication
+
+**Objective:** Create a primary and one standby.
+
+Tasks:
+
+1. Prepare two PostgreSQL hosts.
+2. Configure primary WAL and sender settings.
+3. Create a replication role.
+4. Configure `pg_hba.conf`.
+5. Run `pg_basebackup`.
+6. Start standby.
+7. Verify `pg_stat_replication`.
+8. Insert test rows and confirm standby visibility.
+
+**Deliverable:** Physical replication setup document.
+
+## Lab 2 – Observe asynchronous replication
+
+**Objective:** Understand asynchronous behavior.
+
+Tasks:
+
+1. Configure a lab standby in asynchronous mode.
+2. Generate writes.
+3. Observe sent, write, flush and replay LSNs.
+4. Introduce controlled network delay in the lab.
+5. Measure lag.
+6. Restore normal network behavior.
+
+**Deliverable:** Asynchronous replication report.
+
+## Lab 3 – Configure synchronous replication
+
+**Objective:** Understand synchronous commit behavior.
+
+Tasks:
+
+1. Configure standby `application_name`.
+2. Set `synchronous_standby_names`.
+3. Inspect `sync_state`.
+4. Test commits with healthy standby.
+5. Stop the standby in the lab.
+6. Observe behavior for the selected `synchronous_commit` mode.
+7. Restore standby and validate.
+
+**Deliverable:** Synchronous replication behavior report.
+
+## Lab 4 – Configure physical replication slots
+
+**Objective:** Understand slot retention.
+
+Tasks:
+
+1. Create a physical slot.
+2. Configure standby to use it.
+3. Inspect slot state.
+4. Stop standby in the lab.
+5. Generate WAL.
+6. Observe retained WAL.
+7. Resume standby.
+8. Confirm slot progress.
+
+**Deliverable:** Replication slot report.
+
+## Lab 5 – Measure replication lag
+
+**Objective:** Build lag measurements.
+
+Tasks:
+
+1. Capture primary `pg_stat_replication`.
+2. Capture standby receive/replay LSNs.
+3. Generate a known write workload.
+4. Calculate byte distance.
+5. Compare time-based and LSN-based observations.
+6. Document limitations during idle periods.
+
+**Deliverable:** Replication lag report.
+
+## Lab 6 – Build logical replication
+
+**Objective:** Replicate selected tables.
+
+Tasks:
+
+1. Prepare publisher and subscriber databases.
+2. Create compatible tables.
+3. Configure `wal_level = logical`.
+4. Create publication.
+5. Create subscription.
+6. Verify initial table synchronization.
+7. Insert, update and delete test rows.
+8. Confirm subscriber changes.
+
+**Deliverable:** Logical replication setup document.
+
+## Lab 7 – Test logical schema change handling
+
+**Objective:** Understand DDL limitations.
+
+Tasks:
+
+1. Replicate a lab table.
+2. Add a column on the publisher.
+3. Observe subscriber behavior.
+4. Apply a compatible schema change on subscriber.
+5. Validate continued replication.
+6. Document schema deployment order.
+
+**Deliverable:** Logical schema change runbook.
+
+## Lab 8 – Configure cascading replication
+
+**Objective:** Create a downstream standby.
+
+Tasks:
+
+1. Create primary and intermediate standby.
+2. Configure intermediate standby to serve WAL.
+3. Create downstream standby.
+4. Configure downstream connection.
+5. Verify each replication hop.
+6. Stop intermediate standby in a lab.
+7. Observe downstream behavior.
+
+**Deliverable:** Cascading topology diagram and report.
+
+## Lab 9 – Diagnose replication failure
+
+**Objective:** Troubleshoot a disconnected standby.
+
+Tasks:
+
+1. Inspect primary sender state.
+2. Inspect standby receiver state.
+3. Review both PostgreSQL logs.
+4. Check network and authentication.
+5. Check slot state and WAL availability.
+6. Restore the failure.
+7. Verify replay resumes.
+
+**Deliverable:** Replication troubleshooting runbook.
+
+## Lab 10 – Perform a planned switchover
+
+**Objective:** Execute a controlled role transition.
+
+Tasks:
+
+1. Confirm both nodes healthy.
+2. Verify standby replay position.
+3. Quiesce lab application writes.
+4. Promote the selected standby using the documented process.
+5. Verify new primary role.
+6. Reconfigure former primary as standby.
+7. Validate replication.
+
+**Deliverable:** Switchover procedure.
+
+## Lab 11 – Deploy a Patroni cluster
+
+**Objective:** Build a Patroni-managed lab.
+
+Tasks:
+
+1. Prepare three PostgreSQL nodes.
+2. Deploy a three-member etcd cluster.
+3. Configure Patroni on each database node.
+4. Bootstrap the cluster.
+5. Run `patronictl list`.
+6. Validate leader and replica roles.
+7. Review Patroni logs and DCS state.
+
+**Deliverable:** Patroni cluster architecture and configuration record.
+
+## Lab 12 – Test Patroni failover
+
+**Objective:** Observe automated failover.
+
+Tasks:
+
+1. Verify cluster health and quorum.
+2. Record current leader and replica state.
+3. Simulate a controlled leader failure in the lab.
+4. Observe Patroni and etcd decisions.
+5. Verify exactly one new leader.
+6. Verify HAProxy routes writes correctly.
+7. Rejoin the former primary safely.
+
+**Deliverable:** Failover test report with measured RTO and data-loss observation.
+
+## Lab 13 – Configure HAProxy and Keepalived
+
+**Objective:** Provide redundant client entry points.
+
+Tasks:
+
+1. Deploy two HAProxy nodes.
+2. Configure role-aware Patroni health checks.
+3. Test primary routing.
+4. Deploy Keepalived with a lab VIP.
+5. Stop the active load balancer.
+6. Confirm VIP transition.
+7. Verify client reconnection and write routing.
+
+**Deliverable:** Load balancer failover runbook.
+
+## Lab 14 – Configure PgBouncer
+
+**Objective:** Add connection pooling.
+
+Tasks:
+
+1. Install PgBouncer in a lab.
+2. Configure database mapping.
+3. Configure authentication.
+4. Select a pooling mode.
+5. Connect a test application.
+6. Inspect pools, clients and servers.
+7. Test database role transition and reconnect behavior.
+
+**Deliverable:** PgBouncer configuration and capacity notes.
+
+## Lab 15 – Split-brain tabletop exercise
+
+**Objective:** Validate single-primary safety.
+
+Scenario: A network partition isolates the former primary from the DCS while some clients can still reach it.
+
+Tasks:
+
+1. Identify which nodes can communicate.
+2. Determine whether quorum exists.
+3. Review Patroni leader state.
+4. Define the fencing action.
+5. Confirm the old primary cannot accept writes.
+6. Promote only through the approved HA process.
+7. Verify one writable primary.
+8. Document recovery of the isolated node.
+
+**Deliverable:** Split-brain prevention and response plan.
+
+---
+
+# 27. Production Readiness Checklist
+
+## Replication
+
+- [ ] Replication architecture documented.
+- [ ] Primary and standby failure domains separated.
+- [ ] Replication authentication secured.
+- [ ] TLS and network access reviewed.
+- [ ] WAL sender capacity sized.
+- [ ] Replication slots inventoried.
+- [ ] Slot retention monitored.
+- [ ] Replica lag monitored.
+- [ ] Standby query conflicts understood.
+- [ ] Replication recovery tested.
+
+## Logical replication
+
+- [ ] Publications documented.
+- [ ] Subscriptions documented.
+- [ ] Table schemas compatible.
+- [ ] Replica identity verified.
+- [ ] DDL deployment process defined.
+- [ ] Sequence handling understood.
+- [ ] Apply conflicts monitored.
+- [ ] Initial synchronization capacity planned.
+
+## HA
+
+- [ ] Failover and switchover procedures documented.
+- [ ] Promotion eligibility defined.
+- [ ] Fencing strategy tested.
+- [ ] Single-primary guarantee documented.
+- [ ] Former primary rejoin procedure tested.
+- [ ] Client routing tested.
+- [ ] RPO and RTO measured.
+- [ ] Backups independent of replication.
+- [ ] DR exercise completed.
+
+## Patroni and DCS
+
+- [ ] Patroni installed on all database nodes.
+- [ ] DCS has quorum and independent failure domains.
+- [ ] DCS TLS and access controls configured.
+- [ ] Patroni REST API protected.
+- [ ] Cluster status monitored.
+- [ ] Failover tested.
+- [ ] DCS backup/recovery documented.
+- [ ] No unsafe manual state manipulation.
+
+## Connection layer
+
+- [ ] HAProxy health checks are role-aware.
+- [ ] HAProxy instances redundant.
+- [ ] Keepalived VIP failover tested if used.
+- [ ] PgBouncer pooling mode validated.
+- [ ] Application reconnect behavior tested.
+- [ ] Read/write routing verified.
+- [ ] Pool capacity and saturation monitored.
+
+---
+
+# 28. What You Must Master
+
+Prioritize these skills:
+
+1. Explain physical versus logical replication.
+2. Build physical streaming replication.
+3. Understand synchronous and asynchronous trade-offs.
+4. Configure and monitor replication slots.
+5. Read WAL sender and receiver statistics.
+6. Measure replication lag correctly.
+7. Build publications and subscriptions.
+8. Troubleshoot replication failures.
+9. Perform safe switchover and failover.
+10. Understand Patroni leader management.
+11. Understand etcd quorum and DCS health.
+12. Configure role-aware HAProxy routing.
+13. Understand PgBouncer connection pooling.
+14. Understand Keepalived VIP failover.
+15. Prevent split-brain through fencing and controlled leadership.
+
+## Suggested study sequence
+
+| Stage | Topics | Suggested effort |
+|---|---|---:|
+| 1 | Replication fundamentals and physical replication | 2 days |
+| 2 | Streaming, async and synchronous modes | 2–3 days |
+| 3 | Slots, WAL sender/receiver and lag | 2 days |
+| 4 | Logical replication and cascading | 3 days |
+| 5 | Failure diagnosis and manual role transition | 2–3 days |
+| 6 | Patroni and etcd | 3–4 days |
+| 7 | HAProxy, PgBouncer and Keepalived | 2–3 days |
+| 8 | HA architecture and split-brain labs | 2–3 days |
+
+**Suggested total:** Approximately 18–23 focused study days including practical labs.
+
+## Next module
+
+**Module 10 – PostgreSQL Performance Tuning and Query Optimization**
+
+Suggested topics:
+
+1. Performance tuning fundamentals.
+2. Query execution lifecycle.
+3. EXPLAIN and EXPLAIN ANALYZE.
+4. Query planner and optimizer.
+5. Sequential and index scans.
+6. Join algorithms.
+7. Statistics and selectivity.
+8. Index design and optimization.
+9. Memory and cache tuning.
+10. CPU, I/O and connection analysis.
+11. pg_stat_statements.
+12. Slow query analysis.
+13. Lock and wait-event analysis.
+14. Production performance troubleshooting.
+
+---
+
+# Official Documentation and References
+
+Use documentation matching the installed PostgreSQL, Patroni, etcd, HAProxy, PgBouncer and Keepalived versions.
+
+## PostgreSQL
+
+- [PostgreSQL Documentation](https://www.postgresql.org/docs/)
+- [Warm Standby and Streaming Replication](https://www.postgresql.org/docs/current/warm-standby.html)
+- [Streaming Replication](https://www.postgresql.org/docs/current/warm-standby.html#STREAMING-REPLICATION)
+- [Synchronous Replication](https://www.postgresql.org/docs/current/warm-standby.html#SYNCHRONOUS-REPLICATION)
+- [Logical Replication](https://www.postgresql.org/docs/current/logical-replication.html)
+- [Replication Configuration](https://www.postgresql.org/docs/current/runtime-config-replication.html)
+- [Replication Monitoring](https://www.postgresql.org/docs/current/monitoring-stats.html)
+
+## HA components
+
+- [Patroni Documentation](https://patroni.readthedocs.io/)
+- [etcd Documentation](https://etcd.io/docs/)
+- [HAProxy Documentation](https://www.haproxy.org/documentation/)
+- [PgBouncer Documentation](https://www.pgbouncer.org/)
+- [Keepalived Documentation](https://www.keepalived.org/)
+
+## Version and architecture notes
+
+- PostgreSQL replication settings and statistics views change between major releases.
+- Logical replication capabilities have expanded over time; check publisher/subscriber version compatibility and release-specific restrictions.
+- Patroni DCS drivers and configuration syntax depend on Patroni release. Use one supported DCS integration and follow its current documentation.
+- HAProxy health-check syntax depends on HAProxy version.
+- PgBouncer features and authentication configuration depend on release.
+- Keepalived VRRP behavior depends on network and operating-system configuration.
+- A three-node etcd cluster requires a majority of members for quorum; do not force quorum as a routine recovery step.
+- Replication is not a backup. Maintain tested independent backups and PITR capability.

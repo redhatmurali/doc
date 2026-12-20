@@ -1,0 +1,2233 @@
+---
+title: Module 01 – Database and OLAP Fundamentals
+description: Practical foundation for ClickHouse DBAs covering database fundamentals, OLTP and OLAP, analytical database architecture, column-oriented storage, ClickHouse internals, competing platforms, use cases and deployment choices.
+sidebar_position: 1
+---
+
+# Module 01 – Database and OLAP Fundamentals
+
+## Module objectives
+
+This module establishes the database and analytical-processing knowledge required before administering ClickHouse in production.
+
+By the end of this module, you should be able to:
+
+- Explain database management system fundamentals and common database workloads.
+- Distinguish OLTP, OLAP and hybrid analytical workloads.
+- Explain why analytical databases use column-oriented storage.
+- Describe ClickHouse's architecture and its main capabilities.
+- Compare ClickHouse with PostgreSQL, Apache Druid and Apache Pinot.
+- Identify workloads where ClickHouse is a good fit and where it is not.
+- Understand the ClickHouse open-source project and available commercial offerings.
+- Make an initial architectural recommendation based on data volume, query patterns, latency and operational requirements.
+
+## 1. Introduction to Database Management Systems
+
+### 1.1 What is a database?
+
+A database is an organized collection of data that can be stored, queried, updated and managed. Applications use databases to persist business records, operational events, measurements, transactions and analytical information.
+
+Examples include:
+
+- Customer and account records.
+- Orders, invoices and payments.
+- Website visits and application events.
+- Server metrics and network telemetry.
+- Product catalogues and inventory.
+- Financial and operational reporting data.
+
+A database is more than a collection of files. It provides mechanisms for organizing information, controlling access, querying records, recovering from failures and maintaining data integrity.
+
+### 1.2 What is a DBMS?
+
+A Database Management System (DBMS) is software that provides controlled access to a database.
+
+Typical DBMS responsibilities include:
+
+| Responsibility | Purpose |
+|---|---|
+| Data definition | Create databases, tables, columns and other objects |
+| Data manipulation | Insert, update, delete and query data |
+| Query processing | Parse, optimize and execute requests |
+| Storage management | Organize data on persistent storage |
+| Access control | Authenticate users and authorize operations |
+| Concurrency | Coordinate simultaneous client operations |
+| Integrity | Enforce applicable data rules |
+| Recovery | Recover data after failures |
+| Monitoring | Expose performance and operational information |
+
+Examples of database systems include PostgreSQL, MySQL, Oracle Database, Microsoft SQL Server, ClickHouse, Apache Druid and Apache Pinot.
+
+### 1.3 Main database categories
+
+Database systems are often grouped by their data model and workload.
+
+| Category | Typical purpose | Examples |
+|---|---|---|
+| Relational OLTP | Transaction processing | PostgreSQL, MySQL, Oracle |
+| Analytical OLAP | Large-scale analytical queries | ClickHouse, Druid, Pinot |
+| Document | Flexible document records | MongoDB |
+| Key-value | Fast key-based access | Redis |
+| Wide-column | Distributed large-scale data | Cassandra |
+| Graph | Relationship traversal | Neo4j |
+| Time-series | Time-oriented measurements | Specialized time-series systems and extensions |
+
+These categories are useful starting points, not strict boundaries. Some products support multiple workload patterns, and architecture matters more than product labels.
+
+### 1.4 Relational database concepts
+
+A relational database organizes data into relations, commonly represented as tables.
+
+Example: an order table.
+
+```sql
+CREATE TABLE orders (
+    order_id       BIGINT,
+    customer_id    BIGINT,
+    order_date     DATE,
+    order_status   VARCHAR(30),
+    total_amount   DECIMAL(12, 2)
+);
+```
+
+Important concepts:
+
+- **Table:** A logical structure containing rows and columns.
+- **Row:** A record representing one entity or event.
+- **Column:** An attribute with a defined data type.
+- **Primary key:** A constraint or design mechanism identifying a row uniquely.
+- **Foreign key:** A relational integrity constraint referencing another table.
+- **Index:** A structure that can accelerate selected access patterns.
+- **Transaction:** A unit of work with defined transactional behavior.
+- **Schema:** A namespace and logical organization for database objects.
+
+Not every database engine implements these concepts in the same way. In particular, ClickHouse's MergeTree-family tables are designed around analytical storage and query execution rather than behaving like a traditional transactional relational engine.
+
+### 1.5 SQL as a database language
+
+SQL is used to define, query and manipulate relational data.
+
+Common SQL categories:
+
+| Category | Purpose | Examples |
+|---|---|---|
+| DDL | Define database objects | `CREATE`, `ALTER`, `DROP` |
+| DML | Modify data | `INSERT`, `UPDATE`, `DELETE` |
+| DQL | Query data | `SELECT` |
+| DCL | Manage privileges | `GRANT`, `REVOKE` |
+| TCL | Manage transactions | `COMMIT`, `ROLLBACK` |
+
+ClickHouse supports SQL as its primary query interface, but syntax and semantics can differ from PostgreSQL and other database systems. Do not assume that every PostgreSQL feature or transaction behavior is available in the same form.
+
+### 1.6 Database workload characteristics
+
+Before selecting a database, examine the workload.
+
+Important dimensions include:
+
+1. Read-to-write ratio.
+2. Number of concurrent clients.
+3. Query complexity.
+4. Data volume and growth rate.
+5. Required response time.
+6. Data freshness requirements.
+7. Data retention period.
+8. Update and delete frequency.
+9. Availability and recovery objectives.
+10. Consistency and correctness requirements.
+
+A system receiving millions of small record updates has different requirements from a system scanning billions of historical events to calculate trends.
+
+### 1.7 Practical DBA exercise
+
+Create a workload inventory for a fictional online retail platform.
+
+| Workload | Example operation | Main characteristic |
+|---|---|---|
+| Login | Validate user credentials | Small, latency-sensitive lookup |
+| Place order | Create order and payment records | Transactional write |
+| Update inventory | Change available quantity | Frequent record update |
+| Daily sales report | Aggregate sales by day | Analytical aggregation |
+| Product trend | Compare sales over 12 months | Large historical scan |
+| Clickstream analysis | Group events by page and source | High-volume event analytics |
+
+**Exercise:** Classify each operation as predominantly OLTP or OLAP. Identify which operations should remain in a transactional system and which may be served by an analytical platform.
+
+## 2. OLTP vs OLAP Databases
+
+### 2.1 What is OLTP?
+
+Online Transaction Processing (OLTP) systems process operational transactions generated by applications and users.
+
+Typical OLTP operations include:
+
+- Creating an account.
+- Placing an order.
+- Updating an address.
+- Recording a payment.
+- Reserving inventory.
+- Updating a booking.
+
+OLTP systems commonly execute many short operations against a relatively small number of records per request.
+
+### 2.2 OLTP characteristics
+
+- High concurrency.
+- Short and predictable transactions.
+- Frequent inserts, updates and deletes.
+- Point lookups using keys or selective indexes.
+- Strong transactional guarantees where supported.
+- Low-latency application response requirements.
+- Current operational data is important.
+
+Example PostgreSQL-style transaction:
+
+```sql
+BEGIN;
+
+UPDATE inventory
+SET available_quantity = available_quantity - 1
+WHERE product_id = 501
+  AND available_quantity > 0;
+
+INSERT INTO orders (
+    order_id,
+    customer_id,
+    product_id,
+    quantity
+)
+VALUES (
+    90001,
+    1001,
+    501,
+    1
+);
+
+COMMIT;
+```
+
+This is an operational transaction that changes a small number of business records.
+
+### 2.3 What is OLAP?
+
+Online Analytical Processing (OLAP) focuses on analyzing large datasets to identify trends, summarize performance and support decisions.
+
+Examples:
+
+- Revenue by month and region.
+- Website traffic by campaign.
+- Average response time by service.
+- Customer retention by cohort.
+- Product performance by category.
+- Network traffic by source and destination.
+- Application error rates over time.
+
+OLAP queries often read many rows but return a much smaller aggregated result.
+
+### 2.4 OLAP characteristics
+
+- Large scans and aggregations.
+- Complex filtering and grouping.
+- Historical analysis.
+- Data from multiple source systems.
+- Fewer row-level updates than typical OLTP systems.
+- High throughput for analytical queries.
+- Compression and efficient column access are important.
+
+Example analytical query:
+
+```sql
+SELECT
+    toStartOfMonth(order_timestamp) AS month,
+    region,
+    sum(total_amount) AS revenue,
+    count() AS order_count
+FROM sales
+WHERE order_timestamp >= '2025-01-01 00:00:00'
+GROUP BY
+    month,
+    region
+ORDER BY
+    month,
+    region;
+```
+
+The query reads a period of sales data and calculates grouped results.
+
+### 2.5 OLTP vs OLAP comparison
+
+| Area | OLTP | OLAP |
+|---|---|---|
+| Main objective | Run business operations | Analyze business data |
+| Query pattern | Short transactions | Large analytical queries |
+| Data access | Few records | Many rows and selected columns |
+| Writes | Frequent inserts and updates | Often append-oriented ingestion |
+| Reads | Point lookups and small result sets | Scans, filters and aggregations |
+| Data time horizon | Current operational records | Historical and current data |
+| Schema design | Often normalized | Often denormalized or analytical |
+| Concurrency | Many short transactions | Concurrent analytical queries |
+| Typical output | Individual records | Summaries and trends |
+| Example systems | PostgreSQL, MySQL | ClickHouse, Druid, Pinot |
+
+These are common patterns, not absolute rules. A system can have mixed workloads.
+
+### 2.6 Why one database may not be ideal for both workloads
+
+Consider an application database that stores 500 million events.
+
+A dashboard requests:
+
+```sql
+SELECT
+    event_type,
+    count(*) AS total_events
+FROM application_events
+WHERE event_time >= now() - INTERVAL '30 days'
+GROUP BY event_type;
+```
+
+If the application database must also process customer transactions, repeated large analytical scans may compete for:
+
+- CPU.
+- Memory.
+- Disk bandwidth.
+- Cache capacity.
+- I/O operations.
+- Connections and worker resources.
+
+This can increase latency for operational application requests.
+
+A common architecture separates transactional processing from analytical processing.
+
+### 2.7 Typical OLTP-to-OLAP architecture
+
+```text
+                 Application Users
+                         |
+                         v
+                 Application Services
+                         |
+                         v
+              Transactional Database
+                  PostgreSQL
+                         |
+              CDC / Batch / Streaming
+                         |
+                         v
+                 Data Ingestion
+                         |
+                         v
+                  ClickHouse
+                         |
+             +-----------+-----------+
+             |           |           |
+             v           v           v
+          BI Tools    Dashboards   Analytics API
+```
+
+The transactional database remains responsible for operational records. Selected data is transferred to ClickHouse for analytics.
+
+Possible ingestion approaches:
+
+- Periodic batch loading.
+- Application event streaming.
+- Change Data Capture (CDC).
+- Message brokers.
+- Direct inserts from applications.
+- Object-storage-based ingestion.
+
+The right approach depends on freshness, throughput, ordering, schema evolution and recovery requirements.
+
+### 2.8 When to use OLTP and OLAP together
+
+Use a separate analytical platform when:
+
+- Analytical queries are affecting application performance.
+- Historical data is growing rapidly.
+- Dashboards need high scan throughput.
+- Users need flexible grouping and filtering.
+- Data is collected from many systems.
+- Operational and analytical scaling requirements differ.
+
+Do not introduce a separate analytical database without considering ingestion complexity, data duplication, consistency, monitoring and operational cost.
+
+### 2.9 Practical DBA exercise
+
+Design a simple architecture for an e-commerce application:
+
+1. PostgreSQL stores customers, orders and payments.
+2. An event pipeline transfers order and application events.
+3. ClickHouse stores analytical event data.
+4. A dashboard queries ClickHouse for revenue and traffic trends.
+5. The application continues to use PostgreSQL for transactional operations.
+
+Document the expected data delay, failure handling and reconciliation process.
+
+## 3. Introduction to Analytical Databases
+
+### 3.1 What is an analytical database?
+
+An analytical database is designed to execute queries over large datasets efficiently.
+
+It commonly supports:
+
+- Large scans.
+- Aggregations.
+- Filtering.
+- Grouping.
+- Sorting.
+- Time-based analysis.
+- High-volume ingestion.
+- Data compression.
+- Parallel query execution.
+
+Analytical databases are often used in data warehouses, observability platforms, business intelligence systems and real-time analytics applications.
+
+### 3.2 Data warehouse concepts
+
+A data warehouse collects and organizes data from multiple operational sources for reporting and analysis.
+
+Example source systems:
+
+- PostgreSQL application database.
+- MySQL order management system.
+- Web and mobile event streams.
+- CRM platform.
+- Payment service.
+- Infrastructure monitoring system.
+
+A data pipeline may extract, transform and load selected data into an analytical database.
+
+### 3.3 ETL and ELT
+
+**ETL** means Extract, Transform and Load.
+
+```text
+Source Systems
+      |
+      v
+   Extract
+      |
+      v
+  Transform
+      |
+      v
+     Load
+      |
+      v
+Analytical Database
+```
+
+**ELT** means Extract, Load and Transform.
+
+```text
+Source Systems
+      |
+      v
+   Extract
+      |
+      v
+      Load
+      |
+      v
+Analytical Database
+      |
+      v
+  Transform in DB
+```
+
+The choice depends on data volume, transformation complexity, governance, compute economics and the capabilities of the target platform.
+
+### 3.4 Analytical database workload types
+
+| Workload | Example |
+|---|---|
+| Business intelligence | Revenue and sales reporting |
+| Log analytics | Search and aggregate application logs |
+| Observability | Metrics, traces and event analysis |
+| Product analytics | User journeys and feature adoption |
+| Security analytics | Authentication and network events |
+| Financial analytics | Historical transaction summaries |
+| IoT analytics | Sensor measurements and trends |
+| Ad-tech analytics | Impressions, clicks and conversion rates |
+
+### 3.5 Analytical query operations
+
+#### Filtering
+
+```sql
+SELECT *
+FROM events
+WHERE event_type = 'login';
+```
+
+#### Aggregation
+
+```sql
+SELECT
+    event_type,
+    count() AS event_count
+FROM events
+GROUP BY event_type;
+```
+
+#### Time grouping
+
+```sql
+SELECT
+    toStartOfHour(event_time) AS hour,
+    count() AS requests
+FROM events
+GROUP BY hour
+ORDER BY hour;
+```
+
+#### Distinct counting
+
+```sql
+SELECT
+    uniq(user_id) AS unique_users
+FROM events;
+```
+
+ClickHouse provides specialized aggregate functions such as `uniq` and related variants. Their accuracy and resource behavior differ; select the function according to the required correctness and performance.
+
+### 3.6 Analytical database design considerations
+
+A DBA should understand:
+
+- Data ingestion rate.
+- Data distribution and cardinality.
+- Common filter columns.
+- Grouping dimensions.
+- Time-range access patterns.
+- Data retention and expiration.
+- Compression.
+- Partitioning.
+- Sorting and primary-key design.
+- Concurrent query workload.
+- Materialized views and pre-aggregation.
+- Replication and failure recovery.
+
+An analytical table should be designed from actual query patterns, not simply copied from an OLTP schema.
+
+### 3.7 Data freshness
+
+Data freshness describes how current the analytical data is relative to the source.
+
+Examples:
+
+- Batch reporting: data refreshed once per day.
+- Near-real-time reporting: data refreshed every few minutes.
+- Streaming analytics: events become queryable shortly after ingestion.
+
+Freshness has architectural cost. Lower latency can require more complex ingestion, buffering, retries, deduplication and monitoring.
+
+### 3.8 Practical exercise
+
+Create an analytical requirements document for an application telemetry platform.
+
+Include:
+
+- Expected events per second.
+- Average event size.
+- Daily data volume.
+- Retention period.
+- Dashboard refresh interval.
+- Common filters.
+- Required aggregation dimensions.
+- Maximum acceptable query latency.
+- Number of concurrent users.
+
+Do not select server hardware yet. First establish measurable workload requirements.
+
+## 4. Column-Oriented vs Row-Oriented Databases
+
+### 4.1 Row-oriented storage
+
+A row-oriented database stores the values of a record together.
+
+Example logical table:
+
+| order_id | customer_id | region | amount | order_date |
+|---:|---:|---|---:|---|
+| 101 | 2001 | South | 500 | 2025-01-01 |
+| 102 | 2002 | North | 750 | 2025-01-02 |
+| 103 | 2003 | South | 300 | 2025-01-03 |
+
+A simplified row-oriented representation is:
+
+```text
+101, 2001, South, 500, 2025-01-01
+102, 2002, North, 750, 2025-01-02
+103, 2003, South, 300, 2025-01-03
+```
+
+The values belonging to each record are stored together conceptually.
+
+Row-oriented storage is useful when an application frequently retrieves or changes complete records.
+
+### 4.2 Column-oriented storage
+
+A column-oriented database stores values from the same column together.
+
+Simplified representation:
+
+```text
+order_id:    101, 102, 103
+customer_id: 2001, 2002, 2003
+region:      South, North, South
+amount:      500, 750, 300
+order_date:  2025-01-01, 2025-01-02, 2025-01-03
+```
+
+The physical implementation is more sophisticated than this illustration, but it demonstrates the key concept: values of a column are stored in column-oriented streams.
+
+### 4.3 Why column storage helps analytical queries
+
+Consider:
+
+```sql
+SELECT sum(amount)
+FROM orders
+WHERE region = 'South';
+```
+
+The query needs the `amount` and `region` columns. It does not need to return `order_id`, `customer_id` or `order_date`.
+
+A columnar engine can avoid reading unrelated columns for this query, subject to its storage layout and execution requirements.
+
+Benefits include:
+
+1. Reduced unnecessary data reads.
+2. Efficient compression of similar values.
+3. Better use of CPU vectorization in suitable operations.
+4. Efficient scans of selected columns.
+5. Strong performance for many aggregations.
+
+### 4.4 Compression advantages
+
+Values within one column often share similar characteristics.
+
+Examples:
+
+- A status column may contain only a few repeated values.
+- A country column may contain a limited set of names.
+- A timestamp column may have predictable patterns.
+- An integer identifier may be suitable for specialized encoding.
+
+Column-oriented storage can use compression methods that exploit these patterns.
+
+Compression reduces storage requirements and can reduce I/O. However, compression ratio depends on data type, distribution, ordering and codec.
+
+### 4.5 Row vs column storage comparison
+
+| Area | Row-oriented | Column-oriented |
+|---|---|---|
+| Storage organization | Values grouped by row | Values grouped by column |
+| Point record retrieval | Often suitable | May require reading multiple column streams |
+| Analytical aggregation | Can be less efficient for wide scans | Often highly efficient |
+| Column projection | May read more row data | Can read selected columns |
+| Compression | Depends on engine and data | Often benefits from similar values |
+| Frequent row updates | Commonly well supported | Depends on engine; many systems favor append-oriented patterns |
+| Typical workload | OLTP | OLAP |
+
+### 4.6 Does columnar mean every query is faster?
+
+No. Column-oriented storage is not automatically faster for every workload.
+
+Potential disadvantages include:
+
+- Small point lookups may not benefit.
+- Reconstructing complete records may involve multiple columns.
+- Frequent row-level mutations can be expensive in some columnar engines.
+- Poor table ordering can reduce filtering efficiency.
+- Excessive small inserts can create operational overhead.
+- Query design and data distribution still matter.
+
+### 4.7 ClickHouse and columnar storage
+
+ClickHouse stores data in column-oriented form. MergeTree-family table engines organize data into immutable data parts and use sorting keys, sparse primary indexes, marks and granules to help locate relevant data.
+
+Important terms to learn:
+
+| Term | Meaning |
+|---|---|
+| Part | A physical data unit written by a MergeTree-family table |
+| Granule | A group of rows used by the sparse-index layout |
+| Mark | Metadata used to locate data ranges in column files |
+| Sorting key | Defines the order in which rows are stored within parts |
+| Primary index | Sparse index associated with the sorting key |
+| Partition | Logical grouping of data parts, often used for lifecycle management |
+| Merge | Background process combining parts |
+| Codec | Compression or encoding method applied to data |
+
+These concepts are central to ClickHouse administration and will be explored in later modules.
+
+### 4.8 Practical exercise
+
+Use a sales dataset with these columns:
+
+```text
+order_id
+customer_id
+order_timestamp
+country
+product_category
+quantity
+amount
+payment_status
+```
+
+Write down which columns are needed for each query:
+
+1. Total sales by country.
+2. Total sales by product category.
+3. Daily order count.
+4. Failed payments by country.
+5. Full order details for one order.
+
+Identify which queries are analytical scans and which resemble point lookups.
+
+## 5. ClickHouse Introduction and History
+
+### 5.1 What is ClickHouse?
+
+ClickHouse is an open-source, column-oriented database management system designed for online analytical processing.
+
+It is commonly used for:
+
+- Real-time analytics.
+- Observability.
+- Log analytics.
+- Product analytics.
+- Event processing.
+- Business intelligence.
+- Time-series analysis.
+- Large-scale aggregation.
+
+ClickHouse is designed to execute analytical SQL queries over large datasets with high throughput.
+
+### 5.2 Origin and development
+
+ClickHouse originated at Yandex, where it was developed to support analytical workloads, including large-scale web analytics.
+
+It was subsequently released as open-source software and developed by a wider community and commercial ecosystem.
+
+The project has evolved to support a broad set of analytical use cases, deployment patterns and integrations.
+
+For current project history and release information, refer to:
+
+- [ClickHouse official website](https://clickhouse.com/)
+- [ClickHouse GitHub repository](https://github.com/ClickHouse/ClickHouse)
+- [ClickHouse documentation](https://clickhouse.com/docs)
+
+### 5.3 What makes ClickHouse different?
+
+Key characteristics include:
+
+- Column-oriented storage.
+- Vectorized query execution.
+- Parallel query processing.
+- Data compression.
+- MergeTree-family storage engines.
+- Sparse primary indexes.
+- Data partitioning and sorting keys.
+- Materialized views.
+- Distributed query capabilities.
+- Replication options.
+- SQL interface.
+- Broad integration ecosystem.
+
+Not every feature is enabled by default or available identically across all deployment modes. The DBA must understand the selected table engine and topology.
+
+### 5.4 Typical ClickHouse data flow
+
+```text
+Applications / Services / Data Sources
+                  |
+                  v
+          Data Ingestion Layer
+       (Batch / Streaming / CDC)
+                  |
+                  v
+             ClickHouse
+                  |
+          Storage and Processing
+                  |
+          +-------+-------+
+          |       |       |
+          v       v       v
+        SQL     Views   Aggregates
+          |       |       |
+          +-------+-------+
+                  |
+                  v
+       Dashboards / BI / APIs
+```
+
+### 5.5 ClickHouse is not simply a PostgreSQL replacement
+
+ClickHouse and PostgreSQL are designed around different strengths.
+
+PostgreSQL is a general-purpose relational database with strong transactional capabilities. ClickHouse is primarily an analytical database optimized for large-scale read and aggregation workloads.
+
+A common architecture uses both:
+
+- PostgreSQL for operational transactions.
+- ClickHouse for analytics and historical reporting.
+
+### 5.6 ClickHouse deployment choices
+
+Common deployment approaches include:
+
+1. Self-managed ClickHouse on Linux servers.
+2. Self-managed clusters across multiple servers.
+3. ClickHouse Cloud managed service.
+4. Development or test installations.
+5. Container-based deployments for labs and selected production environments.
+
+The operational responsibilities differ significantly between self-managed and managed services.
+
+### 5.7 First look at ClickHouse SQL
+
+Create a sample database:
+
+```sql
+CREATE DATABASE analytics;
+```
+
+Create a table:
+
+```sql
+CREATE TABLE analytics.events
+(
+    event_time DateTime,
+    user_id UInt64,
+    event_type LowCardinality(String),
+    country LowCardinality(String),
+    amount Decimal(12, 2)
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (event_type, event_time, user_id);
+```
+
+Insert sample data:
+
+```sql
+INSERT INTO analytics.events
+VALUES
+    ('2025-01-01 10:00:00', 1001, 'page_view', 'IN', 0),
+    ('2025-01-01 10:02:00', 1002, 'purchase', 'IN', 499.00),
+    ('2025-01-02 11:15:00', 1003, 'page_view', 'US', 0),
+    ('2025-01-02 11:20:00', 1001, 'purchase', 'IN', 799.00);
+```
+
+Query the table:
+
+```sql
+SELECT
+    country,
+    count() AS events,
+    sum(amount) AS total_amount
+FROM analytics.events
+GROUP BY country
+ORDER BY events DESC;
+```
+
+This is an introductory example. The partitioning and sorting key are illustrative and must be selected based on real query patterns and data volume.
+
+### 5.8 First DBA inspection queries
+
+Check the server version:
+
+```sql
+SELECT version();
+```
+
+Inspect databases:
+
+```sql
+SHOW DATABASES;
+```
+
+Inspect tables:
+
+```sql
+SHOW TABLES FROM analytics;
+```
+
+Inspect table metadata:
+
+```sql
+DESCRIBE TABLE analytics.events;
+```
+
+Inspect table engines and metadata:
+
+```sql
+SELECT
+    database,
+    name,
+    engine,
+    total_rows,
+    total_bytes
+FROM system.tables
+WHERE database = 'analytics';
+```
+
+Inspect active parts:
+
+```sql
+SELECT
+    database,
+    table,
+    partition,
+    name,
+    rows,
+    bytes_on_disk,
+    active
+FROM system.parts
+WHERE database = 'analytics'
+  AND table = 'events'
+ORDER BY partition, name;
+```
+
+System tables are an essential part of ClickHouse DBA work. Their columns and availability can vary by release, so verify against the documentation for the installed version.
+
+## 6. ClickHouse Architecture Overview
+
+### 6.1 High-level architecture
+
+A ClickHouse deployment contains several logical components:
+
+- Client interfaces.
+- Server query processing.
+- Storage engines.
+- Data parts and background merges.
+- System metadata and monitoring tables.
+- Optional replication and distributed query components.
+
+A simplified view:
+
+```text
+                  Clients
+       (clickhouse-client / HTTP / Drivers)
+                     |
+                     v
+              ClickHouse Server
+                     |
+          +----------+----------+
+          |          |          |
+          v          v          v
+       Parser    Analyzer    Query Planner
+          |          |          |
+          +----------+----------+
+                     |
+                     v
+               Query Executor
+                     |
+          +----------+----------+
+          |                     |
+          v                     v
+      Read Data              Insert Data
+          |                     |
+          v                     v
+   MergeTree Parts          New Parts
+          |                     |
+          v                     v
+     Aggregation          Background Merges
+          |
+          v
+       Results
+```
+
+This is a conceptual overview, not a complete representation of every execution stage.
+
+### 6.2 ClickHouse server
+
+The ClickHouse server accepts client connections, processes SQL requests, manages table engines and coordinates query execution.
+
+Clients may connect through supported interfaces such as:
+
+- Native TCP protocol.
+- HTTP interface.
+- Supported language drivers.
+- Command-line client.
+- BI and application integrations.
+
+### 6.3 Query processing
+
+A query generally passes through stages such as:
+
+1. Parsing.
+2. Semantic analysis and query interpretation.
+3. Planning and optimization.
+4. Reading relevant data.
+5. Executing expressions and aggregations.
+6. Returning results.
+
+Exact internal stages and terminology can change between ClickHouse versions.
+
+### 6.4 MergeTree-family engines
+
+MergeTree is a foundational ClickHouse table-engine family.
+
+Typical characteristics include:
+
+- Data is written into parts.
+- Parts contain column-oriented data.
+- Rows within a part follow the table sorting key.
+- Sparse primary-index metadata helps skip ranges.
+- Background merges combine parts.
+- Partitioning can organize data lifecycle and operations.
+
+Common MergeTree-family engines include:
+
+- `MergeTree`
+- `ReplacingMergeTree`
+- `SummingMergeTree`
+- `AggregatingMergeTree`
+- `CollapsingMergeTree`
+- `VersionedCollapsingMergeTree`
+- `ReplicatedMergeTree` and related replicated variants
+
+Each engine has specific semantics. For example, `ReplacingMergeTree` does not provide an immediate, general-purpose transactional uniqueness constraint. Replacement behavior is associated with merges and query semantics.
+
+### 6.5 Data parts and background merges
+
+When data is inserted into a MergeTree-family table, ClickHouse writes data parts.
+
+Over time, background merges combine smaller parts into larger parts according to engine and merge-selection behavior.
+
+Conceptual lifecycle:
+
+```text
+Insert Batch A  ---> Part A
+Insert Batch B  ---> Part B
+Insert Batch C  ---> Part C
+
+Part A + Part B + Part C
+              |
+              v
+        Background Merge
+              |
+              v
+          Larger Part
+```
+
+The DBA should monitor:
+
+- Active part count.
+- Part sizes.
+- Merge activity.
+- Insert batch sizes.
+- Disk utilization.
+- Replication queue health where applicable.
+
+Too many tiny inserts can create many small parts and increase background merge pressure. Prefer appropriately sized batches where the application architecture permits.
+
+### 6.6 Partitioning
+
+Partitioning divides a table's data into logical partitions based on a partition expression.
+
+Example:
+
+```sql
+CREATE TABLE analytics.web_events
+(
+    event_time DateTime,
+    user_id UInt64,
+    event_name String
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (event_name, event_time, user_id);
+```
+
+Monthly partitions can help with lifecycle operations, such as removing expired historical data by partition when the retention policy allows it.
+
+Partitioning is not a substitute for a good sorting key. Avoid creating an excessive number of tiny partitions.
+
+### 6.7 Sorting key and sparse primary index
+
+In MergeTree tables, `ORDER BY` defines the sorting key. The sparse primary index is built around this ordering.
+
+Example:
+
+```sql
+ORDER BY (country, event_time, user_id)
+```
+
+This order may be useful when queries commonly filter by country and time.
+
+The key should be designed from common filters, ordering needs and data distribution. It is not equivalent to creating a conventional B-tree index for every column.
+
+### 6.8 Replication and distributed queries
+
+ClickHouse supports architectures that distribute data and queries across servers.
+
+Important concepts:
+
+- Replicated table engines.
+- Replication coordination and metadata.
+- Shards.
+- Replicas.
+- Distributed tables.
+- Cluster definitions.
+- Distributed query execution.
+
+A shard is a data distribution unit. A replica is a copy of a shard's data.
+
+A cluster may contain multiple shards, with one or more replicas per shard.
+
+```text
+                 ClickHouse Cluster
+                         |
+             +-----------+-----------+
+             |                       |
+          Shard 1                 Shard 2
+             |                       |
+        +----+----+             +----+----+
+        |         |             |         |
+      Replica  Replica        Replica  Replica
+        1         2             1         2
+```
+
+This diagram is conceptual. The actual topology, coordination service and replication behavior depend on the deployment and table engine.
+
+### 6.9 DBA architecture responsibilities
+
+A ClickHouse DBA should understand:
+
+- CPU and memory sizing.
+- RAM requirements for concurrent queries.
+- Storage capacity and throughput.
+- Data retention.
+- Table sorting and partitioning.
+- Insert batch sizes.
+- Merge pressure.
+- Replication health.
+- Shard distribution.
+- Network capacity.
+- Backup and restore design.
+- Query resource controls.
+- Monitoring and alerting.
+
+## 7. ClickHouse Features and Capabilities
+
+### 7.1 Columnar storage and compression
+
+ClickHouse stores column data separately and applies compression and encoding techniques. This is particularly beneficial when analytical queries read a subset of columns across many rows.
+
+### 7.2 High-performance analytical queries
+
+ClickHouse uses parallel and vectorized execution techniques to process analytical workloads efficiently.
+
+Performance depends on:
+
+- Data layout.
+- Sorting keys.
+- Part and granule selection.
+- Compression.
+- Query design.
+- CPU and memory.
+- Disk and network performance.
+- Concurrency.
+
+No single feature guarantees a particular query speed.
+
+### 7.3 SQL support
+
+ClickHouse provides a SQL interface for defining tables, inserting data and running analytical queries.
+
+Examples:
+
+```sql
+SELECT
+    toDate(event_time) AS day,
+    count() AS events
+FROM analytics.events
+GROUP BY day
+ORDER BY day;
+```
+
+```sql
+SELECT
+    country,
+    uniq(user_id) AS unique_users
+FROM analytics.events
+GROUP BY country;
+```
+
+Learn ClickHouse-specific functions and data types rather than assuming full compatibility with another database's SQL dialect.
+
+### 7.4 Materialized views
+
+Materialized views can transform or aggregate data as it is inserted, depending on the view definition and table engines.
+
+Example:
+
+```sql
+CREATE TABLE analytics.events_by_day
+(
+    day Date,
+    event_count UInt64
+)
+ENGINE = SummingMergeTree
+ORDER BY day;
+```
+
+```sql
+CREATE MATERIALIZED VIEW analytics.events_by_day_mv
+TO analytics.events_by_day
+AS
+SELECT
+    toDate(event_time) AS day,
+    count() AS event_count
+FROM analytics.events
+GROUP BY day;
+```
+
+This is a simplified example. Production designs must account for insert behavior, aggregation states, backfilling historical data, duplicate delivery and the semantics of the target engine.
+
+### 7.5 Data skipping
+
+ClickHouse can skip reading data ranges when metadata indicates that they cannot satisfy query filters.
+
+Relevant mechanisms include:
+
+- Sorting-key sparse primary index.
+- Partition pruning.
+- Data-skipping indexes.
+- Min-max metadata.
+- Bloom-filter-based indexes in supported configurations.
+
+A data-skipping index is not the same as a conventional row locator. It helps avoid reading ranges that cannot match.
+
+### 7.6 High-volume ingestion
+
+ClickHouse is commonly used for event and telemetry ingestion.
+
+Potential ingestion mechanisms include:
+
+- Native client inserts.
+- HTTP inserts.
+- Batch jobs.
+- Kafka integrations.
+- Message queues.
+- CDC pipelines.
+- Object storage integrations.
+- Application event pipelines.
+
+Operationally, monitor insert failures, latency, batch size, part creation and downstream merge activity.
+
+### 7.7 Data types
+
+ClickHouse provides data types designed for analytical workloads, including:
+
+- Signed and unsigned integers.
+- Floating-point values.
+- Decimal values.
+- Strings and low-cardinality strings.
+- Dates and date-times.
+- Arrays.
+- Tuples.
+- Maps.
+- Nullable values.
+- Enums.
+- Aggregate function states.
+
+Use the narrowest appropriate type that safely represents the business data. Incorrect type selection can cause overflow, precision loss or unnecessary storage.
+
+### 7.8 Distributed processing
+
+Distributed tables and cluster configuration allow queries to access data across multiple servers.
+
+Distributed deployments require careful design of:
+
+- Sharding key.
+- Replication.
+- Network topology.
+- Query fan-out.
+- Failure handling.
+- Data balancing.
+- Cluster configuration.
+- Cross-shard aggregation.
+
+A distributed query can be limited by the slowest shard, network transfer, skewed data distribution or resource contention.
+
+### 7.9 Observability and system tables
+
+ClickHouse exposes system tables for operational inspection.
+
+Examples include:
+
+| System table | Typical use |
+|---|---|
+| `system.tables` | Table metadata |
+| `system.databases` | Database metadata |
+| `system.parts` | MergeTree part information |
+| `system.merges` | Active merges |
+| `system.processes` | Running queries |
+| `system.query_log` | Query history and performance |
+| `system.metrics` | Current server metrics |
+| `system.events` | Event counters |
+| `system.replicas` | Replication status for applicable engines |
+| `system.mutations` | Mutation status |
+
+Example: inspect running queries.
+
+```sql
+SELECT
+    query_id,
+    user,
+    elapsed,
+    read_rows,
+    read_bytes,
+    memory_usage,
+    query
+FROM system.processes
+ORDER BY elapsed DESC;
+```
+
+Example: inspect recent query history.
+
+```sql
+SELECT
+    event_time,
+    query_duration_ms,
+    read_rows,
+    read_bytes,
+    result_rows,
+    memory_usage,
+    query
+FROM system.query_log
+WHERE type = 'QueryFinish'
+ORDER BY event_time DESC
+LIMIT 20;
+```
+
+Query-log settings and columns may vary by release. Ensure query logging is configured and allow for log flush timing.
+
+### 7.10 Security capabilities
+
+A production DBA should understand:
+
+- Users and roles.
+- Grants and access management.
+- Authentication configuration.
+- TLS.
+- Network restrictions.
+- Quotas.
+- Settings profiles.
+- Query limits.
+- Audit and query logs.
+- Secret management.
+- Backup access control.
+
+Security design should follow least privilege and should not expose ClickHouse interfaces directly to untrusted networks.
+
+## 8. ClickHouse vs PostgreSQL
+
+### 8.1 PostgreSQL overview
+
+PostgreSQL is an open-source relational database known for its SQL capabilities, transactional behavior, extensibility and broad application ecosystem.
+
+It is commonly used for:
+
+- Application backends.
+- Transaction processing.
+- Financial and business systems.
+- Content management.
+- Operational data.
+- Relational workloads.
+- Selected analytical workloads.
+
+### 8.2 ClickHouse overview
+
+ClickHouse is a column-oriented analytical database designed for high-throughput analytical queries over large datasets.
+
+It is commonly used for:
+
+- Event analytics.
+- Logs.
+- Metrics.
+- Product analytics.
+- Historical reporting.
+- Aggregations.
+- Real-time dashboards.
+
+### 8.3 Comparison
+
+| Area | PostgreSQL | ClickHouse |
+|---|---|---|
+| Primary design focus | General-purpose relational DBMS | Analytical OLAP DBMS |
+| Storage model | Primarily row-oriented heap storage | Column-oriented storage |
+| Typical workload | OLTP and mixed workloads | OLAP and analytical workloads |
+| Transactions | Strong multi-statement transactional support | Different transactional model; not a drop-in OLTP equivalent |
+| Row updates | Core workload capability | Supported in specific forms, but not the primary design center |
+| Analytical scans | Capable, workload-dependent | Designed for high-throughput analytical scans |
+| Indexing | B-tree, GiST, GIN, BRIN and others | Sparse primary index, skipping indexes and engine-specific structures |
+| Replication | Physical and logical replication | Replicated table engines and distributed architecture |
+| SQL | Broad relational SQL support | ClickHouse SQL dialect and functions |
+| Extensions | Extensive extension ecosystem | Functions, table engines and integrations; different extensibility model |
+| Typical data access | Point lookups and transactions | Large scans, grouping and aggregation |
+
+### 8.4 Example workload: PostgreSQL
+
+```sql
+SELECT *
+FROM customers
+WHERE customer_id = 10001;
+```
+
+This is a typical application lookup by a customer identifier.
+
+### 8.5 Example workload: ClickHouse
+
+```sql
+SELECT
+    toDate(event_time) AS day,
+    country,
+    count() AS events
+FROM analytics.events
+WHERE event_time >= now() - INTERVAL 7 DAY
+GROUP BY
+    day,
+    country
+ORDER BY
+    day,
+    country;
+```
+
+This is an analytical aggregation across a time range.
+
+### 8.6 Can ClickHouse replace PostgreSQL?
+
+Usually, not as a direct one-for-one replacement for a transactional application database.
+
+ClickHouse may be a suitable analytical store alongside PostgreSQL. The two systems can exchange data through batch ingestion, streaming or CDC pipelines.
+
+### 8.7 Example architecture: PostgreSQL + ClickHouse
+
+```text
+             Application
+                 |
+                 v
+             PostgreSQL
+          Operational Data
+                 |
+          CDC / Event Pipeline
+                 |
+                 v
+             ClickHouse
+           Analytical Data
+                 |
+        +--------+--------+
+        |                 |
+        v                 v
+     Grafana            BI Tools
+```
+
+### 8.8 When to choose PostgreSQL
+
+PostgreSQL is often the better fit when the primary requirement is:
+
+- Transactional application processing.
+- Multi-row transactions.
+- Referential integrity.
+- Frequent record updates.
+- Flexible relational application queries.
+- Broad relational feature compatibility.
+
+### 8.9 When to choose ClickHouse
+
+ClickHouse is often the better fit when the primary requirement is:
+
+- High-volume analytical event storage.
+- Fast aggregations across large datasets.
+- Time-range reporting.
+- Logs and observability analytics.
+- High-throughput analytical ingestion.
+- Interactive dashboards over historical data.
+
+The decision should be validated with representative benchmarks and operational requirements.
+
+## 9. ClickHouse vs Apache Druid
+
+### 9.1 What is Apache Druid?
+
+Apache Druid is an open-source, real-time analytical database designed for fast slice-and-dice analytics, especially over event-oriented and time-oriented data.
+
+It is commonly used for:
+
+- Event analytics.
+- Operational dashboards.
+- Time-series analytics.
+- User activity analysis.
+- High-concurrency analytical applications.
+
+Druid has a distributed architecture with specialized services for ingestion, query processing, metadata and segment storage.
+
+### 9.2 Druid architecture concepts
+
+Important Druid concepts include:
+
+- Historical nodes.
+- Broker nodes.
+- Coordinator nodes.
+- Overlord nodes.
+- MiddleManager or newer indexing-service components, depending on deployment.
+- Data segments.
+- Deep storage.
+- Metadata store.
+- Real-time ingestion tasks.
+
+The architecture and service names depend on Druid version and deployment mode.
+
+### 9.3 ClickHouse vs Druid
+
+| Area | ClickHouse | Apache Druid |
+|---|---|---|
+| Primary focus | General-purpose high-performance OLAP | Real-time event analytics |
+| Storage | Columnar parts and MergeTree-family engines | Columnar segments |
+| Query interface | ClickHouse SQL and supported protocols | Druid SQL and native query APIs |
+| Data ingestion | Multiple batch and streaming approaches | Strong ingestion and segment-oriented architecture |
+| Time-series analytics | Strong | Strong |
+| Deployment model | Single server or distributed cluster | Multi-service distributed architecture |
+| Data layout | Sorting keys, partitions, parts | Segments, partitions and roll-up options |
+| Ecosystem | Broad SQL, application and analytics integrations | Analytics-focused ingestion and query ecosystem |
+
+### 9.4 Key architectural differences
+
+ClickHouse commonly organizes MergeTree data into parts and uses sorting keys and sparse indexes.
+
+Druid organizes data into segments and has a service architecture that separates ingestion, query routing and segment management.
+
+Both systems can serve event analytics, but their operational models differ.
+
+### 9.5 When to consider Druid
+
+Druid may be worth evaluating when:
+
+- The organization already operates Druid.
+- Its ingestion and segment-management model fits the workload.
+- Existing integrations are important.
+- Its query model and operational architecture match the application.
+
+### 9.6 When to consider ClickHouse
+
+ClickHouse may be worth evaluating when:
+
+- SQL-based analytics is central.
+- The team wants a broad analytical SQL engine.
+- High-throughput scans and aggregations are important.
+- The team prefers ClickHouse's table-engine and deployment model.
+
+Do not select either product based only on a generic benchmark. Test actual ingestion, query concurrency, retention and failure scenarios.
+
+## 10. ClickHouse vs Apache Pinot
+
+### 10.1 What is Apache Pinot?
+
+Apache Pinot is an open-source, distributed OLAP datastore designed for low-latency analytics, particularly user-facing real-time analytical applications.
+
+Typical use cases include:
+
+- User-facing dashboards.
+- Product analytics.
+- Operational analytics.
+- Real-time event analytics.
+- High-concurrency filtering and aggregation.
+
+### 10.2 Pinot architecture concepts
+
+Important components and concepts include:
+
+- Controller.
+- Broker.
+- Server.
+- Minion.
+- Tenant.
+- Table.
+- Segment.
+- Real-time and offline tables.
+- Stream ingestion.
+- Deep storage.
+- Helix-based cluster management in common deployments.
+
+Component details and deployment requirements vary by version.
+
+### 10.3 ClickHouse vs Pinot
+
+| Area | ClickHouse | Apache Pinot |
+|---|---|---|
+| Primary focus | Broad analytical SQL workloads | Low-latency, user-facing OLAP |
+| Storage organization | MergeTree parts and columnar data | Columnar segments |
+| Query interface | SQL and supported protocols | SQL and query APIs |
+| Ingestion | Batch, streaming and integrations | Strong stream-oriented ingestion model |
+| Architecture | Single-node and distributed deployments | Distributed multi-component cluster |
+| Data organization | Sorting keys and partitions | Segments and indexes |
+| Query patterns | Broad analytical queries and aggregations | Interactive filtering and aggregation |
+| Operational model | ClickHouse server/cluster management | Controller, broker, server and related services |
+
+### 10.4 When to consider Pinot
+
+Pinot may be appropriate when:
+
+- Very low-latency user-facing analytics is a primary requirement.
+- High query concurrency is expected.
+- The team needs its stream ingestion and indexing architecture.
+- Existing infrastructure and expertise support Pinot.
+
+### 10.5 When to consider ClickHouse
+
+ClickHouse may be appropriate when:
+
+- Flexible SQL analytics is important.
+- Large scans and aggregations are central.
+- The team wants to support a wide range of analytical workloads.
+- The ClickHouse ecosystem matches the organization's tooling.
+
+### 10.6 Evaluation checklist
+
+Benchmark all candidate systems using the same representative dataset and workload.
+
+Measure:
+
+- Sustained ingestion rate.
+- Ingestion-to-query visibility delay.
+- P50, P95 and P99 query latency.
+- Concurrent query capacity.
+- Storage footprint.
+- Compression ratio.
+- CPU and memory usage.
+- Recovery behavior.
+- Operational complexity.
+- Upgrade process.
+- Backup and restore time.
+- Total infrastructure and service cost.
+
+## 11. ClickHouse Use Cases
+
+### 11.1 Website analytics
+
+ClickHouse can store events such as:
+
+- Page views.
+- Sessions.
+- Referrers.
+- Campaign identifiers.
+- Device information.
+- Geography.
+- Conversion events.
+
+Example:
+
+```sql
+SELECT
+    toDate(event_time) AS day,
+    count() AS page_views,
+    uniq(user_id) AS unique_users
+FROM analytics.web_events
+WHERE event_time >= now() - INTERVAL 30 DAY
+GROUP BY day
+ORDER BY day;
+```
+
+### 11.2 Application log analytics
+
+Application logs can be ingested into ClickHouse for searching and aggregation.
+
+Example table:
+
+```sql
+CREATE TABLE observability.application_logs
+(
+    event_time DateTime64(3),
+    service LowCardinality(String),
+    level LowCardinality(String),
+    message String,
+    host String
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (service, event_time, level);
+```
+
+Example query:
+
+```sql
+SELECT
+    service,
+    level,
+    count() AS log_count
+FROM observability.application_logs
+WHERE event_time >= now() - INTERVAL 1 HOUR
+GROUP BY
+    service,
+    level
+ORDER BY log_count DESC;
+```
+
+Production log schemas should also consider trace identifiers, structured attributes, privacy and high-cardinality fields.
+
+### 11.3 Infrastructure monitoring
+
+ClickHouse can store high-volume measurements from:
+
+- Linux servers.
+- Network devices.
+- Virtualization platforms.
+- Kubernetes clusters.
+- Databases.
+- Applications.
+
+Example metrics table:
+
+```sql
+CREATE TABLE observability.host_metrics
+(
+    metric_time DateTime,
+    hostname LowCardinality(String),
+    metric_name LowCardinality(String),
+    metric_value Float64
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(metric_time)
+ORDER BY (hostname, metric_name, metric_time);
+```
+
+Example:
+
+```sql
+SELECT
+    hostname,
+    max(metric_value) AS max_value
+FROM observability.host_metrics
+WHERE metric_name = 'cpu_usage'
+  AND metric_time >= now() - INTERVAL 1 HOUR
+GROUP BY hostname
+ORDER BY max_value DESC;
+```
+
+The schema is illustrative. Real metric systems need a deliberate model for labels, cardinality, sampling, units and retention.
+
+### 11.4 Security analytics
+
+Security events may include:
+
+- Authentication attempts.
+- Firewall events.
+- DNS queries.
+- Network flow records.
+- Endpoint alerts.
+- Application security events.
+- Audit records.
+
+Example:
+
+```sql
+SELECT
+    source_ip,
+    count() AS failed_attempts
+FROM security.auth_events
+WHERE event_time >= now() - INTERVAL 1 HOUR
+  AND result = 'failed'
+GROUP BY source_ip
+HAVING failed_attempts >= 10
+ORDER BY failed_attempts DESC;
+```
+
+Sensitive security data must be protected through access control, encryption, retention policy and appropriate audit procedures.
+
+### 11.5 E-commerce analytics
+
+Typical data:
+
+- Orders.
+- Products.
+- Customer events.
+- Payment events.
+- Shopping-cart activity.
+- Conversion funnels.
+
+Example:
+
+```sql
+SELECT
+    product_category,
+    sum(quantity) AS units_sold,
+    sum(amount) AS revenue
+FROM analytics.order_events
+WHERE event_time >= now() - INTERVAL 30 DAY
+GROUP BY product_category
+ORDER BY revenue DESC;
+```
+
+### 11.6 Network analytics
+
+Network and DNS event analytics can include:
+
+- Source and destination IP.
+- Protocol.
+- Port.
+- DNS query name.
+- Response code.
+- Traffic volume.
+- Event timestamp.
+
+Example:
+
+```sql
+SELECT
+    query_name,
+    count() AS query_count
+FROM network.dns_events
+WHERE event_time >= now() - INTERVAL 1 HOUR
+GROUP BY query_name
+ORDER BY query_count DESC
+LIMIT 20;
+```
+
+### 11.7 IoT and telemetry
+
+ClickHouse can store sensor readings and device events.
+
+Example fields:
+
+- Device ID.
+- Measurement timestamp.
+- Temperature.
+- Humidity.
+- Location.
+- Device status.
+
+Design should account for late events, device cardinality, retention and time-series query patterns.
+
+### 11.8 Data warehouse and BI
+
+ClickHouse can serve as an analytical layer for dashboards and reporting.
+
+Possible integrations include:
+
+- Grafana.
+- Apache Superset.
+- Metabase.
+- Power BI through supported connectors.
+- Custom applications and APIs.
+
+Verify driver compatibility, authentication, query behavior and supported features for the selected BI tool.
+
+### 11.9 When ClickHouse may not be the right choice
+
+Evaluate alternatives when the main requirement is:
+
+- A traditional transactional application database.
+- Complex multi-row transaction processing.
+- Frequent arbitrary row updates.
+- Strong relational constraints as the primary data model.
+- Workloads requiring features not supported by the selected ClickHouse version or engine.
+- A system where a managed analytical service is operationally preferable.
+
+ClickHouse can support mutations and other data-change operations, but these should not be treated as equivalent to a conventional OLTP update workload without testing.
+
+## 12. ClickHouse Community and Enterprise Offerings
+
+### 12.1 Open-source ClickHouse
+
+ClickHouse is available as open-source software.
+
+The open-source project provides the database software, documentation, source code and community development.
+
+Official resources:
+
+- [ClickHouse documentation](https://clickhouse.com/docs)
+- [ClickHouse GitHub](https://github.com/ClickHouse/ClickHouse)
+- [ClickHouse community](https://clickhouse.com/community)
+- [ClickHouse blog](https://clickhouse.com/blog)
+
+### 12.2 ClickHouse Cloud
+
+ClickHouse Cloud is the managed service offering.
+
+A managed service can reduce the amount of infrastructure administration performed by the customer, depending on the selected service plan and capabilities.
+
+Areas to evaluate:
+
+- Service regions.
+- Compute sizing and scaling.
+- Storage and retention.
+- Network connectivity.
+- Authentication and access.
+- Backup and recovery.
+- Availability and service-level terms.
+- Monitoring and observability.
+- Data transfer and cost.
+- Compliance and data residency.
+
+Check current official documentation and commercial terms before making a deployment decision.
+
+### 12.3 Self-managed vs managed ClickHouse
+
+| Area | Self-managed | Managed service |
+|---|---|---|
+| Infrastructure | Customer operates servers | Provider operates managed infrastructure |
+| OS administration | Customer responsibility | Generally provider responsibility |
+| Database configuration | Greater direct control | Service-dependent controls |
+| Patching | Customer plans and executes | Provider-managed according to service model |
+| Scaling | Customer designs and operates | Service capabilities vary |
+| Backups | Customer designs and validates | Provider capabilities and customer responsibilities must be checked |
+| Monitoring | Customer builds operational stack | Provider tooling plus customer observability |
+| Network | Customer designs topology | Service-specific connectivity options |
+| Cost | Infrastructure and operations | Service usage and associated charges |
+| Control | Greater infrastructure control | More abstraction and provider constraints |
+
+Managed does not mean responsibility-free. Customers remain responsible for data architecture, access, query design, workload governance and validating recovery requirements.
+
+### 12.4 Choosing a deployment model
+
+Choose self-managed when:
+
+- Infrastructure control is important.
+- The organization has Linux and database operations expertise.
+- Custom network or storage design is required.
+- Data residency or infrastructure constraints require it.
+- The team can operate upgrades, backups, monitoring and recovery.
+
+Choose a managed service when:
+
+- Reducing infrastructure administration is a priority.
+- Service regions and compliance requirements are suitable.
+- The managed feature set meets workload requirements.
+- Cost and service terms are acceptable.
+- The organization prefers provider-operated infrastructure.
+
+### 12.5 Version and lifecycle management
+
+Before deploying ClickHouse, record:
+
+- Exact ClickHouse version.
+- Operating system and kernel.
+- Installation method.
+- Table engines in use.
+- Cluster topology.
+- Configuration management method.
+- Backup strategy.
+- Upgrade path.
+- Compatibility requirements for clients and integrations.
+
+Do not assume that a configuration option, system-table column or engine feature is identical across all versions.
+
+## 13. Practical DBA Labs
+
+These labs use a local ClickHouse installation or an approved test environment. Do not run experiments against production data.
+
+### Lab 1 – Identify the database workload
+
+1. List five application operations.
+2. List five analytical reports.
+3. Classify each operation as OLTP or OLAP.
+4. Identify the source and destination systems.
+5. Document the required data freshness.
+
+**Expected result:** A basic workload classification.
+
+### Lab 2 – Explore ClickHouse server information
+
+Run:
+
+```sql
+SELECT version();
+
+SELECT currentDatabase();
+
+SHOW DATABASES;
+
+SELECT *
+FROM system.databases;
+```
+
+**Expected result:** Understand basic server and database metadata.
+
+### Lab 3 – Create an analytical database
+
+```sql
+CREATE DATABASE training;
+```
+
+Verify:
+
+```sql
+SHOW DATABASES;
+```
+
+**Expected result:** A database named `training`.
+
+### Lab 4 – Create a MergeTree table
+
+```sql
+CREATE TABLE training.sales
+(
+    sale_time DateTime,
+    order_id UInt64,
+    customer_id UInt64,
+    country LowCardinality(String),
+    product LowCardinality(String),
+    quantity UInt32,
+    amount Decimal(12, 2)
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(sale_time)
+ORDER BY (country, sale_time, order_id);
+```
+
+Inspect:
+
+```sql
+SHOW CREATE TABLE training.sales;
+```
+
+**Expected result:** Understand the table engine, partition expression and sorting key.
+
+### Lab 5 – Insert sample records
+
+```sql
+INSERT INTO training.sales
+VALUES
+    ('2025-01-01 10:00:00', 1, 101, 'IN', 'Laptop', 1, 65000),
+    ('2025-01-01 11:00:00', 2, 102, 'US', 'Monitor', 2, 300),
+    ('2025-01-02 12:00:00', 3, 103, 'IN', 'Keyboard', 1, 1500),
+    ('2025-02-01 09:30:00', 4, 101, 'IN', 'Mouse', 2, 1200);
+```
+
+Verify:
+
+```sql
+SELECT *
+FROM training.sales
+ORDER BY sale_time;
+```
+
+**Expected result:** Four sample records.
+
+### Lab 6 – Run analytical aggregations
+
+```sql
+SELECT
+    country,
+    count() AS orders,
+    sum(amount) AS revenue
+FROM training.sales
+GROUP BY country
+ORDER BY revenue DESC;
+```
+
+**Expected result:** Revenue and order counts by country.
+
+### Lab 7 – Inspect partitions and parts
+
+```sql
+SELECT
+    partition,
+    count() AS part_count,
+    sum(rows) AS total_rows,
+    sum(bytes_on_disk) AS disk_bytes
+FROM system.parts
+WHERE database = 'training'
+  AND table = 'sales'
+  AND active
+GROUP BY partition
+ORDER BY partition;
+```
+
+**Expected result:** Understand how data is represented in active parts.
+
+### Lab 8 – Inspect running queries
+
+Run a query in one session, then inspect from another session:
+
+```sql
+SELECT
+    query_id,
+    user,
+    elapsed,
+    read_rows,
+    read_bytes,
+    memory_usage,
+    query
+FROM system.processes
+ORDER BY elapsed DESC;
+```
+
+**Expected result:** Identify active query information.
+
+### Lab 9 – Inspect query history
+
+```sql
+SELECT
+    event_time,
+    query_duration_ms,
+    read_rows,
+    read_bytes,
+    result_rows,
+    query
+FROM system.query_log
+WHERE type = 'QueryFinish'
+ORDER BY event_time DESC
+LIMIT 10;
+```
+
+**Expected result:** Understand basic query-history inspection. If recent queries are not visible yet, check query-log configuration and flush timing.
+
+### Lab 10 – Compare workload design
+
+Create a short design note describing:
+
+- Which application data belongs in PostgreSQL.
+- Which event data belongs in ClickHouse.
+- How data will be transferred.
+- How duplicate events will be handled.
+- How late-arriving events will be handled.
+- How the two systems will be reconciled.
+
+**Expected result:** A basic OLTP-to-OLAP architecture proposal.
+
+## 14. Common Beginner Mistakes
+
+1. Treating ClickHouse as a drop-in PostgreSQL replacement.
+2. Choosing partition keys without considering data volume and lifecycle.
+3. Designing sorting keys without reviewing query filters.
+4. Inserting extremely small batches continuously without measuring part creation.
+5. Assuming every query will be fast because storage is columnar.
+6. Treating partitioning as a replacement for sorting-key design.
+7. Ignoring high-cardinality columns and their impact on storage and query performance.
+8. Using approximate aggregate functions without understanding their accuracy.
+9. Assuming materialized views automatically solve every aggregation problem.
+10. Ignoring late-arriving and duplicate events.
+11. Treating replication as a backup.
+12. Deploying a cluster before understanding the single-server workload.
+13. Ignoring disk capacity required by merges and operational headroom.
+14. Benchmarking with unrealistic synthetic queries.
+15. Selecting a product from benchmark headlines rather than representative workload tests.
+
+## 15. Module 01 Knowledge Checklist
+
+You should be able to explain each item without relying on notes.
+
+### Database fundamentals
+
+- [ ] Define a database and DBMS.
+- [ ] Explain tables, rows, columns, schemas and SQL.
+- [ ] Identify common database categories.
+- [ ] Describe the main responsibilities of a DBA.
+
+### OLTP and OLAP
+
+- [ ] Explain OLTP.
+- [ ] Explain OLAP.
+- [ ] Compare transaction and analytical workloads.
+- [ ] Explain why analytical workloads can affect application databases.
+- [ ] Describe an OLTP-to-OLAP data pipeline.
+
+### Analytical databases
+
+- [ ] Explain analytical database architecture.
+- [ ] Explain ETL and ELT.
+- [ ] Identify common analytical use cases.
+- [ ] Explain data freshness and ingestion trade-offs.
+
+### Column-oriented storage
+
+- [ ] Explain row-oriented storage.
+- [ ] Explain column-oriented storage.
+- [ ] Describe columnar compression advantages.
+- [ ] Explain why columnar storage is useful for aggregation.
+- [ ] Identify workloads where columnar storage may not be ideal.
+
+### ClickHouse fundamentals
+
+- [ ] Explain what ClickHouse is.
+- [ ] Describe its origin at Yandex.
+- [ ] Identify its main features.
+- [ ] Explain MergeTree at a high level.
+- [ ] Define part, partition, granule, mark and sorting key.
+- [ ] Identify important system tables.
+- [ ] Run basic SQL queries and inspect table metadata.
+
+### Product comparison
+
+- [ ] Compare ClickHouse and PostgreSQL.
+- [ ] Explain the main architectural differences between ClickHouse and Druid.
+- [ ] Explain the main architectural differences between ClickHouse and Pinot.
+- [ ] Select a candidate platform based on workload requirements.
+
+### Deployment and operations
+
+- [ ] Compare self-managed and managed ClickHouse.
+- [ ] Identify core DBA responsibilities.
+- [ ] Explain why replication is not a backup.
+- [ ] List important workload and capacity measurements.
+
+## 16. Interview Questions
+
+1. What is a DBMS?
+2. What is the difference between OLTP and OLAP?
+3. Why are analytical databases often column-oriented?
+4. What are the advantages and disadvantages of columnar storage?
+5. What is ClickHouse?
+6. What types of workloads are suitable for ClickHouse?
+7. What is the MergeTree engine family?
+8. What is a data part in ClickHouse?
+9. What is the purpose of a sorting key?
+10. What is the difference between partitioning and sorting?
+11. Why can too many small inserts be problematic?
+12. How does ClickHouse differ from PostgreSQL?
+13. What are the main differences between ClickHouse and Apache Druid?
+14. What are the main differences between ClickHouse and Apache Pinot?
+15. What is a materialized view?
+16. What is a sparse primary index?
+17. What is a shard?
+18. What is a replica?
+19. Why is replication not a backup?
+20. What should be measured before choosing ClickHouse for production?
+
+## 17. Recommended Learning Sequence
+
+Complete the following sequence before moving to installation and administration:
+
+1. Understand DBMS and relational database fundamentals.
+2. Learn OLTP and OLAP workload differences.
+3. Understand analytical database architecture.
+4. Learn row-oriented and column-oriented storage.
+5. Study ClickHouse's origin, purpose and major features.
+6. Understand ClickHouse server and MergeTree architecture.
+7. Compare ClickHouse with PostgreSQL, Druid and Pinot.
+8. Identify real-world ClickHouse use cases.
+9. Complete the practical labs.
+10. Review the knowledge checklist and interview questions.
+
+## 18. Official Documentation and Further Reading
+
+Use official documentation as the primary reference because ClickHouse capabilities and configuration options evolve.
+
+- [ClickHouse Documentation](https://clickhouse.com/docs)
+- [ClickHouse Getting Started](https://clickhouse.com/docs/getting-started/quick-start)
+- [ClickHouse SQL Reference](https://clickhouse.com/docs/sql-reference)
+- [ClickHouse Architecture](https://clickhouse.com/docs/development/architecture)
+- [ClickHouse Table Engines](https://clickhouse.com/docs/engines/table-engines)
+- [ClickHouse MergeTree Documentation](https://clickhouse.com/docs/engines/table-engines/mergetree-family/mergetree)
+- [ClickHouse System Tables](https://clickhouse.com/docs/operations/system-tables)
+- [PostgreSQL Documentation](https://www.postgresql.org/docs/)
+- [Apache Druid Documentation](https://druid.apache.org/docs/latest/)
+- [Apache Pinot Documentation](https://docs.pinot.apache.org/)
+
+---
+
+## Module completion outcome
+
+After completing Module 01, you should understand why ClickHouse exists, what analytical workloads it is designed to serve, how its column-oriented architecture differs from traditional row-oriented databases, and when it should be used alongside systems such as PostgreSQL.
+
+**Next module:** Module 02 – ClickHouse Installation and Initial Configuration.

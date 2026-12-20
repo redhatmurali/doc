@@ -1,0 +1,1046 @@
+---
+title: KumoMTA Mail Transfer Agent
+description: Practical guide to KumoMTA architecture, installation planning, configuration, message routing, observability, security and production operations.
+sidebar_position: 1
+---
+
+# KumoMTA Mail Transfer Agent
+
+## 1. What Is KumoMTA?
+
+KumoMTA is an open-source Mail Transfer Agent designed for high-volume and programmable email delivery. It is built around a modern architecture and provides a Lua-based configuration and policy environment for controlling how messages are received, processed, routed and delivered.
+
+Typical use cases include:
+
+- Transactional email delivery.
+- Permission-based newsletters and subscriber communications.
+- Application and platform notification delivery.
+- Multi-domain and multi-IP outbound delivery.
+- Programmable SMTP routing and policy.
+- Delivery observability and operational automation.
+- Building a dedicated outbound email infrastructure.
+
+KumoMTA is an MTA, not a mailbox server or complete campaign-management platform. It does not replace consent management, unsubscribe processing, bounce classification, suppression storage or recipient-provider compliance.
+
+Use the official documentation for the exact release. Configuration APIs, Lua interfaces, supported operating systems and deployment requirements can change between versions.
+
+## 2. KumoMTA Architecture
+
+A simplified delivery path:
+
+```text
+Application / Sending Platform
+              |
+        SMTP Submission
+              |
+              v
+           KumoMTA
+              |
+       Policy and Routing
+              |
+        Message Queue
+              |
+       Delivery Scheduler
+              |
+        SMTP Connections
+              |
+              v
+     Recipient Mail Servers
+              |
+              v
+       Delivery Outcomes
+
+Logs / Metrics / Events
+              |
+              v
+       Observability Stack
+```
+
+### Main responsibilities
+
+| Area | Responsibility |
+| --- | --- |
+| SMTP listener | Accepts SMTP connections |
+| Policy configuration | Applies message, sender, recipient and connection rules |
+| Lua scripting | Implements programmable routing and policy logic |
+| Queue | Stores messages pending delivery or retry |
+| Delivery | Connects to recipient MTAs and attempts SMTP delivery |
+| IP and hostname identity | Controls the outbound SMTP identity |
+| Events and logs | Records delivery and operational outcomes |
+| Metrics | Exposes information for monitoring and troubleshooting |
+
+The actual internal component names and process model are release-specific. Use the architecture documentation for the installed version.
+
+## 3. Understand the Email Flow
+
+1. An authorized application submits a message to KumoMTA.
+2. KumoMTA accepts or rejects the SMTP transaction according to listener and policy rules.
+3. Accepted messages enter the delivery system.
+4. Policy and routing logic determine the applicable delivery path.
+5. KumoMTA resolves the recipient domain and its mail exchangers.
+6. It establishes an SMTP connection using the configured outbound identity.
+7. The recipient server accepts, defers or rejects the message.
+8. Temporary failures are retried according to configured delivery behavior.
+9. Permanent failures are recorded and made available to the bounce-processing workflow.
+10. Logs, events and metrics provide operational visibility.
+
+A remote SMTP acceptance is not proof of inbox placement. It means the recipient server accepted responsibility for further processing.
+
+## 4. KumoMTA and Other Mail Components
+
+| Component | Primary role |
+| --- | --- |
+| KumoMTA | SMTP transport, queueing and delivery |
+| Postfix | General-purpose open-source MTA |
+| PowerMTA | Commercial high-volume MTA |
+| Rspamd | Filtering, policy checks and DKIM signing |
+| Dovecot | IMAP/POP3 access and mailbox delivery services |
+| Redis | Shared state for supported integrations and applications |
+| Campaign platform | Audience, consent, campaign and suppression management |
+
+KumoMTA does not automatically replace every feature in a traditional hosting mail stack. Design inbound mailbox services, spam filtering and outbound delivery as separate roles where appropriate.
+
+## 5. Deployment Planning
+
+Before installing, identify the workload and operating requirements.
+
+### Platform checklist
+
+- Supported Linux distribution and release.
+- KumoMTA release and official installation method.
+- Hostname and public IP addresses.
+- DNS A/AAAA, MX and PTR requirements.
+- Firewall and SMTP port plan.
+- TLS certificate requirements.
+- Queue storage and filesystem capacity.
+- Log and event retention.
+- Monitoring and alerting.
+- Backup and recovery approach.
+- Application submission sources.
+- Bounce and suppression processing.
+
+### Capacity planning
+
+Estimate capacity from actual workload characteristics:
+
+- Peak concurrent submissions.
+- Recipient-domain distribution.
+- Message size and attachment distribution.
+- SMTP concurrency.
+- Remote-provider throttling and response behavior.
+- Queue retry and retention behavior.
+- DNS resolver performance.
+- Network throughput.
+- Event and log volume.
+- CPU, memory and disk latency.
+
+Do not size a system using only messages per day. A server delivering a million small messages to a few responsive domains has a different workload from one delivering large messages across many slow or rate-limited domains.
+
+## 6. Operating System Preparation
+
+Use an operating system supported by the KumoMTA release you intend to deploy.
+
+Record system details:
+
+```bash
+cat /etc/os-release
+uname -a
+hostnamectl
+ip address
+ip route
+```
+
+Check time synchronization:
+
+```bash
+timedatectl status
+```
+
+Check storage:
+
+```bash
+df -h
+df -i
+lsblk
+```
+
+Check network listeners:
+
+```bash
+sudo ss -lntup
+```
+
+Verify DNS:
+
+```bash
+dig A mta1.example.com
+dig MX example.net
+dig -x 203.0.113.25
+```
+
+The example IP address is from a documentation-only range. Replace it with your actual assigned address.
+
+Avoid applying generic kernel tuning before collecting baseline metrics and reviewing the release-specific operational guidance.
+
+## 7. Installation
+
+KumoMTA installation instructions and package availability are maintained by the project. Use the official installation procedure for the selected Linux distribution and release.
+
+General installation workflow:
+
+1. Select a supported Linux distribution.
+2. Read the official installation documentation.
+3. Obtain packages from the official project repository or documented release source.
+4. Verify package authenticity using the project's documented method.
+5. Install the required packages.
+6. Review the installed service and default configuration.
+7. Configure a minimal test listener.
+8. Validate configuration using the release-supported command.
+9. Start the service.
+10. Inspect logs and verify the listening ports.
+11. Send a controlled test message.
+
+Do not assume a generic `apt install kumomta` command is valid for every distribution or release. Follow the current official instructions.
+
+### Verify service state
+
+The exact unit name depends on the installation package. Discover it:
+
+```bash
+systemctl list-unit-files | grep -i kumo
+```
+
+Then inspect the unit identified by your installation:
+
+```bash
+sudo systemctl status SERVICE_NAME
+```
+
+Replace `SERVICE_NAME` with the actual unit name. Do not copy a guessed service name into production commands.
+
+## 8. Configuration Model
+
+KumoMTA uses a programmable configuration model, including Lua-based configuration. This makes it possible to express message routing and policy logic in code.
+
+Configuration can include:
+
+- SMTP listeners.
+- Source and client policy.
+- Message validation.
+- Routing and delivery decisions.
+- Outbound SMTP identity.
+- Logging and event behavior.
+- Metrics and operational endpoints.
+- TLS and authentication behavior.
+
+The exact API names, configuration file locations and function signatures are version-specific. Start with the configuration examples bundled with the exact release and the official reference.
+
+### Configuration management practices
+
+- Keep configuration in version control.
+- Separate development, staging and production settings.
+- Store secrets outside public repositories.
+- Review configuration changes before deployment.
+- Validate configuration before applying it.
+- Keep a known-good rollback version.
+- Document the purpose of each policy.
+- Test both allowed and denied cases.
+
+## 9. Lua Configuration and Policy
+
+Lua is used by KumoMTA for programmable configuration and policy. It can help implement logic based on sender, recipient, message properties, traffic class or delivery destination.
+
+Typical policy tasks:
+
+- Classify traffic.
+- Select an outbound route.
+- Apply domain-specific behavior.
+- Validate sender identities.
+- Apply submission policy.
+- Record useful event context.
+- Integrate with external systems where supported.
+
+### Safe development practices
+
+- Use the Lua version and APIs supported by your KumoMTA release.
+- Follow official examples rather than assuming a generic Lua API.
+- Keep policy functions small and testable.
+- Handle missing or malformed input safely.
+- Avoid blocking network calls in latency-sensitive paths.
+- Set timeouts for external dependencies.
+- Log decisions without exposing message content or credentials.
+- Fail closed or open deliberately based on the policy's risk.
+
+Do not deploy copied Lua examples without checking the function signatures and runtime context for your version.
+
+## 10. SMTP Listener Design
+
+A listener accepts SMTP connections from a defined class of clients.
+
+Common traffic classes:
+
+- Trusted application submission.
+- Authenticated user submission.
+- Internal relay traffic.
+- Controlled inbound SMTP, if the host is intended to receive mail.
+
+For each listener, define:
+
+- Bind address and port.
+- Trusted source networks.
+- Authentication requirement.
+- TLS requirement.
+- Allowed sender identities.
+- Recipient policy.
+- Connection and message limits.
+- Logging and abuse controls.
+
+Do not expose a public listener that accepts arbitrary unauthenticated relay requests. Test the listener from both trusted and untrusted networks.
+
+## 11. SMTP Ports
+
+| Port | Common purpose |
+| ---: | --- |
+| 25 | Server-to-server SMTP transport |
+| 587 | Message submission, normally authenticated with STARTTLS |
+| 465 | Message submission over implicit TLS |
+| 2525 | Optional provider-specific alternate submission port |
+
+Port use depends on the role of the service. Do not use port 25 as a substitute for authenticated application submission unless the architecture explicitly requires a trusted internal relay.
+
+## 12. DNS and Sending Identity
+
+For every sending domain and IP, plan:
+
+- A/AAAA record for the MTA hostname.
+- PTR record for each public sending IP.
+- Forward-confirmed reverse DNS.
+- Consistent HELO/EHLO hostname.
+- SPF authorization.
+- DKIM signing.
+- DMARC policy and reporting.
+- TLS certificate coverage where applicable.
+- Bounce/return-path domain.
+
+Example identity:
+
+```text
+Sending IP: 203.0.113.25
+PTR:        mta1.example.com
+A record:   mta1.example.com -> 203.0.113.25
+HELO:       mta1.example.com
+```
+
+The IP is documentation-only. PTR records are generally controlled by the IP address provider.
+
+### SPF example
+
+```dns
+example.com. IN TXT "v=spf1 ip4:203.0.113.25 -all"
+```
+
+This is illustrative only. Publish one SPF policy per domain and include all authorized senders. Check SPF DNS lookup limits and do not forget third-party services that legitimately send on the domain's behalf.
+
+### DMARC monitoring example
+
+```dns
+_dmarc.example.com. IN TXT "v=DMARC1; p=none; rua=mailto:dmarc@example.com"
+```
+
+Review reports and confirm all legitimate senders before moving to a stricter policy.
+
+## 13. Outbound IP and Hostname Strategy
+
+A multi-IP environment may use separate outbound identities for operationally distinct traffic classes.
+
+Example:
+
+```text
+                   KumoMTA
+                      |
+             +--------+--------+
+             |                 |
+             v                 v
+       Transactional       Newsletter
+          Traffic            Traffic
+             |                 |
+             v                 v
+          IP Pool A          IP Pool B
+             |                 |
+             v                 v
+        Recipient MTAs    Recipient MTAs
+```
+
+Separate traffic only when there is a legitimate operational reason, such as distinct brands, applications, consent models or delivery requirements.
+
+Document for every IP:
+
+- IP address and provider.
+- PTR hostname.
+- HELO identity.
+- Sending domain association.
+- DKIM domain and selector.
+- Traffic purpose.
+- Firewall and route configuration.
+- Monitoring owner.
+
+Do not use IP rotation to evade blocks, throttling or reputation enforcement.
+
+## 14. Recipient-Domain Routing
+
+Recipient mail servers can apply different policies and temporary limits. Delivery routing should be based on documented configuration and observed SMTP outcomes.
+
+Monitor by destination domain:
+
+- Accepted messages.
+- Temporary deferrals.
+- Permanent rejections.
+- Connection timeouts.
+- Rate-limit responses.
+- TLS failures.
+- Delivery latency.
+- Complaint and bounce indicators.
+
+Use conservative, provider-compliant concurrency and throughput. Do not assume one global setting is optimal for every destination.
+
+When a provider defers traffic, investigate the response and follow the provider's remediation process instead of moving the same traffic to another IP to bypass the restriction.
+
+## 15. Queue and Retry Operations
+
+A mail queue stores messages that have not completed delivery.
+
+Temporary failures can include:
+
+- Recipient server unavailable.
+- DNS lookup failure.
+- Connection timeout.
+- Remote provider rate limiting.
+- Temporary SMTP response.
+- Network interruption.
+
+Permanent failures can include:
+
+- Invalid recipient.
+- Permanent policy rejection.
+- Invalid destination domain.
+- Permanent sender or message rejection.
+
+Operational tasks:
+
+- Monitor queue depth.
+- Track the oldest queued message.
+- Identify domains with sustained deferrals.
+- Monitor retry activity.
+- Alert on queue filesystem pressure.
+- Preserve logs during incidents.
+- Avoid repeated manual retries without identifying the cause.
+
+Use KumoMTA's documented queue inspection and management tools for the installed version. Do not manually edit or delete internal queue files.
+
+## 16. Bounce Processing
+
+Bounce processing is a separate but essential part of a responsible sending system.
+
+A bounce workflow should:
+
+1. Receive delivery-status notifications or delivery events.
+2. Identify the original recipient.
+3. Classify the failure.
+4. Suppress permanently invalid addresses.
+5. Apply bounded retries for temporary failures.
+6. Process complaints.
+7. Process unsubscribe requests.
+8. Maintain audit records.
+9. Feed suppression decisions back to the sending platform.
+
+### Common categories
+
+| Category | Handling |
+| --- | --- |
+| Hard bounce | Suppress invalid address |
+| Soft bounce | Retry within a controlled policy |
+| Complaint | Suppress and investigate |
+| Unsubscribe | Honor promptly and retain suppression |
+| Policy rejection | Investigate sender, content or reputation |
+| Temporary deferral | Retry according to provider response and policy |
+
+Do not classify every SMTP 5xx response identically. Interpret enhanced status codes and provider-specific feedback.
+
+## 17. Suppression Management
+
+Maintain a central suppression store that every sending application checks before submitting messages.
+
+Useful fields:
+
+- Normalized recipient address.
+- Suppression reason.
+- Timestamp.
+- Source or campaign identifier.
+- Scope (global, brand, list or purpose).
+- Provider response or evidence, where appropriate.
+- Audit history.
+
+Complaints and unsubscribes must not be bypassed by another sending IP, campaign or application.
+
+Do not rely only on MTA bounce handling. The campaign or application layer must enforce consent and suppression before message submission.
+
+## 18. IP Warm-Up and Reputation
+
+IP warm-up is a controlled readiness process, not a way to bypass recipient-provider limits.
+
+A responsible process:
+
+- Send only to recipients with valid permission.
+- Begin with a small and stable volume appropriate to the sender and provider.
+- Increase gradually only when delivery and complaint signals remain healthy.
+- Monitor each IP and domain independently.
+- Avoid sudden traffic spikes.
+- Do not move low-quality traffic to a new IP.
+- Reduce or pause traffic when deferrals or complaints rise.
+- Follow recipient-provider requirements and current sending policies.
+
+There is no universal daily increase that works for all IPs, domains and audiences. Base decisions on provider feedback, recipient expectations and observed performance.
+
+### Warm-up indicators
+
+- SMTP acceptance and deferral rates.
+- Hard-bounce rate.
+- Complaint and feedback-loop signals.
+- Unsubscribe rate.
+- Provider-specific blocks.
+- Delivery latency.
+- Authentication results.
+- Engagement signals, where measured lawfully and reliably.
+
+Never use scraped, purchased or harvested lists for warm-up.
+
+## 19. SPF, DKIM and DMARC
+
+### SPF
+
+SPF authorizes infrastructure for the domain used in the SMTP envelope identity. It does not directly validate the visible From header.
+
+### DKIM
+
+DKIM signs selected message headers and body content. KumoMTA deployments may use built-in signing capabilities or an integrated signing service, depending on the version and architecture.
+
+Protect private keys and maintain a documented selector-rotation process.
+
+### DMARC
+
+DMARC checks alignment between the visible From domain and authenticated SPF and/or DKIM identities.
+
+### Validation checklist
+
+- SPF passes for the intended envelope domain.
+- DKIM signature verifies.
+- DKIM signing domain aligns as intended.
+- DMARC passes.
+- PTR and HELO identities are consistent.
+- TLS is functioning.
+- All legitimate sending systems are included in the authentication design.
+
+## 20. TLS and SMTP Transport
+
+Use TLS for application submission and outbound SMTP according to the deployment requirements.
+
+Review:
+
+- Certificate validity.
+- Hostname coverage.
+- Certificate chain.
+- Private-key permissions.
+- Supported TLS protocols and ciphers.
+- STARTTLS negotiation.
+- Remote-provider TLS requirements.
+- Certificate renewal monitoring.
+
+Test a remote SMTP endpoint:
+
+```bash
+openssl s_client -starttls smtp \
+  -connect mx.example.net:25 \
+  -servername mx.example.net
+```
+
+Port 465 uses implicit TLS, so do not use `-starttls smtp` with that port.
+
+TLS protects a transport hop. It does not guarantee end-to-end encryption or inbox placement.
+
+## 21. Application Integration
+
+Applications should submit through a controlled SMTP endpoint.
+
+```text
+Website / ERP / CRM / Monitoring
+              |
+       Authenticated SMTP
+              |
+              v
+           KumoMTA
+              |
+       Queue and Delivery
+              |
+              v
+       Recipient Mail Servers
+```
+
+Application checklist:
+
+- Dedicated credentials per application.
+- TLS where supported and required.
+- Restricted source IP or network.
+- Authorized From identities.
+- Correct error handling.
+- Bounded application retries.
+- Unique message or correlation IDs.
+- Central suppression checks.
+- No uncontrolled parallel submission.
+- Audit trail for application sends.
+
+Do not let an application submit arbitrary sender domains unless explicitly authorized.
+
+## 22. Integrating with Postfix or Another MTA
+
+KumoMTA can be used as the dedicated outbound MTA behind an application or another mail system, depending on the architecture.
+
+Example logical flow:
+
+```text
+Inbound Mail -> Existing MTA -> Mailbox Delivery
+
+Application -> KumoMTA -> External Recipient MTAs
+```
+
+If Postfix or Exim remains responsible for inbound mail, define which system owns each listener, IP and domain route.
+
+Important:
+
+- Avoid two MTAs binding the same address and port.
+- Configure applications to use the intended submission endpoint.
+- Ensure inbound MX records point to the correct inbound service.
+- Ensure outbound SPF and DKIM reflect the actual sending path.
+- Configure return-path and bounce handling.
+- Prevent an unintended fallback through another MTA.
+- Test inbound, outbound and local mail separately.
+
+Do not assume a Postfix-specific setting or command applies to KumoMTA.
+
+## 23. HestiaCP and Separate Inbound/Outbound Roles
+
+A hosting control panel may manage inbound mail, mailboxes and local delivery. KumoMTA can be considered as a separate outbound delivery component when the architecture and integration are tested.
+
+Conceptual separation:
+
+```text
+                  Internet
+                     |
+          +----------+----------+
+          |                     |
+          v                     v
+      Inbound SMTP          Outbound SMTP
+          |                     ^
+          v                     |
+    HestiaCP Mail Stack      KumoMTA
+    (Postfix/Exim, Dovecot)    ^
+          |                    |
+          v                    |
+       Mailboxes        Applications / Sending Platform
+```
+
+Design principles:
+
+- Keep inbound and outbound roles clear.
+- Identify whether HestiaCP uses Exim or Postfix.
+- Do not assume automatic panel support for KumoMTA.
+- Avoid port and IP conflicts.
+- Keep DNS authentication aligned with the actual outbound path.
+- Ensure bounce addresses route to the correct processor.
+- Test panel upgrades for configuration changes.
+- Maintain a rollback path.
+
+## 24. Events, Logs and Observability
+
+KumoMTA provides operational visibility through its supported logs, events and metrics interfaces. The exact event schema, log format, metrics names and endpoints are release-specific.
+
+Monitor:
+
+| Area | Indicators |
+| --- | --- |
+| Service | Availability, restarts and listener health |
+| Queue | Depth, age and deferred volume |
+| Delivery | Acceptance, deferral and rejection rates |
+| Latency | Submission and delivery duration |
+| Destination | Per-domain SMTP outcomes |
+| IP | Per-IP volume and response patterns |
+| DNS | Lookup failures and latency |
+| TLS | Negotiation failures and certificate expiry |
+| Storage | Queue filesystem and log growth |
+| Security | Authentication failures and unexpected traffic |
+
+### Host checks
+
+```bash
+uptime
+free -h
+df -h
+df -i
+ss -s
+ss -lntp
+ip -s link
+```
+
+Use the official KumoMTA observability documentation to configure metrics and event export for your installed version.
+
+## 25. Monitoring with Prometheus and Grafana
+
+A monitoring design may look like:
+
+```text
+              KumoMTA
+                 |
+        Metrics / Event Output
+                 |
+                 v
+             Collector
+                 |
+                 v
+             Prometheus
+                 |
+                 v
+              Grafana
+                 |
+        Alerts / Operations
+```
+
+Build dashboards for:
+
+- Service health.
+- Message acceptance and delivery rate.
+- Queue depth and oldest queued message.
+- Deferred and rejected messages.
+- Per-domain delivery outcomes.
+- Per-IP traffic.
+- SMTP connection errors.
+- DNS failures.
+- TLS failures.
+- Disk, CPU, memory and network usage.
+
+Do not invent metric names. Discover the actual metrics exposed by your installed release and build dashboards from those names.
+
+## 26. Alerting
+
+Create alerts for conditions requiring operator action:
+
+- KumoMTA service unavailable.
+- Queue depth above normal baseline.
+- Oldest queued message exceeds service objective.
+- Sustained increase in deferrals.
+- Sudden increase in permanent rejections.
+- Disk or inode capacity near exhaustion.
+- SMTP listener unavailable.
+- DNS resolution failures.
+- TLS certificate nearing expiry.
+- Authentication failures or unusual submission volume.
+- Bounce or suppression processing failure.
+
+Alerts should include the affected sending IP, recipient domain, time window and representative SMTP response codes, while minimizing exposure of recipient personal data.
+
+## 27. Performance and Capacity Operations
+
+Tune from measured data.
+
+Review:
+
+- CPU and memory use.
+- Queue storage latency.
+- Free disk and inode capacity.
+- Network throughput and packet loss.
+- DNS resolver latency.
+- Concurrent SMTP sessions.
+- Remote-provider response times.
+- Message size distribution.
+- Event and log write volume.
+- Retry behavior.
+
+Do not increase concurrency simply to achieve a larger send rate. Recipient providers may defer or block traffic, and poor-quality sending can harm domain and IP reputation.
+
+Test changes in staging with representative traffic and keep rollback steps documented.
+
+## 28. Security Hardening
+
+- Install packages from official sources.
+- Keep KumoMTA and the operating system patched.
+- Restrict listener access.
+- Authenticate application submission.
+- Use TLS where required.
+- Protect configuration secrets.
+- Restrict administrative and metrics endpoints.
+- Apply least-privilege filesystem permissions.
+- Restrict outbound sender identities.
+- Protect DKIM private keys.
+- Monitor unusual volume and authentication failures.
+- Protect logs and event data.
+- Maintain unsubscribe and complaint suppression.
+- Back up configuration and recovery data securely.
+
+Never operate an open relay. Never rotate IPs to evade provider blocks, rate limits or reputation enforcement.
+
+## 29. Backup and Recovery
+
+Back up the items required by the actual KumoMTA release and deployment:
+
+- Configuration files and Lua policy.
+- TLS certificates and private keys.
+- DKIM private keys and selector mappings.
+- Application submission settings.
+- Bounce-processing configuration.
+- Suppression database and audit records.
+- Monitoring and alert configuration.
+- DNS and IP allocation documentation.
+
+Do not assume that copying a live queue directory is a supported backup method. Follow the release-specific queue recovery documentation.
+
+### Recovery outline
+
+1. Provision a supported Linux host.
+2. Install the compatible KumoMTA release.
+3. Restore configuration and Lua policy.
+4. Restore keys and certificates securely.
+5. Confirm hostnames, IPs, routes and PTR records.
+6. Verify DNS and TLS.
+7. Validate configuration using the documented method.
+8. Start the service and inspect logs.
+9. Test submission with a controlled recipient.
+10. Verify delivery events and bounce processing.
+11. Confirm suppression and monitoring systems.
+12. Resume production traffic gradually.
+
+## 30. Troubleshooting
+
+### Service does not start
+
+- Check the actual service unit.
+- Inspect systemd journal output.
+- Verify configuration path and syntax.
+- Check file permissions and ownership.
+- Confirm license or package requirements if applicable to the release.
+- Check port conflicts.
+- Check disk and inode availability.
+
+### SMTP submission rejected
+
+- Verify listener address and port.
+- Check client authentication.
+- Review trusted source policy.
+- Confirm sender and recipient policy.
+- Inspect SMTP response and application logs.
+
+### Outbound connection timeout
+
+- Check network route and firewall.
+- Confirm provider allows outbound TCP/25.
+- Test recipient MX DNS.
+- Check remote reachability.
+- Review provider restrictions.
+
+### Messages remain queued
+
+- Identify affected recipient domains.
+- Inspect SMTP responses.
+- Check DNS and network availability.
+- Review destination-provider throttling.
+- Check queue filesystem health.
+- Avoid repeatedly forcing delivery without diagnosis.
+
+### Authentication fails
+
+- Verify SPF and DKIM DNS records.
+- Check DKIM selector and key mapping.
+- Confirm the actual envelope and visible From identities.
+- Review DMARC alignment.
+- Inspect receiving-provider authentication results.
+
+### One recipient provider defers traffic
+
+- Identify the exact response code and enhanced status.
+- Review recent volume and complaint signals.
+- Check sender-domain and IP identity.
+- Follow the provider's remediation instructions.
+- Do not move the same traffic to another IP to bypass the restriction.
+
+## 31. Operational Runbook
+
+### Daily review
+
+- Confirm service and listener health.
+- Review queue depth and oldest message.
+- Review delivery, deferral and rejection trends.
+- Check destination-provider responses.
+- Confirm bounce and suppression processing.
+- Review unusual traffic and authentication events.
+- Check disk and log capacity.
+
+### Before a configuration change
+
+1. Record the KumoMTA version.
+2. Back up active configuration.
+3. Review documentation for that exact release.
+4. Record queue and service state.
+5. Make a small, reviewable change.
+6. Validate configuration.
+7. Apply using the documented procedure.
+8. Send controlled test messages.
+9. Monitor affected delivery paths.
+10. Roll back if behavior is unexpected.
+
+### Incident response
+
+1. Determine whether the issue affects submission, policy, queue, DNS, network or remote delivery.
+2. Preserve relevant logs and timestamps.
+3. Identify affected IPs and recipient domains.
+4. Stop unauthorized or harmful traffic.
+5. Correct the root cause.
+6. Verify authentication and suppression.
+7. Resume traffic cautiously.
+8. Document impact and prevention.
+
+## 32. Practical Labs
+
+Use a private lab and authorized test recipients. Do not use scraped, purchased or harvested lists.
+
+### Lab 1 — Deployment planning
+
+- Select a supported Linux distribution.
+- Identify the KumoMTA release.
+- Review official installation requirements.
+- Document IP, DNS and firewall requirements.
+
+### Lab 2 — Install and verify
+
+- Install using the official instructions.
+- Identify the systemd unit.
+- Inspect service health and logs.
+- Locate the active configuration.
+
+### Lab 3 — Configure a test listener
+
+- Configure a restricted SMTP listener using release-specific examples.
+- Test from an authorized host.
+- Confirm an untrusted host is denied.
+
+### Lab 4 — Build a Lua policy
+
+- Start from an official release example.
+- Implement a simple test policy.
+- Validate the configuration.
+- Test allowed and denied cases.
+
+### Lab 5 — Send a controlled message
+
+- Submit from a test application.
+- Inspect the SMTP response.
+- Trace the message through logs or events.
+- Verify remote acceptance.
+
+### Lab 6 — Configure sending identity
+
+- Set up a test sending domain.
+- Verify PTR and forward DNS.
+- Configure SPF and DKIM.
+- Inspect authentication results.
+
+### Lab 7 — Study queue behavior
+
+- Use a controlled temporary delivery failure.
+- Inspect queue and retry behavior using supported tools.
+- Restore connectivity.
+- Verify eventual delivery.
+
+### Lab 8 — Integrate bounce processing
+
+- Send to controlled invalid test addresses.
+- Capture delivery-status notifications.
+- Classify failures.
+- Confirm suppression is applied.
+
+### Lab 9 — Build monitoring
+
+- Collect supported KumoMTA metrics and events.
+- Add host monitoring.
+- Build queue and delivery dashboards.
+- Configure service and disk alerts.
+
+### Lab 10 — Recovery exercise
+
+- Back up configuration and keys.
+- Restore to a compatible test host.
+- Validate configuration and service.
+- Test submission, delivery, events and suppression.
+
+## 33. Production Readiness Checklist
+
+### Platform
+
+- [ ] Supported Linux distribution and KumoMTA release.
+- [ ] Official installation source used.
+- [ ] Hostname and time synchronization correct.
+- [ ] Disk, memory and network monitoring configured.
+- [ ] Configuration version-controlled and backed up.
+
+### SMTP and identity
+
+- [ ] Submission listeners restricted.
+- [ ] Authentication and TLS tested.
+- [ ] Sender identities authorized.
+- [ ] PTR and HELO identity aligned.
+- [ ] SPF published correctly.
+- [ ] DKIM signing verified.
+- [ ] DMARC policy and reports reviewed.
+
+### Delivery operations
+
+- [ ] Queue and retry behavior understood.
+- [ ] Per-domain delivery outcomes monitored.
+- [ ] Bounce processing operational.
+- [ ] Unsubscribe and complaint suppression enforced.
+- [ ] Provider throttling and blocks handled correctly.
+- [ ] No IP rotation to evade restrictions.
+
+### Security and recovery
+
+- [ ] No open relay.
+- [ ] Secrets and keys protected.
+- [ ] Administrative endpoints restricted.
+- [ ] Logs and events access-controlled.
+- [ ] Alerts configured.
+- [ ] Recovery procedure tested.
+- [ ] Application credentials separated.
+
+## 34. Recommended Learning Sequence
+
+1. SMTP fundamentals and MTA architecture.
+2. KumoMTA architecture and supported deployment.
+3. Installation and service management.
+4. Configuration structure and Lua fundamentals.
+5. SMTP listeners and submission policy.
+6. Routing, outbound identity and IP planning.
+7. Queue and delivery-event analysis.
+8. Bounce processing and suppression.
+9. SPF, DKIM, DMARC, PTR and TLS.
+10. Observability, security and recovery.
+
+## 35. Official Documentation and References
+
+- KumoMTA official website: https://kumomta.com/
+- KumoMTA documentation: https://docs.kumomta.com/
+- KumoMTA GitHub: https://github.com/KumoCorp/kumomta
+- KumoMTA community: https://kumomta.com/community/
+- SMTP — RFC 5321: https://www.rfc-editor.org/rfc/rfc5321
+- Message Submission — RFC 6409: https://www.rfc-editor.org/rfc/rfc6409
+- SPF — RFC 7208: https://www.rfc-editor.org/rfc/rfc7208
+- DKIM — RFC 6376: https://www.rfc-editor.org/rfc/rfc6376
+- DMARC — RFC 7489: https://www.rfc-editor.org/rfc/rfc7489
+- TLS for SMTP — RFC 3207: https://www.rfc-editor.org/rfc/rfc3207
+
+KumoMTA configuration APIs, Lua interfaces, event schemas, commands and installation details are release-specific. Treat the official documentation for the exact installed release as authoritative before making production changes.

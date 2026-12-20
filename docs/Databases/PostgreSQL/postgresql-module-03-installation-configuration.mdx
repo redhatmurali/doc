@@ -1,0 +1,2563 @@
+---
+title: Module 03 – PostgreSQL Installation and Configuration
+description: Detailed practical guide to PostgreSQL architecture, Linux installation, packages and source builds, cluster initialization, configuration files, authentication, service operations, networking, multiple instances and version management.
+sidebar_position: 3
+---
+
+# Module 03 – PostgreSQL Installation and Configuration
+
+## Module objective
+
+This module teaches you how to install PostgreSQL on Linux, initialize a database cluster, understand its directory structure, configure server behavior and authentication, manage PostgreSQL services, and operate multiple PostgreSQL instances safely.
+
+The examples use PostgreSQL on Linux. Ubuntu/Debian and RHEL-family distributions are covered where their procedures differ. Commands and package names must be checked against the exact operating-system and PostgreSQL release you deploy.
+
+**Recommended lab:** Ubuntu Server 24.04 LTS or a supported RHEL-compatible distribution in a disposable virtual machine.
+
+**Important:** PostgreSQL installation, cluster initialization, configuration and service management are version- and distribution-sensitive. Do not combine commands from different packaging methods. Never run `initdb` against an existing database directory. Do not delete, reinitialize or overwrite a production `PGDATA`.
+
+## Learning outcomes
+
+After completing this module, you should be able to:
+
+- Explain PostgreSQL's process-based architecture and the purpose of a database cluster.
+- Choose an appropriate installation method.
+- Install PostgreSQL using distribution or PostgreSQL community packages.
+- Explain when a source build is appropriate.
+- Initialize a cluster using `initdb` or distribution tooling.
+- Identify configuration, data, WAL and log locations.
+- Configure `postgresql.conf`, `pg_hba.conf` and `pg_ident.conf`.
+- Understand configuration parameter contexts and reload/restart requirements.
+- Start, stop, reload and restart PostgreSQL safely.
+- Configure listening addresses, ports and client access.
+- Operate multiple instances on one Linux host.
+- Plan PostgreSQL major-version lifecycle and upgrades.
+
+---
+
+# 1. PostgreSQL Architecture Overview
+
+## 1.1 What is PostgreSQL?
+
+PostgreSQL is an open-source object-relational database management system. It provides SQL, transactional consistency, concurrency control, indexing, extensibility, replication and recovery facilities.
+
+A PostgreSQL installation consists of server software, one or more database clusters, client tools and supporting operating-system services.
+
+Do not confuse these terms:
+
+| Term | Meaning |
+|---|---|
+| PostgreSQL software installation | Executables, libraries, tools and supporting files |
+| Database cluster | A collection of databases managed by one PostgreSQL server instance |
+| Database | A logical database inside a cluster |
+| Schema | A namespace within a database |
+| Instance/server | A running PostgreSQL server process family serving a cluster |
+| Data directory | Filesystem location containing the cluster's persistent data and configuration-related files |
+
+One cluster can contain many databases. A separate cluster has its own data directory, configuration, system catalogs, port/listener settings and server lifecycle.
+
+## 1.2 High-level architecture
+
+```text
+Applications / DBA tools
+          |
+     PostgreSQL clients
+       psql / JDBC / ODBC
+          |
+      TCP or Unix socket
+          |
+   PostgreSQL server instance
+          |
+       Postmaster
+          |
+  +-------+----------------------------+
+  |       |             |              |
+Client  Background    WAL and       Other
+backend workers       checkpointer  workers
+  |       |             |
+  +-------+-------------+
+          |
+ Shared memory and process coordination
+          |
+  Data files / WAL / temporary files
+          |
+       Filesystem
+          |
+     Linux storage
+```
+
+The main server process is often called the postmaster. It supervises server processes and coordinates startup, shutdown and client connections.
+
+## 1.3 Process-based architecture
+
+PostgreSQL traditionally uses a process-per-connection model. A client connection is handled by a dedicated backend process. Background processes perform tasks such as writing dirty buffers, writing WAL, checkpointing, vacuuming and replication-related work.
+
+Common process roles include:
+
+- Postmaster: main server process.
+- Client backend: handles a client session.
+- Background writer: helps write dirty shared buffers.
+- Checkpointer: performs checkpoint work.
+- WAL writer: writes WAL buffers.
+- Autovacuum launcher and workers: manage automatic maintenance.
+- Archiver: archives completed WAL segments when configured.
+- Startup process: performs crash recovery and related startup tasks.
+- WAL sender and WAL receiver: support streaming replication.
+
+Exact process names and responsibilities can evolve between releases. Inspect the running version rather than relying on a process list from another major release.
+
+## 1.4 Shared memory and local memory
+
+PostgreSQL uses shared memory for resources shared by server processes, including shared buffers and WAL-related structures. Individual backends also allocate private memory for query execution and other work.
+
+This distinction matters when estimating server memory. Summing every backend's resident memory can double-count shared pages.
+
+## 1.5 SQL processing overview
+
+A simplified query path:
+
+1. Client sends a SQL statement.
+2. PostgreSQL parses the statement.
+3. It performs semantic analysis and rewrite processing.
+4. The planner creates an execution plan.
+5. The executor runs the plan.
+6. The server reads or modifies data.
+7. WAL records protect changes for crash recovery.
+8. Results are returned to the client.
+
+The exact internal stages include more details, but this model is sufficient for understanding the server architecture at installation stage.
+
+## 1.6 Database cluster and database
+
+A cluster is initialized in a data directory. It contains system catalogs, shared cluster-level metadata, transaction status information, WAL and database files. Within it, multiple databases can be created.
+
+```text
+PostgreSQL instance
+  |
+  +-- Cluster: /var/lib/postgresql/17/main
+        |
+        +-- Database: postgres
+        +-- Database: template0
+        +-- Database: template1
+        +-- Database: application_db
+        +-- Database: reporting_db
+```
+
+The example path is illustrative and version-specific.
+
+## 1.7 PostgreSQL architecture and Linux
+
+PostgreSQL depends on Linux for:
+
+- Process scheduling.
+- Memory allocation and shared memory.
+- Filesystem and block I/O.
+- TCP networking and Unix sockets.
+- User and group identity.
+- Service startup and supervision.
+- Time and system logging.
+
+A DBA should diagnose both database and host layers. A database error can be caused by an unavailable filesystem, exhausted disk, memory pressure, DNS failure or firewall policy.
+
+---
+
+# 2. PostgreSQL Installation on Linux
+
+## 2.1 Plan before installing
+
+Record the following before installation:
+
+| Planning item | Questions |
+|---|---|
+| PostgreSQL major version | Which supported major release is required? |
+| Linux distribution | Is the OS/release supported by the PostgreSQL package? |
+| Installation method | Distribution packages, PGDG packages or source build? |
+| CPU and RAM | What workload and concurrency are expected? |
+| Storage | Where will data, WAL, logs and backups reside? |
+| Network | Which applications and administrators require access? |
+| Authentication | Password, certificate, LDAP, Kerberos or another approved method? |
+| HA and backup | Is this standalone, primary, standby or development? |
+| Monitoring | Which metrics and logs will be collected? |
+| Lifecycle | Who owns patching, upgrades and security maintenance? |
+
+Avoid selecting a version solely because it is the newest. Check application compatibility, extension compatibility, operating-system support and organizational policy.
+
+## 2.2 Installation methods
+
+Common methods:
+
+1. Distribution-maintained packages.
+2. PostgreSQL Global Development Group (PGDG) packages.
+3. Source-code compilation and installation.
+4. Container images or managed database services (not the focus of this Linux installation module).
+
+For most conventional Linux servers, a supported package installation is the preferred starting point. It integrates with the operating system's package manager and commonly provides service units, default directories and security updates.
+
+## 2.3 Identify existing installations first
+
+Before installing:
+
+```bash
+cat /etc/os-release
+uname -m
+command -v psql || true
+psql --version 2>/dev/null || true
+pg_config --version 2>/dev/null || true
+```
+
+Check packages.
+
+Ubuntu/Debian:
+
+```bash
+dpkg -l | grep -i postgresql
+apt-cache policy postgresql
+```
+
+RHEL-family:
+
+```bash
+rpm -qa | grep -i postgres
+dnf list installed '*postgres*'
+```
+
+Check running services and processes:
+
+```bash
+systemctl list-units --type=service | grep -i postgres
+pgrep -a postgres
+```
+
+Do not install another server blindly on a host that may already contain clusters.
+
+## 2.4 Package repositories
+
+Ubuntu/Debian repositories may provide a PostgreSQL version selected by the distribution release. PGDG provides additional supported package choices for supported distributions.
+
+RHEL-family systems may use distribution modules or PostgreSQL-provided repositories. Repository and module behavior differs by release.
+
+Before adding a third-party repository:
+
+- Verify the official repository instructions.
+- Confirm the OS codename and architecture.
+- Verify signing keys and package origin.
+- Review enabled repositories.
+- Confirm the target major version.
+- Understand how upgrades will be delivered.
+
+Do not use an old repository setup command copied from a different Ubuntu or RHEL release.
+
+---
+
+# 3. Installation from Official Packages
+
+## 3.1 Ubuntu/Debian distribution packages
+
+Refresh package metadata:
+
+```bash
+sudo apt update
+apt-cache policy postgresql
+```
+
+Install the distribution's default PostgreSQL metapackage:
+
+```bash
+sudo apt install postgresql postgresql-contrib
+```
+
+The actual server major version depends on the distribution repository and release.
+
+Check:
+
+```bash
+psql --version
+pg_lsclusters
+systemctl status postgresql --no-pager
+```
+
+The `postgresql` package may be a metapackage that depends on a versioned server package.
+
+## 3.2 Installing a selected major version with PGDG
+
+The PGDG repository supports installing specific PostgreSQL major versions on supported Debian/Ubuntu releases. Repository setup instructions change as supported OS releases and signing-key procedures change.
+
+Use the current official instructions:
+
+- [PostgreSQL Linux downloads](https://www.postgresql.org/download/linux/)
+- [PostgreSQL APT repository](https://www.postgresql.org/download/linux/ubuntu/)
+
+After the repository is configured according to the current official guide, a versioned installation generally follows this pattern:
+
+```bash
+sudo apt update
+sudo apt install postgresql-17 postgresql-client-17
+```
+
+`17` is an example major version, not a statement that it is the best choice for every new deployment. Replace it with the approved major version available for the target OS.
+
+Check:
+
+```bash
+/usr/lib/postgresql/17/bin/postgres --version
+/usr/lib/postgresql/17/bin/psql --version
+pg_lsclusters
+```
+
+Package names, repository availability and supported OS combinations must be verified before use.
+
+## 3.3 RHEL-family installation
+
+RHEL-family PostgreSQL installation can use the distribution's module or a PostgreSQL-provided repository. The correct procedure depends on the RHEL/Rocky/AlmaLinux release and enabled repositories.
+
+Inspect available streams and packages:
+
+```bash
+sudo dnf module list postgresql
+sudo dnf search postgresql-server
+```
+
+If using the distribution-supported package stream, installation commonly resembles:
+
+```bash
+sudo dnf install postgresql-server postgresql
+```
+
+Then initialize the database using the distribution's supported setup utility. On some releases the command is:
+
+```bash
+sudo postgresql-setup --initdb
+```
+
+The exact utility and behavior vary by release and packaging. Read the package documentation and inspect the service unit before proceeding.
+
+For PGDG RPM repositories, follow the current official instructions:
+[PostgreSQL RPM repository](https://www.postgresql.org/download/linux/redhat/).
+
+Do not mix a distribution module installation with a PGDG installation without understanding package conflicts and repository priority.
+
+## 3.4 Verify installation
+
+```bash
+postgres --version
+psql --version
+pg_config --version
+```
+
+Where versioned binary paths are used:
+
+```bash
+/usr/lib/postgresql/<major>/bin/postgres --version
+```
+
+Check installed packages and service units. Then verify the server:
+
+```bash
+sudo -u postgres psql -c 'SELECT version();'
+```
+
+The service account and local authentication method must be correctly configured for this command to work.
+
+## 3.5 Package installation advantages
+
+- Package-managed updates.
+- Distribution integration.
+- Service units and startup configuration.
+- Standard directory layout.
+- Easier dependency management.
+- Easier inventory and compliance reporting.
+
+## 3.6 Package installation considerations
+
+- Package layout may differ between distributions.
+- Default major version may not be the application's required version.
+- A metapackage can track a distribution-selected version.
+- Configuration and data paths may be separated.
+- Distribution upgrades may affect supported PostgreSQL versions.
+- Extensions may require separate packages matching the major version.
+
+## 3.7 Verify extensions and client utilities
+
+```bash
+pg_config --bindir
+pg_config --sharedir
+pg_config --pkglibdir
+```
+
+List available extension control files from the configured share directory:
+
+```bash
+pg_config --sharedir
+```
+
+Inside PostgreSQL:
+
+```sql
+SELECT name, default_version, installed_version
+FROM pg_available_extensions
+ORDER BY name;
+```
+
+An extension being available does not mean it is installed in a database. Extensions may also require OS packages or additional libraries.
+
+---
+
+# 4. Installation from Source Code
+
+## 4.1 When should you compile PostgreSQL from source?
+
+Source installation may be useful when:
+
+- Developing or testing PostgreSQL itself.
+- Testing a patch or unreleased feature.
+- Building with specialized compiler options.
+- Installing into a controlled custom prefix.
+- Creating a reproducible internal build.
+
+For a normal production database server, packages are generally easier to patch and maintain. A source installation transfers more responsibility to the administrator for build dependencies, service integration, security updates, extension compatibility and lifecycle management.
+
+## 4.2 Build dependencies
+
+The required dependencies vary by release and optional feature. Common categories include:
+
+- C compiler and build tools.
+- GNU Make.
+- Readline or libedit.
+- zlib.
+- OpenSSL development headers.
+- ICU development libraries, if ICU support is required.
+- XML/XSLT or other optional libraries when enabled.
+
+Ubuntu/Debian example:
+
+```bash
+sudo apt update
+sudo apt install build-essential libreadline-dev zlib1g-dev \
+  flex bison libssl-dev libicu-dev
+```
+
+This is an illustrative dependency set, not a universal complete list. Consult the exact PostgreSQL release's installation documentation.
+
+## 4.3 Obtain source code
+
+Download source from the official PostgreSQL site:
+
+[PostgreSQL source downloads](https://www.postgresql.org/ftp/source/)
+
+Verify the release and checksum/signature using the published official verification guidance. Do not build an unverified archive.
+
+Extract:
+
+```bash
+tar -xf postgresql-<version>.tar.bz2
+cd postgresql-<version>
+```
+
+Replace the placeholder with the exact downloaded filename.
+
+## 4.4 Configure the build
+
+A typical custom installation prefix:
+
+```bash
+./configure --prefix=/opt/postgresql/<major>
+```
+
+Optional features are selected with configure flags, depending on the build environment and release. Review:
+
+```bash
+./configure --help
+```
+
+Use a separate build directory if supported by the release's build process and desired workflow.
+
+## 4.5 Compile and install
+
+```bash
+make
+make check
+sudo make install
+```
+
+For parallel compilation:
+
+```bash
+make -j"$(nproc)"
+```
+
+`make check` runs regression tests and may require a suitable environment. A successful build is not equivalent to a validated production deployment.
+
+## 4.6 Environment variables
+
+A source installation may use a custom binary directory:
+
+```bash
+export PATH=/opt/postgresql/<major>/bin:$PATH
+export PGDATA=/data/postgresql/<major>/main
+```
+
+For a service, set environment variables through a controlled service configuration rather than relying on an interactive shell profile.
+
+## 4.7 Create a service account and data directory
+
+Example for a lab source installation:
+
+```bash
+sudo useradd --system --create-home \
+  --home-dir /var/lib/postgresql-source \
+  --shell /usr/sbin/nologin postgres-src
+
+sudo mkdir -p /data/postgresql-source
+sudo chown postgres-src:postgres-src /data/postgresql-source
+sudo chmod 700 /data/postgresql-source
+```
+
+Do not reuse or modify the distribution's `postgres` account if the package-managed server is also installed, unless the design deliberately shares that identity and is fully understood. Separate source installations should have a clear ownership and service model.
+
+## 4.8 Build and extension compatibility
+
+Extensions with native code must be built against compatible PostgreSQL headers and libraries for the target major version and build. Keep build configuration, compiler versions, libraries and installation prefix documented.
+
+## 4.9 Source installation operations
+
+A source-built server does not automatically receive the same systemd unit, package update behavior or directory conventions as a distribution package.
+
+You must plan:
+
+- systemd unit creation.
+- service account.
+- data directory.
+- configuration location.
+- log handling.
+- environment and PATH.
+- upgrades and patch rebuilds.
+- extension rebuilds.
+- backup and restore.
+- monitoring and alerting.
+
+Do not use a package-specific cluster utility against a source installation unless it explicitly supports that installation.
+
+---
+
+# 5. PostgreSQL Cluster Initialization
+
+## 5.1 What is a cluster?
+
+A PostgreSQL cluster is initialized in one data directory. It contains the system catalogs and all database files for that server instance.
+
+The cluster is not the same as a high-availability cluster. In PostgreSQL terminology, a database cluster can be one standalone instance. HA clusters involve multiple PostgreSQL servers and replication/failover design.
+
+## 5.2 Initialization workflow
+
+A generic workflow:
+
+1. Install PostgreSQL server binaries.
+2. Create or verify the service account.
+3. Prepare a suitable empty data directory.
+4. Set secure ownership and permissions.
+5. Run `initdb` or distribution tooling.
+6. Configure authentication and server settings.
+7. Configure service management.
+8. Start PostgreSQL.
+9. Validate the server and initial databases.
+10. Establish backup and monitoring before production use.
+
+## 5.3 Empty directory requirement
+
+`initdb` initializes a new cluster. It must not be run against a directory containing an existing cluster or important files.
+
+Inspect before initialization:
+
+```bash
+sudo ls -la /data/postgresql
+sudo find /data/postgresql -mindepth 1 -maxdepth 1 -print
+```
+
+Only proceed when the directory is confirmed to be the intended empty target and the change is approved.
+
+## 5.4 Distribution-managed cluster creation
+
+On Debian/Ubuntu packages, installation may automatically create a default cluster. Inspect it:
+
+```bash
+pg_lsclusters
+```
+
+The cluster may already be initialized. Do not run `initdb` over it.
+
+To create an additional cluster, use the distribution's cluster-management tooling where appropriate. For example, Debian/Ubuntu commonly provides:
+
+```bash
+sudo pg_createcluster <major> <cluster-name>
+```
+
+Read `pg_createcluster --help` and the distribution documentation for supported options, data location and configuration behavior.
+
+## 5.5 Source/manual cluster creation
+
+For a manually installed server, initialization generally uses `initdb` as the operating-system account that will own and run PostgreSQL:
+
+```bash
+sudo -u postgres-src /opt/postgresql/<major>/bin/initdb \
+  -D /data/postgresql-source
+```
+
+The path and account are illustrative. Confirm that the target directory is empty and owned by the intended service account.
+
+## 5.6 Initial databases and roles
+
+A newly initialized cluster normally contains `postgres`, `template0` and `template1` databases. The bootstrap superuser is associated with the operating-system user that ran `initdb`, unless explicitly set with supported options.
+
+Connect locally:
+
+```bash
+sudo -u postgres psql
+```
+
+Inspect:
+
+```sql
+SELECT version();
+SELECT current_user;
+SELECT current_database();
+\l
+\du
+```
+
+Create application roles and databases according to a least-privilege design. Avoid using the superuser role for applications.
+
+---
+
+# 6. initdb
+
+## 6.1 Purpose
+
+`initdb` creates a new PostgreSQL database cluster. It creates the required directory structure, initial system catalogs and configuration files.
+
+It does not start a long-running PostgreSQL service. Service management is a separate step.
+
+## 6.2 Find initdb
+
+```bash
+command -v initdb
+pg_config --bindir
+```
+
+For a versioned Debian/Ubuntu package:
+
+```bash
+/usr/lib/postgresql/<major>/bin/initdb --version
+```
+
+For a source installation:
+
+```bash
+/opt/postgresql/<major>/bin/initdb --version
+```
+
+## 6.3 Basic syntax
+
+```bash
+initdb -D <data-directory>
+```
+
+Run it as the intended PostgreSQL operating-system service account, not root.
+
+Example:
+
+```bash
+sudo -u postgres-src /opt/postgresql/<major>/bin/initdb \
+  -D /data/postgresql-source
+```
+
+## 6.4 Important options
+
+Use the exact release's `initdb --help` and documentation. Common options include:
+
+| Option | Purpose |
+|---|---|
+| `-D` / `--pgdata` | Data directory |
+| `-U` / `--username` | Bootstrap superuser name |
+| `-E` / `--encoding` | Default database encoding |
+| `--locale` | Locale for the cluster |
+| `--data-checksums` | Enable data checksums at initialization |
+| `-A` / `--auth` | Configure default authentication method |
+| `--waldir` | Separate WAL directory, where supported |
+
+Example:
+
+```bash
+initdb --help
+```
+
+## 6.5 Locale and encoding
+
+Locale influences sorting, character classification and collation behavior. Encoding controls character representation.
+
+Inspect available locales:
+
+```bash
+locale
+locale -a
+```
+
+A common UTF-8 setup may use an appropriate UTF-8 locale, but the choice should match application requirements and OS locale availability.
+
+Check a cluster:
+
+```sql
+SELECT datname, pg_encoding_to_char(encoding), datcollate, datctype
+FROM pg_database;
+```
+
+Collation provider and version behavior can affect index ordering and upgrades. Review release documentation when changing OS libraries or locale data.
+
+## 6.6 Data checksums
+
+Data checksums can help detect certain forms of data corruption. They are enabled during cluster initialization in supported releases, and enabling them later may require an offline procedure.
+
+Check:
+
+```sql
+SHOW data_checksums;
+```
+
+Or use the appropriate `pg_controldata` tool for the cluster version and data directory.
+
+Do not enable or disable checksums casually on an existing production cluster. Plan and follow the exact version's documented procedure.
+
+## 6.7 Authentication during initialization
+
+`initdb` can establish default authentication rules. The supported options and defaults vary by PostgreSQL version and distribution.
+
+Review the generated `pg_hba.conf` immediately after initialization. Do not assume that the generated policy matches your security standard.
+
+For production, explicitly design local and remote authentication rules before opening network access.
+
+## 6.8 Verify initialization
+
+```bash
+ls -la /data/postgresql-source
+```
+
+Useful files include:
+
+```text
+PG_VERSION
+postgresql.conf
+pg_hba.conf
+pg_ident.conf
+base/
+global/
+pg_wal/
+```
+
+Some configurations can place WAL or configuration outside the main data directory. Treat this list as a common layout, not a guarantee that every cluster has identical entries.
+
+## 6.9 Common initdb errors
+
+| Error | Possible cause | Investigation |
+|---|---|---|
+| Permission denied | Wrong owner or parent permissions | `namei -l`, `stat`, `id` |
+| Directory exists and is not empty | Existing files or cluster | Inspect contents; do not delete blindly |
+| Cannot create directory | Parent path missing or inaccessible | Verify mount and permissions |
+| Locale not supported | Locale not installed or invalid | `locale -a` |
+| Shared library error | Missing/incompatible dependency | Inspect package/build dependencies |
+| Command not found | Binary not in PATH | Use `pg_config --bindir` |
+
+---
+
+# 7. PostgreSQL Service Management
+
+## 7.1 Service management differs by installation method
+
+Package-managed installations often provide systemd units and distribution-specific cluster tools. Source installations may require a custom systemd unit or explicit `pg_ctl` management.
+
+Identify the actual service:
+
+```bash
+systemctl list-unit-files | grep -i postgres
+systemctl list-units --type=service | grep -i postgres
+pg_lsclusters 2>/dev/null || true
+```
+
+## 7.2 Debian/Ubuntu cluster tooling
+
+Common commands:
+
+```bash
+pg_lsclusters
+sudo pg_ctlcluster <major> <cluster-name> status
+sudo pg_ctlcluster <major> <cluster-name> start
+sudo pg_ctlcluster <major> <cluster-name> stop
+sudo pg_ctlcluster <major> <cluster-name> restart
+sudo pg_ctlcluster <major> <cluster-name> reload
+```
+
+The default cluster is often named `main`, but do not assume that. Use `pg_lsclusters` to discover the actual name and port.
+
+The top-level `postgresql.service` can manage multiple clusters, while version/cluster-specific units may exist. Inspect the unit and package documentation for the target release.
+
+## 7.3 RHEL-family service management
+
+A common service name is:
+
+```bash
+postgresql
+```
+
+A versioned PGDG installation may use a version-specific service name such as a versioned PostgreSQL unit. Discover it:
+
+```bash
+systemctl list-unit-files | grep -i postgres
+```
+
+Then use the exact unit:
+
+```bash
+sudo systemctl status <actual-unit>
+sudo systemctl start <actual-unit>
+```
+
+## 7.4 pg_ctl
+
+`pg_ctl` is PostgreSQL's server control utility. It can start, stop, restart, reload and inspect a server.
+
+Find it:
+
+```bash
+pg_config --bindir
+```
+
+Example manual control:
+
+```bash
+sudo -u postgres-src /opt/postgresql/<major>/bin/pg_ctl \
+  -D /data/postgresql-source status
+```
+
+Start with a log file:
+
+```bash
+sudo -u postgres-src /opt/postgresql/<major>/bin/pg_ctl \
+  -D /data/postgresql-source \
+  -l /data/postgresql-source/server.log start
+```
+
+In production, prefer the service manager that owns the server lifecycle. Do not mix direct `pg_ctl` actions with a systemd-managed instance without understanding how the unit supervises it.
+
+## 7.5 Verify service health
+
+```bash
+systemctl status <actual-unit>
+pgrep -a postgres
+ss -lntp | grep ':5432'
+```
+
+Then connect:
+
+```bash
+sudo -u postgres psql -X -c 'SELECT now(), version();'
+```
+
+A process existing does not prove that the server is accepting connections or that the application can authenticate.
+
+---
+
+# 8. PostgreSQL Directory Structure
+
+## 8.1 Inspect the active data directory
+
+Connect:
+
+```bash
+sudo -u postgres psql
+```
+
+Run:
+
+```sql
+SHOW data_directory;
+SHOW config_file;
+SHOW hba_file;
+SHOW ident_file;
+SHOW log_directory;
+```
+
+Use these values instead of assuming a standard location.
+
+## 8.2 Common PGDATA entries
+
+A typical data directory includes:
+
+| Entry | Purpose |
+|---|---|
+| `PG_VERSION` | Major version of the cluster |
+| `base/` | Per-database relation files |
+| `global/` | Cluster-wide catalogs and metadata |
+| `pg_wal/` | WAL segment storage |
+| `pg_xact/` | Transaction commit status data |
+| `pg_multixact/` | Multi-transaction status data |
+| `pg_tblspc/` | Tablespace links |
+| `pg_stat/` | Persistent statistics data |
+| `pg_subtrans/` | Subtransaction status data |
+| `pg_twophase/` | Two-phase transaction state |
+| `pg_commit_ts/` | Commit timestamp data, when enabled |
+| `pg_replslot/` | Replication slot state |
+| `pg_logical/` | Logical decoding state |
+| `postgresql.conf` | Main server configuration, unless external |
+| `pg_hba.conf` | Client authentication rules, unless external |
+| `pg_ident.conf` | User-name mapping, unless external |
+| `postmaster.pid` | Runtime server PID/lock information while running |
+| `postmaster.opts` | Startup options recorded by server |
+
+Not every directory is present in every cluster at all times. Files and layout can evolve across major releases.
+
+## 8.3 Never edit internal data files
+
+Do not manually edit, rename or delete files under `base/`, `global/`, `pg_wal/` or other internal directories. PostgreSQL manages their format and lifecycle.
+
+Use SQL, PostgreSQL utilities and documented recovery procedures.
+
+## 8.4 Configuration outside PGDATA
+
+PostgreSQL can use configuration files located outside the data directory. This is common in some Linux package layouts.
+
+Always query the active paths:
+
+```sql
+SHOW config_file;
+SHOW hba_file;
+SHOW ident_file;
+```
+
+A configuration file found in PGDATA may not be the active file.
+
+## 8.5 Tablespaces
+
+Tablespaces allow database objects to be stored in locations outside the main data directory. They are managed by PostgreSQL and represented in the cluster's metadata.
+
+Do not move a tablespace directory manually while PostgreSQL is running. Use PostgreSQL-supported procedures and plan backups, permissions and mount dependencies.
+
+---
+
+# 9. Data Directory (PGDATA)
+
+## 9.1 Meaning of PGDATA
+
+`PGDATA` is commonly used as an environment variable to identify the PostgreSQL data directory for utilities. The server's active data directory can also be specified through service configuration or command-line options.
+
+Check:
+
+```bash
+echo "$PGDATA"
+```
+
+An empty variable in an administrator's shell does not mean the server has no data directory.
+
+Query the running server:
+
+```sql
+SHOW data_directory;
+```
+
+## 9.2 Choosing a data directory
+
+Consider:
+
+- Storage reliability and latency.
+- Capacity and growth.
+- Filesystem support.
+- Mount dependencies at boot.
+- Ownership and permissions.
+- Backup and restore design.
+- WAL and temporary-file behavior.
+- Monitoring and alerting.
+- Security and encryption requirements.
+
+A common production pattern is a dedicated data filesystem mounted at a stable path. Whether WAL or logs should be separate depends on workload and failure-domain design.
+
+## 9.3 Permissions
+
+The data directory must be owned and protected according to PostgreSQL's requirements. A typical directory permission is restrictive, often `0700` for the service account.
+
+Check:
+
+```bash
+stat "$PGDATA"
+namei -l "$PGDATA"
+```
+
+For package-managed installations, identify the real data directory from SQL and inspect it with the correct service account.
+
+Never use `chmod -R 777`.
+
+## 9.4 PGDATA environment variable
+
+For a manual installation:
+
+```bash
+export PGDATA=/data/postgresql-source
+```
+
+For an interactive shell this affects utilities that honor `PGDATA`. A systemd service should use a controlled service environment or explicit `-D` path.
+
+Do not assume changing `PGDATA` in `.bashrc` changes the data directory of an already running system service.
+
+## 9.5 Moving PGDATA
+
+Moving a live database directory is not a simple filesystem copy. Plan a controlled shutdown or use a supported storage migration method, preserve ownership and permissions, update service configuration and mount dependencies, and validate startup and recovery.
+
+For high availability or large databases, evaluate PostgreSQL-aware migration approaches. Take and verify backups before changing storage paths.
+
+---
+
+# 10. postgresql.conf
+
+## 10.1 Purpose
+
+`postgresql.conf` controls server behavior, including connections, memory, WAL, query planning, logging, replication and resource limits.
+
+Find the active file:
+
+```sql
+SHOW config_file;
+```
+
+## 10.2 Configuration syntax
+
+A typical entry:
+
+```conf
+# Listen on loopback only
+listen_addresses = 'localhost'
+
+# TCP port
+port = 5432
+
+# Connection limit
+max_connections = 100
+
+# Logging
+logging_collector = on
+log_min_duration_statement = 1000
+```
+
+Values are typed. Strings require quoting, booleans use `on`/`off` or `true`/`false`, and memory/time values use supported units.
+
+Use the documentation for the exact major version:
+[PostgreSQL configuration](https://www.postgresql.org/docs/current/runtime-config.html)
+
+## 10.3 Configuration file discovery
+
+```sql
+SHOW config_file;
+SHOW data_directory;
+```
+
+Inspect settings and their sources:
+
+```sql
+SELECT name, setting, unit, source, sourcefile, sourceline,
+       pending_restart
+FROM pg_settings
+ORDER BY name;
+```
+
+Some fields can be null or unavailable depending on permissions and configuration.
+
+## 10.4 Include directives
+
+PostgreSQL supports configuration inclusion directives such as:
+
+```conf
+include 'custom.conf'
+include_if_exists 'optional.conf'
+include_dir 'conf.d'
+```
+
+Use the syntax and file ordering rules documented for the target release. Multiple configuration files can make it difficult to identify the effective value; inspect `pg_settings.source` and `sourcefile`.
+
+## 10.5 Important configuration groups
+
+### Connection settings
+
+```conf
+listen_addresses = 'localhost'
+port = 5432
+max_connections = 100
+superuser_reserved_connections = 3
+```
+
+These are examples only. Connection capacity must be designed with memory, workload and pooling in mind.
+
+### Memory settings
+
+```conf
+shared_buffers = '2GB'
+work_mem = '16MB'
+maintenance_work_mem = '512MB'
+effective_cache_size = '6GB'
+```
+
+These values are illustrative, not recommendations for every server. `effective_cache_size` is a planner estimate, not a reserved memory allocation. `work_mem` can be consumed by multiple operations and concurrent sessions.
+
+### WAL and checkpoint settings
+
+```conf
+wal_level = replica
+max_wal_size = '4GB'
+min_wal_size = '1GB'
+checkpoint_timeout = '15min'
+```
+
+Values depend on workload, recovery objectives, replication and storage. Do not copy these into production without measurement.
+
+### Logging settings
+
+```conf
+logging_collector = on
+log_destination = 'stderr'
+log_min_duration_statement = 1000
+log_checkpoints = on
+log_lock_waits = on
+```
+
+A logging design should include retention, rotation, access control, central collection and protection of sensitive query data.
+
+## 10.6 Validate configuration
+
+PostgreSQL can report configuration errors through its logs and system views. Inspect settings:
+
+```sql
+SELECT name, setting, source, sourcefile, sourceline,
+       pending_restart
+FROM pg_settings
+WHERE source <> 'default'
+ORDER BY name;
+```
+
+Check file parsing and applied settings through the server's logs and `pg_file_settings`:
+
+```sql
+SELECT sourcefile, sourceline, name, setting, applied, error
+FROM pg_file_settings
+ORDER BY sourcefile, sourceline;
+```
+
+`pg_file_settings` reports file entries and parsing/application issues. It does not replace a controlled reload and runtime verification.
+
+## 10.7 Configuration precedence
+
+A setting can be supplied by:
+
+- Built-in default.
+- Configuration file.
+- Included configuration file.
+- Command-line server option.
+- Database or role setting.
+- Session setting.
+
+The effective setting depends on parameter context and precedence. `pg_settings` is the primary place to inspect the running server's current effective value and source metadata.
+
+## 10.8 Configuration change workflow
+
+1. Identify the active file and current setting.
+2. Read the parameter documentation.
+3. Determine whether reload or restart is required.
+4. Record the existing value.
+5. Make one controlled change.
+6. Validate the configuration.
+7. Reload or restart as appropriate.
+8. Verify the effective setting.
+9. Monitor workload and logs.
+10. Record the change and rollback method.
+
+---
+
+# 11. pg_hba.conf
+
+## 11.1 Purpose
+
+`pg_hba.conf` defines client authentication rules. It determines which client connections are accepted, from which database/user/source combinations, and which authentication method is required.
+
+Find the active file:
+
+```sql
+SHOW hba_file;
+```
+
+## 11.2 Rule format
+
+A common host-rule form:
+
+```conf
+host    DATABASE    USER    ADDRESS        METHOD
+```
+
+Other record types include `local`, `hostssl`, `hostnossl`, `hostgssenc` and `hostnogssenc`, depending on release support.
+
+Example:
+
+```conf
+# TYPE  DATABASE       USER          ADDRESS          METHOD
+local   all            postgres                       peer
+host    appdb          app_user      10.20.30.0/24    scram-sha-256
+hostssl reporting      report_user   10.20.40.0/24    scram-sha-256
+```
+
+These are examples. Confirm that TLS is configured before using `hostssl`.
+
+## 11.3 First matching rule
+
+PostgreSQL uses the first matching record. If authentication fails under that record, later records are not tried as fallback.
+
+Order rules from specific to general. Avoid broad rules above restrictive rules.
+
+## 11.4 Common authentication methods
+
+| Method | Summary |
+|---|---|
+| `trust` | Allows matching connections without password verification; dangerous outside tightly controlled cases |
+| `reject` | Explicitly rejects matching connections |
+| `peer` | Uses operating-system identity for local connections |
+| `scram-sha-256` | Password authentication using SCRAM-SHA-256 |
+| `md5` | Legacy password method; behavior and compatibility depend on stored password format and release |
+| `cert` | Uses client certificate authentication with TLS |
+| `ldap` | LDAP-backed password verification |
+| `gss` / `sspi` | GSSAPI or SSPI authentication where supported |
+| `pam` | PAM-backed authentication where built and supported |
+
+Use current secure authentication methods and verify client compatibility. Prefer SCRAM-SHA-256 for password-based authentication in modern deployments.
+
+## 11.5 CIDR source restrictions
+
+Example:
+
+```conf
+host    appdb    app_user    10.20.30.15/32    scram-sha-256
+```
+
+`/32` identifies one IPv4 address. Use the narrowest appropriate network range. IPv6 rules use IPv6 CIDR notation.
+
+## 11.6 TLS-specific rules
+
+```conf
+hostssl appdb app_user 10.20.30.0/24 scram-sha-256
+hostnossl all  all     10.20.30.0/24 reject
+```
+
+This example requires a correct TLS server configuration. A `hostssl` rule matches SSL/TLS connections; it does not itself create certificates or enable TLS.
+
+## 11.7 Inspect authentication rules
+
+```sql
+SELECT line_number, type, database, user_name, address,
+       auth_method, error
+FROM pg_hba_file_rules
+ORDER BY line_number;
+```
+
+Review errors:
+
+```sql
+SELECT *
+FROM pg_hba_file_rules
+WHERE error IS NOT NULL;
+```
+
+The view parses the active HBA file and is useful for detecting malformed records. Check permissions and source ranges carefully.
+
+## 11.8 Reload after changes
+
+`pg_hba.conf` changes can generally be applied with a configuration reload:
+
+```sql
+SELECT pg_reload_conf();
+```
+
+Or use the appropriate service manager reload operation. Verify the rules and test from a real client.
+
+## 11.9 Common HBA failures
+
+- No matching rule.
+- Wrong database or username field.
+- Incorrect client source address.
+- Rule order shadows intended rule.
+- Invalid CIDR.
+- `hostssl` used without a working TLS setup.
+- Client and server authentication method mismatch.
+- Password stored in an incompatible format.
+- Reload not performed after file change.
+
+When a connection is rejected, inspect the PostgreSQL server log; it commonly includes the client address and relevant authentication detail.
+
+---
+
+# 12. pg_ident.conf
+
+## 12.1 Purpose
+
+`pg_ident.conf` defines mappings between external identities and PostgreSQL role names. It is used by authentication methods that support user-name mapping, such as peer and certificate authentication.
+
+Find the active file:
+
+```sql
+SHOW ident_file;
+```
+
+## 12.2 Format
+
+A mapping record commonly follows:
+
+```conf
+MAPNAME    SYSTEM-USERNAME    PG-USERNAME
+```
+
+Example:
+
+```conf
+# MAPNAME       SYSTEM-USERNAME     PG-USERNAME
+dbadmin_map     linux_dba           postgres
+```
+
+The mapping is only used when a matching HBA rule specifies the same map name.
+
+## 12.3 HBA mapping example
+
+```conf
+local   all   all   peer map=dbadmin_map
+```
+
+The exact OS account and database role must be planned and verified. Avoid mapping broad groups of operating-system users to a PostgreSQL superuser.
+
+## 12.4 Inspect mappings
+
+```sql
+SELECT line_number, map_name, sys_name, pg_username, error
+FROM pg_ident_file_mappings
+ORDER BY line_number;
+```
+
+Review errors:
+
+```sql
+SELECT *
+FROM pg_ident_file_mappings
+WHERE error IS NOT NULL;
+```
+
+## 12.5 Reload
+
+After a mapping change, reload PostgreSQL and test with the intended operating-system account. A mapping does not grant database privileges; the mapped PostgreSQL role still needs appropriate database permissions.
+
+---
+
+# 13. PostgreSQL Configuration Parameters
+
+## 13.1 Parameter categories
+
+PostgreSQL has many configuration parameters. Learn the high-impact groups rather than memorizing every parameter.
+
+### Connections and authentication
+
+- `listen_addresses`
+- `port`
+- `max_connections`
+- `superuser_reserved_connections`
+- `password_encryption`
+- `authentication_timeout`
+
+### Memory and resources
+
+- `shared_buffers`
+- `work_mem`
+- `maintenance_work_mem`
+- `autovacuum_work_mem`
+- `effective_cache_size`
+- `temp_buffers`
+- `max_worker_processes`
+
+### WAL and recovery
+
+- `wal_level`
+- `max_wal_size`
+- `min_wal_size`
+- `checkpoint_timeout`
+- `archive_mode`
+- `archive_command`
+- `max_wal_senders`
+- `wal_keep_size`
+
+### Query planner
+
+- `random_page_cost`
+- `seq_page_cost`
+- `effective_io_concurrency`
+- `default_statistics_target`
+- `jit`
+
+### Logging and monitoring
+
+- `log_destination`
+- `logging_collector`
+- `log_directory`
+- `log_filename`
+- `log_min_duration_statement`
+- `log_checkpoints`
+- `log_lock_waits`
+- `shared_preload_libraries`
+
+Parameter availability and defaults can change across major releases.
+
+## 13.2 Context: reload or restart
+
+`pg_settings.context` describes when a setting can take effect.
+
+Common contexts include:
+
+- `internal`: not user-settable.
+- `postmaster`: requires server restart.
+- `sighup`: can be applied after configuration reload.
+- `backend`: applies to new backend processes.
+- `superuser`: can be changed by a superuser at runtime/session scope, depending on the setting.
+- `user`: can be set at user/session scope, subject to privileges and parameter rules.
+
+Inspect:
+
+```sql
+SELECT name, setting, unit, context, pending_restart
+FROM pg_settings
+ORDER BY name;
+```
+
+## 13.3 Find settings that need restart
+
+```sql
+SELECT name, setting, source, pending_restart
+FROM pg_settings
+WHERE pending_restart
+ORDER BY name;
+```
+
+A changed value in a configuration file may not be active until restart. Always verify the runtime value.
+
+## 13.4 Change settings with SQL
+
+Session-level change:
+
+```sql
+SET work_mem = '32MB';
+```
+
+Reset:
+
+```sql
+RESET work_mem;
+```
+
+Database-level setting:
+
+```sql
+ALTER DATABASE appdb SET work_mem = '32MB';
+```
+
+Role-level setting:
+
+```sql
+ALTER ROLE app_user SET statement_timeout = '30s';
+```
+
+These changes affect applicable new sessions or subsequent sessions according to the setting. Existing sessions may retain session values.
+
+## 13.5 ALTER SYSTEM
+
+`ALTER SYSTEM` writes settings to `postgresql.auto.conf` in the data directory:
+
+```sql
+ALTER SYSTEM SET log_min_duration_statement = '1000ms';
+SELECT pg_reload_conf();
+```
+
+Reset:
+
+```sql
+ALTER SYSTEM RESET log_min_duration_statement;
+SELECT pg_reload_conf();
+```
+
+Inspect:
+
+```sql
+SHOW config_file;
+SHOW data_directory;
+```
+
+`postgresql.auto.conf` participates in configuration precedence. Use it consistently and document who owns configuration changes. Avoid mixing configuration-management automation and ad hoc `ALTER SYSTEM` changes without a clear source-of-truth policy.
+
+## 13.6 Parameter planning example
+
+Before changing `max_connections`, assess:
+
+- Application connection count.
+- Connection pool capacity.
+- Backend memory.
+- Operating-system process limits.
+- Monitoring and administrative reserve.
+- Workload concurrency.
+- Expected connection bursts.
+
+Connection pooling can often reduce the need for very high backend counts. A higher connection limit is not automatically a performance improvement.
+
+## 13.7 Parameter documentation
+
+Use the documentation matching the server's major release:
+
+- [PostgreSQL Server Configuration](https://www.postgresql.org/docs/current/runtime-config.html)
+- [PostgreSQL Reference: SHOW](https://www.postgresql.org/docs/current/sql-show.html)
+- [PostgreSQL Reference: pg_settings](https://www.postgresql.org/docs/current/view-pg-settings.html)
+
+Do not use `current` documentation to validate a parameter on an older server without checking that release's documentation.
+
+---
+
+# 14. Starting and Stopping PostgreSQL
+
+## 14.1 Start
+
+For systemd-managed installations:
+
+```bash
+sudo systemctl start <actual-postgresql-unit>
+```
+
+For Debian/Ubuntu clusters:
+
+```bash
+sudo pg_ctlcluster <major> <cluster-name> start
+```
+
+For manual installations:
+
+```bash
+sudo -u postgres-src pg_ctl \
+  -D /data/postgresql-source \
+  -l /data/postgresql-source/server.log start
+```
+
+Use only the control method appropriate to the installation.
+
+## 14.2 Stop modes
+
+PostgreSQL supports shutdown modes through its control tools:
+
+- Smart: waits for clients to disconnect.
+- Fast: disconnects clients and performs a normal shutdown.
+- Immediate: terminates processes without a clean shutdown; crash recovery is required at next startup.
+
+For normal operational shutdown, use the service manager's documented behavior or `pg_ctl` with an intentional mode. Avoid immediate shutdown except when the situation and recovery implications are understood.
+
+## 14.3 Stop with systemd
+
+```bash
+sudo systemctl stop <actual-postgresql-unit>
+```
+
+## 14.4 Stop with pg_ctl
+
+```bash
+sudo -u postgres-src pg_ctl \
+  -D /data/postgresql-source \
+  stop -m fast
+```
+
+The example applies to a manually managed cluster. Do not use it against a package-managed cluster unless that is the documented control path.
+
+## 14.5 Confirm shutdown
+
+```bash
+pgrep -a postgres
+ss -lntp | grep ':5432' || true
+systemctl status <actual-postgresql-unit> --no-pager
+```
+
+Then inspect logs to confirm a clean shutdown.
+
+## 14.6 Production shutdown checklist
+
+Before stopping a database:
+
+1. Confirm maintenance approval.
+2. Notify application owners.
+3. Check active sessions and transactions.
+4. Confirm HA/replication role and failover implications.
+5. Stop or drain application traffic where required.
+6. Use the approved shutdown method.
+7. Verify the server is stopped.
+8. Record the maintenance event.
+
+---
+
+# 15. Reloading and Restarting PostgreSQL
+
+## 15.1 Reload
+
+A reload asks PostgreSQL to reread configuration files for settings that support reload.
+
+SQL:
+
+```sql
+SELECT pg_reload_conf();
+```
+
+Systemd:
+
+```bash
+sudo systemctl reload <actual-postgresql-unit>
+```
+
+Debian/Ubuntu cluster tooling:
+
+```bash
+sudo pg_ctlcluster <major> <cluster-name> reload
+```
+
+Manual:
+
+```bash
+pg_ctl -D "$PGDATA" reload
+```
+
+A successful reload request does not guarantee every setting was accepted. Review logs and runtime values.
+
+## 15.2 Restart
+
+A restart stops and starts the server. It is required for `postmaster`-context settings and may be needed for other operational changes.
+
+```bash
+sudo systemctl restart <actual-postgresql-unit>
+```
+
+Use a planned maintenance window if application connections will be interrupted.
+
+## 15.3 Reload versus restart
+
+| Change type | Typical action |
+|---|---|
+| `pg_hba.conf` edit | Reload |
+| `pg_ident.conf` edit | Reload |
+| SIGHUP-context setting | Reload |
+| Postmaster-context setting | Restart |
+| Binary upgrade | Follow major/minor upgrade procedure; not just reload |
+| OS kernel or storage change | Follow system maintenance procedure |
+
+Always confirm the specific parameter's `context` and release documentation.
+
+## 15.4 Verify after reload/restart
+
+```sql
+SELECT pg_postmaster_start_time();
+SHOW listen_addresses;
+SHOW port;
+SHOW max_connections;
+```
+
+Check pending restart:
+
+```sql
+SELECT name, pending_restart
+FROM pg_settings
+WHERE pending_restart;
+```
+
+Check service and logs:
+
+```bash
+systemctl status <actual-postgresql-unit> --no-pager
+journalctl -u <actual-postgresql-unit> -n 100 --no-pager
+```
+
+---
+
+# 16. PostgreSQL Port and Network Configuration
+
+## 16.1 Default port
+
+PostgreSQL's default TCP port is `5432`. It can be changed through the `port` setting.
+
+```conf
+port = 5432
+```
+
+A port is a network endpoint setting, not a security boundary. Security requires network controls and database authentication.
+
+## 16.2 listen_addresses
+
+Examples:
+
+```conf
+listen_addresses = 'localhost'
+```
+
+Loopback-only listener.
+
+```conf
+listen_addresses = '10.20.30.10'
+```
+
+Listen on a specific interface address.
+
+```conf
+listen_addresses = '*'
+```
+
+Listen on all available interfaces, subject to OS and network configuration.
+
+Use the narrowest practical listener scope. The setting generally requires restart.
+
+## 16.3 Verify listening sockets
+
+```bash
+sudo ss -lntp | grep postgres
+```
+
+From SQL:
+
+```sql
+SHOW listen_addresses;
+SHOW port;
+```
+
+## 16.4 Client connection string
+
+```bash
+psql "host=db01.example.internal port=5432 dbname=appdb user=app_user"
+```
+
+For TLS hostname and CA verification:
+
+```bash
+psql "host=db01.example.internal port=5432 dbname=appdb user=app_user sslmode=verify-full"
+```
+
+Supply trusted CA configuration as required by the client environment. Do not put passwords directly in shell history.
+
+## 16.5 Connection testing layers
+
+Test in stages:
+
+```bash
+getent hosts db01.example.internal
+ip route get <database-ip>
+nc -vz db01.example.internal 5432
+```
+
+Then test PostgreSQL:
+
+```bash
+psql "host=db01.example.internal port=5432 dbname=appdb user=app_user"
+```
+
+A successful TCP handshake only proves that a TCP service accepted the connection. It does not prove HBA authorization, password validity, TLS trust or database privileges.
+
+## 16.6 Unix-domain sockets
+
+Local clients may connect through Unix-domain sockets rather than TCP. PostgreSQL's `unix_socket_directories` setting controls socket directory locations.
+
+Inspect:
+
+```sql
+SHOW unix_socket_directories;
+```
+
+Socket permissions and directory access affect local connection behavior. A `local` HBA rule applies to Unix-domain socket connections, not TCP.
+
+## 16.7 Network security checklist
+
+- Bind only to required interfaces.
+- Restrict port 5432 at host and network firewalls.
+- Use narrow HBA CIDR ranges.
+- Prefer modern password authentication.
+- Configure TLS for untrusted networks.
+- Avoid public exposure of database ports.
+- Use a VPN, private network or approved access gateway for administration.
+- Monitor failed authentication and unusual connection patterns.
+
+---
+
+# 17. Multiple PostgreSQL Instances
+
+## 17.1 Why run multiple instances?
+
+Possible reasons:
+
+- Separate development and test environments.
+- Separate application workloads.
+- Different PostgreSQL major versions.
+- Isolated maintenance windows.
+- Independent configuration and resource limits.
+- Migration testing.
+
+Multiple instances on one host share CPU, RAM, storage and network resources. They are not high availability: a host failure can affect all instances.
+
+## 17.2 Requirements for each instance
+
+Each instance needs distinct:
+
+- Data directory.
+- Port, if using TCP on the same address.
+- Unix socket directory where applicable.
+- Configuration files or configuration paths.
+- Service identity or a deliberate shared service-account design.
+- Log strategy.
+- Startup and shutdown management.
+- Backup and monitoring identity.
+
+WAL and data directories must not be shared by separate instances.
+
+## 17.3 Debian/Ubuntu cluster tools
+
+List clusters:
+
+```bash
+pg_lsclusters
+```
+
+Create a cluster (review the installed utility's help and options first):
+
+```bash
+sudo pg_createcluster <major> <cluster-name>
+```
+
+A cluster may be assigned a different port. Inspect the output:
+
+```bash
+pg_lsclusters
+```
+
+Start and inspect:
+
+```bash
+sudo pg_ctlcluster <major> <cluster-name> start
+sudo pg_ctlcluster <major> <cluster-name> status
+```
+
+Stop:
+
+```bash
+sudo pg_ctlcluster <major> <cluster-name> stop
+```
+
+The distribution tooling manages package-specific configuration and service integration.
+
+## 17.4 Manual instances
+
+For manually managed instances, use a separate data directory and explicit port:
+
+```bash
+sudo -u postgres-src initdb -D /data/pg/instance_a
+sudo -u postgres-src initdb -D /data/pg/instance_b
+```
+
+Configure different ports in each instance's configuration:
+
+```conf
+# instance_a
+port = 5432
+```
+
+```conf
+# instance_b
+port = 5433
+```
+
+Start each using the appropriate `pg_ctl` command or a dedicated systemd unit. Never point two running instances at the same data directory.
+
+## 17.5 Resource isolation
+
+Plan per-instance:
+
+- `max_connections`.
+- `shared_buffers`.
+- Autovacuum and worker settings.
+- CPU and memory limits, where required.
+- I/O and storage capacity.
+- Log retention.
+- Backup windows.
+
+Do not allocate the host's entire RAM independently to each instance. Account for shared operating-system memory and all other services.
+
+## 17.6 Instance inventory
+
+Maintain a table:
+
+| Instance | Major version | Port | Data directory | Service/unit | Purpose |
+|---|---:|---:|---|---|---|
+| dev | 17 | 5432 | `/data/pg/dev` | documented unit | Development |
+| test | 17 | 5433 | `/data/pg/test` | documented unit | Testing |
+| legacy | 16 | 5434 | `/data/pg/legacy` | documented unit | Compatibility |
+
+This is an illustrative inventory. Use actual discovered paths and units.
+
+## 17.7 Verify each instance
+
+Connect to each port and verify:
+
+```sql
+SELECT version();
+SHOW data_directory;
+SHOW port;
+SELECT pg_postmaster_start_time();
+```
+
+Confirm that each connection reaches the intended instance. This avoids administering the wrong cluster by mistake.
+
+---
+
+# 18. PostgreSQL Version Management
+
+## 18.1 Major and minor releases
+
+PostgreSQL uses a major-version release lifecycle and regular minor releases for fixes.
+
+A major release can introduce features and may require a major-version upgrade procedure to move an existing cluster to it. A minor release within a supported major version is normally installed using the applicable package update process and does not require a logical or `pg_upgrade` major migration.
+
+Always check the official versioning and release policy.
+
+## 18.2 Check server and client versions
+
+```bash
+psql --version
+postgres --version
+pg_config --version
+```
+
+From SQL:
+
+```sql
+SELECT version();
+SHOW server_version;
+SHOW server_version_num;
+```
+
+The `psql` client version and server version can differ. Use compatible client tools and check support before running administrative utilities.
+
+## 18.3 Supported versions
+
+Review the official PostgreSQL versioning policy and supported release table:
+
+- [PostgreSQL versioning policy](https://www.postgresql.org/support/versioning/)
+- [PostgreSQL downloads](https://www.postgresql.org/download/)
+
+Plan upgrades before a major version reaches end of support. Include application drivers, extensions, backup tools, monitoring, replication, operating system and vendor support in the compatibility assessment.
+
+## 18.4 Minor release updates
+
+For package-managed installations, use the distribution or PGDG package update process appropriate to the configured repository.
+
+Before updating:
+
+- Read release notes.
+- Review security and bug fixes.
+- Check extension compatibility.
+- Confirm backups and recovery.
+- Review package service behavior.
+- Plan a maintenance window if restart is required.
+- Validate after update.
+
+Do not mix repositories or switch package streams casually.
+
+## 18.5 Major-version upgrade methods
+
+Common approaches include:
+
+- `pg_upgrade`.
+- Logical dump and restore.
+- Logical replication-based migration.
+- Managed migration services or specialist tooling.
+
+The correct method depends on database size, downtime allowance, extension compatibility, operating system, storage and rollback requirements.
+
+This module introduces version management; detailed upgrade procedures should be studied in a dedicated upgrade and migration module.
+
+## 18.6 pg_upgrade overview
+
+`pg_upgrade` upgrades a cluster to a newer major version using a controlled compatibility and catalog migration process. It requires old and new server binaries, initialized new cluster storage and a carefully planned execution.
+
+Do not run it as an improvised command. Review the exact release's `pg_upgrade` documentation, check mode, extension requirements, tablespaces, configuration and rollback plan.
+
+## 18.7 Extension compatibility
+
+Before a major upgrade, inventory extensions:
+
+```sql
+SELECT extname, extversion
+FROM pg_extension
+ORDER BY extname;
+```
+
+Check that compatible extension packages and versions exist for the target major release. Some extensions require OS packages and a rebuild or reinstall.
+
+## 18.8 Version inventory and patch policy
+
+Maintain:
+
+- OS distribution and release.
+- PostgreSQL major and minor version.
+- Package source and repository.
+- Installed extensions and versions.
+- Client library/driver versions.
+- Backup software compatibility.
+- Monitoring/exporter compatibility.
+- Upgrade owner and next review date.
+
+---
+
+# 19. Installation and Configuration Validation
+
+After installation, complete this validation before allowing application traffic.
+
+## 19.1 Binary and service checks
+
+```bash
+psql --version
+postgres --version
+pg_config --version
+systemctl status <actual-unit> --no-pager
+```
+
+For Debian/Ubuntu:
+
+```bash
+pg_lsclusters
+```
+
+## 19.2 SQL validation
+
+```sql
+SELECT version();
+SELECT current_database(), current_user;
+SHOW data_directory;
+SHOW config_file;
+SHOW hba_file;
+SHOW ident_file;
+SHOW port;
+SHOW listen_addresses;
+SHOW server_encoding;
+SHOW data_checksums;
+```
+
+Some values depend on release and initialization options.
+
+## 19.3 Authentication validation
+
+- Test local socket access.
+- Test approved remote client access.
+- Test an unauthorized source is rejected.
+- Confirm HBA rules match the intended source.
+- Confirm passwords are not exposed in shell history.
+- Confirm TLS behavior where required.
+
+## 19.4 Storage validation
+
+```bash
+df -hT
+df -i
+findmnt
+lsblk -f
+```
+
+Verify that data, WAL and backup paths are mounted and monitored as designed.
+
+## 19.5 Logs
+
+```bash
+journalctl -u <actual-unit> -n 100 --no-pager
+```
+
+If file logging is configured, inspect the active PostgreSQL log location. Confirm rotation and retention.
+
+---
+
+# 20. Common Installation and Configuration Problems
+
+## 20.1 `psql: command not found`
+
+Possible causes:
+
+- Client package not installed.
+- Versioned binary directory not in PATH.
+- Multiple versions installed.
+
+Investigate:
+
+```bash
+command -v psql
+pg_config --bindir
+```
+
+Install the appropriate client package or use the correct versioned path.
+
+## 20.2 PostgreSQL service does not exist
+
+Possible causes:
+
+- Server package not installed.
+- Source installation without a service unit.
+- Unit name differs by distribution or major version.
+
+Investigate:
+
+```bash
+systemctl list-unit-files | grep -i postgres
+dpkg -l | grep -i postgresql
+rpm -qa | grep -i postgres
+```
+
+## 20.3 Cluster not initialized
+
+Check distribution tools and service logs. On Debian/Ubuntu, inspect `pg_lsclusters`. On RHEL-family systems, check the package's setup utility and documented initialization procedure.
+
+Do not run `initdb` against a directory until you have verified it is the intended empty target.
+
+## 20.4 Address already in use
+
+```bash
+sudo ss -lntp | grep ':5432'
+sudo lsof -iTCP:5432 -sTCP:LISTEN -P -n
+```
+
+Identify the process and intended instance. Do not kill an unknown process. Assign a distinct port only after checking the application and firewall design.
+
+## 20.5 No pg_hba.conf entry
+
+Inspect:
+
+```sql
+SHOW hba_file;
+SELECT * FROM pg_hba_file_rules ORDER BY line_number;
+```
+
+Check database, user, client address, rule order and authentication method. Edit the active file and reload.
+
+## 20.6 Password authentication failed
+
+Check:
+
+- Correct role name.
+- Correct password source.
+- HBA rule selected.
+- Stored password compatibility.
+- Authentication method.
+- Client connection target and port.
+
+Do not switch to `trust` as a production workaround.
+
+## 20.7 Server starts but remote connection fails
+
+Check:
+
+```sql
+SHOW listen_addresses;
+SHOW port;
+```
+
+Then inspect listener, firewall, route, DNS, HBA and TLS. A local socket connection does not prove remote TCP access.
+
+## 20.8 Configuration change has no effect
+
+Check:
+
+```sql
+SELECT name, setting, source, sourcefile, pending_restart
+FROM pg_settings
+WHERE name = '<parameter>';
+```
+
+Verify the active file, include order, source precedence and whether a restart is required.
+
+## 20.9 Wrong cluster is being administered
+
+Verify:
+
+```sql
+SHOW data_directory;
+SHOW port;
+SELECT version();
+```
+
+Do not assume a service name or default port identifies the intended cluster.
+
+---
+
+# 21. Hands-on PostgreSQL Installation Labs
+
+Perform these labs in disposable VMs. Keep a record of commands, outputs, configuration changes and results.
+
+## Lab 1 – Installation pre-check
+
+**Objective:** Determine whether a host is ready for PostgreSQL.
+
+Tasks:
+
+1. Record OS and kernel.
+2. Check CPU and RAM.
+3. Inspect disks and filesystems.
+4. Check existing PostgreSQL packages.
+5. Check current PostgreSQL processes and services.
+6. Identify repository and version requirements.
+
+**Deliverable:** Pre-installation assessment.
+
+## Lab 2 – Install PostgreSQL using distribution packages
+
+**Objective:** Install the distribution-provided PostgreSQL server.
+
+Tasks:
+
+1. Refresh package metadata.
+2. Inspect the candidate package version.
+3. Install server and client packages.
+4. Identify the installed major version.
+5. Inspect service and cluster status.
+6. Connect locally and run `SELECT version()`.
+
+**Deliverable:** Installation record with package and server versions.
+
+## Lab 3 – Install a selected major version
+
+**Objective:** Understand versioned package installation.
+
+Tasks:
+
+1. Review official PGDG instructions for the lab OS.
+2. Configure the repository using current instructions.
+3. Inspect available versions.
+4. Install one approved major version.
+5. Verify binaries, packages and cluster state.
+6. Document repository origin.
+
+**Deliverable:** Repository and package inventory.
+
+## Lab 4 – Source installation in a separate lab prefix
+
+**Objective:** Understand source compilation without disturbing package-managed PostgreSQL.
+
+Tasks:
+
+1. Install build dependencies.
+2. Download a verified source release.
+3. Read `configure --help`.
+4. Configure a custom prefix.
+5. Compile and run tests.
+6. Install into the custom prefix.
+7. Verify `postgres`, `psql` and `pg_config`.
+
+**Deliverable:** Build notes and installed binary paths.
+
+## Lab 5 – Initialize a manual cluster
+
+**Objective:** Use `initdb` safely.
+
+Tasks:
+
+1. Create a dedicated lab service account.
+2. Prepare an empty data directory.
+3. Set secure ownership and permissions.
+4. Run `initdb`.
+5. Inspect the generated files.
+6. Verify `PG_VERSION` and configuration files.
+
+**Deliverable:** Initialization record and directory listing.
+
+## Lab 6 – Inspect PostgreSQL directory structure
+
+**Objective:** Map the cluster layout.
+
+Tasks:
+
+1. Connect to the running server.
+2. Query data and configuration paths.
+3. Inspect PGDATA.
+4. Identify `base`, `global`, `pg_wal` and other directories.
+5. Record which configuration files are external, if any.
+
+**Deliverable:** Annotated PGDATA layout.
+
+## Lab 7 – Configure postgresql.conf
+
+**Objective:** Apply and verify basic server settings.
+
+Tasks:
+
+1. Identify the active configuration file.
+2. Record current `port` and `listen_addresses`.
+3. Change a reloadable setting in the lab.
+4. Reload and verify.
+5. Change a restart-required setting in the lab.
+6. Verify `pending_restart`, then restart and confirm.
+
+**Deliverable:** Configuration change record.
+
+## Lab 8 – Configure pg_hba.conf
+
+**Objective:** Control local and remote authentication.
+
+Tasks:
+
+1. Inspect current HBA rules.
+2. Identify local socket authentication.
+3. Add a narrow lab client subnet rule.
+4. Reload PostgreSQL.
+5. Test a valid client.
+6. Test an unauthorized source.
+7. Inspect `pg_hba_file_rules` and logs.
+
+**Deliverable:** HBA policy and test results.
+
+## Lab 9 – Use pg_ident.conf
+
+**Objective:** Understand operating-system to database identity mapping.
+
+Tasks:
+
+1. Create a dedicated lab OS user.
+2. Create or identify a non-superuser PostgreSQL role.
+3. Add a narrowly scoped mapping.
+4. Add a matching peer HBA rule.
+5. Reload.
+6. Test the mapping and inspect mapping views.
+
+**Deliverable:** Identity mapping record. Do not map general users to a superuser.
+
+## Lab 10 – Service lifecycle
+
+**Objective:** Manage the correct PostgreSQL service.
+
+Tasks:
+
+1. Discover the actual service or cluster name.
+2. Inspect the unit.
+3. Check service status and journal.
+4. Perform a controlled reload.
+5. Perform a planned restart.
+6. Verify SQL connectivity after each operation.
+
+**Deliverable:** Service management runbook.
+
+## Lab 11 – Network and port configuration
+
+**Objective:** Run two lab instances on separate ports.
+
+Tasks:
+
+1. Create two separate lab clusters using the appropriate tools.
+2. Assign distinct ports.
+3. Configure listener addresses.
+4. Configure source-restricted firewall rules.
+5. Connect to each instance.
+6. Verify `data_directory` and `port` for both.
+
+**Deliverable:** Two-instance connectivity matrix.
+
+## Lab 12 – Version inventory
+
+**Objective:** Build a PostgreSQL lifecycle inventory.
+
+Tasks:
+
+1. Record server and client versions.
+2. Record package source.
+3. List installed extensions.
+4. Check release support status.
+5. Review current minor release notes.
+6. Document a proposed upgrade path.
+
+**Deliverable:** Version lifecycle report.
+
+## Lab 13 – Installation troubleshooting
+
+**Objective:** Diagnose common startup and connectivity problems.
+
+In the lab, safely reproduce selected errors such as:
+
+- Invalid configuration parameter.
+- Port conflict.
+- Missing HBA rule.
+- Wrong listener address.
+
+For each, inspect PostgreSQL logs, systemd journal, active configuration and runtime state. Restore the correct configuration after the exercise.
+
+**Deliverable:** Troubleshooting notes with cause, evidence and resolution.
+
+## Lab 14 – Full installation acceptance test
+
+**Objective:** Validate a new PostgreSQL server as a DBA.
+
+Tasks:
+
+1. Verify OS and PostgreSQL versions.
+2. Verify cluster and service.
+3. Verify data and configuration paths.
+4. Verify authentication rules.
+5. Verify listener and port.
+6. Verify local and remote connections.
+7. Verify logs and storage.
+8. Verify extension availability.
+9. Record backup and monitoring readiness.
+10. Produce an acceptance report.
+
+**Deliverable:** PostgreSQL installation acceptance checklist.
+
+---
+
+# 22. Production Installation Checklist
+
+## Planning
+
+- [ ] Supported OS/release selected.
+- [ ] PostgreSQL major version approved.
+- [ ] Package repository verified.
+- [ ] CPU, memory and storage sized.
+- [ ] Data, WAL, log and backup layout documented.
+- [ ] Network and access requirements approved.
+- [ ] Backup, HA and recovery design reviewed.
+
+## Installation
+
+- [ ] Existing installations checked.
+- [ ] Correct server and client packages installed.
+- [ ] Binary versions recorded.
+- [ ] Extensions and required libraries identified.
+- [ ] Service account verified.
+- [ ] Cluster initialized using the correct method.
+- [ ] Data directory ownership and permissions verified.
+
+## Configuration
+
+- [ ] Active `postgresql.conf` identified.
+- [ ] Active `pg_hba.conf` identified.
+- [ ] Active `pg_ident.conf` identified.
+- [ ] Listener and port configured intentionally.
+- [ ] Authentication uses approved methods.
+- [ ] TLS configured where required.
+- [ ] Memory and connection settings reviewed.
+- [ ] Logging and retention configured.
+- [ ] Reload/restart requirements documented.
+
+## Validation and operations
+
+- [ ] SQL connection succeeds.
+- [ ] Unauthorized connection is rejected.
+- [ ] Correct cluster and port verified.
+- [ ] Service starts after planned reboot test.
+- [ ] Logs are accessible and retained.
+- [ ] Filesystem capacity is monitored.
+- [ ] Monitoring and alerting are configured.
+- [ ] Backup and restore procedures are tested.
+- [ ] Version and extension inventory documented.
+
+---
+
+# 23. Daily PostgreSQL Installation and Configuration Reference
+
+| Task | Command or query |
+|---|---|
+| Server version | `SELECT version();` |
+| Major version number | `SHOW server_version_num;` |
+| Data directory | `SHOW data_directory;` |
+| Main configuration | `SHOW config_file;` |
+| HBA file | `SHOW hba_file;` |
+| Ident file | `SHOW ident_file;` |
+| Port | `SHOW port;` |
+| Listen addresses | `SHOW listen_addresses;` |
+| Active settings | Query `pg_settings` |
+| Pending restart settings | Query `pg_settings WHERE pending_restart` |
+| HBA parse status | Query `pg_hba_file_rules` |
+| Ident mapping status | Query `pg_ident_file_mappings` |
+| Reload configuration | `SELECT pg_reload_conf();` |
+| Server start time | `SELECT pg_postmaster_start_time();` |
+| Debian cluster inventory | `pg_lsclusters` |
+| Service status | `systemctl status <unit>` |
+| PostgreSQL processes | `pgrep -a postgres` |
+| Listening sockets | `ss -lntp` |
+
+---
+
+# 24. What You Must Master
+
+Prioritize the following before moving to SQL administration and deeper DBA topics:
+
+1. PostgreSQL architecture: postmaster, backend and background processes.
+2. Difference between software installation, instance, cluster and database.
+3. Package-based installation and version verification.
+4. Safe cluster initialization and `initdb`.
+5. PostgreSQL data and configuration directory structure.
+6. Active `postgresql.conf`, `pg_hba.conf` and `pg_ident.conf` discovery.
+7. Authentication rule order and least-privilege network access.
+8. Parameter context and reload versus restart.
+9. Service lifecycle and log inspection.
+10. Port, listener, socket and remote connectivity.
+11. Multiple-instance isolation.
+12. Major/minor release and extension compatibility.
+
+You should be able to install a clean lab server, identify every active configuration path, explain how a client is authenticated, and diagnose why a service or connection is failing.
+
+## Suggested study sequence
+
+| Stage | Topics | Suggested effort |
+|---|---|---:|
+| 1 | Architecture and installation planning | 1 day |
+| 2 | Package installation and verification | 1–2 days |
+| 3 | Source build concepts and lab | 1 day |
+| 4 | Cluster initialization and initdb | 1–2 days |
+| 5 | Directory structure and PGDATA | 1 day |
+| 6 | Configuration files and parameters | 2–3 days |
+| 7 | Service lifecycle and networking | 2 days |
+| 8 | Multiple instances and version management | 2 days |
+| 9 | Integrated installation labs | 2–3 days |
+
+**Suggested total:** Approximately 13–17 focused study days, depending on prior Linux experience and lab time.
+
+## Next module
+
+**Module 04 – PostgreSQL SQL Fundamentals for DBAs**
+
+Suggested topics:
+
+1. Connecting with `psql`.
+2. Database and schema navigation.
+3. SQL statement structure.
+4. DDL, DML, DCL and TCL.
+5. Creating and managing databases.
+6. Creating and managing schemas.
+7. Tables, data types and constraints.
+8. INSERT, UPDATE and DELETE.
+9. SELECT, filtering and sorting.
+10. Joins and subqueries.
+11. Aggregate functions and GROUP BY.
+12. Views and materialized views.
+13. Transactions and isolation basics.
+14. SQL troubleshooting and execution basics.
+
+---
+
+# Official Documentation and References
+
+Use the documentation for the exact PostgreSQL major release installed.
+
+- [PostgreSQL Documentation](https://www.postgresql.org/docs/)
+- [PostgreSQL Linux downloads](https://www.postgresql.org/download/linux/)
+- [PostgreSQL APT repository](https://www.postgresql.org/download/linux/ubuntu/)
+- [PostgreSQL RPM repository](https://www.postgresql.org/download/linux/redhat/)
+- [PostgreSQL source downloads](https://www.postgresql.org/ftp/source/)
+- [PostgreSQL installation from source](https://www.postgresql.org/docs/current/installation.html)
+- [initdb reference](https://www.postgresql.org/docs/current/app-initdb.html)
+- [pg_ctl reference](https://www.postgresql.org/docs/current/app-pg-ctl.html)
+- [Server configuration](https://www.postgresql.org/docs/current/runtime-config.html)
+- [Client authentication](https://www.postgresql.org/docs/current/client-authentication.html)
+- [pg_hba.conf reference](https://www.postgresql.org/docs/current/auth-pg-hba-conf.html)
+- [pg_ident.conf reference](https://www.postgresql.org/docs/current/auth-username-maps.html)
+- [PostgreSQL versioning policy](https://www.postgresql.org/support/versioning/)
+
+**Version note:** Replace `current` documentation URLs with the matching major-version documentation when administering older releases. Package repository setup, service names, cluster tools, defaults and available parameters can vary by distribution and release. Validate all production commands before execution.

@@ -1,0 +1,973 @@
+---
+title: Rspamd Mail Filtering
+description: Practical guide to deploying, configuring, securing, monitoring and troubleshooting Rspamd for spam filtering, DKIM signing and mail security.
+sidebar_position: 1
+---
+
+# Rspamd Mail Filtering
+
+## 1. What Is Rspamd?
+
+Rspamd is a fast mail filtering system used to evaluate messages and help identify spam, phishing, malware-related signals and other unwanted email. It can integrate with MTAs such as Postfix and can also provide DKIM signing, policy checks, rate limiting and reputation-related features.
+
+Common use cases:
+
+- Inbound spam filtering.
+- Phishing and suspicious-message detection.
+- DKIM signing of outbound mail.
+- SPF, DKIM and DMARC evaluation.
+- Greylisting and rate controls.
+- Integration with Postfix and other supported MTAs.
+- Centralized mail filtering for hosted domains.
+- Monitoring mail-filtering decisions through its web interface and metrics.
+
+Rspamd is not a mailbox server and does not replace an MTA. It is normally deployed as a filtering and policy service alongside Postfix or another supported mail transport.
+
+## 2. Typical Mail Architecture
+
+### Inbound filtering
+
+```text
+Internet Sender
+      |
+      | SMTP
+      v
+    Postfix
+      |
+      | Milter / proxy integration
+      v
+    Rspamd
+      |
+      +---- Spam / policy decision
+      |
+      v
+ Dovecot / Mailbox Delivery
+      |
+      v
+  User Mailbox
+```
+
+### Outbound signing and filtering
+
+```text
+Application / Authenticated User
+              |
+              v
+            Postfix
+              |
+              v
+            Rspamd
+       DKIM signing / policy
+              |
+              v
+       Outbound SMTP Delivery
+```
+
+The exact integration mode depends on the MTA and deployment. Postfix commonly connects to Rspamd through its Milter interface.
+
+## 3. Main Rspamd Components
+
+| Component | Purpose |
+| --- | --- |
+| `rspamd` | Main filtering worker and service |
+| Controller worker | Web interface and administrative API |
+| Normal worker | Processes messages submitted for scanning |
+| Proxy worker | Handles proxy-mode integration where configured |
+| Redis | Optional shared storage for statistics, reputation and other features |
+| Web interface | Displays scan results, statistics and configuration controls |
+| Modules | Implement checks such as SPF, DKIM, DMARC, fuzzy checks and rate limits |
+| Maps | Provide configurable lists and policy data |
+
+Worker types and configuration details can change between Rspamd releases. Confirm the installed version's documentation.
+
+## 4. SMTP and Milter Integration Concepts
+
+Postfix can pass messages to Rspamd for filtering using a Milter connection.
+
+Common integration choices include:
+
+- Rspamd Milter interface.
+- Rspamd proxy worker in a supported configuration.
+- MTA-specific integration documented by Rspamd.
+
+A typical local integration uses a Unix socket or localhost TCP connection. A Unix socket can reduce network exposure on a single host; a TCP listener may be useful for separated services but must be firewalled and protected.
+
+## 5. Install Rspamd on Ubuntu or Debian
+
+Use a supported distribution and follow the official repository instructions for the exact OS release. Rspamd packages may be newer in the project's repository than in the distribution's default repository.
+
+Update the system:
+
+```bash
+sudo apt update
+```
+
+Install Rspamd using the official repository instructions for your distribution, then install Redis if required by the selected features:
+
+```bash
+sudo apt install rspamd redis-server
+```
+
+The package availability and version depend on the configured repositories. Do not assume the distribution repository contains the current Rspamd release.
+
+Check the version:
+
+```bash
+rspamd --version
+```
+
+Check service state:
+
+```bash
+sudo systemctl status rspamd
+```
+
+Enable at boot:
+
+```bash
+sudo systemctl enable rspamd
+```
+
+Start or restart:
+
+```bash
+sudo systemctl start rspamd
+sudo systemctl restart rspamd
+```
+
+Inspect logs:
+
+```bash
+sudo journalctl -u rspamd -n 100 --no-pager
+```
+
+## 6. Configuration Layout
+
+Rspamd commonly uses these directories:
+
+```text
+/etc/rspamd/
+  rspamd.conf
+  local.d/
+  override.d/
+  modules.d/
+  maps.d/
+```
+
+The exact files and layout may vary by package and version.
+
+General purpose:
+
+| Location | Use |
+| --- | --- |
+| `rspamd.conf` | Main configuration and includes |
+| `local.d/` | Local configuration overrides |
+| `override.d/` | Overrides for module defaults |
+| `modules.d/` | Module configuration shipped by the package |
+| `maps.d/` | Map files and related configuration |
+
+Prefer local override files rather than editing package-maintained defaults. Package upgrades may replace files under package-managed directories.
+
+Before changing configuration:
+
+```bash
+sudo cp -a /etc/rspamd /etc/rspamd.backup.$(date +%F)
+```
+
+## 7. Validate Configuration
+
+Use the configuration test supported by the installed version:
+
+```bash
+sudo rspamadm configtest
+```
+
+Inspect effective configuration:
+
+```bash
+sudo rspamadm configdump
+```
+
+The output may be large. Search for a particular module or setting:
+
+```bash
+sudo rspamadm configdump | grep -i -A10 -B3 dkim
+```
+
+After a successful validation, reload or restart according to the service and change type:
+
+```bash
+sudo systemctl reload rspamd
+```
+
+If reload is not supported for a particular change, use a controlled restart:
+
+```bash
+sudo systemctl restart rspamd
+```
+
+Always check logs after applying a change.
+
+## 8. Connect Postfix to Rspamd
+
+A common Postfix integration uses a Milter socket provided by Rspamd. The socket path depends on the Rspamd worker configuration and local package conventions.
+
+A typical Postfix configuration pattern is:
+
+```ini
+smtpd_milters = inet:127.0.0.1:11332
+non_smtpd_milters = $smtpd_milters
+milter_protocol = 6
+milter_default_action = accept
+```
+
+This is an example only. Confirm that the Rspamd Milter worker actually listens on the address and port configured on Postfix.
+
+For a Unix socket, use the exact socket path configured by Rspamd and ensure Postfix has permission to access it.
+
+Check Postfix configuration:
+
+```bash
+sudo postconf -n | grep -E 'milter|smtpd_milters'
+```
+
+Validate and reload Postfix:
+
+```bash
+sudo postfix check
+sudo systemctl reload postfix
+```
+
+### Choose a Milter failure policy deliberately
+
+`milter_default_action = accept` allows mail to continue if the filter is unavailable. This improves continuity but may permit unfiltered mail during an outage.
+
+A stricter failure policy can defer or reject messages when Rspamd is unavailable. That improves enforcement but can interrupt mail delivery.
+
+Choose based on the organization's risk and availability requirements. Test both normal operation and filter-outage behavior.
+
+## 9. Rspamd Worker and Socket Planning
+
+Common worker roles include:
+
+- Normal worker: scans messages.
+- Controller worker: provides administrative interface and API.
+- Proxy worker: supports proxy-style integration.
+- Fuzzy storage or related workers: support optional fuzzy-check functions.
+
+Do not expose the controller interface to the public internet. Bind it to localhost or a protected management network and use strong credentials.
+
+Inspect listening ports:
+
+```bash
+sudo ss -lntp | grep -E 'rspamd|11332|11333|11334'
+```
+
+Port numbers are examples and can vary. Verify the active configuration.
+
+## 10. Web Interface and Controller Security
+
+Rspamd provides a web interface for statistics, scan inspection and administration.
+
+Access it only from an authorized management network or through a protected VPN/reverse-proxy path.
+
+Security requirements:
+
+- Change or configure the controller password.
+- Do not expose an unauthenticated controller worker publicly.
+- Restrict access using firewall rules.
+- Use TLS when accessing over a network.
+- Limit administrative users.
+- Avoid publishing scan details containing personal information.
+- Review access logs.
+
+If using a reverse proxy, configure it according to Rspamd's official guidance. Do not blindly proxy every internal worker port.
+
+## 11. Redis Integration
+
+Rspamd can use Redis for shared state and features such as statistics, greylisting, rate limiting and other module data, depending on configuration.
+
+Install and check Redis:
+
+```bash
+sudo systemctl status redis-server
+redis-cli ping
+```
+
+Expected response when Redis is available:
+
+```text
+PONG
+```
+
+Prefer a local Redis socket or loopback-only connection when Rspamd and Redis are on the same host. If Redis is remote, use network isolation, authentication and supported transport protection.
+
+Do not expose Redis to the public internet.
+
+### Redis operational checks
+
+```bash
+redis-cli INFO memory
+redis-cli INFO clients
+redis-cli DBSIZE
+```
+
+Do not flush Redis databases as a troubleshooting shortcut. It may remove Rspamd state and affect filtering behavior.
+
+## 12. Spam Scoring Fundamentals
+
+Rspamd evaluates messages using multiple symbols and rules. A message accumulates a score based on the checks that match.
+
+Examples of signal categories:
+
+- SPF authentication results.
+- DKIM signature results.
+- DMARC alignment and policy.
+- DNS and domain reputation signals.
+- Message structure and headers.
+- URL and URI characteristics.
+- Bayesian classification, when enabled and trained.
+- Fuzzy matching, when configured.
+- Local allowlists and blocklists.
+- Rate and behavioral signals.
+
+The final action depends on configured thresholds and actions.
+
+### Threshold design
+
+A conceptual policy may use separate levels:
+
+| Result | Possible action |
+| --- | --- |
+| Low score | Accept |
+| Moderate score | Add spam headers or subject marker |
+| High score | Reject or quarantine, depending on policy |
+| Malware/high-risk signal | Apply a dedicated security policy |
+
+Actual symbol weights and thresholds must be calibrated against representative legitimate and unwanted messages. Do not copy arbitrary score thresholds into production.
+
+## 13. Actions and Message Headers
+
+Rspamd can recommend or apply actions based on the configured score and policy.
+
+Common outcomes include:
+
+- `no action`
+- `add header`
+- `rewrite subject`
+- `greylist`
+- `reject`
+
+Action names and behavior are configurable. The MTA integration determines how the action is translated into SMTP behavior or message headers.
+
+For a gradual rollout:
+
+1. Start in monitoring or header-only mode.
+2. Collect scan results for legitimate and unwanted mail.
+3. Review false positives and false negatives.
+4. Tune symbols and thresholds.
+5. Add quarantine or reject behavior only after testing.
+6. Keep an emergency bypass or rollback procedure.
+
+Avoid immediately rejecting messages based only on a generic score without observing your own mail patterns.
+
+## 14. SPF Checks
+
+SPF evaluates whether the connecting sending IP is authorized by the sender domain's SPF policy for the relevant identity.
+
+Rspamd can perform SPF checks when the module is enabled and DNS resolution works.
+
+Verify:
+
+- SPF DNS record is valid.
+- There is only one SPF policy record per domain.
+- DNS lookup limits are respected.
+- Forwarded mail is handled with awareness of SPF limitations.
+- Authentication results are interpreted alongside DKIM and DMARC.
+
+SPF alone does not authenticate the visible From address.
+
+## 15. DKIM Verification
+
+DKIM verifies a cryptographic signature on selected message headers and body content.
+
+Rspamd can verify DKIM signatures and report results in scan symbols and authentication headers.
+
+Common failure causes:
+
+- Missing or incorrect selector record.
+- DNS lookup failure.
+- Message modified after signing.
+- Invalid signature.
+- Incorrect canonicalization or signing implementation.
+- Key rotation mismatch.
+
+Inspect message headers and Rspamd scan results. Do not treat a missing DKIM signature as proof of spam by itself.
+
+## 16. DKIM Signing for Outbound Mail
+
+Rspamd can sign outbound messages using DKIM when configured for the correct domain and selector.
+
+A typical configuration defines:
+
+- Signing domain.
+- Selector.
+- Private key path.
+- Domain-to-key mapping.
+- Which messages are eligible for signing.
+
+A simplified conceptual `local.d/dkim_signing.conf` example:
+
+```nginx
+path = "/var/lib/rspamd/dkim/$domain.$selector.key";
+selector = "mail";
+allow_username_mismatch = false;
+```
+
+This example assumes the corresponding key naming convention and domain mapping exist. The exact supported settings and file layout must be checked against the installed Rspamd release.
+
+Protect private keys:
+
+```bash
+sudo chown _rspamd:_rspamd /var/lib/rspamd/dkim/*.key
+sudo chmod 600 /var/lib/rspamd/dkim/*.key
+```
+
+The service account name may differ by distribution. Confirm it before changing ownership.
+
+Publish the public key in DNS using the selector and domain generated for your deployment. Test the resulting message with an external receiver and inspect the `DKIM-Signature` and `Authentication-Results` headers.
+
+## 17. DMARC Evaluation
+
+DMARC evaluates alignment between the visible From domain and authenticated SPF and/or DKIM identities.
+
+Rspamd can use DMARC results as part of filtering decisions.
+
+Review:
+
+- SPF alignment.
+- DKIM alignment.
+- Relaxed versus strict alignment.
+- Domain policy (`none`, `quarantine`, `reject`).
+- Subdomain policy.
+- Aggregate reporting configuration.
+
+Do not reject every DMARC failure without considering forwarding, mailing-list modification and other legitimate mail-flow patterns. Apply a clear local policy and review false positives.
+
+## 18. Greylisting
+
+Greylisting temporarily defers a message based on sender and recipient characteristics. A compliant sending MTA may retry later.
+
+Potential benefits:
+
+- Reduces some unwanted automated traffic.
+- Adds a time-based signal to filtering.
+
+Operational risks:
+
+- Delays legitimate first-contact messages.
+- Can interact poorly with unusual senders and forwarding services.
+- Requires persistent state, commonly backed by Redis.
+- May be less effective against modern spam infrastructure.
+
+Enable only after testing with your real mail flow. Configure trusted networks and authenticated users appropriately so internal and authenticated mail are not unnecessarily delayed.
+
+## 19. Bayesian Filtering
+
+Bayesian filtering learns patterns from messages classified as spam and ham (legitimate mail).
+
+Good training practice:
+
+- Use correctly classified examples.
+- Avoid training on uncertain messages.
+- Prevent duplicate or automated feedback loops.
+- Keep training data representative.
+- Review false positives and false negatives.
+- Protect the training interface and credentials.
+
+Bayesian filtering should complement, not replace, authentication checks, reputation signals and policy controls.
+
+## 20. Fuzzy Checks and Reputation Features
+
+Rspamd supports optional fuzzy-check functionality and other reputation-oriented features. These require appropriate configuration, storage and operational controls.
+
+Before enabling:
+
+- Read the module documentation.
+- Understand what message-derived data is submitted or stored.
+- Review privacy and data-retention requirements.
+- Secure access to the fuzzy storage service.
+- Monitor resource usage.
+- Confirm that the feature is suitable for your mail volume and threat model.
+
+Do not enable a third-party or shared fuzzy service without reviewing its trust and privacy implications.
+
+## 21. URL and Phishing Detection
+
+Rspamd can inspect message content and URLs using its available modules and configured external services.
+
+Useful checks include:
+
+- Suspicious URL structure.
+- Domain reputation.
+- Authentication and alignment failures.
+- Lookalike or newly observed domains, where supported by the selected data source.
+- URL shorteners and redirect behavior.
+- Message header anomalies.
+
+No single URL signal is conclusive. False positives can occur with legitimate tracking links, shared hosting and newly registered business domains.
+
+Keep URL-related modules updated and review external service requirements, privacy implications and API limits.
+
+## 22. Antivirus Integration
+
+Rspamd can integrate with antivirus engines through supported modules or external scanning services.
+
+A common architecture:
+
+```text
+SMTP Message
+     |
+   Postfix
+     |
+   Rspamd
+     |
+ Antivirus Scanner
+     |
+     +---- Clean / Continue
+     |
+     +---- Malware / Policy Action
+```
+
+Possible antivirus options depend on the Rspamd release and integration method. Review the official module documentation before installing an engine.
+
+Operational guidance:
+
+- Keep malware definitions updated.
+- Monitor scanner health.
+- Define behavior when the scanner is unavailable.
+- Avoid scanning the same content repeatedly without reason.
+- Test compressed archives and oversized messages.
+- Protect quarantine storage.
+- Do not rely on antivirus as the only phishing defense.
+
+## 23. Local Maps, Allowlisting and Blocklisting
+
+Rspamd supports maps and local policy data for controlling specific senders, domains, IP addresses and other attributes.
+
+Use allowlists carefully. A broad allowlist can bypass important checks.
+
+Recommended approach:
+
+- Use the narrowest possible scope.
+- Prefer authenticated or cryptographically verified identities where possible.
+- Record the reason and owner for each exception.
+- Add expiry or review dates.
+- Monitor allowlisted traffic.
+- Avoid allowlisting an entire shared provider IP range without strong justification.
+
+Keep map files under configuration management and validate them after changes.
+
+## 24. Rate Limiting and Abuse Controls
+
+Rspamd can support rate and behavioral controls through relevant modules and shared state.
+
+Use these controls to identify or limit:
+
+- Abusive SMTP clients.
+- Excessive messages from a source.
+- Unusual recipient patterns.
+- Compromised accounts.
+- Suspicious bursts.
+
+Do not set limits without understanding normal traffic. Separate authenticated submission from unauthenticated inbound SMTP and trusted internal traffic.
+
+For outbound campaign controls, enforce consent, unsubscribe and suppression rules in the sending platform as well as at the mail infrastructure boundary.
+
+## 25. Postfix Integration: Inbound and Outbound
+
+A common architecture uses one Rspamd service to scan inbound mail and sign or evaluate outbound mail, with policy distinctions based on authenticated status, network, sender domain or other supported signals.
+
+Example Postfix settings:
+
+```ini
+smtpd_milters = inet:127.0.0.1:11332
+non_smtpd_milters = $smtpd_milters
+milter_protocol = 6
+milter_default_action = accept
+```
+
+This is a simple integration example, not a complete production policy. Confirm:
+
+- The Rspamd Milter worker is listening at the configured endpoint.
+- Postfix can connect to the socket.
+- The selected policy handles inbound and outbound messages correctly.
+- Authenticated submission is identified correctly.
+- Outbound DKIM signing is applied to intended domains.
+- Inbound spam actions are applied at the correct stage.
+- Milter failure behavior is acceptable.
+
+Avoid accidentally applying inbound rejection rules to trusted outbound messages or signing mail with the wrong domain.
+
+## 26. Integration with HestiaCP
+
+In a HestiaCP environment, Postfix or Exim and Dovecot may be managed by the panel. Rspamd integration depends on the installed HestiaCP release and the mail stack selected during installation.
+
+Before integrating:
+
+1. Identify whether the panel uses Exim or Postfix.
+2. Identify the active mail-filtering components.
+3. Review the panel's supported Rspamd integration method.
+4. Back up panel and mail configuration.
+5. Avoid editing generated files unless the panel documents that method.
+6. Confirm the panel will not overwrite Rspamd integration on upgrade.
+7. Test inbound, outbound, authenticated and local mail separately.
+
+Do not assume that a Postfix Milter configuration applies to an Exim-based installation. Use the correct MTA-specific integration.
+
+## 27. Redis Security and Operations
+
+If Redis is used by Rspamd:
+
+- Bind to localhost or a private interface.
+- Do not expose Redis publicly.
+- Use authentication and transport protection where required.
+- Restrict firewall access to the Rspamd host.
+- Monitor memory and eviction behavior.
+- Plan persistence based on the role of the stored data.
+- Back up important data only using a supported approach.
+- Avoid flushing databases during troubleshooting.
+
+Useful checks:
+
+```bash
+redis-cli ping
+redis-cli INFO memory
+redis-cli INFO clients
+```
+
+## 28. Monitoring and Statistics
+
+Monitor Rspamd and its dependencies.
+
+Important indicators:
+
+- Service availability.
+- Messages scanned per time interval.
+- Scan latency.
+- Spam and ham classification trends.
+- Action counts.
+- Symbol frequency.
+- Milter connection failures.
+- Redis availability and memory.
+- Controller and worker health.
+- Antivirus scanner health, if used.
+- False-positive reports.
+- Queue growth in the MTA.
+
+### Service checks
+
+```bash
+sudo systemctl status rspamd
+sudo journalctl -u rspamd -f
+```
+
+### Host checks
+
+```bash
+uptime
+free -h
+df -h
+df -i
+ss -lntp
+```
+
+Rspamd exposes statistics and metrics through supported interfaces depending on version and configuration. Protect those endpoints and use the official metrics documentation when integrating Prometheus or another monitoring system.
+
+## 29. Logging and Scan Analysis
+
+Rspamd logs can help identify:
+
+- Module errors.
+- DNS failures.
+- Redis connectivity problems.
+- Milter connection issues.
+- Invalid configuration.
+- Worker crashes.
+- Key or permission failures.
+
+Follow the service journal:
+
+```bash
+sudo journalctl -u rspamd -n 200 --no-pager
+```
+
+Inspect a message using the supported web interface or scan tools. Protect scan output because it can contain message headers, URLs, addresses and content-derived information.
+
+When investigating a false positive:
+
+1. Capture the message safely.
+2. Review the total score and matched symbols.
+3. Inspect authentication results.
+4. Identify the specific module contributing to the score.
+5. Confirm whether the signal is correct.
+6. Make a narrow adjustment.
+7. Test against a representative sample.
+8. Monitor for unintended side effects.
+
+Do not disable an entire security module to resolve one false positive unless the risk has been assessed.
+
+## 30. Troubleshooting
+
+### Rspamd service fails to start
+
+```bash
+sudo systemctl status rspamd
+sudo journalctl -u rspamd -n 100 --no-pager
+sudo rspamadm configtest
+```
+
+Check configuration syntax, included files, file permissions, port conflicts and Redis connectivity.
+
+### Postfix cannot connect to Rspamd
+
+- Verify the Rspamd worker is listening.
+- Confirm the socket or TCP endpoint matches Postfix.
+- Check Unix socket permissions.
+- Check firewall rules for TCP integration.
+- Review Postfix and Rspamd logs.
+- Test from the Postfix host.
+
+### Messages are not scanned
+
+- Confirm the Milter setting is active in Postfix.
+- Confirm the correct listener is enabled.
+- Check whether the message path uses SMTP or local submission.
+- Inspect Milter logs.
+- Confirm the relevant Postfix service applies the Milter settings.
+
+### All messages are marked as spam
+
+- Review symbol scores and thresholds.
+- Check DNS resolver health.
+- Confirm local maps and allowlists.
+- Review recent configuration changes.
+- Check whether an external reputation source is unavailable or returning unexpected results.
+- Test with known legitimate messages.
+
+### DKIM signing does not occur
+
+- Confirm the signing module is enabled.
+- Check domain and selector mapping.
+- Verify private-key path and permissions.
+- Confirm the message matches the signing policy.
+- Inspect logs for key loading or signing errors.
+- Verify DNS public key publication.
+
+### Redis connection failure
+
+- Check Redis service status.
+- Verify configured address and port.
+- Check authentication.
+- Confirm firewall and socket permissions.
+- Review Redis logs and resource limits.
+
+### Controller interface unavailable
+
+- Confirm controller worker state and bind address.
+- Check local firewall and reverse proxy.
+- Verify authentication.
+- Do not solve the issue by exposing the controller publicly.
+
+## 31. Security Hardening
+
+- Keep Rspamd and the operating system updated.
+- Use official packages and repositories.
+- Restrict controller access.
+- Protect API and controller passwords.
+- Bind internal workers to localhost or private networks.
+- Protect DKIM private keys.
+- Restrict Redis access.
+- Apply least-privilege filesystem permissions.
+- Protect logs and scan data.
+- Monitor service health and Milter failures.
+- Review local allowlists and exceptions.
+- Define safe behavior during dependency outages.
+- Back up configuration and keys securely.
+- Test configuration changes before production deployment.
+
+## 32. Backup and Recovery
+
+Back up the configuration and supporting material required by your deployment:
+
+- `/etc/rspamd/`
+- DKIM private keys and selector mappings.
+- Local maps and custom rules.
+- Redis configuration and data where required by the recovery plan.
+- Postfix or Exim integration configuration.
+- Controller access configuration.
+- Monitoring and alert definitions.
+
+Example configuration backup:
+
+```bash
+sudo tar -czf rspamd-config-$(date +%F).tar.gz \
+  /etc/rspamd
+```
+
+Protect the archive because it may contain secrets or key references.
+
+Recovery outline:
+
+1. Install a compatible Rspamd release.
+2. Install and configure Redis if required.
+3. Restore configuration and custom maps.
+4. Restore DKIM keys securely.
+5. Confirm service-user permissions.
+6. Run `rspamadm configtest`.
+7. Start Rspamd.
+8. Verify worker listeners.
+9. Reconnect the MTA.
+10. Test inbound scanning and outbound signing.
+11. Confirm metrics, logs and alerts.
+12. Verify that policy behavior matches the previous deployment.
+
+## 33. Practical Labs
+
+Use a private lab with test domains and authorized messages.
+
+### Lab 1 — Install Rspamd
+
+- Install Rspamd on a test Linux VM.
+- Confirm service health.
+- Inspect worker listeners.
+- Review the configuration directory.
+
+### Lab 2 — Validate configuration
+
+- Create a local override.
+- Run `rspamadm configtest`.
+- Inspect effective settings.
+- Reload and review logs.
+
+### Lab 3 — Integrate Postfix
+
+- Configure the Milter endpoint.
+- Verify socket connectivity.
+- Send a test message.
+- Confirm a scan result is recorded.
+
+### Lab 4 — Review spam symbols
+
+- Submit representative legitimate and unwanted test messages.
+- Inspect matched symbols.
+- Understand score contribution.
+- Record false positives and false negatives.
+
+### Lab 5 — Configure Redis
+
+- Install Redis.
+- Configure Rspamd to use it for a supported feature.
+- Verify connectivity.
+- Monitor Redis memory.
+
+### Lab 6 — Verify SPF, DKIM and DMARC
+
+- Send messages from controlled test domains.
+- Inspect authentication results.
+- Test valid and invalid signatures.
+- Review alignment behavior.
+
+### Lab 7 — Configure outbound DKIM signing
+
+- Create a test signing key.
+- Configure domain and selector mapping.
+- Publish the public key in test DNS.
+- Verify the signature at a receiving mailbox.
+
+### Lab 8 — Secure the controller
+
+- Restrict controller access.
+- Configure authentication.
+- Test from permitted and denied networks.
+- Verify no administrative endpoint is public.
+
+### Lab 9 — Investigate a false positive
+
+- Capture a legitimate test message that receives an unexpected score.
+- Identify the contributing symbols.
+- Make a narrow adjustment.
+- Test against a sample set.
+
+### Lab 10 — Monitoring and recovery
+
+- Monitor Rspamd, Redis and Postfix.
+- Create service and dependency alerts.
+- Back up configuration and keys.
+- Restore into a test environment and verify mail flow.
+
+## 34. Production Readiness Checklist
+
+### Installation and configuration
+
+- [ ] Supported Rspamd release installed.
+- [ ] Configuration backed up.
+- [ ] `rspamadm configtest` passes.
+- [ ] Worker listeners verified.
+- [ ] Local overrides used for site-specific settings.
+
+### MTA integration
+
+- [ ] Correct MTA integration method selected.
+- [ ] Milter socket or endpoint verified.
+- [ ] Failure policy deliberately selected.
+- [ ] Inbound and outbound policies tested separately.
+- [ ] No unintended public listener exposure.
+
+### Filtering and authentication
+
+- [ ] SPF checks operating.
+- [ ] DKIM verification operating.
+- [ ] DMARC evaluation reviewed.
+- [ ] Outbound DKIM signing verified where used.
+- [ ] Spam thresholds calibrated with real samples.
+- [ ] False-positive handling documented.
+- [ ] Allowlist exceptions reviewed.
+
+### Security and operations
+
+- [ ] Controller restricted and authenticated.
+- [ ] Redis protected.
+- [ ] Private keys protected.
+- [ ] Logs and scan data access-controlled.
+- [ ] Monitoring and alerts configured.
+- [ ] Backup and recovery tested.
+- [ ] Dependency outage behavior tested.
+
+## 35. Recommended Learning Sequence
+
+1. Understand Rspamd architecture and filtering flow.
+2. Install Rspamd and inspect worker configuration.
+3. Integrate Rspamd with Postfix using Milter.
+4. Learn symbols, scores and actions.
+5. Configure SPF, DKIM and DMARC verification.
+6. Configure outbound DKIM signing.
+7. Learn Redis-backed features and greylisting.
+8. Review antivirus and URL-filtering integrations.
+9. Secure the controller and internal services.
+10. Implement monitoring, tuning, backup and recovery.
+
+## 36. Official Documentation
+
+- Rspamd official website: https://rspamd.com/
+- Rspamd documentation: https://docs.rspamd.com/
+- Rspamd configuration: https://docs.rspamd.com/configuration/
+- Rspamd modules: https://docs.rspamd.com/modules/
+- Rspamd integration with MTAs: https://docs.rspamd.com/tutorials/integration/
+- Rspamd DKIM signing: https://docs.rspamd.com/modules/dkim_signing/
+- Rspamd Redis configuration: https://docs.rspamd.com/configuration/redis/
+- Rspamd GitHub: https://github.com/rspamd/rspamd
+- Postfix documentation: https://www.postfix.org/documentation.html
+- Dovecot documentation: https://doc.dovecot.org/
+
+Rspamd modules, worker settings, configuration directives and MTA integration details are release-specific. Use the official documentation for the exact installed version before applying changes to production.

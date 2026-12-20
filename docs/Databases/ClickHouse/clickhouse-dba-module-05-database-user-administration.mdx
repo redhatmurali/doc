@@ -1,0 +1,2126 @@
+---
+title: Module 05 – Database and User Administration
+description: Practical ClickHouse DBA guide to database and table administration, users, roles, access control, grants, settings profiles, quotas, resource restrictions, connection management and row policies.
+sidebar_position: 5
+---
+
+# Module 05 – Database and User Administration
+
+## Module objectives
+
+By the end of this module, you should be able to:
+
+- Create, inspect, alter and drop ClickHouse databases and tables safely.
+- Understand common database engines and their operational differences.
+- Create users and roles using SQL-based access management.
+- Grant and revoke privileges at the appropriate scope.
+- Configure settings profiles, quotas and resource restrictions.
+- Apply row policies for controlled data visibility.
+- Inspect sessions, running queries and access-control metadata.
+- Estimate database and table storage consumption.
+- Follow safe, repeatable administration procedures.
+
+> **Version and deployment note:** ClickHouse access-control capabilities and SQL syntax can vary by release and deployment mode. The examples use SQL-based access management available in modern ClickHouse versions. Some environments may use configuration-defined users or managed-service controls. Check the installed release and provider documentation before applying changes.
+
+> **Security note:** Run administrative commands with an appropriately privileged account. Use strong unique credentials, avoid embedding passwords in shell history or source control, and test grants with a non-administrative account before relying on them.
+
+# 1. Database Creation and Management
+
+A ClickHouse database is a namespace for tables, views, dictionaries and other database objects. A database engine controls how database metadata and tables are managed.
+
+## 1.1 Show databases
+
+```sql
+SHOW DATABASES;
+```
+
+Query metadata:
+
+```sql
+SELECT
+    name,
+    engine,
+    metadata_path,
+    uuid
+FROM system.databases
+ORDER BY name;
+```
+
+Some metadata columns may differ by version or deployment. Inspect the schema if required:
+
+```sql
+DESCRIBE TABLE system.databases;
+```
+
+## 1.2 Create a database
+
+```sql
+CREATE DATABASE analytics;
+```
+
+Create a database with an explicit engine:
+
+```sql
+CREATE DATABASE analytics
+ENGINE = Atomic;
+```
+
+`Atomic` is the normal choice for many modern self-managed deployments. It supports UUID-based metadata and safer object operations such as rename and drop workflows. Confirm the engine behavior supported by your version.
+
+## 1.3 Create a database if it does not exist
+
+```sql
+CREATE DATABASE IF NOT EXISTS analytics
+ENGINE = Atomic;
+```
+
+## 1.4 Inspect database definition
+
+```sql
+SHOW CREATE DATABASE analytics;
+```
+
+## 1.5 Rename a database
+
+Where supported by the database engine and deployment:
+
+```sql
+RENAME DATABASE analytics TO analytics_archive;
+```
+
+Do not assume all database engines support rename. Confirm the operation for the actual engine and release.
+
+## 1.6 Drop a database
+
+```sql
+DROP DATABASE analytics_archive;
+```
+
+Safer conditional form:
+
+```sql
+DROP DATABASE IF EXISTS analytics_archive;
+```
+
+Dropping a database is destructive. Before execution:
+
+1. Confirm the database name and environment.
+2. Check whether tables are used by applications, views, dictionaries or scheduled jobs.
+3. Confirm backup and restore coverage.
+4. Check replication and cluster implications.
+5. Obtain change approval where required.
+
+## 1.7 Database administration checklist
+
+- [ ] Database name follows a consistent naming standard.
+- [ ] Database engine is selected intentionally.
+- [ ] Ownership and access roles are defined.
+- [ ] Storage and retention requirements are known.
+- [ ] Backup coverage is confirmed.
+- [ ] Database creation and removal are recorded in change management.
+
+# 2. Database Engines
+
+A database engine controls database-level behavior. It is distinct from a table engine such as `MergeTree`.
+
+## 2.1 Common database engines
+
+| Database engine | Main purpose | DBA considerations |
+|---|---|---|
+| `Atomic` | Modern general-purpose database metadata management | Common default choice; supports UUID-based object metadata |
+| `Ordinary` | Traditional database metadata management | Legacy behavior; fewer modern metadata capabilities |
+| `Lazy` | Opens tables when needed and can close idle tables | Specialized use; understand operational limitations |
+| `Memory` | Keeps database-level table data in memory where supported by the engine model | Volatile and not suitable for durable storage |
+| `Replicated` | Replicates database metadata across a ClickHouse cluster | Requires Keeper coordination and correct cluster configuration |
+| `MaterializedMySQL` | Replicates data from MySQL into ClickHouse in supported versions | Feature support and limitations are version-sensitive |
+| `MaterializedPostgreSQL` | Replicates supported PostgreSQL data into ClickHouse in supported versions | Check release and feature status carefully |
+
+Not every engine is available or recommended in every release. The database engine does not replace the table engine's storage and query behavior.
+
+## 2.2 Atomic database
+
+```sql
+CREATE DATABASE app_analytics
+ENGINE = Atomic;
+```
+
+Inspect:
+
+```sql
+SELECT name, engine
+FROM system.databases
+WHERE name = 'app_analytics';
+```
+
+## 2.3 Ordinary database
+
+```sql
+CREATE DATABASE legacy_db
+ENGINE = Ordinary;
+```
+
+Use only when there is a specific compatibility or migration reason. Do not select `Ordinary` for a new deployment without reviewing current documentation.
+
+## 2.4 Replicated database
+
+A replicated database coordinates database metadata across nodes using ClickHouse Keeper or a supported ZooKeeper-compatible service.
+
+Illustrative syntax:
+
+```sql
+CREATE DATABASE cluster_analytics
+ENGINE = Replicated(
+    '/clickhouse/databases/{shard}/cluster_analytics',
+    '{replica}'
+);
+```
+
+This example assumes the relevant macros and Keeper configuration are already defined. The path and replica identifiers must be unique and correct for the cluster topology.
+
+Inspect cluster configuration:
+
+```sql
+SELECT
+    cluster,
+    shard_num,
+    replica_num,
+    host_name,
+    port
+FROM system.clusters
+ORDER BY cluster, shard_num, replica_num;
+```
+
+Important points:
+
+- Database metadata replication is not the same as data replication for every possible table engine.
+- Tables must use compatible engines and topology.
+- Keeper availability and quorum are critical.
+- Do not reuse a replicated database path for unrelated databases.
+- Test node addition, recovery and failure scenarios.
+
+## 2.5 Choosing an engine
+
+For a new general-purpose self-managed database, `Atomic` is commonly appropriate. Use specialized engines only when their behavior is required and supported. Confirm current release documentation before using experimental, deprecated or integration-specific engines.
+
+# 3. Table Creation and Management
+
+Tables store the data. Their table engine determines physical storage and behavior.
+
+## 3.1 Create a database and table
+
+```sql
+CREATE DATABASE IF NOT EXISTS sales;
+
+CREATE TABLE sales.orders
+(
+    order_id UInt64,
+    customer_id UInt64,
+    order_time DateTime,
+    amount Decimal(12, 2),
+    status LowCardinality(String)
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(order_time)
+ORDER BY (customer_id, order_time, order_id);
+```
+
+## 3.2 Create a table only if absent
+
+```sql
+CREATE TABLE IF NOT EXISTS sales.orders
+(
+    order_id UInt64,
+    customer_id UInt64,
+    order_time DateTime,
+    amount Decimal(12, 2),
+    status LowCardinality(String)
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(order_time)
+ORDER BY (customer_id, order_time, order_id);
+```
+
+## 3.3 Inspect table definitions
+
+```sql
+SHOW TABLES FROM sales;
+
+SHOW CREATE TABLE sales.orders;
+```
+
+Metadata query:
+
+```sql
+SELECT
+    database,
+    name,
+    engine,
+    total_rows,
+    total_bytes
+FROM system.tables
+WHERE database = 'sales'
+ORDER BY name;
+```
+
+`total_rows` and `total_bytes` can be unavailable or approximate for some table types. For MergeTree physical storage, inspect `system.parts`.
+
+## 3.4 Add a column
+
+```sql
+ALTER TABLE sales.orders
+ADD COLUMN source LowCardinality(String) DEFAULT 'web';
+```
+
+## 3.5 Modify a column
+
+Example type change:
+
+```sql
+ALTER TABLE sales.orders
+MODIFY COLUMN status String;
+```
+
+Type changes can require data conversion or affect storage and query behavior. Check compatibility, data values and operational cost before changing a large table.
+
+## 3.6 Rename a column
+
+```sql
+ALTER TABLE sales.orders
+RENAME COLUMN source TO order_source;
+```
+
+Review dependent views, queries, materialized views, dictionaries and application code.
+
+## 3.7 Drop a column
+
+```sql
+ALTER TABLE sales.orders
+DROP COLUMN order_source;
+```
+
+This is destructive. Confirm that the column is not used by downstream workloads and that the required data is backed up.
+
+## 3.8 Rename a table
+
+```sql
+RENAME TABLE sales.orders TO sales.orders_archive;
+```
+
+For cross-database moves or multiple-table operations, verify engine support and atomicity characteristics.
+
+## 3.9 Truncate a table
+
+```sql
+TRUNCATE TABLE sales.orders;
+```
+
+This removes table data while retaining the table definition. Treat it as a destructive operation and verify the target carefully.
+
+## 3.10 Drop a table
+
+```sql
+DROP TABLE sales.orders;
+```
+
+Conditional form:
+
+```sql
+DROP TABLE IF EXISTS sales.orders;
+```
+
+## 3.11 Copy a table definition
+
+```sql
+CREATE TABLE sales.orders_copy
+AS sales.orders;
+```
+
+This copies the table structure according to the supported `CREATE TABLE AS` behavior; do not assume it copies all data or every dependency. Inspect the resulting definition.
+
+## 3.12 Table administration checklist
+
+- [ ] Confirm the database and table name.
+- [ ] Review engine, partition key and sorting key.
+- [ ] Check dependent objects and applications.
+- [ ] Estimate rewrite or mutation cost for ALTER operations.
+- [ ] Confirm disk headroom for data-changing operations.
+- [ ] Test changes on a representative table.
+- [ ] Capture the before-and-after DDL.
+
+# 4. User Creation and Management
+
+Users authenticate to ClickHouse and receive privileges, settings and quota rules.
+
+## 4.1 Check current user
+
+```sql
+SELECT currentUser();
+```
+
+## 4.2 List users
+
+```sql
+SHOW USERS;
+```
+
+Or inspect access entities:
+
+```sql
+SELECT *
+FROM system.users
+ORDER BY name;
+```
+
+The columns available in `system.users` depend on version and configuration.
+
+## 4.3 Create a user
+
+```sql
+CREATE USER analyst
+IDENTIFIED WITH sha256_password BY 'REPLACE_WITH_A_STRONG_SECRET';
+```
+
+This is an illustrative password-authentication example. Use a secret manager or secure provisioning process rather than placing a real password in a script or shell history.
+
+## 4.4 Create a user with host restrictions
+
+```sql
+CREATE USER reporting_user
+IDENTIFIED WITH sha256_password BY 'REPLACE_WITH_A_STRONG_SECRET'
+HOST IP '192.0.2.10';
+```
+
+The example address is from a documentation-only range. Replace it with an approved source address or network. Host restriction syntax supports multiple forms; verify the exact rule syntax for your version.
+
+Possible host restriction approaches include:
+
+- Specific IP address.
+- IP subnet.
+- Hostname, where supported and appropriate.
+- Localhost.
+- Explicitly configured host patterns.
+
+Avoid broad host access such as unrestricted access unless there is a justified and controlled network design.
+
+## 4.5 Create a user with a default database
+
+```sql
+CREATE USER app_reader
+IDENTIFIED WITH sha256_password BY 'REPLACE_WITH_A_STRONG_SECRET'
+DEFAULT DATABASE sales;
+```
+
+## 4.6 Alter a user
+
+```sql
+ALTER USER analyst
+SETTINGS max_threads = 4;
+```
+
+A setting can also be assigned through a settings profile. Prefer profiles for reusable policy rather than duplicating many settings across users.
+
+## 4.7 Change authentication credentials
+
+```sql
+ALTER USER analyst
+IDENTIFIED WITH sha256_password BY 'REPLACE_WITH_A_NEW_SECRET';
+```
+
+Use a controlled credential rotation procedure. Update dependent applications and verify the new credential before retiring the old access path.
+
+## 4.8 Disable or remove a user
+
+Depending on version and access-management requirements, a user can be disabled or dropped.
+
+```sql
+ALTER USER analyst DISABLE;
+```
+
+Re-enable:
+
+```sql
+ALTER USER analyst ENABLE;
+```
+
+Drop:
+
+```sql
+DROP USER analyst;
+```
+
+Before dropping a user, inspect role grants, ownership-like dependencies, active sessions and application use. A disabled user may be preferable during an investigation because it preserves the access entity for review.
+
+## 4.9 Inspect user grants
+
+```sql
+SHOW GRANTS FOR analyst;
+```
+
+## 4.10 User management best practices
+
+- Use one identity per person or application.
+- Do not share administrator credentials.
+- Use least privilege.
+- Restrict network sources.
+- Use strong authentication and TLS where appropriate.
+- Rotate credentials safely.
+- Remove unused accounts.
+- Review grants periodically.
+- Keep access changes auditable.
+
+# 5. Role Management
+
+Roles group privileges and make access administration easier. Instead of granting the same permissions to many users individually, grant privileges to a role and assign the role to users.
+
+## 5.1 Create a role
+
+```sql
+CREATE ROLE reporting_reader;
+```
+
+## 5.2 Grant permissions to a role
+
+```sql
+GRANT SELECT ON sales.* TO reporting_reader;
+```
+
+## 5.3 Grant a role to a user
+
+```sql
+GRANT reporting_reader TO analyst;
+```
+
+## 5.4 Set a default role
+
+```sql
+SET DEFAULT ROLE reporting_reader TO analyst;
+```
+
+A role can be granted without being activated as a default role. Understand the user's default-role configuration and how the application session handles roles.
+
+## 5.5 List roles
+
+```sql
+SHOW ROLES;
+```
+
+Inspect:
+
+```sql
+SELECT *
+FROM system.roles
+ORDER BY name;
+```
+
+## 5.6 Inspect role grants
+
+```sql
+SHOW GRANTS FOR reporting_reader;
+```
+
+## 5.7 Role hierarchy
+
+A role can be granted to another role to build a hierarchy, subject to supported role-grant behavior and administrative rules.
+
+Example:
+
+```sql
+CREATE ROLE finance_reader;
+CREATE ROLE department_reporting;
+
+GRANT SELECT ON sales.* TO finance_reader;
+GRANT finance_reader TO department_reporting;
+GRANT department_reporting TO analyst;
+```
+
+Review the effective privileges carefully. Nested role relationships can make access harder to reason about if role names and responsibilities are not clear.
+
+## 5.8 Revoke and drop roles
+
+```sql
+REVOKE reporting_reader FROM analyst;
+
+DROP ROLE reporting_reader;
+```
+
+Do not drop a role while it is still required by users or other roles.
+
+## 5.9 Suggested role design
+
+| Role | Example responsibility |
+|---|---|
+| `platform_admin` | Platform-level administration |
+| `database_admin` | Database and table DDL in approved databases |
+| `data_engineer` | Approved ingestion and table-writing operations |
+| `reporting_reader` | Read access to reporting datasets |
+| `finance_reader` | Read access to approved finance data |
+| `monitoring_reader` | Read-only access to selected monitoring metadata |
+
+These are naming examples, not predefined ClickHouse roles.
+
+# 6. Access Control
+
+Access control determines which operations an authenticated user or active role can perform on ClickHouse objects.
+
+## 6.1 Access-control building blocks
+
+- **Users:** identities used to authenticate.
+- **Roles:** reusable collections of privileges.
+- **Privileges:** permissions to perform actions.
+- **Settings profiles:** reusable query and session settings.
+- **Quotas:** limits on resource consumption over a defined interval.
+- **Row policies:** restrict visible rows for applicable users and roles.
+- **Host restrictions:** control where users may connect from.
+
+## 6.2 SQL-driven access management
+
+Modern ClickHouse deployments can manage access entities using SQL statements such as `CREATE USER`, `CREATE ROLE`, `GRANT`, `REVOKE`, `CREATE SETTINGS PROFILE` and `CREATE QUOTA`.
+
+The ability to manage access entities depends on configuration and privileges. Some environments use configuration-defined users or managed-service identity controls.
+
+## 6.3 Enable access management
+
+In self-managed deployments, access management configuration controls whether users can create and manage access entities with SQL. The exact configuration is release-specific. Check the official access-control documentation and current server configuration.
+
+Do not blindly replace `users.xml` or other configuration files to enable SQL access management. Configuration-defined identities and SQL-managed identities must be designed deliberately.
+
+## 6.4 Inspect effective privileges
+
+```sql
+SHOW GRANTS;
+SHOW GRANTS FOR analyst;
+SHOW GRANTS FOR reporting_reader;
+```
+
+Test permissions using the actual application user. An administrator session is not a valid test of a restricted user's access.
+
+## 6.5 Least-privilege approach
+
+1. Define the user's business purpose.
+2. Create a role with only the necessary privileges.
+3. Grant the role to the user.
+4. Restrict host access.
+5. Assign a settings profile and quota where needed.
+6. Test allowed and denied operations.
+7. Review grants periodically.
+
+# 7. GRANT and REVOKE
+
+`GRANT` assigns privileges or roles. `REVOKE` removes them.
+
+## 7.1 Grant SELECT on a table
+
+```sql
+GRANT SELECT ON sales.orders TO analyst;
+```
+
+## 7.2 Grant SELECT on all tables in a database
+
+```sql
+GRANT SELECT ON sales.* TO reporting_reader;
+```
+
+## 7.3 Grant INSERT
+
+```sql
+GRANT INSERT ON sales.orders TO ingestion_role;
+```
+
+## 7.4 Grant multiple privileges
+
+```sql
+GRANT SELECT, INSERT ON sales.orders TO data_operator;
+```
+
+Grant only the operations required by the workload. Do not grant broad DDL privileges to an ingestion account unless the application truly needs them.
+
+## 7.5 Grant database-level privileges
+
+```sql
+GRANT CREATE TABLE ON sales.* TO database_admin;
+```
+
+Other DDL privileges may include database, table, view, dictionary and other object operations. Exact privilege names and scopes vary by release. Use `SHOW GRANTS` and official documentation to verify.
+
+## 7.6 Grant a role
+
+```sql
+GRANT reporting_reader TO analyst;
+```
+
+## 7.7 Revoke table access
+
+```sql
+REVOKE SELECT ON sales.orders FROM analyst;
+```
+
+## 7.8 Revoke role membership
+
+```sql
+REVOKE reporting_reader FROM analyst;
+```
+
+## 7.9 Grant with grant option
+
+Where supported and appropriate:
+
+```sql
+GRANT SELECT ON sales.orders TO data_admin WITH GRANT OPTION;
+```
+
+A grant option allows the recipient to delegate the granted privilege. Treat it as a sensitive administrative capability and avoid assigning it to ordinary application users.
+
+## 7.10 Inspect grants
+
+```sql
+SHOW GRANTS FOR data_admin;
+```
+
+## 7.11 Validate access with a test account
+
+As `analyst`, test:
+
+```sql
+SELECT count()
+FROM sales.orders;
+```
+
+Then test a denied operation, for example:
+
+```sql
+DROP TABLE sales.orders;
+```
+
+The destructive command should not be executed as a real test against production. Use a disposable lab object or inspect expected permission behavior with a harmless operation. Confirm that the account cannot perform unauthorized DDL.
+
+## 7.12 Common grant mistakes
+
+- Granting `ALL` when only `SELECT` is needed.
+- Granting at `*.*` when database scope is sufficient.
+- Forgetting that role membership and default-role activation are separate concerns.
+- Leaving direct grants after moving users to role-based access.
+- Granting `WITH GRANT OPTION` unnecessarily.
+- Testing only as an administrator.
+- Forgetting to review access after a user changes teams or applications.
+
+# 8. User Profiles
+
+A user profile is a collection of settings applied to a user. Profiles can define default behavior and resource limits.
+
+In ClickHouse documentation, user settings are often managed through settings profiles. Be precise about the difference between a user identity and a settings profile.
+
+## 8.1 Inspect settings profiles
+
+```sql
+SHOW SETTINGS PROFILES;
+```
+
+Inspect system metadata:
+
+```sql
+SELECT *
+FROM system.settings_profiles
+ORDER BY name;
+```
+
+The system table schema and available metadata vary by version.
+
+## 8.2 Create a profile
+
+```sql
+CREATE SETTINGS PROFILE analyst_profile
+SETTINGS
+    max_threads = 4,
+    max_memory_usage = 4000000000;
+```
+
+The memory value is in bytes. Choose limits based on server capacity, workload and concurrency rather than copying this sample blindly.
+
+## 8.3 Assign profile to a user
+
+```sql
+ALTER USER analyst SETTINGS PROFILE analyst_profile;
+```
+
+The exact syntax for assigning profiles can vary by version. Verify with the release documentation and inspect `SHOW CREATE USER analyst`.
+
+## 8.4 Profile inheritance
+
+Profiles may inherit from other profiles, allowing shared defaults and specialized overrides. For example, a base reporting profile could define general limits and a smaller profile could impose tighter limits for a specific team.
+
+Illustrative example:
+
+```sql
+CREATE SETTINGS PROFILE reporting_base
+SETTINGS
+    max_threads = 8;
+
+CREATE SETTINGS PROFILE reporting_restricted
+SETTINGS
+    max_memory_usage = 2000000000
+INHERIT reporting_base;
+```
+
+Confirm the syntax and inheritance behavior for your release.
+
+## 8.5 Inspect user definition
+
+```sql
+SHOW CREATE USER analyst;
+```
+
+## 8.6 Profile management principles
+
+- Use clear profile names.
+- Keep profiles small and purposeful.
+- Document why each limit exists.
+- Avoid conflicting inheritance chains.
+- Test effective settings under the target user.
+- Reassess limits as workload and hardware change.
+
+# 9. Settings Profiles
+
+Settings profiles control query and session settings. They can define values, constraints and inheritance.
+
+## 9.1 Common settings to manage
+
+| Setting | Purpose |
+|---|---|
+| `max_threads` | Influences query execution parallelism |
+| `max_memory_usage` | Per-query memory limit |
+| `max_execution_time` | Query execution time limit |
+| `max_rows_to_read` | Read-row restriction |
+| `max_bytes_to_read` | Read-byte restriction |
+| `readonly` | Restricts write operations according to its mode |
+| `max_result_rows` | Result-row limit |
+| `max_result_bytes` | Result-size limit |
+
+Setting availability and exact behavior can vary by release.
+
+## 9.2 Create a read-only profile
+
+```sql
+CREATE SETTINGS PROFILE read_only_profile
+SETTINGS
+    readonly = 1,
+    max_threads = 4,
+    max_execution_time = 60;
+```
+
+The `readonly` setting has defined modes and may affect certain operations differently. Test the intended behavior with the actual user.
+
+## 9.3 Apply constraints
+
+Settings profiles can define constraints such as minimum, maximum or readonly behavior for settings, where supported.
+
+Illustrative example:
+
+```sql
+CREATE SETTINGS PROFILE bounded_analyst
+SETTINGS
+    max_threads = 4 MIN 1 MAX 4,
+    max_execution_time = 60 MIN 1 MAX 60;
+```
+
+Check exact grammar for the server version. A profile should not be treated as a complete security boundary by itself; privileges and network controls remain important.
+
+## 9.4 Inspect available settings
+
+```sql
+SELECT
+    name,
+    value,
+    changed
+FROM system.settings
+WHERE name IN
+(
+    'max_threads',
+    'max_memory_usage',
+    'max_execution_time',
+    'max_rows_to_read',
+    'max_bytes_to_read',
+    'readonly'
+)
+ORDER BY name;
+```
+
+This query reports the current session's effective settings, not every profile definition.
+
+## 9.5 Test settings as a user
+
+Connect using the target user and run:
+
+```sql
+SELECT currentUser();
+
+SELECT name, value
+FROM system.settings
+WHERE name IN ('max_threads', 'max_memory_usage', 'readonly');
+```
+
+Confirm that the intended profile values are effective.
+
+# 10. Quotas
+
+Quotas limit resource consumption over defined time intervals. They are useful for controlling aggregate usage by users or groups.
+
+## 10.1 Quota versus settings profile
+
+| Feature | Settings profile | Quota |
+|---|---|---|
+| Main purpose | Controls settings for sessions and queries | Limits accumulated resource usage |
+| Typical controls | Threads, memory, execution time, read limits | Queries, execution time, read rows/bytes, result rows/bytes |
+| Scope | User/profile assignment | Assigned to users or roles |
+| Main use | Query behavior and guardrails | Usage budgeting and workload protection |
+
+A query-level memory cap and a quota are different controls. A quota does not replace per-query resource limits.
+
+## 10.2 Create a quota
+
+Illustrative example:
+
+```sql
+CREATE QUOTA analyst_quota
+KEYED BY user_name
+FOR INTERVAL 1 HOUR
+MAX queries = 1000,
+    errors = 100,
+    result_rows = 1000000,
+    read_rows = 100000000,
+    execution_time = 3600
+TO analyst;
+```
+
+Quota syntax and supported resource types vary by version. Validate the exact grammar using current documentation before applying it.
+
+## 10.3 Assign quota to users or roles
+
+A quota can be assigned to one or more users or roles using supported `TO` clauses. For shared workload accounting, select the appropriate keying strategy.
+
+## 10.4 Inspect quotas
+
+```sql
+SHOW QUOTAS;
+```
+
+Inspect metadata:
+
+```sql
+SELECT *
+FROM system.quotas
+ORDER BY name;
+```
+
+Inspect quota usage:
+
+```sql
+SELECT *
+FROM system.quota_usage;
+```
+
+System-table columns vary. Use `DESCRIBE TABLE system.quotas` and `DESCRIBE TABLE system.quota_usage`.
+
+## 10.5 Quota design example
+
+For a reporting team:
+
+- Limit aggregate read volume per hour.
+- Limit query count if clients generate excessive requests.
+- Apply query-level execution and memory limits through a profile.
+- Use separate accounts for batch jobs and interactive BI tools.
+- Monitor quota usage before users reach limits.
+
+## 10.6 Quota operational cautions
+
+- Choose intervals that reflect the workload.
+- Understand quota keys and whether users share counters.
+- Do not set quotas so low that normal dashboard refreshes fail.
+- Monitor quota usage and errors.
+- Quota counters are not a substitute for workload monitoring.
+
+# 11. Resource Restrictions
+
+Resource restrictions protect the server from a single user, query or workload consuming disproportionate resources.
+
+## 11.1 Query-level restrictions
+
+Common settings include:
+
+```sql
+SET max_threads = 4;
+SET max_memory_usage = 2000000000;
+SET max_execution_time = 60;
+```
+
+These settings apply to the current session when permitted. They are examples only.
+
+## 11.2 Restrict read volume
+
+```sql
+SET max_rows_to_read = 10000000;
+SET max_bytes_to_read = 2000000000;
+```
+
+Use limits that are appropriate for expected query sizes. Limits can cause legitimate queries to fail if they are too restrictive.
+
+## 11.3 Restrict result size
+
+```sql
+SET max_result_rows = 1000000;
+SET max_result_bytes = 500000000;
+```
+
+Result limits protect clients and the server from unexpectedly large result sets.
+
+## 11.4 User-level settings
+
+A profile can apply limits consistently to a class of users rather than relying on every application to set them correctly.
+
+Example:
+
+```sql
+CREATE SETTINGS PROFILE bi_user_limits
+SETTINGS
+    max_threads = 4,
+    max_memory_usage = 3000000000,
+    max_execution_time = 120,
+    max_result_rows = 500000;
+```
+
+## 11.5 Server-level protection
+
+In addition to per-query limits, plan for:
+
+- Overall memory headroom.
+- Query concurrency.
+- Background merge capacity.
+- Disk space and temporary disk use.
+- Network throughput.
+- CPU capacity.
+- Workload isolation where supported.
+
+## 11.6 Resource restriction design
+
+| Workload | Suggested control approach |
+|---|---|
+| Interactive BI | Moderate execution time, memory and concurrency |
+| Batch ingestion | Separate identity and controlled insert concurrency |
+| Ad hoc analyst | Read-only role, bounded read volume and threads |
+| DBA operations | Privileged identity with restricted use and auditing |
+| Monitoring | Narrow read permissions and low resource budget |
+
+These are design patterns, not fixed recommended numeric limits. Determine values through workload testing.
+
+# 12. Connection Management
+
+Connection management includes listener configuration, client authentication, TLS, session behavior and inspection of active queries.
+
+## 12.1 Common interfaces
+
+Common ClickHouse interfaces include:
+
+| Interface | Common default port | Typical use |
+|---|---:|---|
+| Native TCP | 9000 | Native clients and drivers |
+| Native TCP with TLS | 9440 | Encrypted native protocol where configured |
+| HTTP | 8123 | HTTP clients and integrations |
+| HTTPS | 8443 | Encrypted HTTP where configured |
+| MySQL-compatible interface | 9004 | MySQL protocol compatibility where enabled |
+| PostgreSQL-compatible interface | 9005 | PostgreSQL protocol compatibility where enabled |
+
+Ports are configurable and may differ in managed services. Do not expose all interfaces publicly by default.
+
+## 12.2 Test native connection
+
+```bash
+clickhouse-client \
+  --host 127.0.0.1 \
+  --port 9000 \
+  --user analyst \
+  --password
+```
+
+Avoid passing real passwords directly on the command line because they may be visible in process listings or shell history.
+
+## 12.3 Test HTTP interface
+
+```bash
+curl --fail --silent --show-error \
+  'http://127.0.0.1:8123/?query=SELECT%201'
+```
+
+For authenticated access, use a secure credential mechanism and TLS in production. Do not place production credentials in shell history.
+
+## 12.4 Inspect active queries
+
+```sql
+SELECT
+    query_id,
+    user,
+    address,
+    elapsed,
+    read_rows,
+    read_bytes,
+    memory_usage,
+    query
+FROM system.processes
+ORDER BY elapsed DESC;
+```
+
+## 12.5 Cancel a query
+
+```sql
+KILL QUERY WHERE query_id = 'QUERY_ID_HERE';
+```
+
+Use the exact query ID from `system.processes`. Confirm the user, query and impact before killing it.
+
+## 12.6 Inspect connection and network configuration
+
+```sql
+SELECT name, value
+FROM system.server_settings
+WHERE name ILIKE '%listen%'
+   OR name ILIKE '%port%';
+```
+
+The `system.server_settings` table and setting names depend on version. Alternatively inspect the effective server configuration and service logs.
+
+## 12.7 TLS and network security
+
+Production recommendations:
+
+- Enable TLS for remote connections.
+- Restrict source networks using firewall rules and host restrictions.
+- Avoid exposing native and HTTP ports to the entire internet.
+- Use private network paths or approved gateways.
+- Protect certificates and private keys.
+- Monitor authentication failures.
+- Use separate credentials for applications and administrators.
+
+## 12.8 Connection troubleshooting
+
+Check service and listeners:
+
+```bash
+sudo systemctl status clickhouse-server
+sudo ss -lntp | grep clickhouse
+sudo journalctl -u clickhouse-server -n 100 --no-pager
+```
+
+Check firewall:
+
+```bash
+sudo nft list ruleset
+```
+
+On systems using another firewall manager, use its supported inspection commands.
+
+# 13. Database and Table Permissions
+
+ClickHouse privileges can be scoped to server-level actions, databases, tables, columns and other supported objects.
+
+## 13.1 Database-level read access
+
+```sql
+GRANT SELECT ON sales.* TO reporting_reader;
+```
+
+## 13.2 Table-level read access
+
+```sql
+GRANT SELECT ON sales.orders TO order_reader;
+```
+
+## 13.3 Column-level read access
+
+Where supported by the release:
+
+```sql
+GRANT SELECT(order_id, order_time, status)
+ON sales.orders
+TO limited_order_reader;
+```
+
+Test column-level behavior with the target user and verify whether other views or objects expose the restricted data through separate grants.
+
+## 13.4 Insert access
+
+```sql
+GRANT INSERT ON sales.orders TO order_ingest;
+```
+
+## 13.5 DDL access
+
+A database administrator role may need selected DDL privileges, such as creating or altering tables in a specific database. Grant only the required privilege names and scope.
+
+Illustrative:
+
+```sql
+GRANT CREATE TABLE ON sales.* TO sales_schema_admin;
+```
+
+Do not grant global administrative privileges to a database-scoped operator.
+
+## 13.6 Revoke permissions
+
+```sql
+REVOKE INSERT ON sales.orders FROM order_ingest;
+REVOKE SELECT ON sales.orders FROM order_reader;
+```
+
+## 13.7 Audit grants
+
+```sql
+SHOW GRANTS FOR order_reader;
+SHOW GRANTS FOR order_ingest;
+```
+
+Maintain a permissions register that records:
+
+- Principal (user or role).
+- Business purpose.
+- Object scope.
+- Privileges.
+- Approver.
+- Review date.
+- Expiry or removal condition.
+
+# 14. Row Policies
+
+Row policies restrict which rows a user or role can see in a table. They are useful for tenant or department isolation when correctly designed and tested.
+
+A row policy is not a replacement for application authorization, network security or column-level data protection.
+
+## 14.1 Example table
+
+```sql
+CREATE TABLE sales.tenant_orders
+(
+    tenant_id UInt32,
+    order_id UInt64,
+    order_time DateTime,
+    amount Decimal(12, 2)
+)
+ENGINE = MergeTree
+ORDER BY (tenant_id, order_time, order_id);
+```
+
+Insert sample rows:
+
+```sql
+INSERT INTO sales.tenant_orders VALUES
+(10, 1001, now(), 250.00),
+(10, 1002, now(), 300.00),
+(20, 2001, now(), 450.00),
+(30, 3001, now(), 125.00);
+```
+
+## 14.2 Create a row policy
+
+Illustrative policy:
+
+```sql
+CREATE ROW POLICY tenant_10_policy
+ON sales.tenant_orders
+USING tenant_id = 10
+TO tenant_10_reader;
+```
+
+This assumes the role exists and the executing administrator has the required privileges.
+
+## 14.3 Grant SELECT
+
+```sql
+GRANT SELECT ON sales.tenant_orders TO tenant_10_reader;
+GRANT tenant_10_reader TO tenant_10_user;
+```
+
+## 14.4 Test row visibility
+
+Connect as `tenant_10_user`:
+
+```sql
+SELECT *
+FROM sales.tenant_orders
+ORDER BY order_id;
+```
+
+The expected result should contain only rows allowed by the policy.
+
+## 14.5 Inspect row policies
+
+```sql
+SHOW ROW POLICIES;
+```
+
+Inspect metadata:
+
+```sql
+SELECT *
+FROM system.row_policies
+ORDER BY database, table, name;
+```
+
+Use `DESCRIBE TABLE system.row_policies` to confirm available columns.
+
+## 14.6 Multiple policies and roles
+
+A user may receive access through multiple roles or policies. Understand the policy combination semantics for the installed release. Do not assume that adding a second policy always narrows access; policy composition must be tested explicitly.
+
+## 14.7 Row policy best practices
+
+- Use a stable tenant or access-scope column.
+- Ensure every query path is subject to the intended policy.
+- Test with real non-admin identities.
+- Test direct table queries, views and application access paths.
+- Keep policy expressions simple and maintainable.
+- Review role membership and policy grants together.
+- Include negative tests proving that unauthorized rows are not visible.
+- Do not rely on row policies as the only protection for highly sensitive information.
+
+## 14.8 Tenant isolation validation
+
+As a privileged test administrator, confirm the source table contains multiple tenants. Then connect as each tenant user and validate:
+
+```sql
+SELECT
+    count() AS visible_rows,
+    groupUniqArray(tenant_id) AS visible_tenants
+FROM sales.tenant_orders;
+```
+
+The tenant user should see only the tenant IDs permitted by the policy. Never use an administrator account to validate tenant isolation because administrators may bypass or be exempt from restrictions.
+
+# 15. Database Size Management
+
+DBAs should monitor database and table growth, active parts, column sizes, partition distribution and free disk capacity.
+
+## 15.1 Database-level storage summary
+
+```sql
+SELECT
+    database,
+    formatReadableSize(sum(bytes_on_disk)) AS disk_size,
+    sum(rows) AS rows,
+    countIf(active) AS active_parts
+FROM system.parts
+WHERE active
+GROUP BY database
+ORDER BY sum(bytes_on_disk) DESC;
+```
+
+This focuses on MergeTree-family parts. It does not necessarily account for every storage engine or external storage location.
+
+## 15.2 Table-level storage summary
+
+```sql
+SELECT
+    database,
+    table,
+    sum(rows) AS rows,
+    formatReadableSize(sum(bytes_on_disk)) AS disk_size,
+    countIf(active) AS active_parts
+FROM system.parts
+WHERE active
+GROUP BY database, table
+ORDER BY sum(bytes_on_disk) DESC;
+```
+
+## 15.3 Partition size
+
+```sql
+SELECT
+    database,
+    table,
+    partition,
+    sum(rows) AS rows,
+    formatReadableSize(sum(bytes_on_disk)) AS disk_size,
+    count() AS active_parts
+FROM system.parts
+WHERE active
+GROUP BY database, table, partition
+ORDER BY sum(bytes_on_disk) DESC;
+```
+
+## 15.4 Column-level size
+
+```sql
+SELECT
+    database,
+    table,
+    name AS column_name,
+    type,
+    formatReadableSize(data_compressed_bytes) AS compressed_size,
+    formatReadableSize(data_uncompressed_bytes) AS uncompressed_size
+FROM system.columns
+WHERE database = 'sales'
+ORDER BY data_compressed_bytes DESC;
+```
+
+The values are metadata and may not represent every engine or remote storage scenario. Check the table schema and interpret accordingly.
+
+## 15.5 Disk capacity
+
+```sql
+SELECT
+    name,
+    path,
+    formatReadableSize(total_space) AS total,
+    formatReadableSize(keep_free_space) AS reserved,
+    formatReadableSize(free_space) AS free
+FROM system.disks
+ORDER BY name;
+```
+
+Check OS filesystem capacity:
+
+```bash
+df -h
+df -i
+lsblk -f
+```
+
+## 15.6 Growth monitoring
+
+A useful daily snapshot should capture:
+
+- Database and table size.
+- Active parts and row counts.
+- Partition growth.
+- Disk free space.
+- Insert volume.
+- Merge backlog.
+- Replication queue where applicable.
+
+Use an external monitoring system to retain historical snapshots. A current system-table query alone does not provide long-term growth history.
+
+## 15.7 Capacity planning
+
+Estimate storage based on:
+
+1. Daily ingest volume.
+2. Compression ratio observed on representative data.
+3. Retention period.
+4. Replication factor.
+5. Temporary merge and mutation space.
+6. Backup storage.
+7. Growth and operational headroom.
+
+Do not calculate capacity from compressed table size alone. Merges, mutations, replicas and backups can require additional capacity.
+
+# 16. Database Administration Commands
+
+This section collects common administrative commands for daily operations.
+
+## 16.1 Database commands
+
+```sql
+SHOW DATABASES;
+
+CREATE DATABASE IF NOT EXISTS app_db ENGINE = Atomic;
+
+SHOW CREATE DATABASE app_db;
+
+DROP DATABASE IF EXISTS app_db;
+```
+
+## 16.2 Table commands
+
+```sql
+SHOW TABLES FROM sales;
+
+SHOW CREATE TABLE sales.orders;
+
+DESCRIBE TABLE sales.orders;
+
+TRUNCATE TABLE sales.orders;
+
+DROP TABLE IF EXISTS sales.orders;
+```
+
+Use `TRUNCATE` and `DROP` only after confirming the target.
+
+## 16.3 User commands
+
+```sql
+SHOW USERS;
+
+CREATE USER IF NOT EXISTS app_reader
+IDENTIFIED WITH sha256_password BY 'REPLACE_WITH_A_STRONG_SECRET';
+
+SHOW CREATE USER app_reader;
+
+ALTER USER app_reader DISABLE;
+
+ALTER USER app_reader ENABLE;
+
+DROP USER app_reader;
+```
+
+`IF NOT EXISTS` support and statement forms should be checked against the installed release.
+
+## 16.4 Role commands
+
+```sql
+SHOW ROLES;
+
+CREATE ROLE IF NOT EXISTS app_read_role;
+
+GRANT SELECT ON sales.* TO app_read_role;
+
+GRANT app_read_role TO app_reader;
+
+SHOW GRANTS FOR app_read_role;
+
+REVOKE app_read_role FROM app_reader;
+```
+
+## 16.5 Settings profile commands
+
+```sql
+SHOW SETTINGS PROFILES;
+
+CREATE SETTINGS PROFILE app_read_profile
+SETTINGS
+    readonly = 1,
+    max_threads = 4;
+
+SHOW CREATE SETTINGS PROFILE app_read_profile;
+```
+
+Profile assignment and alteration syntax should be validated for the exact server version.
+
+## 16.6 Quota commands
+
+```sql
+SHOW QUOTAS;
+
+SHOW CREATE QUOTA analyst_quota;
+```
+
+Create, alter and drop quota operations require version-appropriate syntax and suitable privileges.
+
+## 16.7 Row policy commands
+
+```sql
+SHOW ROW POLICIES;
+
+SHOW CREATE ROW POLICY tenant_10_policy ON sales.tenant_orders;
+```
+
+Exact `SHOW CREATE` syntax can vary. Inspect `system.row_policies` if needed.
+
+## 16.8 Runtime administration commands
+
+Inspect queries:
+
+```sql
+SELECT *
+FROM system.processes;
+```
+
+Kill a specific query after verification:
+
+```sql
+KILL QUERY WHERE query_id = 'QUERY_ID_HERE';
+```
+
+Flush logs:
+
+```sql
+SYSTEM FLUSH LOGS;
+```
+
+For other `SYSTEM` commands, use the official documentation and verify the exact target and effect. Commands affecting replicas, merges, caches or distributed operations should not be run casually.
+
+## 16.9 Useful command-line operations
+
+```bash
+# Client version
+clickhouse-client --version
+
+# Server service
+sudo systemctl status clickhouse-server
+
+# Restart server (planned maintenance only)
+sudo systemctl restart clickhouse-server
+
+# Recent server logs
+sudo journalctl -u clickhouse-server -n 100 --no-pager
+
+# Listener inspection
+sudo ss -lntp | grep clickhouse
+```
+
+A service restart is not a routine response to every query or storage issue. Identify the cause first and follow a change procedure.
+
+---
+
+# Practical DBA Labs
+
+Perform these exercises on a disposable lab instance. Do not use production databases or production identities for destructive tests.
+
+## Lab 1 – Create and inspect a database
+
+```sql
+CREATE DATABASE IF NOT EXISTS admin_lab ENGINE = Atomic;
+
+SHOW DATABASES;
+
+SHOW CREATE DATABASE admin_lab;
+```
+
+**Expected outcome:** You can create and inspect a database and identify its engine.
+
+## Lab 2 – Create a table
+
+```sql
+CREATE TABLE admin_lab.customers
+(
+    customer_id UInt64,
+    tenant_id UInt32,
+    customer_name String,
+    created_at DateTime
+)
+ENGINE = MergeTree
+ORDER BY (tenant_id, customer_id);
+```
+
+Inspect:
+
+```sql
+SHOW CREATE TABLE admin_lab.customers;
+DESCRIBE TABLE admin_lab.customers;
+```
+
+**Expected outcome:** You can inspect table structure and engine configuration.
+
+## Lab 3 – Perform safe table DDL
+
+```sql
+ALTER TABLE admin_lab.customers
+ADD COLUMN customer_status LowCardinality(String) DEFAULT 'active';
+
+ALTER TABLE admin_lab.customers
+RENAME COLUMN customer_status TO status;
+```
+
+**Expected outcome:** You can add and rename a column and verify the resulting schema.
+
+## Lab 4 – Create a user and role
+
+```sql
+CREATE ROLE admin_lab_reader;
+
+CREATE USER admin_lab_user
+IDENTIFIED WITH sha256_password BY 'REPLACE_WITH_A_LAB_SECRET';
+
+GRANT SELECT ON admin_lab.* TO admin_lab_reader;
+GRANT admin_lab_reader TO admin_lab_user;
+
+SHOW GRANTS FOR admin_lab_user;
+```
+
+Use a secure method to supply a lab secret. Do not commit the credential to a repository.
+
+**Expected outcome:** The user has read access through role membership.
+
+## Lab 5 – Test least privilege
+
+Connect as `admin_lab_user` and run:
+
+```sql
+SELECT count()
+FROM admin_lab.customers;
+```
+
+Then attempt a harmless unauthorized action against a disposable lab object, or inspect the grant set to verify that DDL privileges are absent.
+
+**Expected outcome:** The user can read the approved table but does not receive unnecessary administrative privileges.
+
+## Lab 6 – Revoke access
+
+```sql
+REVOKE admin_lab_reader FROM admin_lab_user;
+
+SHOW GRANTS FOR admin_lab_user;
+```
+
+Reconnect or start a fresh session as the user and test access again.
+
+**Expected outcome:** You can revoke role membership and verify the resulting access.
+
+## Lab 7 – Create a settings profile
+
+```sql
+CREATE SETTINGS PROFILE admin_lab_profile
+SETTINGS
+    max_threads = 2,
+    max_execution_time = 30;
+```
+
+Assign it using the syntax supported by your release. Inspect the user and profile definitions:
+
+```sql
+SHOW CREATE USER admin_lab_user;
+SHOW SETTINGS PROFILES;
+```
+
+**Expected outcome:** You can define reusable session settings and verify their assignment.
+
+## Lab 8 – Create and inspect a quota
+
+Create a small lab quota using the current release's documented syntax. Inspect it with:
+
+```sql
+SHOW QUOTAS;
+
+SELECT *
+FROM system.quota_usage;
+```
+
+**Expected outcome:** You can inspect quota definitions and usage counters.
+
+## Lab 9 – Apply a row policy
+
+Create a table:
+
+```sql
+CREATE TABLE admin_lab.tenant_data
+(
+    tenant_id UInt32,
+    record_id UInt64,
+    value String
+)
+ENGINE = MergeTree
+ORDER BY (tenant_id, record_id);
+```
+
+Insert rows for two or more tenants, create a role and user, grant `SELECT`, then create a row policy restricting that role to one tenant.
+
+**Expected outcome:** The tenant user sees only the permitted rows. Test using the non-admin account.
+
+## Lab 10 – Measure storage
+
+```sql
+SELECT
+    database,
+    table,
+    sum(rows) AS rows,
+    formatReadableSize(sum(bytes_on_disk)) AS bytes
+FROM system.parts
+WHERE database = 'admin_lab'
+  AND active
+GROUP BY database, table;
+```
+
+**Expected outcome:** You can report MergeTree table storage using system metadata.
+
+## Lab 11 – Inspect active connections and queries
+
+Open a second client session and execute a query. In the first session:
+
+```sql
+SELECT
+    user,
+    query_id,
+    elapsed,
+    address,
+    query
+FROM system.processes;
+```
+
+**Expected outcome:** You can identify the user, source address and query activity.
+
+## Lab 12 – Clean up lab objects
+
+```sql
+DROP DATABASE IF EXISTS admin_lab;
+DROP USER IF EXISTS admin_lab_user;
+DROP ROLE IF EXISTS admin_lab_reader;
+DROP SETTINGS PROFILE IF EXISTS admin_lab_profile;
+```
+
+The cleanup order and syntax may depend on dependencies and server version. Remove role grants and other dependent entities first if the server reports that an object is still in use. Confirm names before executing.
+
+---
+
+# Production Troubleshooting Scenarios
+
+## Scenario 1 – User receives an access denied error
+
+**Symptoms**
+
+- User can connect but cannot query a table.
+- Query reports missing privilege.
+- A role was granted but access still fails.
+
+**Investigation**
+
+```sql
+SHOW GRANTS FOR app_reader;
+SHOW GRANTS FOR app_read_role;
+```
+
+Connect as the user:
+
+```sql
+SELECT currentUser();
+```
+
+Check whether the expected role is active and whether the object name and database are correct.
+
+**Possible causes**
+
+- Role not granted to the user.
+- Role is not active/default as expected.
+- Privilege scope is too narrow.
+- User is connecting to a different server or identity.
+- Configuration-defined and SQL-managed access entities are being confused.
+
+**Actions**
+
+- Verify identity and server.
+- Inspect direct grants and role membership.
+- Check default-role behavior.
+- Grant only the missing privilege at the smallest required scope.
+- Retest as the real user.
+
+## Scenario 2 – User can read another tenant's data
+
+**Symptoms**
+
+- A tenant-scoped account returns unexpected tenant IDs.
+- A row policy exists but does not restrict the query as expected.
+
+**Investigation**
+
+```sql
+SHOW ROW POLICIES;
+
+SELECT *
+FROM system.row_policies
+WHERE database = 'sales';
+```
+
+Test with the actual tenant user:
+
+```sql
+SELECT groupUniqArray(tenant_id)
+FROM sales.tenant_orders;
+```
+
+**Possible causes**
+
+- Policy is attached to the wrong table.
+- Policy is assigned to an unexpected role or user scope.
+- User has another role or policy that broadens access.
+- The query accesses a different object or data path.
+- An administrator identity is being used for the test.
+
+**Actions**
+
+- Review every role granted to the user.
+- Review all policies on the table.
+- Test direct table access as a non-admin.
+- Validate views and application paths.
+- Add automated negative tests for cross-tenant visibility.
+
+Treat unexpected cross-tenant visibility as a security incident until understood.
+
+## Scenario 3 – Reporting queries consume too many resources
+
+**Symptoms**
+
+- High memory usage.
+- Long-running queries.
+- Interactive users affect ingestion or maintenance.
+
+**Actions**
+
+- Separate BI and ingestion identities.
+- Apply a reporting settings profile.
+- Set realistic query memory, execution and thread limits.
+- Apply quotas for aggregate usage where appropriate.
+- Review expensive queries in `system.query_log`.
+- Monitor concurrency and background work.
+
+Do not set limits based on guesswork; benchmark normal and peak workloads.
+
+## Scenario 4 – Disk usage is unexpectedly high
+
+**Symptoms**
+
+- Filesystem capacity falls faster than expected.
+- Table size report does not match filesystem usage.
+
+**Investigation**
+
+```sql
+SELECT
+    database,
+    table,
+    formatReadableSize(sum(bytes_on_disk)) AS size
+FROM system.parts
+WHERE active
+GROUP BY database, table
+ORDER BY sum(bytes_on_disk) DESC;
+```
+
+```sql
+SELECT *
+FROM system.disks;
+```
+
+**Possible causes**
+
+- Inactive parts awaiting cleanup.
+- Replicas on the same host.
+- Backups or snapshots.
+- Logs and temporary files.
+- Object-storage or external volume accounting differences.
+- Mutations and merges requiring temporary space.
+
+**Actions**
+
+- Compare database metadata with filesystem and storage-policy information.
+- Inspect inactive parts and background work.
+- Review backup retention and log growth.
+- Never manually delete files from ClickHouse data directories.
+- Follow documented cleanup and recovery procedures.
+
+## Scenario 5 – Application cannot connect
+
+**Investigation**
+
+```bash
+sudo systemctl status clickhouse-server
+sudo ss -lntp | grep clickhouse
+sudo journalctl -u clickhouse-server -n 100 --no-pager
+```
+
+Check the intended port, TLS mode, firewall, DNS, user host restriction and authentication method.
+
+**Actions**
+
+- Verify the listener is enabled.
+- Confirm client protocol and port match.
+- Check source IP restrictions.
+- Validate certificates and trust chain for TLS.
+- Review authentication errors.
+- Avoid opening the port globally as a quick fix.
+
+---
+
+# DBA Security and Administration Checklist
+
+## Identity management
+
+- [ ] Every application and person has an individual identity.
+- [ ] No shared administrator account is used for routine work.
+- [ ] Credentials are stored in a secure secret manager.
+- [ ] Password rotation and offboarding procedures exist.
+- [ ] Host restrictions are applied where practical.
+- [ ] Unused and disabled identities are reviewed.
+
+## Role and privilege management
+
+- [ ] Roles reflect job responsibilities.
+- [ ] Grants use the narrowest practical object scope.
+- [ ] `WITH GRANT OPTION` is limited to trusted administrators.
+- [ ] Direct grants are reviewed and minimized.
+- [ ] Default roles are configured intentionally.
+- [ ] Access reviews are recorded.
+
+## Settings and quotas
+
+- [ ] Query memory limits are defined.
+- [ ] Thread and execution limits are appropriate.
+- [ ] Read and result limits are considered for ad hoc users.
+- [ ] Quotas match expected workload patterns.
+- [ ] Profile inheritance is documented.
+- [ ] Limits are tested under concurrent load.
+
+## Row-level access
+
+- [ ] Row policies are attached to the intended tables.
+- [ ] Policy scope and role membership are reviewed together.
+- [ ] Tests use non-admin accounts.
+- [ ] Negative tests verify cross-tenant isolation.
+- [ ] Views and application query paths are included in testing.
+
+## Change management
+
+- [ ] DDL is reviewed before production execution.
+- [ ] Destructive commands have explicit approval.
+- [ ] Backups and recovery procedures are verified.
+- [ ] Disk headroom is checked before data rewrites.
+- [ ] Changes are logged and reversible where possible.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What is a ClickHouse database?
+
+A namespace that contains tables and other database objects. Its database engine controls database-level metadata and behavior.
+
+## 2. What is the difference between a database engine and a table engine?
+
+A database engine manages database-level behavior and metadata. A table engine controls how a table stores and processes data.
+
+## 3. Why is Atomic commonly used?
+
+It provides modern metadata management, UUID-based object identity and safer object operations in supported deployments.
+
+## 4. What is a Replicated database?
+
+A database engine that replicates database metadata across nodes using Keeper or a supported ZooKeeper-compatible coordination service.
+
+## 5. How do you create a database?
+
+```sql
+CREATE DATABASE analytics ENGINE = Atomic;
+```
+
+## 6. How do you inspect a table definition?
+
+```sql
+SHOW CREATE TABLE database_name.table_name;
+```
+
+## 7. What is a ClickHouse user?
+
+An identity that authenticates to the server and receives privileges, settings and quota assignments.
+
+## 8. What is a role?
+
+A reusable set of privileges that can be granted to users or other roles.
+
+## 9. Why use roles instead of direct grants?
+
+Roles simplify administration, support consistent access patterns and make access reviews easier.
+
+## 10. What is the purpose of GRANT?
+
+It assigns a privilege or role to a user or role.
+
+## 11. What is the purpose of REVOKE?
+
+It removes a previously assigned privilege or role membership.
+
+## 12. What is WITH GRANT OPTION?
+
+It allows a recipient to delegate a granted privilege, where supported. It should be tightly restricted.
+
+## 13. What is a settings profile?
+
+A reusable collection of ClickHouse settings and, where supported, constraints applied to users or roles.
+
+## 14. What is a quota?
+
+A resource-usage control that limits accumulated activity over configured intervals.
+
+## 15. What is the difference between a settings profile and a quota?
+
+A profile controls settings applied to sessions or queries. A quota limits aggregate resource consumption over time.
+
+## 16. What is a row policy?
+
+A rule that restricts which rows a user or role can see in a table.
+
+## 17. How do you inspect user privileges?
+
+```sql
+SHOW GRANTS FOR username;
+```
+
+## 18. How do you inspect active queries?
+
+```sql
+SELECT * FROM system.processes;
+```
+
+## 19. How do you terminate a query?
+
+Use `KILL QUERY` with the exact query ID after verifying its owner and impact.
+
+## 20. Why should application users not receive broad DDL privileges?
+
+Because a compromised or misbehaving application could alter or remove database objects and disrupt other workloads.
+
+## 21. How do you estimate table storage?
+
+For MergeTree tables, aggregate active part sizes from `system.parts`. Account separately for other engines, replicas, backups and external storage.
+
+## 22. What should be checked when a user cannot access a table?
+
+Confirm identity, role membership, active/default roles, grants, object scope, host restrictions and the server to which the user connected.
+
+## 23. Can row policies replace application authorization?
+
+No. They are one layer of database-side enforcement and should be combined with application controls, least privilege and security testing.
+
+## 24. Why are host restrictions useful?
+
+They reduce the network locations from which an identity can authenticate, adding a layer of access control.
+
+## 25. What is the safest way to test permissions?
+
+Use a dedicated non-administrator test identity with the same grants, profiles, quota and policy configuration as the intended application user.
+
+---
+
+# Knowledge Assessment
+
+You should be able to perform these tasks independently:
+
+- [ ] Create and inspect databases using the appropriate database engine.
+- [ ] Explain Atomic, Ordinary and Replicated database use cases.
+- [ ] Create, alter, rename and remove tables safely.
+- [ ] Create and manage users with secure authentication.
+- [ ] Create roles and assign role membership.
+- [ ] Grant and revoke table and database privileges.
+- [ ] Explain settings profiles and profile inheritance.
+- [ ] Apply resource limits and quotas.
+- [ ] Inspect active queries and manage connections.
+- [ ] Configure and test row policies.
+- [ ] Measure database and table storage.
+- [ ] Troubleshoot access denied, connection and resource-limit issues.
+- [ ] Produce an access-control review for a production database.
+
+# Recommended Learning Sequence
+
+1. Database and table DDL.
+2. Database engine differences.
+3. User creation and authentication.
+4. Role design and privilege scopes.
+5. GRANT and REVOKE.
+6. Settings profiles and resource restrictions.
+7. Quotas and usage monitoring.
+8. Connection and session administration.
+9. Row policies and tenant isolation.
+10. Storage reporting and operational checklists.
+
+# Official Documentation
+
+Use the documentation matching the installed ClickHouse release:
+
+- [ClickHouse Documentation](https://clickhouse.com/docs)
+- [CREATE DATABASE](https://clickhouse.com/docs/sql-reference/statements/create/database)
+- [CREATE TABLE](https://clickhouse.com/docs/sql-reference/statements/create/table)
+- [Access Control and Account Management](https://clickhouse.com/docs/operations/access-rights)
+- [GRANT](https://clickhouse.com/docs/sql-reference/statements/grant)
+- [CREATE USER](https://clickhouse.com/docs/sql-reference/statements/create/user)
+- [CREATE ROLE](https://clickhouse.com/docs/sql-reference/statements/create/role)
+- [CREATE SETTINGS PROFILE](https://clickhouse.com/docs/sql-reference/statements/create/settings-profile)
+- [CREATE QUOTA](https://clickhouse.com/docs/sql-reference/statements/create/quota)
+- [Row Policies](https://clickhouse.com/docs/operations/access-rights#row-policy-management)
+- [System Tables](https://clickhouse.com/docs/operations/system-tables)
+
+---
+
+**Module 05 complete – Database and User Administration.**
+
+Next recommended module: **Module 06 – ClickHouse Data Types and SQL Fundamentals**, covering numeric, string, date/time, nullable, low-cardinality, array, tuple, map, JSON and other data types, together with expressions, filtering, sorting, aggregation and practical SQL.

@@ -1,0 +1,1499 @@
+---
+title: Module 18 – Cloud and Enterprise ClickHouse
+description: Practical guide to deploying, securing, scaling, monitoring and operating ClickHouse across AWS, Azure, Google Cloud, ClickHouse Cloud and enterprise environments.
+sidebar_position: 18
+---
+
+# Module 18 – Cloud and Enterprise ClickHouse
+
+## Module objectives
+
+After completing this module, you should be able to:
+
+- Understand ClickHouse deployment options on AWS, Azure and Google Cloud.
+- Evaluate ClickHouse Cloud against self-managed deployments.
+- Design compute and storage architecture for cloud analytics.
+- Integrate object storage and understand S3-based storage patterns.
+- Design private cloud networking and secure service connectivity.
+- Apply cloud security and identity-management principles.
+- Plan cloud backup, recovery and disaster recovery.
+- Monitor ClickHouse and its cloud infrastructure.
+- Scale compute and storage based on workload characteristics.
+- Optimize cloud costs without compromising reliability.
+- Design an enterprise ClickHouse architecture with operational controls.
+
+> **Important:** Cloud product names, instance families, regions, storage tiers, networking features, managed-service capabilities and pricing change frequently. Treat provider-specific examples as architecture guidance, not a current price or SKU recommendation. Confirm supported features, limits and pricing with the cloud provider and ClickHouse documentation before deployment.
+
+> **Architecture principle:** Separate the analytical workload requirements from the infrastructure implementation. Define availability, performance, security, data residency, recovery and cost objectives before choosing a cloud or service model.
+
+# 1. ClickHouse on AWS
+
+## 1.1 Deployment choices
+
+ClickHouse on Amazon Web Services can be deployed using several models:
+
+1. ClickHouse Cloud hosted on AWS, where available.
+2. Self-managed ClickHouse on EC2 instances.
+3. Self-managed clusters using EC2 with attached or network storage.
+4. Architectures using Amazon S3 for object storage and data lifecycle.
+5. Container or Kubernetes-based deployments, where operationally justified.
+
+The correct model depends on control requirements, team capability, workload, availability and cost.
+
+## 1.2 Typical self-managed architecture
+
+```text
+                   Applications
+                        |
+                 Load balancer / DNS
+                        |
+              +---------+---------+
+              |                   |
+          CH node A            CH node B
+              |                   |
+        Local / attached     Local / attached
+            storage              storage
+              |                   |
+              +---------+---------+
+                        |
+                 Keeper quorum
+                        |
+                  Amazon S3
+             Backup / object data
+                        |
+             Prometheus / Grafana
+```
+
+This is a conceptual diagram. Actual topology depends on whether the cluster uses local storage, shared object storage, replicated tables or a managed service.
+
+## 1.3 Compute selection
+
+Evaluate EC2 instance families based on:
+- CPU performance and core count.
+- Memory capacity and bandwidth.
+- Local NVMe availability.
+- EBS throughput and IOPS.
+- Network bandwidth.
+- Instance availability in selected zones.
+- Price and purchasing model.
+- Workload shape.
+
+Analytical workloads may be CPU-heavy, memory-heavy, I/O-heavy or mixed. Benchmark using representative queries and data.
+
+## 1.4 Storage choices
+
+| Storage | Potential role | Main consideration |
+|---|---|---|
+| Instance-local NVMe | High-performance local data | Lifecycle and node-loss behavior |
+| EBS | Persistent block storage | IOPS, throughput and cost |
+| S3 | Object data, backups and supported storage tiers | Request latency and object operations |
+| Snapshot-based storage recovery | Infrastructure recovery | Not a substitute for application-consistent backup validation |
+
+Do not assume that every ClickHouse storage policy or table engine has identical behavior on every AWS storage option.
+
+## 1.5 Network design
+
+- Place database nodes in private subnets.
+- Restrict inbound ports to required application and operations networks.
+- Use security groups with least privilege.
+- Use private connectivity for internal services.
+- Plan cross-AZ traffic and latency.
+- Protect Keeper communication.
+- Restrict outbound access to approved object storage and dependencies.
+- Use TLS for client and inter-service traffic as appropriate.
+
+## 1.6 AWS deployment checklist
+
+- [ ] Region and availability-zone strategy selected.
+- [ ] Instance family benchmarked.
+- [ ] Storage performance validated.
+- [ ] Private subnets and security groups configured.
+- [ ] Keeper placement and quorum planned.
+- [ ] IAM roles and policies reviewed.
+- [ ] S3 access scoped to required buckets and prefixes.
+- [ ] Encryption configured.
+- [ ] Monitoring and alerting enabled.
+- [ ] Backup and restore tested.
+- [ ] Cost budgets and alerts configured.
+
+# 2. ClickHouse on Azure
+
+## 2.1 Deployment choices
+
+Common approaches include:
+- ClickHouse Cloud on Azure, where supported.
+- Self-managed ClickHouse on Azure Virtual Machines.
+- Self-managed deployments using Azure managed disks.
+- Object-storage integration using Azure storage services where supported by the selected ClickHouse feature and release.
+- Kubernetes-based deployment where the operating model supports it.
+
+## 2.2 Conceptual architecture
+
+```text
+                  Applications
+                       |
+                Private connectivity
+                       |
+              +--------+--------+
+              |                 |
+          ClickHouse A      ClickHouse B
+              |                 |
+          Managed disks     Managed disks
+              |                 |
+              +--------+--------+
+                       |
+                Keeper quorum
+                       |
+          Object storage / backups
+                       |
+              Monitoring platform
+```
+
+## 2.3 Compute and disk selection
+
+Evaluate:
+- VM CPU and memory characteristics.
+- Disk type and performance limits.
+- Disk caching behavior.
+- Network throughput.
+- Availability-zone support.
+- VM family limits.
+- Disk and snapshot costs.
+
+Do not select a VM based only on vCPU count. Test memory bandwidth, storage latency and network behavior.
+
+## 2.4 Azure networking
+
+Consider:
+- Virtual networks and subnets.
+- Network security groups.
+- Private endpoints where supported by the service.
+- Private DNS.
+- Routing and firewall policy.
+- Site-to-site or point-to-site connectivity.
+- Administrative access paths.
+- Egress control.
+
+## 2.5 Azure operational checklist
+
+- [ ] VM and disk combination benchmarked.
+- [ ] Subnet and NSG rules reviewed.
+- [ ] Private DNS validated.
+- [ ] Identity and secret handling configured.
+- [ ] Storage encryption reviewed.
+- [ ] Backup destination secured.
+- [ ] Monitoring integrated.
+- [ ] Availability-zone and recovery design documented.
+- [ ] Cost and quota limits reviewed.
+
+# 3. ClickHouse on Google Cloud
+
+## 3.1 Deployment choices
+
+Possible models include:
+- ClickHouse Cloud on Google Cloud, where available.
+- Self-managed ClickHouse on Compute Engine.
+- Self-managed deployments with persistent block storage.
+- Object storage integration using Google Cloud Storage where supported by the selected feature and release.
+- Kubernetes-based deployments where appropriate.
+
+## 3.2 Conceptual architecture
+
+```text
+                 Application services
+                         |
+                 Internal load routing
+                         |
+              +----------+----------+
+              |                     |
+          ClickHouse A          ClickHouse B
+              |                     |
+         Persistent disk       Persistent disk
+              |                     |
+              +----------+----------+
+                         |
+                   Keeper quorum
+                         |
+                Object storage
+                 and backups
+                         |
+                Metrics and logs
+```
+
+## 3.3 Compute and storage planning
+
+Evaluate:
+- Machine family and CPU generation.
+- Memory size and bandwidth.
+- Persistent disk type and throughput.
+- Local SSD behavior and lifecycle.
+- Network throughput.
+- Zone placement.
+- Object-storage request and data-transfer costs.
+
+## 3.4 Networking and security
+
+- Use private IP connectivity where practical.
+- Restrict firewall rules.
+- Use service identities and scoped permissions.
+- Avoid long-lived service-account keys where alternatives are available.
+- Apply TLS.
+- Restrict management access.
+- Review egress and cross-zone traffic.
+
+## 3.5 GCP operational checklist
+
+- [ ] Machine type benchmarked.
+- [ ] Persistent storage performance validated.
+- [ ] Zone strategy defined.
+- [ ] VPC and firewall rules reviewed.
+- [ ] Service identity permissions scoped.
+- [ ] Object-storage access tested.
+- [ ] Monitoring and logging configured.
+- [ ] Backup and restore tested.
+- [ ] Quotas and budgets reviewed.
+
+# 4. ClickHouse Cloud
+
+## 4.1 What is ClickHouse Cloud?
+
+ClickHouse Cloud is the managed ClickHouse service. It reduces the amount of infrastructure and database platform management performed by the customer.
+
+The service provides managed capabilities whose exact behavior, availability and configuration depend on cloud provider, service plan and product evolution.
+
+## 4.2 Managed-service responsibilities
+
+A managed service can reduce operational work around:
+- Infrastructure provisioning.
+- Service lifecycle.
+- Platform maintenance.
+- Scaling workflows.
+- Service monitoring and management.
+- Some backup and availability operations.
+
+Customers remain responsible for:
+- Data model and schema design.
+- Query performance.
+- User access and application security.
+- Data governance.
+- Workload management.
+- Cost and consumption.
+- Recovery requirements and validation.
+- Application integration.
+
+## 4.3 Deployment evaluation
+
+Review:
+- Supported cloud and region.
+- Network connectivity model.
+- Service availability and plan.
+- Compute scaling behavior.
+- Storage behavior.
+- Backup and recovery capabilities.
+- Data residency.
+- Access control and identity integration.
+- Observability integration.
+- Cost model and usage metrics.
+
+## 4.4 Service architecture questions
+
+Before production:
+1. How is the service exposed to applications?
+2. Can it use private connectivity?
+3. How are credentials and identities managed?
+4. What are the service-level availability commitments?
+5. How are backups retained and restored?
+6. How does scaling affect performance and cost?
+7. What telemetry is exposed?
+8. What are the region and disaster-recovery options?
+9. What operational tasks remain with the customer?
+
+## 4.5 Managed-service limitations
+
+Do not assume that a managed service provides every capability available in a self-managed installation. Verify:
+- System access restrictions.
+- Configuration limitations.
+- Supported integrations.
+- Extension availability.
+- Network controls.
+- Backup export and restore options.
+- Version and upgrade controls.
+
+# 5. Self-Managed vs Managed ClickHouse
+
+## 5.1 Comparison
+
+| Area | Self-managed | Managed service |
+|---|---|---|
+| Infrastructure control | High | Provider-defined |
+| OS access | Usually available to operator | Generally abstracted |
+| Database configuration | Broad control, subject to support | Service-specific controls |
+| Maintenance | Customer-operated | More platform-managed |
+| Scaling | Designed and operated by customer | Managed workflows may be available |
+| Networking | Customer designs most layers | Service-specific network options |
+| Backup | Customer designs and validates | Provider capabilities plus customer validation |
+| Observability | Customer assembles stack | Service telemetry plus integrations |
+| Responsibility | Larger operations burden | Shared responsibility |
+| Cost model | Infrastructure and operations | Service consumption and plan |
+
+## 5.2 When self-managed may fit
+
+- Need for OS or infrastructure-level control.
+- Specialized deployment constraints.
+- Custom operational integrations.
+- Specific data placement or network requirements.
+- Strong in-house platform engineering capability.
+- Cost model favors self-managed infrastructure at sustained utilization.
+
+## 5.3 When managed may fit
+
+- Reduced infrastructure operations is valuable.
+- Team wants to focus on analytics and data products.
+- Service capabilities meet networking and compliance requirements.
+- Managed scaling and maintenance fit the workload.
+- Service economics are acceptable.
+
+## 5.4 Decision framework
+
+Score each option against:
+- Performance.
+- Availability.
+- Security.
+- Compliance.
+- Control.
+- Operational skill.
+- Recovery.
+- Cost.
+- Vendor dependency.
+- Migration flexibility.
+
+Do not select based on infrastructure price alone. Include engineering time, operational risk and recovery costs.
+
+# 6. Object Storage Integration
+
+## 6.1 Object storage concept
+
+Object storage stores data as objects in buckets or containers rather than exposing a conventional block-device filesystem interface.
+
+It is commonly used for:
+- Backup destinations.
+- Data lake storage.
+- Export and import.
+- Cold or lower-cost data tiers.
+- Data exchange between systems.
+
+## 6.2 ClickHouse integration patterns
+
+Depending on deployment and version, ClickHouse can use object storage through:
+- Table functions.
+- Table engines.
+- Storage policies and disks.
+- Backup destinations.
+- External data workflows.
+
+These features are not interchangeable. Confirm the exact behavior of each integration.
+
+## 6.3 Object storage design
+
+Consider:
+- Bucket or container layout.
+- Prefix naming.
+- Access policy.
+- Encryption.
+- Lifecycle rules.
+- Object versioning.
+- Retention and deletion.
+- Request rate and throughput.
+- Region and data-transfer costs.
+- Recovery and restore time.
+
+## 6.4 Object storage is not automatically a database filesystem
+
+Object storage has different latency and operation semantics from local block storage. Do not treat it as a drop-in replacement for a local disk without a supported ClickHouse storage design.
+
+# 7. S3-Based Storage
+
+## 7.1 Common S3 patterns
+
+- Read data using the S3 table function.
+- Write query results to S3.
+- Store backups in S3.
+- Use supported object-storage disks and storage policies.
+- Exchange datasets with data-lake platforms.
+
+## 7.2 S3 table-function example
+
+Illustrative read:
+
+```sql
+SELECT *
+FROM s3(
+    'https://s3.example.com/analytics/events/*.parquet',
+    'Parquet'
+)
+LIMIT 10;
+```
+
+Exact arguments, credentials and endpoint behavior depend on the provider and ClickHouse version.
+
+## 7.3 S3-backed disk concept
+
+A storage configuration can define an object-storage disk and a storage policy that uses it. Configuration structure and supported options are version-specific.
+
+Illustrative conceptual layout:
+
+```text
+Storage policy: analytics_policy
+       |
+       +---- Hot volume
+       |        |
+       |      Local SSD
+       |
+       +---- Object volume
+                |
+             S3-backed disk
+```
+
+Use the official storage configuration documentation for the actual XML and settings.
+
+## 7.4 S3 permissions
+
+Use scoped permissions for:
+- List bucket or prefix where needed.
+- Read objects.
+- Write objects.
+- Multipart upload operations where required.
+- Delete only where lifecycle or cleanup requires it.
+
+Do not grant broad account-wide storage permissions to a database role.
+
+## 7.5 Performance considerations
+
+- Object request latency.
+- Parallelism.
+- Object size and count.
+- File format.
+- Compression.
+- Network bandwidth.
+- Request throttling.
+- Retry behavior.
+- Cache configuration where supported.
+
+Large numbers of tiny objects can create request overhead. File sizing should match the workload and integration.
+
+# 8. Cloud Deployment Architecture
+
+## 8.1 Architecture requirements
+
+Start with:
+- Ingestion rate.
+- Query concurrency.
+- Data volume and growth.
+- Retention.
+- Query latency objectives.
+- Availability objective.
+- Recovery point objective (RPO).
+- Recovery time objective (RTO).
+- Security and residency.
+- Budget.
+
+## 8.2 Common self-managed cluster pattern
+
+```text
+              Applications / BI / ETL
+                        |
+                 Private network
+                        |
+                Query entry layer
+                        |
+          +-------------+-------------+
+          |             |             |
+       Shard 1        Shard 2       Shard 3
+       +-----+        +-----+       +-----+
+       | A B |        | A B |       | A B |
+       +-----+        +-----+       +-----+
+          |             |             |
+          +-------------+-------------+
+                        |
+                Keeper quorum
+                        |
+              Backup / object store
+                        |
+              Monitoring and logs
+```
+
+The diagram represents three shards with two replicas each as a conceptual topology. Actual replica placement and routing must be designed around failure domains and service behavior.
+
+## 8.3 Separate workload responsibilities
+
+Consider separate pools or services for:
+- Ingestion.
+- Interactive analytics.
+- Batch reporting.
+- Background transformations.
+- Administrative tasks.
+
+Workload isolation may be achieved through service separation, cluster topology, users and settings profiles, or supported compute scaling features.
+
+## 8.4 Failure-domain design
+
+- Avoid placing all replicas in one failure domain.
+- Plan Keeper quorum across suitable independent zones.
+- Understand zone-level network dependencies.
+- Test loss of a node and a zone.
+- Avoid assuming replicas protect against operator error.
+- Maintain independent backups.
+
+## 8.5 Architecture documentation
+
+Record:
+- Logical topology.
+- Physical topology.
+- Shard and replica map.
+- Keeper placement.
+- Network paths.
+- Storage policies.
+- Data retention.
+- Backup destinations.
+- Monitoring endpoints.
+- Security boundaries.
+- Recovery procedures.
+
+# 9. Cloud Networking
+
+## 9.1 Network requirements
+
+ClickHouse cloud deployments need network paths for:
+- Application clients.
+- Native and HTTP interfaces.
+- Inter-node replication.
+- Keeper.
+- Monitoring.
+- Backup and object storage.
+- Administrative access.
+- External data sources.
+
+Use the actual configured ports and protocol settings rather than assuming defaults.
+
+## 9.2 Network segmentation
+
+A typical segmentation model:
+
+```text
+Application subnet
+       |
+       v
+Database access boundary
+       |
+       +---- ClickHouse nodes
+       |
+       +---- Keeper subnet / endpoints
+       |
+       +---- Monitoring subnet
+       |
+       +---- Backup and object storage
+       |
+       +---- Admin access boundary
+```
+
+## 9.3 Connectivity controls
+
+- Private addressing where practical.
+- Firewall allowlists.
+- Security groups or equivalent controls.
+- Private service endpoints where supported.
+- Controlled egress.
+- TLS.
+- DNS and service discovery.
+- Time synchronization.
+- Network observability.
+
+## 9.4 Latency and bandwidth
+
+Network performance affects:
+- Replication.
+- Distributed queries.
+- Remote reads.
+- Object storage.
+- Ingestion.
+- Backup and restore.
+
+Measure latency and throughput between actual nodes and dependencies. Cross-region traffic can increase latency and cost.
+
+## 9.5 Troubleshooting commands
+
+```bash
+ip route
+ip addr
+ss -lntp
+getent hosts clickhouse.example.internal
+```
+
+Test connectivity to an approved endpoint:
+
+```bash
+nc -vz clickhouse.example.internal 9000
+```
+
+Use the correct port and only test systems you are authorized to access.
+
+# 10. Cloud Security
+
+## 10.1 Shared responsibility
+
+In cloud environments, security responsibilities are shared between the cloud provider, managed-service provider and customer.
+
+The exact responsibility boundary differs by service.
+
+## 10.2 Identity and access
+
+- Use dedicated service identities.
+- Apply least privilege.
+- Avoid shared administrator accounts.
+- Use short-lived credentials where possible.
+- Rotate secrets.
+- Review role assignments.
+- Separate human and application access.
+- Audit privileged actions.
+
+## 10.3 Network security
+
+- Avoid public exposure unless explicitly required.
+- Restrict database ports.
+- Use private connectivity.
+- Enforce TLS.
+- Protect Keeper and internal endpoints.
+- Restrict outbound traffic.
+- Monitor access attempts.
+
+## 10.4 Data security
+
+- Encrypt data in transit.
+- Encrypt storage and backups.
+- Protect encryption keys.
+- Define data classification.
+- Apply retention and deletion policies.
+- Control exports.
+- Audit sensitive data access.
+- Consider masking or tokenization where required.
+
+## 10.5 Secrets management
+
+Use a cloud secret manager or approved enterprise vault for:
+- Database passwords.
+- API credentials.
+- Object-storage credentials.
+- TLS private keys.
+- Automation tokens.
+
+Do not store secrets in:
+- Git repositories.
+- Plain-text Terraform variables.
+- Ansible inventory.
+- Shell history.
+- Unprotected environment files.
+- Logs or command-line arguments.
+
+## 10.6 Security review checklist
+
+- [ ] Identity roles reviewed.
+- [ ] Admin access restricted.
+- [ ] Network exposure minimized.
+- [ ] TLS configured.
+- [ ] Encryption at rest enabled where required.
+- [ ] Backup encryption validated.
+- [ ] Secrets managed centrally.
+- [ ] Audit logging enabled.
+- [ ] Data residency confirmed.
+- [ ] Vulnerability and patch process defined.
+
+# 11. Cloud Backup and Recovery
+
+## 11.1 Backup strategy
+
+A cloud backup strategy should define:
+- Backup scope.
+- Frequency.
+- Retention.
+- Destination.
+- Encryption.
+- Immutability or deletion protection where required.
+- Cross-account or cross-project isolation.
+- Cross-region strategy.
+- Restore procedure.
+- Validation schedule.
+
+## 11.2 Backup layers
+
+Potential backup layers include:
+- ClickHouse-native backups.
+- Object-storage backup destinations.
+- Provider snapshots for supported infrastructure components.
+- Configuration and infrastructure definitions.
+- Keeper and coordination metadata, where relevant.
+- Certificates and secret recovery procedures.
+
+Do not assume a database backup includes every external dependency, configuration file, secret or coordination-system state.
+
+## 11.3 Replication versus backup
+
+| Replication | Backup |
+|---|---|
+| Supports availability and data copies | Supports recovery from historical states |
+| Replicates changes | Preserves selected recovery points |
+| Can replicate accidental deletion | Can restore earlier data if retained |
+| Depends on cluster topology | Depends on backup and restore design |
+
+Replication is not a substitute for backup.
+
+## 11.4 RPO and RTO
+
+- **RPO:** Maximum acceptable data loss measured in time.
+- **RTO:** Maximum acceptable recovery duration.
+
+Example targets must be set by the business, not guessed by the DBA.
+
+## 11.5 Recovery testing
+
+A recovery test should:
+1. Select a documented recovery point.
+2. Confirm backup dependencies.
+3. Provision an isolated target.
+4. Restore using supported procedures.
+5. Validate databases and tables.
+6. Validate row counts and business checks.
+7. Validate users, grants and required configuration.
+8. Measure recovery time.
+9. Record gaps and corrective actions.
+
+## 11.6 Cloud disaster recovery patterns
+
+- Same-region restore to replacement compute.
+- Cross-zone recovery.
+- Cross-region backup and restore.
+- Standby environment.
+- Replicated secondary environment, with independent backups.
+
+Select a pattern based on RPO, RTO, data residency and cost.
+
+# 12. Cloud Monitoring
+
+## 12.1 Monitoring layers
+
+A cloud ClickHouse platform needs visibility into:
+- ClickHouse SQL and server metrics.
+- Host or service resource metrics.
+- Cloud compute and storage metrics.
+- Network metrics.
+- Object-storage operations.
+- Backup job results.
+- Billing and usage.
+- Security and audit events.
+
+## 12.2 Database metrics
+
+Monitor:
+- Query throughput and latency.
+- Failed queries.
+- Active queries.
+- Memory use.
+- Parts and merges.
+- Mutations.
+- Replication queues.
+- Keeper health.
+- Disk usage.
+
+## 12.3 Infrastructure metrics
+
+Monitor:
+- CPU utilization and throttling.
+- Available memory.
+- Disk latency and throughput.
+- Disk capacity.
+- Network throughput and errors.
+- VM health.
+- Object-storage request failures.
+- Service availability.
+
+## 12.4 Cloud monitoring integration
+
+Depending on the deployment:
+- Export metrics to Prometheus.
+- Use Grafana for dashboards.
+- Integrate with provider-native monitoring.
+- Centralize logs.
+- Route alerts to an operations platform.
+
+Do not assume that provider metrics replace ClickHouse system-table and query-level observability.
+
+## 12.5 Monitoring dashboard layout
+
+1. Service and cluster health.
+2. Query latency and throughput.
+3. CPU and memory.
+4. Disk and object storage.
+5. Replication and Keeper.
+6. Merge and mutation activity.
+7. Network.
+8. Backup freshness.
+9. Cloud cost and usage.
+10. Security events.
+
+# 13. Cloud Scaling
+
+## 13.1 Scaling dimensions
+
+ClickHouse scaling may involve:
+- Vertical compute scaling.
+- Adding replicas.
+- Adding shards.
+- Scaling storage.
+- Separating compute and storage where supported.
+- Isolating workloads.
+- Adjusting query concurrency.
+
+These actions solve different bottlenecks.
+
+## 13.2 Vertical scaling
+
+Increase compute or memory capacity when:
+- CPU is consistently saturated.
+- Memory capacity is insufficient.
+- Query working sets exceed available memory.
+- Current instance limits are reached.
+
+Validate whether the bottleneck is actually compute or memory before resizing.
+
+## 13.3 Horizontal scaling
+
+Adding replicas can improve read capacity and availability depending on routing and workload. Adding shards can increase distributed data and compute capacity but requires careful data distribution and migration planning.
+
+Adding a shard does not automatically redistribute existing data in every deployment model.
+
+## 13.4 Scale-out planning
+
+Before scaling:
+1. Identify the bottleneck.
+2. Measure current utilization.
+3. Review query patterns.
+4. Review data distribution.
+5. Estimate network and storage effects.
+6. Plan migration or rebalancing.
+7. Validate application routing.
+8. Test failure behavior.
+9. Compare cost and performance.
+
+## 13.5 Scaling risks
+
+- Uneven shard distribution.
+- Network bottlenecks.
+- Cross-zone traffic cost.
+- More replicas to operate.
+- Rebalancing overhead.
+- Query fan-out.
+- Increased coordination complexity.
+- Unexpected cost growth.
+
+## 13.6 Managed compute scaling
+
+For managed services, understand:
+- Scaling triggers.
+- Minimum and maximum compute.
+- Scale-up and scale-down delay.
+- Workload interruption behavior.
+- Storage and compute billing.
+- Limits and quotas.
+- Concurrency behavior during transitions.
+
+Verify current service behavior rather than assuming automatic scaling is instantaneous.
+
+# 14. Cloud Cost Optimization
+
+## 14.1 Cost categories
+
+Typical cost areas:
+- Compute.
+- Block storage.
+- Object storage.
+- Backup retention.
+- Network transfer.
+- Load balancers.
+- Monitoring and logging.
+- Managed-service consumption.
+- Support and operations.
+
+## 14.2 Cost optimization process
+
+1. Establish a workload and cost baseline.
+2. Attribute cost to environments and workloads.
+3. Identify idle or underutilized capacity.
+4. Optimize query design.
+5. Optimize data retention and compression.
+6. Review storage tiers.
+7. Reduce unnecessary data movement.
+8. Right-size compute.
+9. Review backup retention.
+10. Measure cost after each change.
+
+## 14.3 Compute optimization
+
+- Right-size nodes based on real benchmarks.
+- Avoid oversized idle clusters.
+- Use workload scheduling where appropriate.
+- Reduce inefficient queries.
+- Review concurrency and memory settings.
+- Use suitable purchasing commitments only when usage is predictable.
+
+## 14.4 Storage optimization
+
+- Apply data retention policies.
+- Use compression appropriately.
+- Review duplicate datasets.
+- Separate hot and cold data where supported.
+- Remove obsolete backups only after dependency review.
+- Avoid excessive tiny objects.
+- Monitor inactive and temporary data.
+
+## 14.5 Network cost optimization
+
+- Keep high-volume communication within suitable regions and zones.
+- Avoid unnecessary cross-region query traffic.
+- Reduce repeated object reads where appropriate.
+- Review backup replication frequency.
+- Measure data-transfer charges.
+
+## 14.6 Cost governance
+
+Use:
+- Resource tags or labels.
+- Environment separation.
+- Budgets and alerts.
+- Monthly cost review.
+- Per-workload attribution.
+- Capacity forecasts.
+- Approved exception process.
+
+Never optimize cost by reducing required redundancy or backup retention without an explicit risk review.
+
+# 15. Enterprise Deployment Architecture
+
+## 15.1 Enterprise requirements
+
+Enterprise ClickHouse environments often need:
+- High availability.
+- Disaster recovery.
+- Identity integration.
+- Network segmentation.
+- Data governance.
+- Auditability.
+- Capacity management.
+- Centralized monitoring.
+- Change management.
+- Release management.
+- Support and escalation.
+- Cost accountability.
+
+## 15.2 Reference enterprise architecture
+
+```text
+                 Enterprise applications
+                           |
+                    API / BI / ETL
+                           |
+                 Private access layer
+                           |
+                 Query routing layer
+                           |
+            +--------------+--------------+
+            |              |              |
+          Shard 1        Shard 2        Shard N
+         +------+       +------+       +------+
+         | R1 R2|       | R1 R2|       | R1 R2|
+         +------+       +------+       +------+
+            |              |              |
+            +--------------+--------------+
+                           |
+                    Keeper quorum
+                           |
+          +----------------+----------------+
+          |                                 |
+    Object storage                    Backup platform
+          |                                 |
+          +----------------+----------------+
+                           |
+                Monitoring and logging
+                           |
+            Prometheus / Grafana / SIEM
+                           |
+              Alerting and incident process
+```
+
+This is a logical reference. A production topology must be mapped to cloud failure domains and ClickHouse deployment capabilities.
+
+## 15.3 Environment separation
+
+Maintain separate:
+- Development.
+- Testing.
+- Staging.
+- Production.
+- Disaster recovery.
+
+Avoid sharing production credentials or unrestricted network access with lower environments.
+
+## 15.4 Availability design
+
+Define:
+- Node failure behavior.
+- Replica placement.
+- Shard failure behavior.
+- Keeper quorum.
+- Zone outage response.
+- Regional recovery.
+- Client retry and routing.
+- Maintenance procedure.
+
+## 15.5 Data governance
+
+Define:
+- Data ownership.
+- Classification.
+- Access policy.
+- Retention.
+- Data deletion.
+- Export approval.
+- Audit.
+- Residency.
+- Encryption and key ownership.
+
+## 15.6 Enterprise change management
+
+A production change should have:
+- Request and owner.
+- Technical review.
+- Risk assessment.
+- Test evidence.
+- Approval.
+- Deployment plan.
+- Rollback or forward-recovery plan.
+- Post-change verification.
+- Audit record.
+
+## 15.7 Enterprise readiness checklist
+
+- [ ] Architecture approved.
+- [ ] Workload sizing benchmarked.
+- [ ] Availability and failure domains reviewed.
+- [ ] Keeper topology validated.
+- [ ] Storage and retention designed.
+- [ ] Network segmentation implemented.
+- [ ] Identity and access controls reviewed.
+- [ ] Encryption and key management configured.
+- [ ] Backup and restore tested.
+- [ ] Disaster recovery exercised.
+- [ ] Monitoring and alerting operational.
+- [ ] Logs centralized.
+- [ ] Capacity and cost reviews scheduled.
+- [ ] Runbooks and escalation paths approved.
+- [ ] Upgrade and patch process documented.
+
+---
+
+# Practical Cloud and Enterprise DBA Labs
+
+Perform these labs in a sandbox or non-production environment. Cloud resources can incur charges; use budgets, short-lived resources and cleanup plans.
+
+## Lab 1 – Compare cloud deployment options
+
+Document a self-managed VM deployment and a managed ClickHouse deployment on one provider.
+
+**Expected outcome:** A decision matrix covering control, operations, networking, recovery and cost.
+
+## Lab 2 – Design AWS architecture
+
+Select a region, compute family, storage pattern, subnet model and Keeper placement for a test workload.
+
+**Expected outcome:** An AWS architecture diagram and deployment checklist.
+
+## Lab 3 – Design Azure architecture
+
+Map compute, managed disks, virtual network, security groups, private DNS and backup destinations.
+
+**Expected outcome:** An Azure deployment design.
+
+## Lab 4 – Design Google Cloud architecture
+
+Map Compute Engine, persistent storage, VPC, firewall, service identity and object-storage access.
+
+**Expected outcome:** A GCP deployment design.
+
+## Lab 5 – Evaluate ClickHouse Cloud
+
+Review a service configuration and document network access, scaling, backups, monitoring, regions and responsibility boundaries.
+
+**Expected outcome:** A managed-service readiness assessment.
+
+## Lab 6 – Compare self-managed and managed
+
+Score both models against a defined workload, team skill, compliance requirements and recovery objectives.
+
+**Expected outcome:** A justified deployment recommendation.
+
+## Lab 7 – Read an object-storage dataset
+
+Use a supported ClickHouse table function to inspect a test Parquet dataset in object storage.
+
+**Expected outcome:** A successful external data read and documented access policy.
+
+## Lab 8 – Design an S3-backed storage policy
+
+Review the current ClickHouse version's object-storage disk documentation and design a hot/object storage policy.
+
+**Expected outcome:** A validated configuration proposal, not a production rollout.
+
+## Lab 9 – Test private networking
+
+From an approved test host, validate DNS, route, firewall and TLS connectivity to ClickHouse.
+
+**Expected outcome:** A network connectivity report.
+
+## Lab 10 – Review cloud identity permissions
+
+Create a least-privilege access matrix for ClickHouse nodes, backup jobs and object-storage access.
+
+**Expected outcome:** A reviewed identity and permissions design.
+
+## Lab 11 – Design backup and recovery
+
+Set business-defined RPO and RTO targets and map backup, retention, encryption and restore steps.
+
+**Expected outcome:** A recovery architecture.
+
+## Lab 12 – Perform a restore exercise
+
+Restore a test backup to an isolated environment and record actual recovery time and validation results.
+
+**Expected outcome:** A recovery test report.
+
+## Lab 13 – Build a cloud monitoring dashboard
+
+Combine ClickHouse metrics and cloud infrastructure metrics in one operational view.
+
+**Expected outcome:** A dashboard with database and infrastructure context.
+
+## Lab 14 – Plan horizontal scaling
+
+Use a workload bottleneck report to decide whether a replica, shard or larger node is appropriate.
+
+**Expected outcome:** A scale-out decision document.
+
+## Lab 15 – Perform a cost review
+
+Classify compute, storage, network, backup and monitoring cost drivers.
+
+**Expected outcome:** A prioritized cost-optimization plan.
+
+## Lab 16 – Design an enterprise deployment
+
+Create a logical architecture with environments, network boundaries, shards, replicas, Keeper, backup, monitoring and DR.
+
+**Expected outcome:** An enterprise architecture document.
+
+## Lab 17 – Create a production readiness review
+
+Review security, availability, operations, monitoring, backup, cost and change-management controls.
+
+**Expected outcome:** A production readiness checklist with owners and evidence.
+
+## Lab 18 – Run a failure-domain tabletop exercise
+
+Simulate a node, zone and regional failure on paper. Identify service impact and recovery steps.
+
+**Expected outcome:** A documented failure response and gap list.
+
+---
+
+# Production Cloud Checklist
+
+## Architecture
+
+- [ ] Workload requirements documented.
+- [ ] Cloud and deployment model selected.
+- [ ] Compute benchmarked.
+- [ ] Storage performance validated.
+- [ ] Shard and replica layout documented.
+- [ ] Keeper placement reviewed.
+- [ ] Failure domains considered.
+- [ ] Scaling strategy defined.
+
+## Networking
+
+- [ ] Private access preferred where practical.
+- [ ] Firewall rules minimized.
+- [ ] DNS and service discovery tested.
+- [ ] TLS enabled.
+- [ ] Inter-node connectivity validated.
+- [ ] Object-storage access restricted.
+- [ ] Cross-zone and cross-region traffic understood.
+
+## Security
+
+- [ ] Shared responsibility documented.
+- [ ] IAM least privilege applied.
+- [ ] Secrets stored securely.
+- [ ] Encryption in transit and at rest reviewed.
+- [ ] Key ownership and rotation defined.
+- [ ] Audit logs enabled.
+- [ ] Data residency validated.
+
+## Backup and recovery
+
+- [ ] Backup scope documented.
+- [ ] Backup destination protected.
+- [ ] Retention and dependencies understood.
+- [ ] RPO and RTO approved.
+- [ ] Restore tested.
+- [ ] Cross-region recovery considered.
+- [ ] Recovery evidence retained.
+
+## Monitoring and operations
+
+- [ ] Database and infrastructure metrics collected.
+- [ ] Dashboards available.
+- [ ] Alerts tested.
+- [ ] Logs centralized.
+- [ ] Runbooks approved.
+- [ ] Capacity review scheduled.
+- [ ] Upgrade process documented.
+
+## Cost
+
+- [ ] Budgets configured.
+- [ ] Workloads attributed.
+- [ ] Compute right-sized.
+- [ ] Storage lifecycle reviewed.
+- [ ] Data transfer reviewed.
+- [ ] Backup retention reviewed.
+- [ ] Cost optimization changes risk-assessed.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What are the main ways to deploy ClickHouse in the cloud?
+
+Use a managed ClickHouse service or operate ClickHouse yourself on cloud compute, with appropriate storage, networking, security and monitoring.
+
+## 2. What should you evaluate when selecting an AWS instance?
+
+CPU, memory, local or attached storage, network bandwidth, availability, workload performance and total cost.
+
+## 3. What is the role of S3 in a ClickHouse architecture?
+
+It can support backups, data exchange, object-storage table functions and supported storage configurations.
+
+## 4. Is S3 the same as a local disk?
+
+No. Object storage has different access and latency semantics. Use a supported ClickHouse integration rather than treating it as a generic local filesystem.
+
+## 5. What should you evaluate for Azure VM storage?
+
+Disk type, IOPS, throughput, latency, caching, capacity and cost.
+
+## 6. What should you evaluate for Google Cloud compute?
+
+CPU and memory characteristics, storage performance, network throughput, zone placement and cost.
+
+## 7. What is ClickHouse Cloud?
+
+A managed ClickHouse service that reduces the customer's responsibility for some infrastructure and platform operations.
+
+## 8. Does a managed ClickHouse service eliminate DBA responsibilities?
+
+No. Data modeling, query optimization, access, governance, workload management, cost and recovery validation remain important.
+
+## 9. What is the main difference between self-managed and managed ClickHouse?
+
+Self-managed provides more infrastructure control but requires more operational responsibility. Managed services abstract more platform operations but impose service-specific capabilities and limits.
+
+## 10. What is object storage?
+
+A storage model in which data is stored as objects in buckets or containers, commonly used for backups and data-lake workflows.
+
+## 11. Why is object storage useful?
+
+It can provide durable, scalable storage for backups and datasets, but access patterns, request costs and latency must be considered.
+
+## 12. What is an S3 table function?
+
+A ClickHouse table function that can read from or write to supported S3-compatible object storage.
+
+## 13. What is a cloud availability zone?
+
+A distinct failure domain within a cloud region, designed to reduce correlated infrastructure failures.
+
+## 14. Why distribute replicas across failure domains?
+
+To reduce the chance that a single zone-level failure removes all copies of a shard.
+
+## 15. Why is Keeper placement important?
+
+Keeper supports coordination functions for relevant ClickHouse cluster features. Its quorum and network availability must be designed for the intended failure model.
+
+## 16. What should be considered in cloud networking?
+
+Private access, firewall policy, DNS, TLS, inter-node traffic, Keeper connectivity, monitoring, object storage and data-transfer costs.
+
+## 17. What is the shared responsibility model?
+
+It defines which security and operational controls are handled by the cloud provider or managed-service provider and which remain the customer's responsibility.
+
+## 18. Why use cloud IAM roles?
+
+They provide controlled identity-based access to cloud resources and can reduce reliance on long-lived static credentials.
+
+## 19. Why should secrets not be stored in Git?
+
+Repository history and copies can expose secrets. Use a secret manager and rotate any credential that has been exposed.
+
+## 20. What should a cloud backup strategy include?
+
+Scope, frequency, retention, encryption, destination, dependency management, recovery objectives and tested restore procedures.
+
+## 21. Is replication a backup?
+
+No. Replication supports availability and data copies, but it can also replicate accidental changes or deletions.
+
+## 22. What is RPO?
+
+Recovery Point Objective: the maximum acceptable amount of data loss expressed as a time interval.
+
+## 23. What is RTO?
+
+Recovery Time Objective: the target maximum time to restore a service after an incident.
+
+## 24. Why test restores?
+
+A backup that has not been restored and validated may not provide a usable recovery point.
+
+## 25. What should cloud monitoring include?
+
+ClickHouse metrics, infrastructure metrics, network, storage, backups, logs, security events and cost information.
+
+## 26. What is vertical scaling?
+
+Increasing the capacity of an individual compute node, such as CPU or memory.
+
+## 27. What is horizontal scaling?
+
+Adding nodes or replicas, or adding shards to increase capacity or availability according to the architecture.
+
+## 28. Does adding a shard automatically rebalance existing ClickHouse data?
+
+Not necessarily. Existing data movement and shard rebalancing require a planned procedure appropriate to the deployment.
+
+## 29. What are common cloud cost drivers?
+
+Compute, block and object storage, data transfer, backup retention, monitoring and managed-service consumption.
+
+## 30. How can query optimization reduce cloud costs?
+
+Reducing unnecessary reads, CPU, memory and data movement can lower the compute capacity required for a workload.
+
+## 31. Why should cross-region traffic be reviewed?
+
+It can increase latency and incur data-transfer charges.
+
+## 32. What is enterprise deployment architecture?
+
+A design that combines workload topology, availability, security, governance, monitoring, backup, recovery and operational processes.
+
+## 33. Why separate development, staging and production?
+
+Environment separation reduces accidental production impact and provides a controlled place to validate changes.
+
+## 34. What is a failure domain?
+
+A set of infrastructure components that may fail together, such as a node, rack, zone or region.
+
+## 35. What should be included in production readiness?
+
+Validated architecture, capacity, security, network, backup, recovery, monitoring, runbooks, change management and cost governance.
+
+---
+
+# Knowledge Assessment
+
+You should be able to:
+
+- [ ] Explain ClickHouse deployment options on AWS, Azure and Google Cloud.
+- [ ] Describe ClickHouse Cloud and its responsibility boundaries.
+- [ ] Compare managed and self-managed deployments.
+- [ ] Design object-storage integration.
+- [ ] Explain S3-based storage patterns.
+- [ ] Design cloud networking and security.
+- [ ] Plan backup, restore and disaster recovery.
+- [ ] Monitor database and infrastructure layers.
+- [ ] Plan vertical and horizontal scaling.
+- [ ] Identify major cloud cost drivers.
+- [ ] Design an enterprise ClickHouse deployment.
+- [ ] Produce a production readiness review.
+
+# Recommended Learning Sequence
+
+1. Compare AWS, Azure and Google Cloud deployment models.
+2. Understand ClickHouse Cloud capabilities and limitations.
+3. Evaluate managed versus self-managed responsibilities.
+4. Learn object-storage and S3 integration patterns.
+5. Design private networking and access boundaries.
+6. Build a cloud security and identity model.
+7. Design backup, restore and disaster recovery.
+8. Integrate database and infrastructure monitoring.
+9. Learn scaling options and data movement implications.
+10. Perform a cloud cost review.
+11. Design an enterprise reference architecture.
+12. Complete a production readiness and failure-domain review.
+
+# Official Documentation
+
+Use the current documentation for the selected provider and ClickHouse release:
+
+## ClickHouse
+
+- [ClickHouse Documentation](https://clickhouse.com/docs)
+- [ClickHouse Cloud](https://clickhouse.com/cloud)
+- [ClickHouse Cloud Documentation](https://clickhouse.com/docs/cloud)
+- [ClickHouse Deployment and Operations](https://clickhouse.com/docs/operations)
+- [ClickHouse S3 Table Function](https://clickhouse.com/docs/sql-reference/table-functions/s3)
+- [ClickHouse Storage Configuration](https://clickhouse.com/docs/operations/storing-data)
+
+## Amazon Web Services
+
+- [Amazon EC2](https://docs.aws.amazon.com/ec2/)
+- [Amazon EBS](https://docs.aws.amazon.com/ebs/)
+- [Amazon S3](https://docs.aws.amazon.com/s3/)
+- [AWS IAM](https://docs.aws.amazon.com/iam/)
+- [Amazon VPC](https://docs.aws.amazon.com/vpc/)
+- [AWS Well-Architected Framework](https://docs.aws.amazon.com/wellarchitected/latest/framework/welcome.html)
+
+## Microsoft Azure
+
+- [Azure Virtual Machines](https://learn.microsoft.com/azure/virtual-machines/)
+- [Azure Managed Disks](https://learn.microsoft.com/azure/virtual-machines/managed-disks-overview)
+- [Azure Storage](https://learn.microsoft.com/azure/storage/)
+- [Azure Virtual Network](https://learn.microsoft.com/azure/virtual-network/)
+- [Azure Well-Architected Framework](https://learn.microsoft.com/azure/well-architected/)
+
+## Google Cloud
+
+- [Compute Engine](https://cloud.google.com/compute/docs)
+- [Cloud Storage](https://cloud.google.com/storage/docs)
+- [Virtual Private Cloud](https://cloud.google.com/vpc/docs)
+- [Google Cloud IAM](https://cloud.google.com/iam/docs)
+- [Google Cloud Architecture Framework](https://cloud.google.com/architecture/framework)
+
+---
+
+**Module 18 complete – Cloud and Enterprise ClickHouse.**
+
+Next recommended module: **Module 19 – ClickHouse Advanced Troubleshooting and Real-World DBA Scenarios**, covering production incidents, query bottlenecks, replication failures, Keeper problems, storage pressure, data corruption response, recovery exercises and root-cause analysis.

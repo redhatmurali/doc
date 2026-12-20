@@ -1,0 +1,1428 @@
+---
+title: VMware vSphere – Complete Practical Guide
+description: Practical reference for vSphere architecture, ESXi, vCenter, networking, storage, clusters, vMotion, HA, DRS, security, monitoring and operations.
+sidebar_position: 1
+---
+
+# VMware vSphere – Complete Practical Guide
+
+## 1. Introduction
+
+**VMware vSphere** is an enterprise virtualization platform used to run and manage virtual machines across physical servers. Its core components include the ESXi hypervisor and vCenter Server, with additional capabilities for networking, storage, availability, resource scheduling, lifecycle management and operations.
+
+The exact product packaging, feature availability, licensing and deployment options depend on the VMware/Broadcom portfolio and the version in use. Always confirm current entitlements and compatibility before designing or upgrading an environment.
+
+### Main components
+
+| Component | Responsibility |
+| --- | --- |
+| ESXi | Bare-metal hypervisor installed on physical servers |
+| vCenter Server | Central management for multiple ESXi hosts and inventory |
+| vSphere Client | Browser-based administration interface |
+| vSphere Cluster | Groups ESXi hosts for shared management and cluster services |
+| vMotion | Moves a running VM's execution between compatible hosts |
+| Storage vMotion | Moves VM storage between supported datastores |
+| vSphere HA | Restarts protected VMs after qualifying host failures |
+| Distributed Resource Scheduler (DRS) | Balances VM placement and resource usage across a cluster |
+| vSphere Distributed Switch (VDS) | Centrally managed virtual switching across hosts |
+| vSphere Lifecycle Manager | Manages host images, baselines and lifecycle operations |
+| vSAN | Software-defined storage using eligible host devices |
+| VMware Tools | Guest integration drivers and services |
+
+### What vSphere is not
+
+- It is not a backup product by itself.
+- HA does not guarantee application-level availability.
+- vMotion does not remove all hardware, network or storage compatibility requirements.
+- A datastore is not automatically redundant because it is shared.
+- A vCenter Server is not the same component as an ESXi host.
+
+## 2. Architecture
+
+### Physical and management layers
+
+A typical deployment contains:
+
+1. Physical servers with supported CPUs, memory, NICs and storage controllers.
+2. ESXi installed directly on each server.
+3. Shared or host-local datastores for VM files.
+4. Physical switching and routing.
+5. vCenter Server for centralized management.
+6. Clusters and resource pools for compute organization.
+7. Backup and monitoring systems outside the hypervisor failure domain.
+
+### High-level architecture
+
+```text
+                 Administrators
+                       |
+                  vSphere Client
+                       |
+                +------v------+
+                | vCenter     |
+                | Server      |
+                +------+------+
+                       |
+             +---------+---------+
+             |                   |
+        +----v-----+        +----v-----+
+        | ESXi 01  |        | ESXi 02  |
+        | VM       |        | VM       |
+        | VM       |        | VM       |
+        +----+-----+        +----+-----+
+             |                   |
+             +---------+---------+
+                       |
+              Shared storage / vSAN
+                       |
+                 Physical network
+```
+
+### ESXi host
+
+An ESXi host is the physical server running the hypervisor. It provides CPU, memory, storage and networking resources to guest VMs.
+
+### vCenter Server
+
+vCenter provides centralized inventory, permissions, cluster management, host lifecycle operations, alarms, templates and APIs. ESXi hosts can be managed directly without vCenter, but many cluster and centralized capabilities require vCenter.
+
+### vSphere Client
+
+The vSphere Client is the web interface used to connect to vCenter or, for supported operations, directly to an ESXi host.
+
+## 3. Plan the environment
+
+Before installation, define:
+
+- vSphere release and supported deployment model.
+- Current product entitlement and licensing.
+- Server make/model and firmware.
+- CPU generation and feature compatibility.
+- RAM capacity and NUMA layout.
+- NIC models, speeds and physical switch design.
+- Storage controller and disk compatibility.
+- Management, vMotion, storage and VM networks.
+- DNS, NTP and IP addressing.
+- vCenter Server sizing and availability.
+- Backup, recovery and monitoring requirements.
+- Security zones and administrative roles.
+- Upgrade and lifecycle strategy.
+
+### Example lab addressing
+
+| System | Example address | Role |
+| --- | --- | --- |
+| ESXi01 | `192.0.2.11` | Hypervisor host |
+| ESXi02 | `192.0.2.12` | Hypervisor host |
+| vCenter | `192.0.2.20` | Central management |
+| NAS01 | `198.51.100.10` | NFS/iSCSI lab storage |
+| VM network | `203.0.113.0/24` | Test guests |
+
+These are reserved documentation ranges. Replace them with your actual lab subnet.
+
+## 4. Hardware compatibility
+
+### CPU
+
+Check:
+
+- Supported Intel or AMD CPU model.
+- Virtualization extensions.
+- CPU feature compatibility across cluster hosts.
+- NUMA topology.
+- Core count and frequency.
+- Hardware lifecycle and firmware support.
+
+### Memory
+
+Plan memory for:
+
+- ESXi overhead.
+- Guest VM allocations.
+- vCenter Server appliance.
+- Host services and agents.
+- vSAN memory requirements if used.
+- Workload growth and failover headroom.
+
+Avoid sizing a cluster so tightly that a single host failure leaves insufficient memory to run critical VMs.
+
+### Network adapters
+
+Validate NIC models and drivers against the VMware/Broadcom compatibility resources for the target release. Confirm firmware, link speed, transceiver and switch support.
+
+### Storage controllers and devices
+
+Check controller mode, driver, firmware and device support. Confirm whether the design uses local RAID, direct-attached devices, SAN, NAS or vSAN.
+
+Do not assume that a storage controller supported by one ESXi release is supported by every later release.
+
+## 5. DNS, NTP and network prerequisites
+
+### DNS
+
+Configure forward and reverse DNS for:
+
+- ESXi host management names.
+- vCenter Server FQDN.
+- Storage endpoints where applicable.
+- Other infrastructure services.
+
+Use stable hostnames and avoid changing them after deployment without following the supported procedure.
+
+Validate:
+
+```bash
+nslookup esxi01.example.net
+nslookup vcenter.example.net
+```
+
+Use the DNS tools available in the management environment.
+
+### NTP
+
+Time synchronization is important for authentication, certificates, logs and cluster operations.
+
+Configure reliable NTP sources on ESXi and the vCenter appliance according to the deployment design. Confirm that all infrastructure components use consistent time sources.
+
+### Network separation
+
+Plan separate logical networks for:
+
+- ESXi management.
+- vMotion.
+- Storage traffic (NFS, iSCSI, NVMe/TCP or other supported protocols).
+- VM production traffic.
+- Backup.
+- Fault-tolerant logging or other specialized traffic where required.
+- vSAN, if deployed.
+
+These networks may use separate physical adapters, VLANs or both. The right design depends on traffic volume, security and failure-domain requirements.
+
+## 6. Install ESXi
+
+### Preparation
+
+1. Select a supported ESXi release.
+2. Review release notes and hardware compatibility.
+3. Obtain installation media from the authorized source.
+4. Verify image integrity.
+5. Configure BIOS/UEFI virtualization and boot settings.
+6. Configure storage controller mode.
+7. Plan boot media and persistent scratch/logging requirements.
+8. Connect management NICs to the intended switch ports.
+9. Record the management IP, gateway, DNS and hostname.
+
+### Installation overview
+
+1. Boot the server from the ESXi installer.
+2. Select the installation target.
+3. Confirm keyboard and root credentials.
+4. Complete the installation.
+5. Reboot.
+6. Use the Direct Console User Interface (DCUI) to configure management networking.
+7. Validate connectivity from the management workstation.
+
+The installer workflow and boot-device requirements can change by release. Follow the matching installation guide.
+
+### DCUI configuration
+
+The DCUI provides local console access for:
+
+- Management network configuration.
+- VLAN configuration for management.
+- IPv4/IPv6 settings.
+- DNS and hostname.
+- NTP/service settings where exposed.
+- Troubleshooting and management agents.
+
+### Verify host access
+
+Open the host management address in a browser using the supported HTTPS interface. Confirm certificate identity and access controls.
+
+## 7. ESXi host management
+
+### Host Client
+
+The ESXi Host Client provides direct management of one host. It is useful for initial configuration and recovery when vCenter is unavailable.
+
+### Common host tasks
+
+- Configure management networking.
+- Configure VMkernel adapters.
+- Add datastores.
+- Create standard virtual switches.
+- Upload installation ISOs.
+- Create and operate VMs.
+- Review hardware health and events.
+- Manage local users and services.
+- Configure syslog and NTP.
+
+### ESXi Shell and SSH
+
+Enable ESXi Shell or SSH only when needed. Restrict access and disable them when not required.
+
+ESXi uses a specialized environment; do not assume ordinary Linux commands, package managers or system administration methods apply.
+
+## 8. vCenter Server Appliance
+
+The vCenter Server Appliance (VCSA) is the standard appliance-based deployment for centralized vSphere management in many current environments.
+
+### Planning
+
+Consider:
+
+- Supported deployment size.
+- Inventory scale.
+- CPU and memory sizing.
+- Storage requirements.
+- DNS and NTP.
+- Static IP and FQDN.
+- Certificate strategy.
+- Backup and restore.
+- Identity source and administrator access.
+
+### Deployment overview
+
+1. Obtain the supported VCSA installer.
+2. Launch the installer from a supported workstation.
+3. Select deployment stage and target ESXi host or vCenter.
+4. Select appliance size.
+5. Configure datastore and network.
+6. Configure appliance identity and SSO domain.
+7. Complete deployment and initial setup.
+8. Log in to the vSphere Client.
+9. Validate services and health.
+
+Exact stage names and deployment screens vary by version.
+
+### vCenter services
+
+The appliance runs multiple services. Use the appliance management interface and supported service tools to inspect service health. Avoid stopping services without understanding their dependencies.
+
+### Appliance shell
+
+The VCSA is a Linux-based appliance with a managed operating environment. Use documented appliance commands and avoid unsupported OS modifications.
+
+## 9. vSphere inventory and organization
+
+Common inventory objects include:
+
+- Datacenters.
+- Folders.
+- Clusters.
+- Hosts.
+- Resource pools.
+- Virtual machines and templates.
+- Networks.
+- Datastores.
+
+### Recommended structure
+
+```text
+vCenter
+  |
+  +-- Datacenter
+        |
+        +-- Cluster-Production
+        |     +-- ESXi01
+        |     +-- ESXi02
+        |     +-- ESXi03
+        |
+        +-- Cluster-Development
+              +-- ESXi04
+              +-- ESXi05
+```
+
+Organize inventory around operational ownership, environment and access boundaries. Avoid creating excessive folders or resource pools without a clear reason.
+
+## 10. Standard virtual switches
+
+A vSphere Standard Switch (vSS) is configured at an individual ESXi host.
+
+### Components
+
+- Uplink adapters (physical NICs).
+- Port groups.
+- VMkernel network adapters.
+- Security, traffic shaping and teaming policies.
+
+### Port groups
+
+Port groups define network settings for VM or VMkernel connectivity. They can specify VLAN ID and policies.
+
+### VMkernel adapters
+
+VMkernel adapters provide host services such as:
+
+- Management.
+- vMotion.
+- Storage protocols.
+- vSAN.
+- Fault Tolerance logging.
+- Other supported host traffic.
+
+Assign only the required service roles to each VMkernel adapter.
+
+### Design considerations
+
+- Maintain management connectivity during changes.
+- Use redundant uplinks.
+- Configure VLANs consistently with the physical switch.
+- Check MTU end-to-end.
+- Avoid overlapping subnets on VMkernel interfaces unless the design explicitly supports it.
+
+## 11. Distributed virtual switches
+
+A vSphere Distributed Switch (VDS) provides centralized network configuration across multiple ESXi hosts.
+
+### Benefits
+
+- Centralized port-group configuration.
+- Consistent host networking.
+- Distributed port management.
+- Advanced teaming and traffic policies.
+- Network monitoring and troubleshooting features, depending on version and licensing.
+
+### Requirements
+
+VDS features and entitlements vary by product version and licensing. Confirm availability before designing around them.
+
+### Migration from vSS to VDS
+
+Plan carefully:
+
+1. Document existing port groups and VMkernel adapters.
+2. Confirm physical uplinks and switch configuration.
+3. Create the distributed switch.
+4. Add hosts and uplinks.
+5. Create distributed port groups.
+6. Migrate VM networking in a controlled sequence.
+7. Migrate VMkernel adapters only with a tested rollback path.
+8. Verify management, vMotion and storage connectivity.
+
+Do not migrate the only management uplink without an out-of-band recovery path.
+
+## 12. VLANs, NIC teaming and MTU
+
+### VLANs
+
+Port groups can use VLAN IDs to map guest or host traffic to physical VLANs. The physical switch must carry the corresponding VLANs.
+
+### NIC teaming
+
+Teaming policies determine how uplinks are used and how traffic fails over. Common approaches include:
+
+- Route based on originating virtual port.
+- Route based on source MAC hash.
+- Route based on IP hash (requires matching physical switch aggregation configuration).
+- Explicit failover order.
+
+Do not configure IP-hash teaming without the required physical switch configuration.
+
+### MTU
+
+Jumbo frames require consistent MTU across:
+
+- VMkernel adapters.
+- vSwitch/VDS.
+- Physical NICs.
+- Physical switches.
+- Storage endpoints and routing path.
+
+Test end-to-end before enabling jumbo frames for storage or vMotion.
+
+## 13. VM storage and datastores
+
+### Datastore concepts
+
+A datastore is a logical storage container used by vSphere for VM files and related content.
+
+Common datastore types include:
+
+- VMFS on block storage.
+- NFS.
+- vSAN datastore.
+- Other supported storage integrations.
+
+### VMFS
+
+VMFS is VMware's clustered filesystem for supported block storage devices. Multiple ESXi hosts can access a VMFS datastore when the storage and configuration are designed for shared access.
+
+### NFS
+
+NFS datastores use network file storage. Validate NFS version, server configuration, network path, access controls and failure behavior for the target vSphere release.
+
+### iSCSI
+
+iSCSI presents block storage over IP networks. Plan:
+
+- Dedicated VMkernel interfaces.
+- Target portals.
+- Authentication where required.
+- Multipathing.
+- Network redundancy.
+- Storage path policies.
+- Target failover and recovery.
+
+### Fibre Channel
+
+FC storage requires compatible HBAs, switches, zoning and array configuration. Use redundant fabrics and validate multipathing.
+
+### Datastore operations
+
+- Create and mount datastores.
+- Monitor capacity and latency.
+- Review path health.
+- Avoid filling datastores.
+- Maintain consistent host access.
+- Plan storage maintenance and evacuation.
+
+## 14. Multipathing and storage performance
+
+### Multipathing
+
+Multipathing provides multiple paths between ESXi hosts and shared storage. It can improve availability and, depending on policy and storage, performance.
+
+Review:
+
+- Path state.
+- Path selection policy.
+- HBA and switch configuration.
+- Array compatibility.
+- ALUA behavior where relevant.
+- Failover and failback behavior.
+
+### Storage performance
+
+Monitor:
+
+- IOPS.
+- Throughput.
+- Read/write latency.
+- Queue depth.
+- Device and path errors.
+- Datastore capacity.
+- Snapshot growth.
+
+Use workload-based tests. Avoid destructive benchmarks on production LUNs or datastores.
+
+## 15. Create and manage virtual machines
+
+### VM creation workflow
+
+1. Select a host, cluster or resource pool.
+2. Choose a VM name and compatibility level.
+3. Select guest OS family/version.
+4. Configure CPU and memory.
+5. Add virtual disks.
+6. Select controller and disk provisioning.
+7. Add network adapters.
+8. Mount an installation ISO.
+9. Review and create.
+10. Install the guest OS.
+11. Install VMware Tools.
+12. Validate network, storage and application behavior.
+
+### VM hardware
+
+Common virtual devices include:
+
+- VMXNET3 network adapter.
+- PVSCSI controller where appropriate.
+- SCSI, SATA or NVMe virtual disks where supported.
+- CD/DVD drive.
+- USB controller.
+- Virtual display adapter.
+
+Choose devices based on guest support and workload requirements.
+
+### VM configuration
+
+Review:
+
+- CPU and memory reservations/limits/shares.
+- Firmware (BIOS or EFI).
+- Secure Boot support.
+- Virtual hardware compatibility.
+- Disk provisioning.
+- NIC type and port group.
+- Boot order.
+- VMware Tools status.
+
+## 16. VMware Tools
+
+VMware Tools provides guest integration services and drivers.
+
+Typical benefits include:
+
+- Improved network and storage drivers.
+- Graceful shutdown and restart.
+- Guest information reporting.
+- Time synchronization options.
+- Filesystem freeze/thaw support for certain backup workflows.
+- Better guest console and device integration.
+
+Use the supported Tools delivery method for the guest OS and vSphere release. Confirm compatibility before updating Tools across a large fleet.
+
+## 17. Virtual disk provisioning
+
+### Thin provisioning
+
+Allocates datastore capacity as guest data is written. It improves initial space utilization but requires monitoring to prevent datastore exhaustion.
+
+### Thick provision lazy zeroed
+
+Reserves disk space at creation and zeroes blocks when first written, subject to the selected storage format and version.
+
+### Thick provision eager zeroed
+
+Reserves and zeroes disk blocks during creation. Certain features and workloads may require or benefit from this format.
+
+### Disk operations
+
+- Expand a virtual disk.
+- Add or remove a disk.
+- Change controller.
+- Move storage with Storage vMotion.
+- Convert provisioning format where supported.
+- Attach an existing virtual disk.
+
+Always back up critical workloads before disk or controller changes. Guest partition/filesystem expansion is a separate operation from virtual disk expansion.
+
+## 18. Templates, cloning and content libraries
+
+### VM templates
+
+Templates provide standardized VM images for repeatable provisioning.
+
+A good template includes:
+
+- Supported OS release.
+- Current approved patches.
+- VMware Tools.
+- Security baseline.
+- Guest customization preparation.
+- Removal of machine-specific identity where required.
+- Documentation and version metadata.
+
+### Cloning
+
+- Full clone: independent VM copy.
+- Linked clone: relies on a parent/base disk and has lifecycle dependencies.
+
+Use linked clones only when the operational and storage implications are understood.
+
+### Content Library
+
+Content Libraries distribute VM templates, OVF/OVA templates and other supported content across vCenter environments.
+
+Use versioning and permissions to control template publication and consumption.
+
+## 19. Snapshots
+
+A VM snapshot captures a point-in-time state of VM disks and, optionally, memory.
+
+### Use cases
+
+- Short-term rollback before a change.
+- Controlled testing.
+- Temporary troubleshooting.
+
+### Risks
+
+- Snapshot chains can grow.
+- Consolidation can require significant I/O and free space.
+- Long-lived snapshots complicate storage operations.
+- Snapshots are not independent backups.
+
+### Best practices
+
+- Keep snapshots short-lived.
+- Use clear names and descriptions.
+- Monitor snapshot age and size.
+- Remove snapshots through supported workflows.
+- Confirm consolidation status.
+- Do not manually delete snapshot files from a datastore.
+
+## 20. vMotion
+
+vMotion moves a running VM from one ESXi host to another with limited interruption when requirements are met.
+
+### Common use cases
+
+- Host maintenance.
+- Workload balancing.
+- Hardware evacuation.
+- Cluster resource management.
+
+### Requirements
+
+- Compatible CPU features or appropriate EVC configuration.
+- Working vMotion VMkernel network.
+- Sufficient network bandwidth.
+- Compatible VM hardware and devices.
+- Destination host capacity.
+- Appropriate storage accessibility or supported migration method.
+- Compatible host and vCenter versions.
+
+### vMotion workflow
+
+1. Select a VM.
+2. Start the migration wizard.
+3. Select destination host or cluster.
+4. Select migration type and storage/network options.
+5. Review compatibility checks.
+6. Complete migration.
+7. Verify guest health and network connectivity.
+
+### Troubleshooting
+
+Check VMkernel connectivity, MTU, CPU compatibility, destination resources, storage access and task logs.
+
+## 21. Storage vMotion
+
+Storage vMotion moves a VM's virtual disks between datastores while the VM is running, subject to supported conditions.
+
+Use it for:
+
+- Datastore evacuation.
+- Tiering between storage classes.
+- Capacity balancing.
+- Storage maintenance.
+
+Validate destination capacity, storage policy, VM disk compatibility and network load. Large disk migrations can create substantial I/O and network traffic.
+
+## 22. vSphere clusters
+
+A cluster groups ESXi hosts and enables cluster-level services such as HA and DRS when licensed and configured.
+
+### Cluster planning
+
+- Host compatibility.
+- CPU generation and EVC.
+- Network consistency.
+- Shared storage or vSAN.
+- Admission control capacity.
+- HA restart capacity.
+- DRS policy and workload placement.
+- Maintenance and upgrade process.
+
+### Cluster health
+
+Regularly check:
+
+- Host connectivity.
+- HA agent state.
+- DRS status.
+- Datastore accessibility.
+- vMotion network.
+- Hardware health.
+- Resource utilization.
+- Cluster alarms.
+
+## 23. vSphere HA
+
+vSphere HA monitors host availability and can restart protected VMs on surviving hosts after a qualifying host failure.
+
+### Key concepts
+
+- Host monitoring.
+- Admission control.
+- VM restart priority.
+- Host isolation response.
+- Datastore heartbeats.
+- VM/component protection features, where available and configured.
+
+### Admission control
+
+Admission control reserves sufficient cluster capacity for the configured failure tolerance. Without appropriate headroom, a cluster may not be able to restart all protected VMs after a failure.
+
+### HA is not continuous application availability
+
+VM restart takes time. Applications may need crash recovery. Use application clustering, database replication or load balancing where near-continuous service is required.
+
+### HA test plan
+
+1. Use a non-critical test VM.
+2. Verify HA protection and admission control.
+3. Review host isolation settings.
+4. Perform a controlled lab failure test.
+5. Observe restart and application recovery.
+6. Restore the host.
+7. Review HA events and alarms.
+
+Do not power off a production host to test HA without an approved procedure.
+
+## 24. Distributed Resource Scheduler (DRS)
+
+DRS evaluates resource utilization and can recommend or perform VM placement and migration according to cluster configuration and entitlement.
+
+### DRS modes
+
+Depending on release and licensing, DRS can provide manual recommendations or automated placement/migration.
+
+### Resource pools
+
+Resource pools provide a way to organize and allocate compute resources. Reservations, limits and shares should reflect actual business priorities.
+
+### Best practices
+
+- Avoid unnecessary resource-pool nesting.
+- Do not set restrictive limits without understanding their impact.
+- Use reservations only where justified.
+- Monitor contention and migration recommendations.
+- Test workload behavior before changing automation levels.
+
+## 25. Enhanced vMotion Compatibility (EVC)
+
+EVC helps provide a common CPU feature baseline across hosts in a cluster. This can improve VM mobility across hosts with different CPU generations within supported compatibility boundaries.
+
+Plan EVC before moving workloads into a mixed-generation cluster. Changing EVC can require VM power-state or compatibility considerations. Follow the release-specific procedure.
+
+## 26. vSphere Lifecycle Manager
+
+vSphere Lifecycle Manager (vLCM) manages ESXi host images and updates using supported baselines or desired images, depending on release and cluster configuration.
+
+### Lifecycle tasks
+
+- Import and select ESXi images.
+- Add vendor add-ons and components.
+- Check hardware compatibility.
+- Run compliance checks.
+- Stage and remediate hosts.
+- Coordinate maintenance mode and evacuation.
+- Validate host and cluster health after remediation.
+
+### Upgrade principles
+
+- Read release notes.
+- Check interoperability and upgrade paths.
+- Validate firmware and drivers.
+- Confirm vCenter upgrade order and prerequisites.
+- Back up vCenter and critical workloads.
+- Check cluster capacity for maintenance.
+- Upgrade one host at a time when supported.
+- Validate networking, storage and HA after each host.
+
+Avoid manually installing random VIBs or drivers from unverified sources.
+
+## 27. vSAN overview
+
+vSAN is VMware's software-defined storage capability that aggregates eligible local devices across ESXi hosts into a shared datastore.
+
+### Core concepts
+
+- Disk groups or storage pools depending on architecture/version.
+- Cache and capacity device roles in applicable architectures.
+- Storage policies.
+- Fault domains.
+- Resynchronization.
+- Cluster health and capacity.
+
+### Design requirements
+
+- Supported server and device configuration.
+- Compatible network design and bandwidth.
+- Appropriate host count and failure tolerance.
+- Sufficient capacity for policy overhead and rebuilds.
+- Hardware compatibility.
+- Monitoring and lifecycle procedures.
+
+### vSAN operations
+
+- Review cluster health.
+- Monitor capacity and resync.
+- Check disk/device health.
+- Review storage policy compliance.
+- Validate fault-domain placement.
+- Test failure scenarios in a lab.
+
+vSAN architecture and terminology have changed across releases. Use the documentation for the exact version and architecture.
+
+## 28. Security and access control
+
+### Identity and access
+
+- Integrate with an approved identity source.
+- Use named administrator accounts.
+- Apply least privilege through roles.
+- Separate platform administration from VM administration.
+- Use MFA where supported.
+- Review privileged access regularly.
+- Remove stale accounts and permissions.
+
+### ESXi hardening
+
+- Restrict management network access.
+- Disable unnecessary services.
+- Control SSH and ESXi Shell access.
+- Use secure boot and TPM where supported.
+- Keep hosts patched.
+- Configure syslog forwarding.
+- Monitor configuration changes.
+- Apply host lockdown modes where appropriate and tested.
+
+### vCenter hardening
+
+- Protect vCenter management access.
+- Use valid certificates.
+- Apply least-privilege roles.
+- Restrict appliance shell access.
+- Back up configuration and appliance state.
+- Monitor SSO and administrator activity.
+- Keep plugins and integrations updated.
+
+### VM security
+
+- Use secure guest templates.
+- Patch guest OS and applications.
+- Apply virtual network segmentation.
+- Use endpoint protection where appropriate.
+- Protect snapshots and VM files.
+- Encrypt workloads and storage where required.
+- Control console and device access.
+
+## 29. Certificates and encryption
+
+### Certificates
+
+vCenter and ESXi use certificates for management and host communication. Certificate replacement must preserve trust relationships and supported workflows.
+
+Plan:
+
+- Internal or public CA.
+- FQDN and SAN naming.
+- Certificate lifecycle.
+- Private key protection.
+- Renewal and alerting.
+- Trust distribution to administrators and integrations.
+
+### Encryption
+
+Depending on release, licensing and configuration, vSphere supports encryption capabilities for VM files, VM disks and vMotion traffic.
+
+Understand:
+
+- Key provider architecture.
+- Key management server or native key provider requirements.
+- Recovery and key backup.
+- Access permissions.
+- Performance impact.
+- Behavior during host and vCenter recovery.
+
+Never enable encryption without a tested key-recovery plan.
+
+## 30. Backup and restore
+
+vSphere snapshots are not backups. Use a supported backup product or architecture that protects VM data independently of the production cluster.
+
+### Backup planning
+
+Define:
+
+- RPO and RTO.
+- Backup frequency.
+- Retention.
+- Application consistency.
+- Encryption.
+- Immutable/off-site copies.
+- Restore priorities.
+- Backup network capacity.
+- Recovery testing.
+
+### Backup integration
+
+Many backup products integrate with vSphere APIs and use changed-block tracking or other supported mechanisms. Verify product compatibility with the vSphere release and storage architecture.
+
+### Restore tests
+
+Test:
+
+- Full VM restore.
+- File-level restore.
+- Alternate-location restore.
+- Recovery of application data.
+- Recovery when vCenter is unavailable.
+- Recovery of encrypted VMs and required keys.
+
+### vCenter backup
+
+Use the supported VCSA file-based backup workflow and protect the backup destination. A VM-level backup of the appliance may not replace the documented appliance backup procedure.
+
+## 31. Monitoring and operations
+
+### Host metrics
+
+- CPU utilization and contention.
+- Memory consumption and ballooning.
+- Swap and compression.
+- Storage latency and throughput.
+- Network throughput, errors and drops.
+- Hardware sensor health.
+- Power and thermal events.
+
+### VM metrics
+
+- CPU ready and co-stop.
+- Guest memory pressure.
+- Ballooning and swapping.
+- Disk latency and queueing.
+- Network drops and throughput.
+- VMware Tools status.
+- Snapshot age and size.
+
+### Cluster metrics
+
+- HA state and failover events.
+- DRS recommendations and migrations.
+- Host capacity and headroom.
+- Datastore usage.
+- vSAN health/resync if used.
+- vMotion failures.
+- Lifecycle compliance.
+
+### Tools
+
+- vSphere Client performance charts.
+- vCenter alarms and events.
+- ESXi host logs.
+- VCSA service health.
+- `esxtop` and `resxtop`.
+- vSphere API.
+- VMware Aria Operations where available and licensed.
+- External monitoring systems.
+
+### `esxtop`
+
+`esxtop` provides real-time host performance information. It is useful for diagnosing CPU, memory, storage and network contention.
+
+Use it to understand:
+
+- CPU ready time and co-stop.
+- Memory ballooning and swapping.
+- Disk device latency.
+- Network utilization and drops.
+
+Interpret metrics in context; a single high value does not always prove a bottleneck.
+
+## 32. Logs and troubleshooting
+
+### Common log locations
+
+ESXi logs are typically stored under `/var/log/`. Important files can include:
+
+- `vmkernel.log` – kernel and hardware-related events.
+- `hostd.log` – host management service.
+- `vpxa.log` – vCenter agent.
+- `vobd.log` – VMkernel observation events.
+- `vmkwarning.log` – warnings.
+- VM-specific `vmware.log` files in the VM directory.
+
+File names and contents can vary by release.
+
+### Useful ESXi commands
+
+```bash
+esxcli system version get
+esxcli network nic list
+esxcli network ip interface list
+esxcli storage filesystem list
+esxcli storage core path list
+esxcli vm process list
+```
+
+Use commands supported by the target ESXi release. Do not treat ESXi as a general-purpose Linux distribution.
+
+### Common troubleshooting cases
+
+| Symptom | Areas to inspect |
+| --- | --- |
+| ESXi host disconnected in vCenter | Management network, DNS, time, host agents, certificates |
+| VM cannot power on | Datastore space, locks, permissions, VM configuration, resource capacity |
+| VM has no network | Port group, VLAN, uplink, teaming, guest IP and firewall |
+| Datastore inaccessible | Storage paths, array, NFS server, network, multipathing |
+| vMotion fails | VMkernel network, MTU, CPU compatibility, destination capacity |
+| HA cannot restart VM | Admission control, storage accessibility, host state, HA agents |
+| DRS does not balance | Automation mode, constraints, resource demand, reservations and rules |
+| High CPU ready | Host contention, vCPU sizing, limits, oversubscription |
+| High storage latency | Array performance, path state, queueing, workload and snapshots |
+| VMware Tools not running | Guest service, driver version, OS compatibility |
+| vCenter services unhealthy | Appliance resources, service state, certificates, database/storage |
+| Snapshot consolidation required | Snapshot chain, datastore capacity, locks and backup activity |
+
+## 33. Performance engineering
+
+### CPU
+
+- Avoid unnecessary vCPU over-allocation.
+- Monitor CPU ready and co-stop.
+- Consider NUMA topology.
+- Avoid restrictive CPU limits.
+- Use compatible CPU models across clusters.
+- Test latency-sensitive workloads.
+
+### Memory
+
+- Monitor ballooning and swapping.
+- Avoid excessive reservations.
+- Understand memory overhead.
+- Keep cluster failover headroom.
+- Size vCenter and management appliances according to inventory.
+
+### Storage
+
+- Use storage suitable for workload latency and IOPS.
+- Monitor device and datastore latency.
+- Avoid datastore overcommit without alerts.
+- Review multipathing and queue depth.
+- Keep snapshot chains short.
+- Separate backup traffic where practical.
+
+### Network
+
+- Use redundant physical paths.
+- Configure VLANs and MTU consistently.
+- Monitor drops and errors.
+- Size vMotion and storage networks.
+- Use supported NIC drivers and firmware.
+- Avoid oversubscribing shared links without traffic planning.
+
+## 34. Automation and APIs
+
+vSphere provides APIs and automation interfaces for inventory, VM lifecycle, networking, storage and host operations.
+
+Common automation tools include:
+
+- PowerCLI.
+- vSphere Automation SDKs.
+- Ansible VMware modules/collections.
+- Terraform providers.
+- REST APIs.
+- Python and other supported SDKs.
+
+### PowerCLI overview
+
+PowerCLI is a PowerShell-based administration toolkit for vSphere.
+
+Typical workflow:
+
+```powershell
+Connect-VIServer -Server vcenter.example.net
+Get-VM
+Get-VMHost
+Get-Datastore
+Disconnect-VIServer -Confirm:$false
+```
+
+Install and use a PowerCLI version compatible with your vSphere environment. Protect credentials and avoid storing passwords in scripts.
+
+### Automation principles
+
+- Use dedicated service identities.
+- Apply least privilege.
+- Store secrets in a secure vault.
+- Make automation repeatable and idempotent.
+- Validate task completion.
+- Log changes.
+- Test against a lab environment.
+- Add approval gates for destructive operations.
+
+## 35. Disaster recovery and business continuity
+
+### Recovery planning
+
+Document:
+
+- vCenter recovery procedure.
+- ESXi host rebuild procedure.
+- Network and VLAN configuration.
+- Storage presentation and multipathing.
+- VM restore priorities.
+- Encryption key recovery.
+- Identity and DNS dependencies.
+- Backup infrastructure recovery.
+- Application validation.
+
+### Host failure
+
+1. Confirm the host is unavailable.
+2. Check cluster and storage health.
+3. Determine whether HA has restarted protected VMs.
+4. Avoid manually starting duplicate copies.
+5. Validate guest and application recovery.
+6. Repair or replace the host.
+7. Reconnect it using the supported procedure.
+8. Confirm cluster health and resource balance.
+
+### vCenter failure
+
+ESXi hosts and running VMs may continue operating when vCenter is unavailable, but centralized management and some cluster operations are affected. Restore vCenter using the documented appliance backup/recovery workflow.
+
+### Site failure
+
+Use an independent recovery site or cloud strategy where required. Replication and backup must be designed with application consistency, network identity, DNS and recovery order in mind.
+
+## 36. Upgrade and lifecycle strategy
+
+### Upgrade planning
+
+- Confirm supported upgrade path.
+- Review interoperability matrix.
+- Check vCenter and ESXi version compatibility.
+- Validate hardware compatibility.
+- Check third-party drivers and plugins.
+- Review backup product support.
+- Back up vCenter and workloads.
+- Confirm cluster capacity for host maintenance.
+- Test in a non-production environment.
+
+### Typical upgrade order
+
+The supported sequence is version-specific. In many vSphere upgrade scenarios, vCenter is upgraded before ESXi hosts, but always follow the official upgrade path for the target release.
+
+### Post-upgrade validation
+
+- Confirm host connection state.
+- Confirm cluster health.
+- Confirm datastore access.
+- Confirm vMotion.
+- Confirm HA and DRS.
+- Confirm VM Tools and virtual hardware compatibility.
+- Confirm backup integration.
+- Review alarms and logs.
+
+Do not upgrade virtual hardware or VMware Tools fleet-wide without testing guest compatibility and rollback requirements.
+
+## 37. Practical labs
+
+Use an isolated lab. Nested ESXi can help with learning but may not reproduce all hardware, performance, passthrough or HA behaviors of physical hosts.
+
+### Lab 1 – Install ESXi
+
+- Install a supported ESXi version on a lab server or nested VM.
+- Configure management IP, DNS and NTP.
+- Access the Host Client.
+- Record host version and hardware.
+
+**Success criteria:** ESXi is reachable and basic host health is good.
+
+### Lab 2 – Deploy vCenter Server
+
+- Deploy VCSA using the supported installer.
+- Configure FQDN and network.
+- Log in to vSphere Client.
+- Review appliance health and services.
+
+**Success criteria:** vCenter is healthy and accessible.
+
+### Lab 3 – Add hosts and organize inventory
+
+- Create a datacenter.
+- Add two ESXi hosts.
+- Create a cluster.
+- Organize hosts and folders.
+
+**Success criteria:** both hosts are managed by vCenter.
+
+### Lab 4 – Configure standard switching
+
+- Create a vSwitch.
+- Create VM port groups.
+- Connect a test VM.
+- Verify VLAN and guest connectivity.
+
+**Success criteria:** guest network works as designed.
+
+### Lab 5 – Configure distributed switching
+
+- Create a VDS if available in the entitlement.
+- Add hosts and uplinks.
+- Create distributed port groups.
+- Migrate a test VM network.
+- Validate rollback.
+
+**Success criteria:** distributed networking works without losing management access.
+
+### Lab 6 – Add shared storage
+
+- Configure a lab NFS or iSCSI target.
+- Present it to both hosts.
+- Create a datastore.
+- Deploy a test VM.
+- Validate access from both hosts.
+
+**Success criteria:** shared datastore is accessible and stable.
+
+### Lab 7 – Create a VM template
+
+- Install a supported Linux guest.
+- Install VMware Tools.
+- Apply baseline updates.
+- Prepare the guest for cloning.
+- Convert it to a template.
+- Deploy a test clone.
+
+**Success criteria:** repeatable VM deployment works.
+
+### Lab 8 – Test vMotion
+
+- Configure the vMotion VMkernel network.
+- Confirm host compatibility.
+- Migrate a running test VM.
+- Validate guest connectivity.
+
+**Success criteria:** live migration completes successfully.
+
+### Lab 9 – Test Storage vMotion
+
+- Add a second datastore.
+- Move a test VM's storage.
+- Check VM operation and datastore capacity.
+
+**Success criteria:** storage migration completes without guest disruption beyond expected behavior.
+
+### Lab 10 – Configure HA
+
+- Create a cluster with appropriate shared storage.
+- Enable and configure HA.
+- Review admission control.
+- Protect a test VM.
+- Perform a controlled lab failure test.
+
+**Success criteria:** VM restarts on a surviving host and application health is verified.
+
+### Lab 11 – Configure DRS
+
+- Enable DRS if licensed.
+- Review resource-pool behavior.
+- Test recommendations and automation.
+- Observe VM placement.
+
+**Success criteria:** understand how DRS makes and applies placement decisions.
+
+### Lab 12 – Configure backup and restore
+
+- Integrate a supported backup solution.
+- Back up a test VM.
+- Restore it to an isolated network.
+- Verify guest and application data.
+
+**Success criteria:** recovery is demonstrated, not merely a successful backup job.
+
+### Lab 13 – Diagnose a performance issue
+
+- Create controlled CPU, memory or storage contention.
+- Inspect performance charts and `esxtop`.
+- Identify the limiting resource.
+- Apply a measured correction.
+
+**Success criteria:** diagnose the bottleneck using evidence.
+
+### Lab 14 – Automate VM provisioning
+
+- Set up PowerCLI or another supported API client.
+- Create a least-privilege service identity.
+- Provision a test VM from a template.
+- Configure network and resources.
+- Verify task completion and clean up.
+
+**Success criteria:** repeatable provisioning works without embedded administrator passwords.
+
+## 38. Production readiness checklist
+
+### Platform
+- [ ] vSphere version and entitlement confirmed.
+- [ ] Hardware compatibility validated.
+- [ ] Firmware and drivers approved.
+- [ ] DNS and NTP configured.
+- [ ] vCenter appliance sized appropriately.
+
+### Networking
+- [ ] Management network restricted.
+- [ ] vMotion network configured.
+- [ ] Storage traffic designed.
+- [ ] VM networks and VLANs documented.
+- [ ] Redundant uplinks tested.
+- [ ] MTU validated end-to-end.
+
+### Storage
+- [ ] Datastore capacity and latency monitored.
+- [ ] Multipathing validated.
+- [ ] Storage redundancy documented.
+- [ ] Snapshot policy defined.
+- [ ] Backup storage independent.
+- [ ] Recovery tested.
+
+### Compute and availability
+- [ ] CPU compatibility reviewed.
+- [ ] Cluster capacity includes failure headroom.
+- [ ] HA configured and tested.
+- [ ] DRS policy reviewed.
+- [ ] vMotion tested.
+- [ ] Application-level HA considered.
+
+### Security
+- [ ] Least-privilege roles applied.
+- [ ] MFA enabled where supported.
+- [ ] Management access restricted.
+- [ ] SSH/Shell access controlled.
+- [ ] Certificates and keys protected.
+- [ ] Logs forwarded and retained.
+- [ ] Patching process documented.
+
+### Operations
+- [ ] Monitoring and alerts configured.
+- [ ] Backup and restore tested.
+- [ ] Upgrade path documented.
+- [ ] Disaster-recovery runbook available.
+- [ ] Automation credentials protected.
+- [ ] Maintenance windows and ownership defined.
+
+## 39. Recommended learning sequence
+
+1. Server hardware and virtualization fundamentals.
+2. ESXi installation and host management.
+3. vCenter Server Appliance deployment.
+4. Inventory, permissions and host lifecycle.
+5. Standard virtual switches and VMkernel networking.
+6. VLANs, NIC teaming and distributed switches.
+7. Datastores, VMFS, NFS and iSCSI.
+8. VM creation, VMware Tools and templates.
+9. Snapshots and storage operations.
+10. vMotion and Storage vMotion.
+11. Clusters, HA and DRS.
+12. vSphere Lifecycle Manager.
+13. vSAN architecture and operations.
+14. Security, certificates and backup.
+15. Monitoring, troubleshooting and automation.
+16. Disaster recovery and upgrade planning.
+
+## 40. Official documentation and references
+
+Use documentation matching the exact vSphere release and current product entitlement.
+
+- [VMware by Broadcom](https://www.vmware.com/)
+- [Broadcom Support Portal](https://support.broadcom.com/)
+- [VMware vSphere documentation](https://docs.vmware.com/en/VMware-vSphere/)
+- [VMware Compatibility Guide](https://compatibilityguide.broadcom.com/)
+- [VMware vSphere product documentation](https://techdocs.broadcom.com/)
+- [VMware PowerCLI documentation](https://developer.broadcom.com/powercli)
+- [VMware Developer Portal](https://developer.broadcom.com/)
+- [VMware vSAN documentation](https://docs.vmware.com/en/VMware-vSAN/)
+- [VMware security advisories](https://support.broadcom.com/web/ecx/security-advisories)
+
+## 41. Version, licensing and operational cautions
+
+- Product names, packaging, licensing and feature entitlements have changed over time. Confirm the current Broadcom offering before purchasing or deploying.
+- ESXi hardware support is release-specific. Check the compatibility guide before installing or upgrading.
+- vSphere Client screens, service names and commands can change between releases.
+- VDS, DRS, HA, vSAN, encryption and lifecycle capabilities may depend on version and entitlement.
+- Follow the supported vCenter/ESXi upgrade order and interoperability matrix.
+- Do not use unsupported drivers or third-party binaries.
+- Do not treat snapshots as backups.
+- Do not test host failure, storage failure or HA on production without an approved change plan.
+- Do not assume that a successful VM restart means the application is healthy.
+
+---
+
+**Practical objective:** Be able to deploy and administer ESXi and vCenter, build secure virtual networks, manage VM and shared storage, operate clusters, use vMotion/HA/DRS, protect workloads with independent backups, automate routine tasks and troubleshoot performance and availability issues.

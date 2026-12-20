@@ -1,0 +1,1387 @@
+---
+title: OpenTelemetry Observability
+description: Practical OpenTelemetry guide covering instrumentation, SDKs, OTLP, Collector pipelines, traces, metrics, logs, sampling, security and production operations
+sidebar_position: 5
+---
+
+# OpenTelemetry Observability
+
+OpenTelemetry (OTel) is an open-source observability framework for generating, collecting, processing and exporting telemetry from applications and infrastructure. It provides vendor-neutral APIs, SDKs, semantic conventions, instrumentation libraries and the OpenTelemetry Collector.
+
+OpenTelemetry is not itself a backend that stores and visualizes all telemetry. It sends telemetry to compatible systems such as Prometheus, Grafana Tempo, Loki, Jaeger and other observability platforms.
+
+This guide focuses on practical OpenTelemetry skills for Linux, DevOps, application monitoring, distributed systems and production observability.
+
+## 1. What you must understand
+
+By the end of this guide, you should be able to:
+
+- Explain OpenTelemetry architecture and its components.
+- Understand traces, metrics, logs and context propagation.
+- Instrument applications with OpenTelemetry APIs and SDKs.
+- Use automatic instrumentation where appropriate.
+- Configure OTLP exporters.
+- Deploy and operate the OpenTelemetry Collector.
+- Process, filter, batch and route telemetry.
+- Configure sampling and resource attributes.
+- Integrate OpenTelemetry with Prometheus, Grafana, Loki and Tempo.
+- Secure telemetry pipelines.
+- Monitor, troubleshoot and scale an observability deployment.
+
+## 2. OpenTelemetry architecture
+
+### Main components
+
+| Component | Responsibility |
+| --- | --- |
+| API | Interfaces used by application code to create telemetry |
+| SDK | Implements telemetry processing, sampling and exporting |
+| Instrumentation | Libraries that automatically or manually create telemetry |
+| Collector | Receives, processes and exports telemetry |
+| OTLP | OpenTelemetry Protocol for transporting telemetry |
+| Semantic conventions | Standard names and attributes for telemetry |
+| Resource | Describes the entity producing telemetry |
+| Context propagation | Carries trace and request context across service boundaries |
+| Backend | Stores, queries and visualizes telemetry |
+
+### Typical architecture
+
+```text
+Applications / Services / Infrastructure
+                  |
+        OpenTelemetry APIs / SDKs
+                  |
+        Automatic Instrumentation
+                  |
+                  | OTLP
+                  v
+       OpenTelemetry Collector
+          /        |        \
+         /         |         \
+      Traces     Metrics     Logs
+        |           |          |
+       Tempo    Prometheus    Loki
+         \          |          /
+          \         |         /
+                Grafana
+```
+
+The exact architecture depends on the selected backends. Some systems receive OTLP directly; others require an exporter or a compatible ingestion endpoint.
+
+### OpenTelemetry and backend responsibilities
+
+| OpenTelemetry | Observability backend |
+| --- | --- |
+| Generates and transports telemetry | Stores and queries telemetry |
+| Provides APIs and SDKs | Provides backend-specific query capabilities |
+| Defines OTLP | Implements storage and ingestion |
+| Provides Collector pipelines | Provides dashboards and investigation tools |
+| Standardizes instrumentation | Provides alerting and retention features |
+
+## 3. The three main telemetry signals
+
+OpenTelemetry commonly works with traces, metrics and logs.
+
+### Traces
+
+A trace represents the path of an operation through one or more services.
+
+A trace contains spans. A span represents an operation, such as an HTTP request, database call or message processing task.
+
+Important trace concepts:
+
+- Trace ID.
+- Span ID.
+- Parent span ID.
+- Span name.
+- Start and end time.
+- Span kind.
+- Status.
+- Attributes.
+- Events.
+- Links.
+
+Example service request:
+
+```text
+Browser
+  |
+  v
+API Gateway
+  |
+  v
+Order Service
+  |
+  +---- PostgreSQL
+  |
+  +---- Payment Service
+             |
+             v
+         Payment API
+```
+
+A distributed trace helps identify where latency or errors occur across the request path.
+
+### Metrics
+
+Metrics are numeric measurements collected over time.
+
+Common metric types include:
+
+- Counter.
+- UpDownCounter.
+- Gauge.
+- Histogram.
+
+Examples:
+
+- HTTP request count.
+- Request duration.
+- Active connections.
+- Queue depth.
+- Database connection count.
+- CPU and memory usage.
+
+### Logs
+
+Logs are timestamped records of events.
+
+OpenTelemetry supports a common data model and SDK for logs, as well as correlation with trace and span context.
+
+Example structured log:
+
+```json
+{
+  "timestamp": "2026-12-19T10:30:00Z",
+  "severity_text": "ERROR",
+  "body": "Payment provider request failed",
+  "attributes": {
+    "service.name": "payment-service",
+    "environment": "production"
+  },
+  "trace_id": "example-trace-id",
+  "span_id": "example-span-id"
+}
+```
+
+Use valid trace and span identifiers in actual telemetry. The example values above are placeholders.
+
+## 4. Distributed tracing concepts
+
+### Trace and span relationship
+
+A trace is made up of related spans. Parent-child relationships describe the work performed across services.
+
+Example:
+
+```text
+Trace: Checkout Request
+  |
+  +-- Span: API Gateway
+       |
+       +-- Span: Order Service
+            |
+            +-- Span: PostgreSQL Query
+            |
+            +-- Span: Payment Service
+                 |
+                 +-- Span: External Payment API
+```
+
+### Span kinds
+
+Common span kinds include:
+
+- `INTERNAL`: Operation inside a process.
+- `SERVER`: Operation handling an incoming request.
+- `CLIENT`: Operation making an outgoing request.
+- `PRODUCER`: Operation sending a message.
+- `CONSUMER`: Operation receiving a message.
+
+### Span status
+
+A span can indicate success, error or unset status. Set error status when an operation has failed in a way that should be represented in tracing.
+
+### Span attributes
+
+Attributes describe an operation.
+
+Examples:
+
+```text
+http.request.method = GET
+http.response.status_code = 200
+server.address = api.example.com
+db.system.name = postgresql
+service.name = order-service
+```
+
+Use the current semantic conventions for exact attribute names. Conventions evolve, and some older names have been deprecated.
+
+## 5. Context propagation
+
+Context propagation allows trace context to move across service boundaries.
+
+The W3C Trace Context standard commonly uses:
+
+- `traceparent`
+- `tracestate`
+
+Example header shape:
+
+```text
+traceparent: 00-<trace-id>-<parent-span-id>-01
+```
+
+The identifiers above are placeholders, not actual values.
+
+### Why propagation matters
+
+Without propagation, each service may create an unrelated trace. With propagation, spans from a distributed request can be connected.
+
+### Propagation checklist
+
+- Use supported W3C Trace Context propagators.
+- Propagate context across HTTP requests.
+- Propagate context through message queues.
+- Preserve context across asynchronous work.
+- Avoid accepting untrusted trace baggage without review.
+- Do not place secrets or personal data in baggage.
+- Test trace continuity across all services.
+
+### Baggage
+
+Baggage carries key-value context across service boundaries. Use it sparingly because it can increase request size and propagate data to downstream services.
+
+Do not put passwords, tokens, personal data or sensitive business information in baggage.
+
+## 6. OpenTelemetry semantic conventions
+
+Semantic conventions define standard names for resources, spans, metrics and attributes.
+
+Examples of resource attributes:
+
+```text
+service.name
+service.version
+service.namespace
+deployment.environment.name
+host.name
+cloud.provider
+cloud.region
+k8s.cluster.name
+```
+
+Examples of HTTP attributes include:
+
+```text
+http.request.method
+http.response.status_code
+server.address
+url.scheme
+```
+
+### Why conventions matter
+
+- Consistent dashboards across services.
+- Easier correlation between telemetry sources.
+- More reusable queries.
+- Better interoperability between instrumentation libraries and backends.
+
+Use the current semantic convention documentation. Avoid mixing deprecated and current attribute names without a migration plan.
+
+## 7. OpenTelemetry SDK and instrumentation
+
+### API versus SDK
+
+- **API:** Interfaces used by application code to create telemetry.
+- **SDK:** Runtime implementation that records, samples and exports telemetry.
+
+Applications can depend on the API while the SDK and exporter configuration are supplied by the deployment.
+
+### Automatic instrumentation
+
+Automatic instrumentation can capture common operations without extensive code changes.
+
+Examples include:
+
+- HTTP server and client requests.
+- Database client calls.
+- Supported framework operations.
+- Runtime metrics.
+- Messaging libraries.
+
+The available instrumentation depends on the language, framework, library and agent version.
+
+### Manual instrumentation
+
+Manual instrumentation is useful for business operations that automatic instrumentation cannot understand.
+
+Examples:
+
+- Order processing.
+- Payment authorization.
+- File import.
+- Background job execution.
+- Custom business workflow steps.
+
+Do not create spans for every trivial function. Instrument meaningful operations and dependencies.
+
+## 8. Instrument a Python application
+
+Use the official OpenTelemetry Python packages and documentation for current installation instructions.
+
+### Install packages
+
+Example packages for a basic Python application:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+
+pip install opentelemetry-api
+pip install opentelemetry-sdk
+pip install opentelemetry-exporter-otlp
+```
+
+For framework-specific instrumentation, install the appropriate supported instrumentation package.
+
+### Basic manual trace example
+
+```python
+from opentelemetry import trace
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
+
+resource = Resource.create({
+    "service.name": "order-service",
+    "service.version": "1.0.0",
+    "deployment.environment.name": "development",
+})
+
+provider = TracerProvider(resource=resource)
+
+exporter = OTLPSpanExporter(
+    endpoint="http://localhost:4317",
+    insecure=True,
+)
+
+provider.add_span_processor(BatchSpanProcessor(exporter))
+trace.set_tracer_provider(provider)
+
+tracer = trace.get_tracer("order-service")
+
+with tracer.start_as_current_span("process-order") as span:
+    span.set_attribute("order.type", "standard")
+    span.set_attribute("order.source", "api")
+    # Application work goes here.
+```
+
+This example sends OTLP over gRPC to a local endpoint. Use TLS and appropriate authentication for remote production endpoints.
+
+### Instrumentation guidelines
+
+- Set a meaningful `service.name`.
+- Set service version and deployment environment.
+- Use batch span processing for normal production workloads.
+- Configure exporter endpoints through environment or deployment configuration.
+- Avoid hardcoding credentials.
+- Avoid sensitive span attributes.
+- Shut down providers cleanly when the process exits.
+
+## 9. Instrument a Node.js application
+
+Use the official OpenTelemetry JavaScript documentation for supported packages and setup order.
+
+### Install core packages
+
+Example:
+
+```bash
+npm install @opentelemetry/api
+npm install @opentelemetry/sdk-node
+npm install @opentelemetry/auto-instrumentations-node
+npm install @opentelemetry/exporter-trace-otlp-grpc
+```
+
+### Basic Node.js SDK setup
+
+Create an instrumentation bootstrap file:
+
+```javascript
+const { NodeSDK } = require('@opentelemetry/sdk-node');
+const {
+  getNodeAutoInstrumentations,
+} = require('@opentelemetry/auto-instrumentations-node');
+const {
+  OTLPTraceExporter,
+} = require('@opentelemetry/exporter-trace-otlp-grpc');
+const { resourceFromAttributes } = require('@opentelemetry/resources');
+
+const sdk = new NodeSDK({
+  resource: resourceFromAttributes({
+    'service.name': 'order-api',
+    'service.version': '1.0.0',
+    'deployment.environment.name': 'development',
+  }),
+  traceExporter: new OTLPTraceExporter({
+    url: 'http://localhost:4317',
+  }),
+  instrumentations: [
+    getNodeAutoInstrumentations(),
+  ],
+});
+
+sdk.start();
+
+process.on('SIGTERM', () => {
+  sdk.shutdown()
+    .then(() => process.exit(0))
+    .catch(() => process.exit(1));
+});
+```
+
+Load the instrumentation bootstrap before the application imports instrumented libraries. The exact APIs and package compatibility depend on the versions installed; follow the official JavaScript getting-started instructions.
+
+### Manual spans
+
+Use the OpenTelemetry API to create spans around meaningful application operations. Ensure asynchronous work preserves context and that errors are recorded appropriately.
+
+## 10. OpenTelemetry Collector
+
+The OpenTelemetry Collector receives, processes and exports telemetry.
+
+### Collector responsibilities
+
+- Receive telemetry from applications and agents.
+- Batch telemetry.
+- Add or modify attributes.
+- Filter unwanted telemetry.
+- Sample traces.
+- Route telemetry to different backends.
+- Retry transient export failures.
+- Expose internal telemetry about Collector health.
+
+### Collector pipeline
+
+```text
+Receivers
+    |
+    v
+Processors
+    |
+    v
+Exporters
+    |
+    v
+Backends
+```
+
+A pipeline can also include connectors and extensions, depending on the configuration and Collector distribution.
+
+### Collector distributions
+
+Common options include:
+
+- OpenTelemetry Collector Core.
+- OpenTelemetry Collector Contrib.
+- Vendor or distribution-specific Collector builds.
+
+The Contrib distribution includes additional components but also has a broader component and dependency surface. Choose a distribution that includes only the components you need where practical.
+
+## 11. Install the OpenTelemetry Collector
+
+Use the official OpenTelemetry Collector installation documentation and select a distribution and version that match your required components.
+
+For production, pin the version and verify the release artifact or package.
+
+### Collector service
+
+Install the Collector using the official package or binary instructions. Configure it to run as a dedicated service account where supported.
+
+Check service status and logs using the service manager for your installation.
+
+### Basic Collector configuration
+
+The following example illustrates a basic OTLP receiver, batch processor and debug exporter pipeline. Component availability depends on the Collector distribution.
+
+```yaml
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+      http:
+        endpoint: 127.0.0.1:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 512
+    spike_limit_mib: 128
+
+  batch:
+    timeout: 5s
+    send_batch_size: 1024
+
+exporters:
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [debug]
+
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [debug]
+
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [debug]
+```
+
+The debug exporter is useful for a lab. It is not a production telemetry backend.
+
+### OTLP ports
+
+Common default ports are:
+
+| Protocol | Port |
+| --- | ---: |
+| OTLP gRPC | 4317 |
+| OTLP HTTP | 4318 |
+
+Use only the protocols and endpoints required by your environment. Restrict receiver access to trusted applications or gateways.
+
+## 12. Collector receivers
+
+Receivers accept telemetry from applications, agents and systems.
+
+Common receiver types include:
+
+- OTLP.
+- Prometheus receiver.
+- Host metrics receiver.
+- File log receiver.
+- Syslog receiver in supported distributions.
+- Jaeger receiver in supported distributions.
+- Zipkin receiver in supported distributions.
+
+The available receiver set depends on the Collector distribution.
+
+### OTLP receiver
+
+OTLP is the preferred general-purpose OpenTelemetry transport.
+
+It supports:
+
+- Traces.
+- Metrics.
+- Logs.
+
+### Prometheus receiver
+
+The Prometheus receiver can scrape Prometheus-format endpoints and convert metrics into the Collector's telemetry model.
+
+Use it when you need Collector-based processing or routing for Prometheus-format metrics. Do not introduce it without a clear reason if direct Prometheus scraping already meets the requirement.
+
+## 13. Collector processors
+
+Processors transform or control telemetry between receivers and exporters.
+
+Common processors:
+
+| Processor | Purpose |
+| --- | --- |
+| `batch` | Groups telemetry for more efficient export |
+| `memory_limiter` | Applies memory protection |
+| `attributes` | Inserts, updates or removes attributes |
+| `resource` | Updates resource attributes |
+| `filter` | Drops telemetry matching configured conditions |
+| `transform` | Performs supported telemetry transformations |
+| `tail_sampling` | Makes trace sampling decisions using complete or buffered traces |
+| `probabilistic_sampler` | Samples telemetry probabilistically |
+| `redaction` | Removes or masks sensitive data in supported configurations |
+
+Processor availability and configuration depend on the distribution and version.
+
+### Recommended processor order
+
+A common design:
+
+```text
+Receive telemetry
+       |
+       v
+Memory limiter
+       |
+       v
+Attribute / resource processing
+       |
+       v
+Filter or sampling
+       |
+       v
+Batch
+       |
+       v
+Export
+```
+
+Processor order matters. For example, memory protection should be applied early, and batch processing is commonly placed near the end of the pipeline.
+
+### Resource attributes
+
+Example:
+
+```yaml
+processors:
+  resource:
+    attributes:
+      - key: deployment.environment.name
+        value: production
+        action: upsert
+      - key: service.namespace
+        value: platform
+        action: upsert
+```
+
+Use resource attributes to describe the telemetry-producing entity consistently.
+
+## 14. Collector exporters
+
+Exporters send telemetry to backends.
+
+Common exporters include:
+
+- OTLP.
+- OTLP HTTP.
+- Prometheus remote write in supported distributions.
+- Prometheus exporter.
+- Debug.
+- File exporter in supported distributions.
+- Backend-specific exporters in supported distributions.
+
+### OTLP exporter example
+
+```yaml
+exporters:
+  otlp:
+    endpoint: tempo:4317
+    tls:
+      insecure: true
+```
+
+This illustrates an internal lab connection. Do not use insecure transport across untrusted networks. Configure certificate validation and authentication for production.
+
+### Multiple exporters
+
+A pipeline can export to more than one backend:
+
+```yaml
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp/tempo, debug]
+```
+
+The exporter names must be defined in the `exporters` section. Avoid duplicating sensitive telemetry to unintended destinations.
+
+## 15. OTLP protocol
+
+OTLP is the OpenTelemetry Protocol used to transmit telemetry.
+
+It supports:
+
+- gRPC transport.
+- HTTP transport.
+- Protobuf payloads.
+
+### OTLP endpoint environment variables
+
+Common environment variables include:
+
+```bash
+OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317
+OTEL_EXPORTER_OTLP_PROTOCOL=grpc
+OTEL_SERVICE_NAME=order-service
+```
+
+Language SDKs may also support signal-specific endpoint and header variables.
+
+### Signal-specific configuration
+
+Example:
+
+```bash
+OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://otel-collector:4317
+OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://otel-collector:4317
+OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=http://otel-collector:4317
+```
+
+Check whether the language SDK expects a base endpoint or a signal-specific endpoint, and whether the selected protocol is gRPC or HTTP.
+
+### TLS and authentication
+
+For production OTLP:
+
+- Use TLS.
+- Validate server certificates.
+- Use supported authentication extensions or headers.
+- Rotate credentials.
+- Restrict network access.
+- Avoid logging authorization headers.
+- Do not expose OTLP receivers publicly without a secure gateway.
+
+## 16. Sampling
+
+Sampling reduces the number of traces retained and exported.
+
+### Head sampling
+
+Head sampling makes a decision near the start of a trace.
+
+Advantages:
+
+- Low processing overhead.
+- Simple to configure.
+- Reduces telemetry volume early.
+
+Limitation:
+
+- The decision is made before the complete trace is known.
+
+### Tail sampling
+
+Tail sampling makes decisions after spans have been collected and buffered.
+
+It can retain traces based on conditions such as:
+
+- Errors.
+- Long duration.
+- Selected service or operation.
+- Status code.
+- Probabilistic criteria.
+
+Tail sampling requires the spans for a trace to reach the same sampling decision point and remain available long enough for the decision. This affects Collector deployment and memory planning.
+
+### Sampling principles
+
+- Retain important error traces.
+- Retain slow traces.
+- Sample normal high-volume traffic.
+- Avoid unintentionally dropping security-critical telemetry.
+- Measure the impact of sampling.
+- Ensure trace context remains consistent across services.
+
+## 17. Logs with OpenTelemetry
+
+OpenTelemetry supports logs through its log data model and language SDKs.
+
+### Log correlation
+
+A log can carry:
+
+- Trace ID.
+- Span ID.
+- Severity.
+- Timestamp.
+- Body.
+- Resource attributes.
+- Instrumentation scope.
+- Additional attributes.
+
+Correlation allows an engineer to move from a trace to related log records.
+
+### Logging integration
+
+Depending on the language and logging framework, use supported instrumentation or appenders to bridge existing application logs into the OpenTelemetry log pipeline.
+
+Avoid sending the same log records through two independent collection paths unless duplication is intentionally handled.
+
+### Logs and Loki
+
+A common architecture is:
+
+```text
+Application Logs
+       |
+OpenTelemetry SDK / Alloy
+       |
+       v
+OpenTelemetry Collector
+       |
+       v
+Loki
+       |
+       v
+Grafana
+```
+
+Use a supported OTLP ingestion path or an appropriate Collector exporter for the Loki version and deployment. Verify whether the backend accepts OTLP logs directly and which attributes become labels or structured metadata.
+
+## 18. Metrics with OpenTelemetry
+
+OpenTelemetry metrics provide a vendor-neutral API and data model.
+
+### Instrument types
+
+| Instrument | Typical use |
+| --- | --- |
+| Counter | Request count or completed jobs |
+| UpDownCounter | Active requests or current queue size |
+| Histogram | Request duration or payload size |
+| Gauge | Observable current value |
+
+### Metric design
+
+Good metric names describe the measurement and use consistent units.
+
+Examples:
+
+```text
+http.server.request.duration
+http.server.active_requests
+orders.processed
+database.client.connections.usage
+```
+
+Use the current semantic conventions for standard instrument names and attributes.
+
+### Metrics and Prometheus
+
+A common design is:
+
+```text
+Application OTel SDK
+       |
+       | OTLP
+       v
+OpenTelemetry Collector
+       |
+       +---- Prometheus-compatible metrics endpoint
+       |
+       +---- Remote write backend
+```
+
+The Prometheus exporter exposes a scrape endpoint for Prometheus. Remote-write exporter support and configuration depend on the selected Collector distribution.
+
+Do not assume that every OpenTelemetry metric maps identically to every Prometheus metric type. Review temporality, naming and histogram behavior in the target backend.
+
+## 19. Traces with Grafana Tempo
+
+Tempo is a distributed tracing backend that can receive OpenTelemetry traces.
+
+### Typical architecture
+
+```text
+Applications
+    |
+   OTLP
+    |
+OpenTelemetry Collector
+    |
+   OTLP
+    |
+  Tempo
+    |
+  Grafana
+```
+
+Configure an OTLP exporter in the Collector to send traces to the Tempo endpoint.
+
+### Useful trace investigation
+
+- Find slow requests.
+- Identify failing services.
+- Inspect database spans.
+- Review external API calls.
+- Identify high-latency dependencies.
+- Correlate traces with logs and metrics.
+
+Use service and environment resource attributes consistently across applications.
+
+## 20. OpenTelemetry with Prometheus, Loki and Grafana
+
+A practical observability stack can combine multiple systems.
+
+```text
+                    Applications
+                         |
+                  OpenTelemetry SDK
+                         |
+                         v
+              OpenTelemetry Collector
+                  /       |       \
+                 /        |        \
+              Traces   Metrics     Logs
+                |         |          |
+              Tempo   Prometheus    Loki
+                 \        |         /
+                  \       |        /
+                       Grafana
+```
+
+### Responsibilities
+
+| Tool | Primary responsibility |
+| --- | --- |
+| OpenTelemetry | Instrumentation and telemetry transport |
+| OpenTelemetry Collector | Receive, process and export telemetry |
+| Prometheus | Metrics storage and PromQL |
+| Loki | Log storage and LogQL |
+| Tempo | Distributed trace storage |
+| Grafana | Visualization and exploration |
+| Alertmanager | Prometheus alert notification routing |
+
+This separation helps keep telemetry collection independent from storage and visualization vendors.
+
+## 21. Kubernetes deployment
+
+OpenTelemetry is widely used in Kubernetes environments.
+
+### Common deployment patterns
+
+- Application SDKs export OTLP to a Collector.
+- A node-level Collector agent receives telemetry from workloads.
+- A gateway Collector processes telemetry centrally.
+- Kubernetes receivers collect cluster-related telemetry.
+- Operator-managed deployments simplify configuration and lifecycle management.
+
+### Agent and gateway pattern
+
+```text
+Kubernetes Node 1             Kubernetes Node 2
+      |                              |
+  Collector Agent                Collector Agent
+      |                              |
+      +--------------+---------------+
+                     |
+               Gateway Collector
+                     |
+          +----------+----------+
+          |          |          |
+        Tempo    Prometheus    Loki
+```
+
+### Kubernetes telemetry
+
+Collect:
+
+- Application traces.
+- Application metrics.
+- Application logs.
+- Node and container metrics.
+- Kubernetes events and metadata where supported.
+- Cluster and workload attributes.
+
+### Kubernetes security
+
+- Use service accounts with minimum RBAC permissions.
+- Restrict Collector network access.
+- Store credentials in supported secret mechanisms.
+- Apply resource requests and limits.
+- Protect OTLP endpoints.
+- Avoid exposing sensitive Kubernetes attributes.
+- Review telemetry retention and access permissions.
+
+## 22. Host and infrastructure telemetry
+
+OpenTelemetry Collector can collect host-level telemetry using supported receivers and integrations.
+
+Common areas:
+
+- CPU.
+- Memory.
+- Disk.
+- Filesystem.
+- Network.
+- Process metrics.
+- System logs.
+
+The exact receiver availability and metric coverage depend on the Collector distribution and operating system.
+
+For Linux infrastructure, compare OpenTelemetry host metrics with Node Exporter. Avoid collecting the same metrics twice without a clear reason and consistent naming.
+
+## 23. Security and privacy
+
+Telemetry can contain sensitive information. Traces, logs and attributes may reveal internal service names, request paths, customer details or credentials.
+
+### Security checklist
+
+- Use TLS for remote OTLP communication.
+- Authenticate Collector receivers.
+- Restrict access to Collector ports.
+- Use least-privilege backend credentials.
+- Redact secrets before export.
+- Filter sensitive attributes.
+- Avoid collecting unnecessary personal data.
+- Restrict access to traces and logs.
+- Protect configuration and secret files.
+- Rotate credentials.
+- Keep Collector components and SDKs patched.
+- Review third-party instrumentation libraries.
+- Apply tenant and environment separation where required.
+
+### Attribute filtering
+
+Review attributes such as:
+
+- HTTP headers.
+- Query strings.
+- Database statements.
+- User identifiers.
+- Authentication details.
+- Cloud resource metadata.
+
+Do not assume automatic instrumentation automatically removes sensitive information. Define and test an explicit data-handling policy.
+
+## 24. Collector reliability and performance
+
+### Batching
+
+Batching reduces the number of export requests and improves throughput.
+
+### Memory limiter
+
+Use a memory limiter processor to protect the Collector from uncontrolled memory growth. Size limits based on container or host resources and observe actual behavior.
+
+### Queues and retries
+
+Exporter queues and retry behavior can help tolerate temporary backend failures. Understand queue capacity, retry policy and persistent queue support for the selected exporter and version.
+
+### Persistent buffering
+
+For important telemetry pipelines, consider supported persistent queue or file-storage extensions. Test disk capacity, replay behavior and recovery after restarts.
+
+### Scaling
+
+- Monitor incoming and outgoing telemetry rates.
+- Scale Collector replicas based on workload.
+- Use a gateway layer for centralized processing.
+- Distribute traffic across replicas.
+- Plan tail sampling carefully.
+- Avoid stateful sampling assumptions in a randomly distributed pipeline.
+- Monitor exporter queue size and failures.
+
+## 25. Monitor the Collector
+
+The Collector exposes internal telemetry about its own operation when configured.
+
+Monitor:
+
+- Receiver accepted telemetry.
+- Receiver refused telemetry.
+- Exporter sent telemetry.
+- Exporter failed telemetry.
+- Export queue size and capacity.
+- Process memory and CPU.
+- Batch sizes.
+- Processor errors.
+- Scrape or receiver failures.
+- Collector uptime.
+
+Metric names can vary with Collector version and configuration. Inspect the actual metrics endpoint before writing dashboards and alerts.
+
+### Collector dashboard panels
+
+- Collector availability.
+- Accepted spans, metrics and log records.
+- Refused telemetry.
+- Export failures.
+- Queue utilization.
+- Memory usage.
+- CPU usage.
+- Export latency.
+- Pipeline throughput.
+
+## 26. Troubleshooting
+
+### Application telemetry is not arriving
+
+Check:
+
+- SDK initialization order.
+- Exporter endpoint.
+- OTLP protocol.
+- Network connectivity.
+- TLS certificate trust.
+- Authentication headers.
+- Collector receiver configuration.
+- Application shutdown behavior.
+- Exporter errors in application logs.
+
+### No trace appears in Tempo
+
+- Confirm the application creates spans.
+- Check the SDK exporter.
+- Check Collector trace pipeline configuration.
+- Confirm the exporter endpoint.
+- Inspect Collector logs.
+- Check sampling configuration.
+- Verify Tempo ingestion health.
+- Check trace ID propagation.
+
+### Logs are missing
+
+- Verify the log bridge or log source.
+- Check the Collector logs pipeline.
+- Check parsing and filtering processors.
+- Confirm the exporter supports the target backend.
+- Check backend authentication.
+- Look for duplicate or conflicting collection paths.
+
+### Metrics are missing
+
+- Check metric reader and exporter configuration.
+- Confirm the metrics pipeline exists.
+- Inspect Collector receiver and exporter metrics.
+- Check scrape endpoint if using Prometheus exporter.
+- Confirm temporality compatibility.
+- Verify label and attribute processing.
+
+### High Collector memory usage
+
+- Check incoming telemetry volume.
+- Review batch sizes.
+- Review exporter queue sizes.
+- Check tail sampling configuration.
+- Reduce unnecessary attributes.
+- Review high-cardinality metric dimensions.
+- Scale the Collector if justified.
+
+### High telemetry cost
+
+- Review sampling.
+- Reduce unnecessary instrumentation.
+- Filter low-value logs.
+- Reduce high-cardinality attributes.
+- Set appropriate retention in backends.
+- Use tiered storage where supported.
+- Measure telemetry volume by service.
+
+## 27. Production observability design
+
+A practical design for a multi-service environment:
+
+```text
+Linux / VMs / Kubernetes / Applications
+                   |
+            OTel SDK / Agents
+                   |
+                   v
+         OpenTelemetry Collectors
+                   |
+          Processing and Routing
+                   |
+       +-----------+-----------+
+       |           |           |
+       v           v           v
+     Tempo     Prometheus     Loki
+       |           |           |
+       +-----------+-----------+
+                   |
+                 Grafana
+                   |
+             Alerting Systems
+```
+
+### Recommended resource attributes
+
+Use a consistent baseline:
+
+```text
+service.name
+service.version
+service.namespace
+deployment.environment.name
+host.name
+cloud.region
+k8s.cluster.name
+```
+
+Only add attributes that are useful and safe to collect.
+
+### Operational ownership
+
+Document:
+
+- Which team owns instrumentation.
+- Which team owns Collector configuration.
+- Which team owns each backend.
+- Which services are instrumented.
+- Which telemetry is retained.
+- Which alerts are actionable.
+- How telemetry loss is detected.
+- How credentials and certificates are rotated.
+
+## 28. Practical hands-on labs
+
+Complete these labs in a test environment.
+
+### Lab 1 — Deploy a Collector
+
+- Install an OpenTelemetry Collector distribution.
+- Configure an OTLP receiver.
+- Add a batch processor.
+- Add a debug exporter.
+- Send a test signal and inspect Collector output.
+
+### Lab 2 — Instrument a Python application
+
+- Install the OpenTelemetry Python SDK.
+- Configure an OTLP exporter.
+- Create a manual span.
+- Set resource attributes.
+- Send traces to the Collector.
+
+### Lab 3 — Instrument a Node.js application
+
+- Install the required OpenTelemetry packages.
+- Configure the Node.js SDK.
+- Add automatic instrumentation.
+- Create a manual span.
+- Verify trace export.
+
+### Lab 4 — Trace a multi-service request
+
+- Create two simple services.
+- Send an HTTP request from one service to another.
+- Propagate trace context.
+- Inspect the parent-child span relationship.
+- Identify the slow operation.
+
+### Lab 5 — Send traces to Tempo
+
+- Deploy Tempo in a lab.
+- Configure a Collector OTLP exporter.
+- Send application traces.
+- Add Tempo as a Grafana data source.
+- Explore a trace.
+
+### Lab 6 — Send metrics to Prometheus
+
+- Instrument an application metric.
+- Export it through the Collector.
+- Expose a Prometheus-compatible scrape endpoint or use a supported remote-write path.
+- Configure Prometheus.
+- Query the metric in Grafana.
+
+### Lab 7 — Collect logs
+
+- Configure a supported log source or application log bridge.
+- Add a logs pipeline.
+- Export to a compatible Loki ingestion endpoint.
+- Query logs in Grafana.
+- Correlate a log with a trace.
+
+### Lab 8 — Add sampling
+
+- Configure head sampling.
+- Compare telemetry volume.
+- Test tail sampling in a suitable Collector deployment.
+- Retain selected error traces.
+- Verify trace completeness and routing.
+
+### Lab 9 — Secure OTLP
+
+- Configure TLS.
+- Add authentication.
+- Restrict receiver network access.
+- Test an unauthorized request.
+- Review sensitive attributes.
+
+### Lab 10 — Monitor Collector health
+
+- Scrape or export Collector internal metrics.
+- Build a Grafana dashboard.
+- Monitor refused telemetry and exporter failures.
+- Create alerts for pipeline health.
+
+### Lab 11 — Deploy in Kubernetes
+
+- Deploy a Collector agent.
+- Deploy a gateway Collector.
+- Instrument a test workload.
+- Export traces and metrics.
+- Verify Kubernetes resource attributes.
+
+### Lab 12 — Production failure exercise
+
+- Stop a backend temporarily.
+- Observe exporter queue and retry behavior.
+- Restore the backend.
+- Verify telemetry delivery and gaps.
+- Test Collector restart behavior.
+- Document recovery steps.
+
+## 29. What to learn first
+
+Prioritize these skills:
+
+1. Observability fundamentals: traces, metrics and logs.
+2. OpenTelemetry architecture: API, SDK, instrumentation and Collector.
+3. Resource attributes and semantic conventions.
+4. OTLP and context propagation.
+5. Python or Node.js instrumentation.
+6. Automatic and manual instrumentation.
+7. Collector receivers, processors and exporters.
+8. Grafana Tempo, Prometheus and Loki integration.
+9. Sampling and cardinality control.
+10. Security, privacy and authentication.
+11. Collector monitoring and troubleshooting.
+12. Kubernetes deployment and scaling.
+
+Master a single application-to-Collector-to-backend pipeline before designing a large multi-tenant observability platform.
+
+## 30. Production readiness checklist
+
+- [ ] Applications have consistent service names and resource attributes.
+- [ ] Semantic conventions are used consistently.
+- [ ] Trace context propagates across service boundaries.
+- [ ] OTLP protocol and endpoints are documented.
+- [ ] Collector pipelines have appropriate receivers, processors and exporters.
+- [ ] Memory protection and batching are configured.
+- [ ] Export queues and retries are understood.
+- [ ] Sampling policies are tested.
+- [ ] Sensitive attributes are filtered or redacted.
+- [ ] OTLP endpoints use appropriate authentication and TLS.
+- [ ] Collector access is restricted.
+- [ ] Collector internal metrics are monitored.
+- [ ] Export failures and refused telemetry are alerted on.
+- [ ] Backend storage and retention are planned.
+- [ ] Collector configuration is version-controlled.
+- [ ] SDK and Collector versions are maintained.
+- [ ] Failure and recovery procedures are tested.
+- [ ] Telemetry ownership is documented.
+
+## 31. Official documentation
+
+- [OpenTelemetry documentation](https://opentelemetry.io/docs/)
+- [OpenTelemetry concepts](https://opentelemetry.io/docs/concepts/)
+- [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/)
+- [Collector configuration](https://opentelemetry.io/docs/collector/configuration/)
+- [OTLP specification](https://opentelemetry.io/docs/specs/otlp/)
+- [OpenTelemetry Python](https://opentelemetry.io/docs/languages/python/)
+- [OpenTelemetry JavaScript](https://opentelemetry.io/docs/languages/js/)
+- [Semantic conventions](https://opentelemetry.io/docs/specs/semconv/)
+- [Context propagation](https://opentelemetry.io/docs/concepts/context-propagation/)
+- [Sampling](https://opentelemetry.io/docs/concepts/sampling/)
+- [Grafana Tempo](https://grafana.com/docs/tempo/latest/)
+- [Grafana Alloy](https://grafana.com/docs/alloy/latest/)
+
+---
+
+## Final learning outcome
+
+You should be able to instrument applications, propagate distributed trace context, collect traces, metrics and logs through the OpenTelemetry Collector, export telemetry to Prometheus, Loki and Tempo, and operate a secure and reliable observability pipeline in production.

@@ -1,0 +1,1673 @@
+---
+title: Proxmox VE – Complete Practical Guide
+description: Practical reference for installing, configuring, securing, operating and troubleshooting Proxmox Virtual Environment in production and lab environments.
+sidebar_position: 1
+---
+
+# Proxmox VE – Complete Practical Guide
+
+## 1. Introduction
+
+**Proxmox Virtual Environment (Proxmox VE)** is an open-source virtualization platform based on Debian Linux. It combines the KVM hypervisor for virtual machines and LXC for system containers with a web-based management interface, clustering, software-defined storage and networking capabilities.
+
+Proxmox VE is commonly used for:
+
+- Enterprise and small-business virtualization.
+- Private cloud and on-premises infrastructure.
+- Development, testing and training labs.
+- Hosting Linux and Windows virtual machines.
+- High-availability virtualization clusters.
+- Storage and network virtualization.
+- Backup and disaster-recovery environments.
+
+### Core capabilities
+
+| Capability | Technology or function |
+| --- | --- |
+| Virtual machines | KVM/QEMU |
+| System containers | LXC |
+| Management | Web UI, API, CLI |
+| Cluster communication | Corosync |
+| Cluster configuration | pmxcfs |
+| High availability | Proxmox HA Manager |
+| Storage | Directory, LVM, LVM-thin, ZFS, Ceph and supported backends |
+| Networking | Linux bridges, bonds, VLANs, SDN |
+| Backup | Proxmox Backup Server and other supported methods |
+| Authentication | Local, PAM, LDAP/AD and other supported realms |
+| Firewall | Datacenter, node and VM/container firewall layers |
+
+### Proxmox VE is not
+
+- A replacement for a properly designed backup system.
+- A substitute for shared storage or replication planning.
+- A guarantee of application-level high availability.
+- A storage solution that makes every disk layout suitable for every workload.
+- A reason to expose management interfaces directly to the public Internet.
+
+## 2. Architecture
+
+### Main components
+
+**KVM/QEMU:** Runs full virtual machines with virtual hardware, guest operating systems and independent kernels.
+
+**LXC:** Runs system containers that share the host Linux kernel. Containers are lightweight, but they do not provide the same kernel isolation as full virtual machines.
+
+**Proxmox VE web interface:** Provides browser-based management of nodes, guests, storage, networks, users, tasks and cluster operations.
+
+**Cluster filesystem (pmxcfs):** Provides a distributed configuration filesystem for cluster-wide configuration. It is mounted at `/etc/pve`.
+
+**Corosync:** Provides cluster communication and membership/quorum services.
+
+**HA Manager:** Coordinates recovery and placement of configured HA resources after node or service failures.
+
+**Storage layer:** Connects guest disks and backup data to local, shared or distributed storage.
+
+### High-level architecture
+
+```text
+                  Administrator
+                       |
+                  HTTPS / API
+                       |
+             +---------v----------+
+             | Proxmox VE Cluster |
+             | Web UI / API       |
+             +--------------------+
+                 |            |
+          +------v----+  +----v-------+
+          | Node 1    |  | Node 2     |
+          | KVM/QEMU  |  | KVM/QEMU   |
+          | LXC       |  | LXC        |
+          | Storage   |  | Storage    |
+          +-----+-----+  +------+-----+
+                |               |
+                +-------+-------+
+                        |
+                 Cluster network
+                  Corosync / HA
+
+             Shared or distributed storage
+              NFS / iSCSI / Ceph / ZFS
+```
+
+### Important paths and services
+
+| Path or service | Purpose |
+| --- | --- |
+| `/etc/pve/` | Cluster-aware configuration filesystem |
+| `/etc/pve/storage.cfg` | Storage definitions |
+| `/etc/pve/datacenter.cfg` | Datacenter configuration |
+| `/etc/pve/nodes/` | Node-specific configuration |
+| `/etc/pve/qemu-server/` | VM configuration |
+| `/etc/pve/lxc/` | Container configuration |
+| `/etc/pve/firewall/` | Firewall configuration |
+| `pveproxy` | Web interface/API proxy |
+| `pvedaemon` | Privileged management API service |
+| `pvestatd` | Status collection |
+| `pve-cluster` | Cluster configuration filesystem service |
+| `corosync` | Cluster communication |
+| `pve-ha-lrm` / `pve-ha-crm` | HA local and cluster resource managers |
+
+Avoid editing generated or cluster-managed files without understanding the supported configuration mechanism.
+
+## 3. Plan the hardware
+
+### CPU
+
+Check:
+
+- CPU vendor and generation.
+- Hardware virtualization support: Intel VT-x or AMD-V.
+- IOMMU support for PCI passthrough.
+- Core and thread count.
+- NUMA topology.
+- CPU compatibility across cluster nodes.
+- Power and thermal characteristics.
+
+Commands:
+
+```bash
+lscpu
+grep -E -m1 'vmx|svm' /proc/cpuinfo
+```
+
+For PCI passthrough, also check BIOS/UEFI settings for IOMMU/VT-d/AMD-Vi.
+
+### Memory
+
+Plan RAM for:
+
+- Proxmox host and management services.
+- VM guest allocations.
+- Container workloads.
+- ZFS ARC if ZFS is used.
+- Ceph services if deployed.
+- Backup, migration and monitoring workloads.
+
+Do not allocate all physical RAM to guests. Leave sufficient memory for the host and storage stack. Avoid relying on memory overcommit for workloads that cannot tolerate swapping.
+
+### Storage devices
+
+Classify disks by workload:
+
+- Enterprise SSD/NVMe for latency-sensitive VM storage.
+- HDD pools for bulk capacity where appropriate.
+- Dedicated boot devices where practical.
+- Separate backup targets.
+- Redundant devices for storage layouts that require redundancy.
+
+Check device identity and health:
+
+```bash
+lsblk -o NAME,SIZE,MODEL,SERIAL,TYPE,MOUNTPOINT
+ls -l /dev/disk/by-id/
+sudo smartctl -a /dev/sda
+```
+
+Install `smartmontools` if needed. Confirm disk health using vendor tools as well for NVMe and RAID controllers.
+
+### Network interfaces
+
+Plan separate logical networks for:
+
+- Proxmox management.
+- VM and container traffic.
+- Storage traffic.
+- Corosync/cluster communication.
+- Backup traffic.
+- Migration traffic.
+- Public or tenant networks.
+
+A separate physical interface or VLAN is not mandatory for every category, but isolation and bandwidth planning are important.
+
+### Hardware compatibility
+
+Before production installation, verify:
+
+- NIC driver and firmware support.
+- Storage controller mode and driver support.
+- BIOS/UEFI virtualization settings.
+- IOMMU behavior if passthrough is required.
+- ECC memory and hardware error reporting where available.
+- UPS integration and power-loss behavior.
+- Vendor support for firmware and lifecycle management.
+
+## 4. Network design before installation
+
+### Example single-node network
+
+| Interface | Purpose | Example |
+| --- | --- | --- |
+| `eno1` | Management uplink | `192.0.2.10/24` |
+| `vmbr0` | Management bridge | `192.0.2.10/24` |
+| `vmbr1` | VM network | VLAN-aware bridge |
+| `vmbr2` | Storage network | `198.51.100.10/24` |
+
+These addresses are documentation examples from reserved TEST-NET ranges. Replace them with addresses from your network.
+
+### Example cluster network separation
+
+| Network | Purpose | Design notes |
+| --- | --- | --- |
+| Management | Web UI and SSH | Restricted administrator access |
+| Corosync | Cluster membership | Low latency, stable and reliable |
+| Storage | NFS, iSCSI or Ceph | Adequate bandwidth and MTU consistency |
+| Migration | VM memory/disk migration | High bandwidth where possible |
+| Guest | VM/container traffic | VLAN or SDN segmentation |
+| Backup | Backup traffic | Avoid saturating production links |
+
+Do not place every service on one unsegmented network merely because it works in a lab.
+
+## 5. Install Proxmox VE
+
+### Installation preparation
+
+1. Select a supported Proxmox VE release.
+2. Download the official ISO.
+3. Verify the published checksum.
+4. Create bootable installation media.
+5. Configure BIOS/UEFI virtualization features.
+6. Configure storage controller mode.
+7. Decide the boot and VM storage layout.
+8. Plan hostname, DNS and management IP.
+9. Ensure the management network is reachable.
+
+Official download and installation documentation are listed in the references section.
+
+### Installation process
+
+The installer typically asks for:
+
+- Target disk and filesystem/layout.
+- Country, time zone and keyboard.
+- Administrator password and email.
+- Hostname (FQDN).
+- Management network interface.
+- IP address, gateway and DNS server.
+
+Use a stable FQDN. Avoid changing the hostname or management IP after cluster creation unless following a documented migration procedure.
+
+### First login
+
+Open:
+
+```text
+https://PROXMOX-MANAGEMENT-IP:8006/
+```
+
+Use the appropriate authentication realm and administrator credentials.
+
+### Initial validation
+
+```bash
+pveversion -v
+hostnamectl
+ip -br address
+ip route
+cat /etc/resolv.conf
+systemctl --failed
+```
+
+Confirm the host has correct DNS, time, routing and repository configuration before creating guests.
+
+## 6. Repository and update management
+
+Proxmox VE has enterprise and no-subscription repository channels. Repository selection should match the organization's subscription and support requirements.
+
+### Inspect configured repositories
+
+```bash
+grep -R -n '^[^#]' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null
+```
+
+### Update package metadata
+
+```bash
+apt update
+```
+
+Review available upgrades before applying them:
+
+```bash
+apt list --upgradable
+```
+
+Apply upgrades during a planned maintenance window, especially on cluster nodes.
+
+### Update principles
+
+- Read release notes before major upgrades.
+- Keep cluster nodes on a supported, compatible release.
+- Update one node at a time when the upgrade procedure allows.
+- Confirm cluster quorum and guest migration capacity first.
+- Back up guests and critical configuration.
+- Verify storage and network health after each node upgrade.
+- Do not mix unsupported repository suites.
+
+Avoid copying repository commands from an older major version without checking current official instructions.
+
+## 7. Web interface and administration
+
+The web interface provides views for:
+
+- Datacenter.
+- Nodes.
+- Search.
+- Guests (VMs and containers).
+- Storage.
+- Network.
+- Certificates.
+- Firewall.
+- Users and permissions.
+- Tasks and logs.
+- HA.
+- Replication and backup integrations.
+
+### Datacenter versus node scope
+
+Some settings apply to the entire datacenter or cluster, while others apply to one node. Confirm the selected scope before changing:
+
+- Storage definitions.
+- Firewall policy.
+- User permissions.
+- HA configuration.
+- Network configuration.
+- Backup jobs.
+
+### Task history
+
+Review task history when an operation fails. The task log often identifies the failed command, storage operation or guest action.
+
+## 8. Linux bridge networking
+
+A Linux bridge connects virtual interfaces and physical network interfaces at Layer 2.
+
+### Common bridge design
+
+```text
+                 Physical switch
+                       |
+                     eno1
+                       |
+                    vmbr0
+                 /     |     \
+              VM 100 VM 101  Host
+```
+
+### Example `/etc/network/interfaces`
+
+Illustrative static management bridge:
+
+```text
+auto lo
+iface lo inet loopback
+
+iface eno1 inet manual
+
+auto vmbr0
+iface vmbr0 inet static
+    address 192.0.2.10/24
+    gateway 192.0.2.1
+    bridge-ports eno1
+    bridge-stp off
+    bridge-fd 0
+```
+
+Use your real interface name, address, prefix and gateway. The configuration must match the host's physical network design.
+
+### VLAN-aware bridge
+
+A VLAN-aware bridge can pass tagged VLAN traffic to guests when the physical switch and bridge are configured consistently.
+
+Example concept:
+
+```text
+auto vmbr1
+iface vmbr1 inet manual
+    bridge-ports eno2
+    bridge-stp off
+    bridge-fd 0
+    bridge-vlan-aware yes
+    bridge-vids 10-200
+```
+
+This is an example only. Validate syntax and VLAN ranges against the installed Proxmox VE release and switch configuration.
+
+### Network operations
+
+```bash
+ip -br link
+ip -br address
+bridge link
+bridge vlan show
+ip route
+```
+
+Network changes can disconnect the web interface. Use local console or out-of-band management when changing the primary management bridge.
+
+## 9. Network bonding
+
+Bonding combines multiple physical interfaces into one logical interface. Common modes include:
+
+- Active-backup.
+- IEEE 802.3ad (LACP).
+- Balance-xor.
+- Other Linux bonding modes.
+
+### Active-backup
+
+Useful when switch configuration is limited and one link should take over when another fails.
+
+### LACP
+
+Requires compatible switch-side aggregation. Both switch and host configuration must match.
+
+### Design checklist
+
+- Confirm switch support and configuration.
+- Use consistent speed and duplex.
+- Check cable and transceiver compatibility.
+- Confirm MTU end-to-end.
+- Test link failure and recovery.
+- Monitor interface errors and drops.
+- Do not assume bonding doubles throughput for a single flow.
+
+## 10. VLANs and SDN
+
+### VLAN concepts
+
+- Access port: carries one untagged VLAN.
+- Trunk port: carries multiple VLANs.
+- VLAN tag: identifies a Layer 2 segment.
+- Native/untagged VLAN: must be deliberately coordinated with switch configuration.
+
+### Proxmox guest VLAN configuration
+
+A guest virtual NIC can be assigned a VLAN tag through the UI or supported configuration. Ensure the bridge and upstream switch carry that VLAN.
+
+### Proxmox SDN
+
+Software-defined networking can provide centrally managed virtual networks, zones, VNets, subnets and related network constructs, depending on the installed release and configuration.
+
+Use SDN when the network model benefits from centrally managed tenant or overlay networks. Understand the underlying physical network, routing, MTU and firewall requirements first.
+
+## 11. Create and manage virtual machines
+
+### VM planning
+
+Decide:
+
+- Guest OS and version.
+- Firmware: SeaBIOS or OVMF/UEFI.
+- Machine type.
+- CPU model and sockets/cores.
+- Memory and ballooning policy.
+- Disk bus and controller.
+- Storage backend.
+- NIC model and bridge.
+- Guest agent requirement.
+- Backup and HA requirements.
+
+### Create a VM using the UI
+
+1. Select the target node.
+2. Choose **Create VM**.
+3. Set VM ID and name.
+4. Select installation ISO.
+5. Configure OS type.
+6. Choose system firmware and machine settings.
+7. Create a virtual disk on the intended storage.
+8. Configure CPU and memory.
+9. Select bridge and NIC model.
+10. Review and create.
+11. Start the VM and install the guest OS.
+
+### QEMU Guest Agent
+
+The guest agent improves integration for supported guest operating systems. It can provide IP reporting, graceful shutdown and filesystem freeze/thaw support for backup workflows.
+
+Install and enable the agent inside the guest OS, then enable the corresponding option in the VM configuration. Verify service status from inside the guest.
+
+### VM CLI examples
+
+Inspect a VM:
+
+```bash
+qm list
+qm config 100
+qm status 100
+```
+
+Start, stop and reboot:
+
+```bash
+qm start 100
+qm shutdown 100
+qm reboot 100
+```
+
+A forced stop is equivalent to removing power and can cause guest filesystem or application damage. Prefer graceful shutdown.
+
+## 12. VM CPU and memory tuning
+
+### CPU model
+
+- `host` can expose host CPU features and provide strong performance when migration compatibility is not required across heterogeneous nodes.
+- A named virtual CPU model can improve compatibility across nodes, but may hide newer CPU features.
+- Select a model based on guest requirements and cluster migration policy.
+
+### NUMA
+
+NUMA-aware guest configuration can help large VMs on multi-socket or multi-NUMA-node hosts. Incorrect sizing can reduce performance.
+
+### Memory
+
+Consider:
+
+- Static allocation for predictable workloads.
+- Ballooning where guest drivers and workload behavior support it.
+- Huge pages for workloads with specific performance requirements.
+- Host memory headroom.
+- ZFS ARC and Ceph memory needs.
+
+### CPU limits and shares
+
+Use limits and CPU units deliberately. Avoid oversubscribing latency-sensitive database or real-time workloads without performance testing.
+
+## 13. VM storage controllers and disk options
+
+Common virtual disk interfaces include:
+
+- VirtIO Block.
+- VirtIO SCSI.
+- SATA.
+- IDE for legacy compatibility.
+
+VirtIO devices generally provide good performance when guest drivers are available.
+
+### Disk cache modes
+
+Cache settings affect performance and data safety. Understand the storage backend, host cache behavior, power-loss protection and guest flush semantics before changing them.
+
+### Discard/TRIM
+
+Enable discard where the storage backend and guest filesystem support it. It can help reclaim unused blocks on thin-provisioned storage.
+
+### IO thread and performance
+
+IO threads and asynchronous I/O settings can help some workloads. Measure with the actual workload rather than applying settings universally.
+
+### Disk operations
+
+```bash
+qm config 100
+qm disk rescan 100
+```
+
+Use supported UI/CLI operations for disk resize, move, import and detach. Back up before changing disk layout.
+
+## 14. Templates and cloning
+
+Templates reduce repetitive provisioning.
+
+### Linux template workflow
+
+1. Create a base VM.
+2. Install a supported Linux distribution.
+3. Apply security updates.
+4. Install QEMU Guest Agent.
+5. Configure cloud-init if required.
+6. Remove machine-specific identity and temporary data according to the OS guidance.
+7. Shut down the VM.
+8. Convert it to a template.
+9. Clone and customize each new guest.
+
+### Cloud-init
+
+Cloud-init can automate:
+
+- Hostname.
+- User and SSH keys.
+- Network configuration.
+- Package updates and installation.
+- Startup commands.
+
+Ensure the cloud image supports cloud-init and that the VM has the appropriate cloud-init drive and settings.
+
+### Cloning
+
+- Full clone: independent disk copy.
+- Linked clone: depends on the base image and storage support.
+
+Use full clones when independence is required. Linked clones can save space but create a dependency on the base image and storage capabilities.
+
+## 15. LXC containers
+
+LXC containers share the Proxmox host kernel. They are useful for Linux services that do not require a separate kernel.
+
+### Container planning
+
+Choose:
+
+- Unprivileged or privileged mode.
+- Supported template.
+- CPU and memory limits.
+- Root filesystem storage.
+- Network bridge and VLAN.
+- DNS and search domain.
+- Features such as nesting only when required.
+
+### Unprivileged containers
+
+Unprivileged containers map container user IDs to unprivileged host IDs. They provide a stronger isolation boundary than privileged containers in many use cases.
+
+Prefer unprivileged containers unless a specific, understood requirement prevents their use.
+
+### Create a container
+
+1. Download a supported template.
+2. Select a node and storage.
+3. Set hostname and password or SSH keys.
+4. Configure CPU and memory.
+5. Set root filesystem size.
+6. Configure network.
+7. Review unprivileged and feature settings.
+8. Create and start the container.
+
+### LXC CLI examples
+
+```bash
+pct list
+pct config 200
+pct status 200
+pct start 200
+pct shutdown 200
+pct enter 200
+```
+
+### Container limitations
+
+- Containers share the host kernel.
+- Kernel modules cannot be independently loaded inside a normal container.
+- Some low-level networking and device operations require special configuration.
+- Nested virtualization and Docker-in-LXC need deliberate feature and security decisions.
+- A container is not equivalent to a VM for isolation or OS compatibility.
+
+## 16. Storage architecture
+
+Storage design is one of the most important Proxmox decisions.
+
+### Storage types
+
+| Storage | Typical use | Key consideration |
+| --- | --- | --- |
+| Directory | Files, ISO images, backups and supported disk formats | Filesystem capacity and permissions |
+| LVM | VM block volumes | Thick provisioning model |
+| LVM-thin | Thin-provisioned VM disks | Monitor data and metadata usage |
+| ZFS | Local pools, snapshots and replication | RAM, disk layout and write behavior |
+| NFS | Shared file storage | Network and server availability |
+| iSCSI | Shared block storage | Multipath, fencing and storage design |
+| Ceph RBD | Distributed VM block storage | Cluster network and failure-domain design |
+| CephFS | Distributed filesystem | Ceph health and metadata services |
+
+Exact content types and capabilities depend on the storage plugin and Proxmox release.
+
+### Storage configuration
+
+Review:
+
+```bash
+cat /etc/pve/storage.cfg
+pvesm status
+pvesm list local
+```
+
+### Storage content types
+
+Storage can be configured to hold different content, such as:
+
+- VM disk images.
+- Container root directories.
+- ISO images.
+- Container templates.
+- Backup archives.
+- Snippets.
+
+Do not assume every storage type supports every content type.
+
+## 17. LVM and LVM-thin
+
+### LVM concepts
+
+- Physical volume (PV).
+- Volume group (VG).
+- Logical volume (LV).
+
+Useful commands:
+
+```bash
+pvs
+vgs
+lvs
+lsblk
+```
+
+### LVM-thin
+
+Thin provisioning allocates physical blocks as data is written. It can improve utilization but introduces a capacity risk if the pool or metadata becomes full.
+
+Monitor:
+
+- Data usage.
+- Metadata usage.
+- Free extents.
+- Underlying physical device health.
+
+Never allow a thin pool to reach exhaustion. Plan alerts and capacity expansion.
+
+## 18. ZFS on Proxmox VE
+
+ZFS provides pooled storage, checksumming, snapshots, compression and replication capabilities.
+
+### Pool layouts
+
+- Mirror.
+- RAIDZ1.
+- RAIDZ2.
+- RAIDZ3.
+- Striped pools and combinations of vdevs.
+
+Choose based on capacity, performance, resiliency and rebuild risk. A pool's redundancy is determined by its vdev layout; adding a single-disk vdev can change the failure characteristics of the entire pool.
+
+### Inspect ZFS
+
+```bash
+zpool status
+zpool list
+zfs list
+zpool get all
+```
+
+### Example pool creation
+
+Do not run pool-creation commands against disks containing data. Confirm device identity using stable `/dev/disk/by-id/` paths.
+
+Illustrative mirror:
+
+```bash
+zpool create tank mirror \
+  /dev/disk/by-id/ata-DISK_A \
+  /dev/disk/by-id/ata-DISK_B
+```
+
+This is a destructive operation and the device names are placeholders.
+
+### ZFS operational practices
+
+- Use ECC RAM where practical.
+- Monitor pool health and device errors.
+- Schedule scrubs.
+- Configure compression based on workload.
+- Avoid filling pools to capacity.
+- Understand recordsize and volblocksize before tuning.
+- Use separate backup storage.
+- Do not treat snapshots as backups.
+- Understand ZFS ARC memory behavior.
+- Follow supported Proxmox ZFS boot and upgrade guidance.
+
+## 19. Ceph distributed storage
+
+Ceph can provide distributed storage across Proxmox nodes.
+
+### Core Ceph services
+
+- **MON:** Maintains cluster maps and quorum.
+- **MGR:** Provides management and telemetry functions.
+- **OSD:** Stores data and handles replication/recovery.
+- **MDS:** Provides metadata services for CephFS.
+- **RBD:** Block device interface used for VM disks.
+
+### Ceph prerequisites
+
+- Multiple suitable nodes and failure domains.
+- Reliable low-latency network.
+- Sufficient bandwidth.
+- Dedicated and correctly sized storage devices.
+- Consistent time and DNS.
+- Memory and CPU for Ceph services.
+- Capacity headroom for recovery and rebalancing.
+
+### Ceph commands
+
+Where Ceph is installed and configured:
+
+```bash
+ceph -s
+ceph health detail
+ceph osd tree
+ceph df
+```
+
+### Ceph operational rules
+
+- Do not run a production Ceph cluster without understanding quorum and failure domains.
+- Avoid placing all replicas in one physical failure domain.
+- Monitor near-full and full ratios.
+- Maintain capacity for recovery.
+- Do not remove OSDs casually.
+- Understand CRUSH placement and pool replica/EC settings.
+- Test node and disk failure scenarios.
+- Keep Ceph and Proxmox versions within supported combinations.
+
+A three-node cluster is a common minimum starting point for many Ceph designs, but node count alone does not make a cluster resilient. Network, OSD distribution and failure-domain design matter.
+
+## 20. Shared storage and multipath
+
+### NFS
+
+NFS can provide shared file storage for VM disks, ISOs and backups where supported.
+
+Check:
+
+- Export permissions.
+- Network availability.
+- NFS version and mount behavior.
+- Server redundancy.
+- Locking and recovery behavior.
+- Storage latency and throughput.
+
+### iSCSI
+
+iSCSI provides block storage over IP networks. Production use should include a deliberate design for:
+
+- Target and initiator identity.
+- CHAP where appropriate.
+- Multipath I/O where supported.
+- Network redundancy.
+- LUN ownership and access.
+- Fencing and failure behavior.
+
+Do not mount the same ordinary filesystem read-write from multiple hosts unless it is designed for clustered access.
+
+## 21. Backup and Proxmox Backup Server
+
+Backups are separate from snapshots and replication.
+
+### Backup methods
+
+- Proxmox VE scheduled backup jobs.
+- Proxmox Backup Server (PBS).
+- Application-native database backups.
+- Guest-level backup agents.
+- Off-site or immutable backup copies.
+
+### Proxmox Backup Server features
+
+PBS is designed for efficient backup and restore of Proxmox guests and other supported clients. Features include deduplication, incremental backups, verification and retention management.
+
+### Backup planning
+
+Define:
+
+- Recovery Point Objective (RPO).
+- Recovery Time Objective (RTO).
+- Backup frequency.
+- Retention policy.
+- Encryption requirements.
+- Off-site copy strategy.
+- Verification frequency.
+- Restore-test schedule.
+
+### Backup operations checklist
+
+- [ ] Back up critical VMs and containers.
+- [ ] Include application-consistent database backups where needed.
+- [ ] Protect encryption keys.
+- [ ] Separate backup credentials from hypervisor administrator credentials.
+- [ ] Monitor backup failures.
+- [ ] Verify backup data.
+- [ ] Test restore to an isolated target.
+- [ ] Maintain an off-site copy.
+- [ ] Document restore order and dependencies.
+
+### Snapshot versus backup
+
+A snapshot is a point-in-time view within a storage system. It may depend on the same host, pool or storage array as the original workload. A backup is a separately managed recovery copy. Use both when appropriate, but do not call a snapshot a complete backup strategy.
+
+## 22. VM replication
+
+Proxmox VE supports scheduled replication for supported local ZFS-based configurations.
+
+Replication can reduce recovery time and data loss exposure, but it is not the same as a synchronous shared-storage cluster or application-level replication.
+
+Plan:
+
+- Source and target nodes.
+- Compatible storage and ZFS layout.
+- Replication schedule.
+- Network capacity.
+- Snapshot retention.
+- Failover procedure.
+- Data-loss expectations.
+- Recovery and resynchronization testing.
+
+Replication jobs should be monitored for lag and failure. A replicated VM may still require application recovery after failover.
+
+## 23. Clustering and Corosync
+
+A Proxmox cluster provides centralized management and coordinated configuration across nodes.
+
+### Cluster concepts
+
+- Node membership.
+- Corosync communication.
+- Quorum.
+- pmxcfs configuration replication.
+- Cluster-wide resource definitions.
+- Node-specific resources.
+
+### Create a cluster
+
+Use the web interface or the release's documented `pvecm` workflow. The initial node creates the cluster; additional nodes join using the cluster join procedure.
+
+Do not improvise cluster creation commands from an older release.
+
+### Cluster status
+
+```bash
+pvecm status
+pvecm nodes
+corosync-cfgtool -s
+```
+
+### Quorum
+
+Quorum prevents unsafe cluster decisions when membership is partitioned. A cluster that loses quorum may restrict configuration changes.
+
+For an even-numbered or two-node design, understand the supported quorum and QDevice approach. A QDevice can provide an additional vote but is not a replacement for sound network and failure-domain design.
+
+### Cluster networking
+
+- Use stable low-latency links.
+- Keep Corosync traffic reliable and predictable.
+- Avoid congesting the cluster network with bulk backups.
+- Use redundant links or rings according to supported design.
+- Ensure firewall rules permit required cluster communication.
+- Maintain consistent MTU and routing.
+
+### Do not do this
+
+- Do not change node hostnames casually after cluster formation.
+- Do not clone an already joined node as a shortcut.
+- Do not copy `/etc/pve` between unrelated clusters.
+- Do not remove a node while it is still running as an active cluster member.
+- Do not force quorum without understanding data consistency and split-brain risk.
+
+## 24. High Availability
+
+Proxmox HA Manager can manage configured resources and recover them after certain node or service failures.
+
+### HA concepts
+
+- HA groups and placement constraints.
+- HA-managed VM and container resources.
+- Local Resource Manager (LRM).
+- Cluster Resource Manager (CRM).
+- Watchdog and fencing behavior.
+- Recovery and migration actions.
+
+### HA prerequisites
+
+- Working cluster quorum.
+- Reliable node communication.
+- Appropriate shared or replicated storage.
+- Compatible guest configuration.
+- Capacity on surviving nodes.
+- Correct fencing/watchdog behavior.
+- Tested recovery procedure.
+
+### HA is not application HA
+
+Restarting a VM on another node does not guarantee that the application inside it is highly available. Databases, clustered applications and stateful services need their own consistency and failover design.
+
+### HA testing
+
+1. Select a non-critical test guest.
+2. Configure it as an HA resource.
+3. Confirm resource state.
+4. Simulate a controlled node failure in a lab.
+5. Observe recovery.
+6. Verify guest filesystem and application health.
+7. Restore the failed node.
+8. Review logs and HA state.
+
+Never test production node failure without an approved change plan.
+
+## 25. Live migration
+
+Migration moves a guest from one node to another.
+
+### Migration types
+
+- Live migration: attempts to move a running VM with limited interruption.
+- Offline migration: moves a stopped guest.
+- Storage migration: moves guest disks between storage targets.
+
+### Requirements and constraints
+
+- Compatible CPU features and machine configuration.
+- Reachable target node.
+- Storage accessible or transferable.
+- Adequate network bandwidth.
+- No unsupported device passthrough constraints.
+- Compatible Proxmox versions.
+- Sufficient target capacity.
+
+### Migration planning
+
+- Use a dedicated migration network when beneficial.
+- Avoid migration during storage or network saturation.
+- Test large-memory VMs.
+- Check local ISO and passthrough device dependencies.
+- Confirm guest agent and application behavior.
+- Verify the VM after migration.
+
+## 26. PCI and GPU passthrough
+
+PCI passthrough assigns a physical device to a VM using IOMMU.
+
+Common use cases:
+
+- GPU compute.
+- Hardware transcoding.
+- Specialized NICs.
+- HBA or storage controller passthrough.
+- USB controllers.
+
+### Prerequisites
+
+- CPU and motherboard IOMMU support.
+- BIOS/UEFI IOMMU enabled.
+- Suitable IOMMU groups.
+- Compatible device and guest drivers.
+- Device not required by the host.
+- Correct binding and isolation.
+- Understanding of reset and migration limitations.
+
+### Inspect PCI devices
+
+```bash
+lspci -nn
+lspci -nnk
+```
+
+Inspect IOMMU groups:
+
+```bash
+find /sys/kernel/iommu_groups/ -type l
+```
+
+### Important cautions
+
+- Passthrough can prevent live migration.
+- Some devices cannot reset reliably.
+- Passing through a storage controller can remove host access to attached disks.
+- GPU reset behavior varies by hardware.
+- Do not use unsafe IOMMU workarounds in production without understanding the isolation impact.
+
+## 27. Firewall and security
+
+Proxmox provides firewall controls at datacenter, node and guest levels. Exact implementation and options depend on the Proxmox VE release and firewall backend.
+
+### Management security
+
+- Restrict TCP 8006 to trusted management networks or VPN.
+- Restrict SSH access.
+- Use MFA where supported and appropriate.
+- Create named administrator accounts.
+- Use API tokens with minimum privileges.
+- Remove stale users and tokens.
+- Keep host and guest software patched.
+- Monitor authentication and task logs.
+
+### Network security
+
+- Separate management from guest traffic.
+- Restrict storage and Corosync networks.
+- Apply guest-level firewall policy where appropriate.
+- Restrict access to backup infrastructure.
+- Avoid exposing host services unnecessarily.
+- Use VLANs and routing ACLs to isolate tenants and workloads.
+
+### Authentication and permissions
+
+Proxmox supports multiple authentication realms. Use role-based access control and privilege separation.
+
+Avoid using the root account for routine API integrations. Use dedicated users and API tokens with only the required permissions.
+
+### API token example
+
+API token workflows should follow the official API documentation. Store tokens in a secrets manager or protected automation environment. Never embed tokens in public scripts, Git repositories or screenshots.
+
+## 28. Monitoring and observability
+
+### Host-level monitoring
+
+Monitor:
+
+- CPU, load and memory.
+- Swap activity.
+- Disk capacity and latency.
+- SMART/NVMe health.
+- Network throughput and errors.
+- Bridge and bond state.
+- Temperature and hardware sensors.
+- Kernel errors and OOM events.
+
+### Proxmox-level monitoring
+
+Monitor:
+
+- Node online status.
+- Cluster quorum and membership.
+- Guest state.
+- Storage availability and usage.
+- ZFS pool health.
+- Ceph health where used.
+- Replication status.
+- Backup job success.
+- HA resource state.
+- Certificate expiry.
+- Task failures.
+
+### Tools
+
+- Built-in Proxmox summary and task views.
+- `journalctl`.
+- `pvesh` API/CLI.
+- `pvesm` storage tools.
+- `qm` and `pct`.
+- `zpool` and `zfs`.
+- Ceph CLI.
+- SMART/NVMe tools.
+- Prometheus/Grafana integrations where supported or deliberately built.
+
+Do not assume a third-party exporter exposes every metric or is compatible with every release. Validate the exporter and its permissions.
+
+### Useful commands
+
+```bash
+pveversion -v
+pvecm status
+pvesm status
+qm list
+pct list
+systemctl --failed
+journalctl -p err -b
+```
+
+## 29. Logs and troubleshooting tools
+
+### Service logs
+
+```bash
+journalctl -u pveproxy
+journalctl -u pvedaemon
+journalctl -u pvestatd
+journalctl -u pve-cluster
+journalctl -u corosync
+```
+
+Service names and log behavior can vary with release and packaging.
+
+### Network troubleshooting
+
+```bash
+ip -br address
+ip route
+ip neigh
+bridge link
+ss -lntup
+ethtool eno1
+```
+
+### Storage troubleshooting
+
+```bash
+pvesm status
+lsblk
+df -h
+pvs
+vgs
+lvs
+zpool status
+```
+
+Run only commands relevant to the storage technologies installed.
+
+### Guest troubleshooting
+
+```bash
+qm status 100
+qm config 100
+qm monitor 100
+pct status 200
+pct config 200
+```
+
+Use the monitor interface carefully; it is an advanced QEMU control interface.
+
+## 30. Common issues and diagnosis
+
+| Symptom | Areas to investigate |
+| --- | --- |
+| Web UI unavailable | `pveproxy`, host firewall, DNS, routing, certificate |
+| Node cannot resolve hostnames | DNS configuration, search domain, resolver reachability |
+| Cluster has no quorum | Corosync links, node membership, QDevice, network partition |
+| VM will not start | Storage availability, lock, config, memory, device passthrough |
+| Container will not start | Rootfs storage, mount points, permissions, features, host kernel |
+| VM network unavailable | Bridge, VLAN, bond, switch trunk, guest IP and firewall |
+| Storage shows inactive | Backend service, network, credentials, mount, cluster state |
+| ZFS pool degraded | Failed disk, cabling, controller, SMART data |
+| LVM-thin pool full | Data/metadata usage, snapshot growth, capacity expansion |
+| Ceph health warning | OSD/MON state, network, capacity, recovery/backfill |
+| Backup fails | Target availability, permissions, space, guest agent, snapshot mode |
+| Live migration fails | CPU compatibility, storage, network, passthrough, version |
+| HA resource stuck | Quorum, LRM/CRM, watchdog, storage and node state |
+
+### Troubleshooting method
+
+1. Identify the scope: guest, node, cluster, network or storage.
+2. Check recent task output.
+3. Check service status and logs.
+4. Confirm configuration and resource availability.
+5. Check network reachability.
+6. Inspect storage health.
+7. Reproduce with a non-critical guest if possible.
+8. Change one item at a time.
+9. Verify recovery and document the cause.
+
+## 31. Performance tuning
+
+### CPU
+
+- Use an appropriate CPU type.
+- Avoid unnecessary CPU limits.
+- Understand host scheduling and oversubscription.
+- Check NUMA behavior for large guests.
+- Monitor steal time inside guests.
+
+### Memory
+
+- Leave host headroom.
+- Monitor ballooning and swap.
+- Tune ZFS ARC only when evidence supports it.
+- Avoid memory overcommit that causes sustained host swapping.
+
+### Storage
+
+- Use appropriate SSD/NVMe for latency-sensitive workloads.
+- Check controller cache and power-loss protection.
+- Monitor I/O latency and queue depth.
+- Avoid excessive snapshots.
+- Align guest filesystem and storage discard settings.
+- Separate backup and production I/O where possible.
+
+### Network
+
+- Use supported multiqueue settings where beneficial.
+- Confirm MTU end-to-end.
+- Check NIC offload and driver behavior.
+- Monitor drops, errors and retransmissions.
+- Use 10/25/40/100 GbE where workload and budget justify it.
+- Do not expect a 10 GbE NIC to deliver 10 Gb/s if the switch, peer or storage is limited to 1 Gb/s.
+
+### Benchmarking
+
+Use tools such as `fio`, `iperf3` and guest-level application benchmarks. Test safely and avoid destructive write tests against production data.
+
+Example network test:
+
+```bash
+# Server
+iperf3 -s
+
+# Client
+iperf3 -c SERVER_IP -P 4
+```
+
+Example read-only storage inspection should be preferred on production systems. Run write benchmarks only against a disposable test file or test volume with a defined size and cleanup plan.
+
+## 32. Backup, restore and disaster recovery runbook
+
+### Before an incident
+
+- Maintain current guest backups.
+- Store copies outside the Proxmox cluster.
+- Back up configuration and encryption keys.
+- Record network and storage mappings.
+- Document guest startup dependencies.
+- Test restores regularly.
+- Maintain replacement hardware and access procedures.
+
+### Node failure
+
+1. Confirm node failure and cluster quorum.
+2. Check storage accessibility.
+3. Determine whether HA recovery is active.
+4. Confirm surviving-node capacity.
+5. Avoid forcing a second copy of a guest to start while the original may still be running.
+6. Follow the cluster recovery procedure.
+7. Validate guest and application health.
+
+### Storage failure
+
+1. Identify affected storage and guests.
+2. Stop operations that may worsen damage.
+3. Preserve logs and device information.
+4. Check redundancy and backup availability.
+5. Follow backend-specific recovery documentation.
+6. Restore from backup if required.
+7. Verify data integrity and application consistency.
+
+### Full site recovery
+
+1. Restore management network and DNS.
+2. Restore Proxmox hosts and compatible versions.
+3. Restore cluster configuration as documented.
+4. Reconnect storage.
+5. Restore guests in dependency order.
+6. Validate identity, networking and application services.
+7. Confirm monitoring and backups.
+8. Record RTO/RPO achieved.
+
+## 33. Automation and API
+
+Proxmox provides a REST API used by the web UI and automation tools.
+
+Automation options include:
+
+- `pvesh`.
+- Proxmox API clients.
+- Terraform providers.
+- Ansible modules and collections.
+- Shell/Python scripts.
+- Configuration management and CI/CD systems.
+
+### Automation principles
+
+- Use a dedicated API identity.
+- Use least-privilege roles and tokens.
+- Store credentials securely.
+- Make scripts idempotent where possible.
+- Check API task completion, not just request acceptance.
+- Log actions and outcomes.
+- Avoid destructive actions without explicit confirmation.
+- Test against a lab cluster first.
+
+### CLI exploration
+
+```bash
+pvesh get /nodes
+pvesh get /cluster/resources
+pvesh get /storage
+```
+
+API paths and permissions should be checked against the current API viewer for the installed release.
+
+## 34. Practical deployment architectures
+
+### Single-node lab
+
+Suitable for learning and non-critical workloads.
+
+```text
+Administrator
+     |
+ Proxmox node
+  |-- Linux VM
+  |-- Windows VM
+  |-- LXC services
+  |-- Local storage
+```
+
+Limitations: no node-level HA; host failure affects all guests.
+
+### Two-node lab or edge deployment
+
+Can be useful for testing and some carefully designed edge environments. Quorum, QDevice, storage and failure behavior must be planned. Do not assume two nodes automatically provide safe HA.
+
+### Three-node cluster with shared storage
+
+```text
+       Management / Corosync
+       /        |        \
+    Node 1    Node 2    Node 3
+       \        |        /
+        Shared storage network
+                 |
+             NFS / iSCSI
+```
+
+Provides centralized management and migration options when storage and network support them. Shared storage itself must be redundant.
+
+### Three or more nodes with Ceph
+
+```text
+       +---------+  +---------+  +---------+
+       | Node 1  |  | Node 2  |  | Node 3  |
+       | VM      |  | VM      |  | VM      |
+       | OSD/MON |  | OSD/MON |  | OSD/MON |
+       +----+----+  +----+----+  +----+----+
+            \          |          /
+             +---------+---------+
+                 Ceph network
+```
+
+Requires careful planning for storage devices, network, recovery capacity and failure domains.
+
+## 35. Practical labs
+
+Use a lab host or nested virtualization environment. Do not perform destructive storage, cluster or failure tests on production systems.
+
+### Lab 1 – Install Proxmox VE
+
+- Install from the official ISO.
+- Configure hostname, DNS and management IP.
+- Log in to the web UI.
+- Record version and host hardware.
+
+**Success criteria:** host is reachable and system health checks pass.
+
+### Lab 2 – Build a Linux bridge
+
+- Identify the physical NIC.
+- Create or inspect `vmbr0`.
+- Attach a test VM.
+- Verify guest connectivity.
+- Test management access after the change.
+
+**Success criteria:** host and guest networking work as designed.
+
+### Lab 3 – Create a Linux VM
+
+- Upload an ISO.
+- Create a VM.
+- Install Linux.
+- Install QEMU Guest Agent.
+- Verify IP reporting and graceful shutdown.
+
+**Success criteria:** VM boots and integrates with the host.
+
+### Lab 4 – Create an LXC container
+
+- Download a template.
+- Create an unprivileged container.
+- Configure CPU, RAM and network.
+- Install a service.
+- Test start, stop and console access.
+
+**Success criteria:** container runs and is reachable.
+
+### Lab 5 – Configure VLANs
+
+- Configure a VLAN-aware bridge.
+- Configure the physical switch trunk.
+- Attach a VM with a VLAN tag.
+- Verify isolation and connectivity.
+
+**Success criteria:** traffic is carried only on the intended VLAN.
+
+### Lab 6 – Configure ZFS
+
+- Use disposable test disks.
+- Create a mirror pool.
+- Inspect pool status.
+- Create a dataset and test snapshot.
+- Simulate a disk fault only in a safe lab.
+
+**Success criteria:** pool health and snapshot behavior are understood.
+
+### Lab 7 – Configure shared storage
+
+- Set up a lab NFS or iSCSI target.
+- Add it to Proxmox.
+- Confirm storage content types.
+- Create or move a test VM disk.
+- Test target outage behavior.
+
+**Success criteria:** storage is available and failure behavior is documented.
+
+### Lab 8 – Build a cluster
+
+- Install two or three lab nodes.
+- Configure stable hostnames and DNS.
+- Create and join the cluster using supported procedures.
+- Check quorum and node membership.
+- Review `/etc/pve`.
+
+**Success criteria:** cluster membership and quorum are healthy.
+
+### Lab 9 – Test migration
+
+- Create a compatible test VM.
+- Confirm target resources and storage.
+- Perform an offline migration, then a live migration where supported.
+- Check guest connectivity and service health.
+
+**Success criteria:** migration completes and the VM works on the target.
+
+### Lab 10 – Configure backup and restore
+
+- Add a backup target or PBS.
+- Create a scheduled backup.
+- Verify the backup.
+- Restore to a new VM ID in an isolated network.
+- Validate the guest.
+
+**Success criteria:** a recoverable guest is restored successfully.
+
+### Lab 11 – Configure HA
+
+- Use a supported lab cluster and storage design.
+- Add a test VM as an HA resource.
+- Confirm HA state.
+- Simulate a controlled node failure.
+- Observe recovery and validate the guest.
+
+**Success criteria:** HA behavior and limitations are documented.
+
+### Lab 12 – Configure monitoring
+
+- Collect host metrics.
+- Monitor node, storage and guest health.
+- Create alerts for node availability and storage capacity.
+- Test alert delivery.
+
+**Success criteria:** an operational dashboard and useful alerts are available.
+
+### Lab 13 – Test PCI passthrough
+
+- Confirm IOMMU support.
+- Inspect IOMMU groups.
+- Select a non-critical test device.
+- Assign it to a lab VM.
+- Validate guest driver and device reset behavior.
+
+**Success criteria:** passthrough works without destabilizing the host.
+
+### Lab 14 – Automate VM provisioning
+
+- Create a least-privilege API identity.
+- Store token securely.
+- Use `pvesh`, Ansible or Terraform to provision a test VM.
+- Verify task completion and resulting configuration.
+- Remove the test guest safely.
+
+**Success criteria:** repeatable provisioning works without root credentials embedded in code.
+
+## 36. Production readiness checklist
+
+### Hardware
+- [ ] CPU virtualization enabled.
+- [ ] IOMMU enabled if required.
+- [ ] Memory capacity and headroom planned.
+- [ ] Storage devices and controller supported.
+- [ ] NICs, firmware and transceivers validated.
+- [ ] UPS and power recovery tested.
+
+### Installation
+- [ ] Supported Proxmox release selected.
+- [ ] Hostname and DNS correct.
+- [ ] Management IP stable.
+- [ ] Repositories configured appropriately.
+- [ ] Updates and maintenance windows planned.
+
+### Network
+- [ ] Management network restricted.
+- [ ] Guest VLANs documented.
+- [ ] Corosync network stable.
+- [ ] Storage and migration networks sized.
+- [ ] MTU consistent end-to-end.
+- [ ] Firewall rules reviewed.
+
+### Storage
+- [ ] Storage backend selected for workload.
+- [ ] Capacity alerts configured.
+- [ ] Redundancy and failure domains understood.
+- [ ] Thin-pool metadata monitored where applicable.
+- [ ] ZFS/Ceph health checks scheduled.
+- [ ] Backup target independent of primary storage.
+
+### Guests
+- [ ] VM CPU and memory sizing reviewed.
+- [ ] Guest agent installed where appropriate.
+- [ ] Templates maintained.
+- [ ] Container privilege model reviewed.
+- [ ] Passthrough limitations documented.
+
+### Cluster and HA
+- [ ] Quorum healthy.
+- [ ] Corosync network tested.
+- [ ] Migration tested.
+- [ ] HA prerequisites met.
+- [ ] Node failure runbook documented.
+- [ ] Application-level HA considered.
+
+### Security and operations
+- [ ] MFA and least-privilege access applied.
+- [ ] API tokens scoped and protected.
+- [ ] Management UI not publicly exposed.
+- [ ] Logs and metrics collected.
+- [ ] Backups verified and restore-tested.
+- [ ] Upgrade and rollback process documented.
+
+## 37. Recommended learning sequence
+
+1. Linux administration and networking fundamentals.
+2. Virtualization concepts: hypervisor, VM, container, CPU and memory.
+3. Proxmox VE installation and host administration.
+4. Linux bridges, VLANs and bonding.
+5. VM creation, guest agents and templates.
+6. LXC container administration.
+7. Storage fundamentals: LVM, LVM-thin and ZFS.
+8. NFS and iSCSI shared storage.
+9. Cluster, Corosync and quorum.
+10. Live migration and replication.
+11. Proxmox Backup Server and restore testing.
+12. HA Manager and failure recovery.
+13. Ceph architecture and operations.
+14. Firewall, RBAC, API and automation.
+15. Monitoring, performance and troubleshooting.
+
+## 38. Official documentation and references
+
+Use the documentation matching the installed Proxmox VE major release.
+
+- [Proxmox VE official website](https://www.proxmox.com/en/products/proxmox-virtual-environment/overview)
+- [Proxmox VE documentation](https://pve.proxmox.com/pve-docs/)
+- [Proxmox VE Administration Guide](https://pve.proxmox.com/pve-docs/pve-admin-guide.html)
+- [Proxmox VE Wiki](https://pve.proxmox.com/wiki/Main_Page)
+- [Proxmox VE downloads](https://www.proxmox.com/en/downloads)
+- [Proxmox Backup Server documentation](https://pbs.proxmox.com/docs/)
+- [Proxmox API viewer](https://pve.proxmox.com/pve-docs/api-viewer/)
+- [Linux kernel bonding documentation](https://docs.kernel.org/networking/bonding.html)
+- [OpenZFS documentation](https://openzfs.github.io/openzfs-docs/)
+- [Ceph documentation](https://docs.ceph.com/)
+
+## 39. Version and operational cautions
+
+- Proxmox VE menu names, supported kernels, repository configuration, storage plugins and network features change between major releases.
+- Always use the administration guide for the installed release.
+- Check hardware and storage-controller compatibility before installation.
+- Do not assume a two-node cluster provides safe quorum or HA without the required design.
+- Do not treat ZFS snapshots or replication as a substitute for independent backups.
+- Do not force cluster quorum or start duplicate guest instances without understanding split-brain risk.
+- Do not run destructive disk commands until device identity and backup status are confirmed.
+- Do not expose management interfaces to the public Internet.
+- Do not assume live migration is possible with every passthrough device or local storage layout.
+- Test all HA and disaster-recovery procedures in a controlled environment.
+
+---
+
+**Practical objective:** Be able to install and operate Proxmox VE, build secure VM and container networks, select and manage storage, create clusters, migrate workloads, configure backup and HA, automate provisioning, and troubleshoot host, guest, network and storage failures.

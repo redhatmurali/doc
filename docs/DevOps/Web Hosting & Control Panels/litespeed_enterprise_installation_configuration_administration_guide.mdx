@@ -1,0 +1,690 @@
+---
+title: "LiteSpeed Web Server Enterprise – Installation and Configuration"
+description: "Practical Linux administrator reference for deploying, tuning, securing and operating LiteSpeed Web Server Enterprise."
+sidebar_position: 6
+---
+
+# LiteSpeed Web Server Enterprise – Installation and Configuration
+
+LiteSpeed Web Server Enterprise (LSWS Enterprise) is the commercial edition of LiteSpeed Web Server. It is designed as a high-performance replacement for Apache and can read Apache configuration files and `.htaccess` rules, making it suitable for many existing Apache hosting environments.
+
+This guide covers the Enterprise product, not just OpenLiteSpeed. It is written for Linux administrators deploying LSWS directly or with a hosting control panel.
+
+> **Product distinction:** OpenLiteSpeed is the free, open-source edition. LiteSpeed Web Server Enterprise is the licensed commercial edition. Their configuration and Apache compatibility are not identical. Do not blindly apply OpenLiteSpeed installation instructions to Enterprise.
+
+## 1. LiteSpeed product editions
+
+| Product | Licence | Apache compatibility | Typical use |
+|---|---|---|---|
+| OpenLiteSpeed | Free, open source | Rewrite rules supported, but not a complete Apache drop-in replacement | Standalone websites and custom stacks |
+| LiteSpeed Web Server Enterprise | Commercial licence; free starter tier is available | Reads Apache configuration and supports `.htaccess` compatibility | Shared hosting, control panels and Apache migrations |
+| LiteSpeed Web ADC | Separate product | HTTP load balancer / application delivery controller | Multi-server traffic distribution |
+
+Enterprise is commonly selected when an existing hosting environment depends on Apache virtual hosts, rewrite rules and `.htaccess` behaviour. OpenLiteSpeed can be a good choice for a fresh stack where the administrator is comfortable managing its native configuration.
+
+Official references:
+- [LiteSpeed editions comparison](https://www.litespeedtech.com/products/litespeed-web-server/editions)
+- [LiteSpeed licence overview](https://docs.litespeedtech.com/licenses/)
+- [LiteSpeed Enterprise features](https://www.litespeedtech.com/products/LiteSpeed-web-server/features)
+
+## 2. Architecture and request flow
+
+LiteSpeed uses an event-driven architecture and supports HTTP/2, HTTP/3/QUIC, TLS, compression, WebSocket proxying and the LSCache engine. Enterprise also provides Apache configuration compatibility and hosting control-panel integrations.
+
+Typical standalone request flow:
+
+```text
+Browser / API client
+        |
+        v
+  DNS and public IP
+        |
+        v
+  Firewall / network
+        |
+        v
+ LiteSpeed Enterprise
+        |
+        +---- Static files
+        |
+        +---- LSAPI / LSPHP
+        |
+        +---- Proxy to application
+        |
+        +---- Cache lookup (LSCache)
+        |
+        v
+  PHP / application / database
+```
+
+When installed with a hosting control panel, the panel may manage virtual hosts, PHP versions, account ownership, certificates and service integration. Avoid making changes outside the panel's supported integration path.
+
+## 3. Licensing and edition selection
+
+LiteSpeed Enterprise licensing depends on the product tier. The official licence table distinguishes licences by domain limits, server RAM limits and worker-process counts.
+
+Examples of licence categories listed in the official documentation include:
+
+- Free Starter.
+- Site Owner.
+- Site Owner Plus.
+- Web Host Lite.
+- Web Host Essential.
+- Web Host Professional.
+- Web Host Enterprise.
+- Web Host Elite.
+
+The exact limits and commercial terms can change. Review the current licence page before purchase.
+
+### 3.1 Licence checks before deployment
+
+Confirm:
+
+1. The number of top-level domains required.
+2. The server's memory size.
+3. The number of worker processes included.
+4. Whether the server is a VPS, dedicated server or container.
+5. Whether the intended control panel is supported.
+6. Whether the licence is registered to the correct server.
+7. Whether the server can reach LiteSpeed's licensing service.
+
+**Container warning:** LiteSpeed documents that RAM-limited licences may not work as expected in LXC containers, including Proxmox LXC, because memory detection can report host memory. Review the licence documentation before selecting a RAM-limited licence for an LXC guest.
+
+Official references:
+- [LiteSpeed Web Server licence types](https://docs.litespeedtech.com/licenses/products/lsws/)
+- [Licence overview](https://docs.litespeedtech.com/licenses/)
+
+## 4. Supported operating systems and prerequisites
+
+The current LiteSpeed documentation lists Linux, CentOS-family systems, Ubuntu, Debian and FreeBSD, with minimum kernel and architecture requirements. Current package availability and control-panel support depend on the OS release and LiteSpeed version.
+
+Before deployment:
+
+- Verify the current OS support matrix.
+- Use a supported 64-bit operating system.
+- Confirm x86-64 or supported Linux ARM64 availability for the chosen release.
+- Confirm package repository compatibility.
+- Confirm sufficient disk space for installation, logs and runtime files.
+- Confirm outbound access to LiteSpeed download and licence services.
+- Confirm the control panel supports the selected LSWS version.
+
+The documentation's general minimum of 512 MB RAM is an installation baseline, not a production hosting recommendation.
+
+Official reference: [LiteSpeed system requirements](https://docs.litespeedtech.com/lsws/).
+
+## 5. Hardware and capacity planning
+
+Plan for the complete application stack, not just the web server.
+
+| Workload | Example starting capacity |
+|---|---|
+| Lab / evaluation | 2 vCPU, 2–4 GB RAM |
+| Small WordPress hosting | 4 vCPU, 8 GB RAM |
+| Shared hosting | 8–16 vCPU, 16–32 GB RAM or more |
+| High-traffic PHP applications | Benchmark CPU, RAM, PHP concurrency and database separately |
+| Database-heavy hosting | Additional RAM and fast NVMe storage |
+
+Actual capacity depends on request rate, dynamic-to-static ratio, PHP worker count, cache hit ratio, database performance, TLS handshakes and background jobs.
+
+### 5.1 Storage planning
+
+Reserve storage for:
+
+- LiteSpeed binaries and configuration.
+- Website files.
+- PHP runtime and extensions.
+- Logs and temporary files.
+- Cache data.
+- Application and database files.
+- Backups and restore staging.
+
+Use SSD/NVMe for busy sites and databases. Monitor filesystem capacity, inode usage and I/O latency.
+
+## 6. Pre-installation planning
+
+Decide which deployment model you will use.
+
+### 6.1 Standalone installation
+
+Use standalone LSWS when:
+
+- You manage virtual hosts and PHP yourself.
+- You are replacing Apache on a server without a control panel.
+- You need a custom web-server architecture.
+
+You must manage virtual hosts, users, PHP handlers, certificates, logs, backups and application integration.
+
+### 6.2 Hosting control panel integration
+
+LiteSpeed Enterprise supports integrations with hosting panels such as cPanel, Plesk and DirectAdmin. Other panel support and setup procedures vary.
+
+If a panel manages the server:
+
+- Follow the panel-specific LiteSpeed installation guide.
+- Use the panel plugin or integration tools.
+- Let the panel manage accounts and virtual hosts where appropriate.
+- Avoid independently changing generated vhost files.
+- Verify PHP handler and certificate integration after installation.
+
+### 6.3 Network and DNS preparation
+
+Prepare:
+
+- Static public IP.
+- Correct A and AAAA records.
+- Valid server hostname.
+- Reverse DNS for mail, if the server also handles mail.
+- Firewall access for HTTP and HTTPS.
+- SSH access and provider console.
+- A maintenance window for switching from Apache.
+
+## 7. Firewall and ports
+
+Common ports for a standalone deployment:
+
+| Port | Protocol | Purpose |
+|---|---|---|
+| 80 | TCP | HTTP |
+| 443 | TCP | HTTPS |
+| 7080 | TCP | WebAdmin default port; restrict access |
+| 22 | TCP | SSH |
+| 8088 | TCP | Common alternate HTTP listener in some default setups; verify configuration |
+| 8443 | TCP | Common alternate HTTPS listener in some setups; verify configuration |
+| Custom app ports | TCP | Application backends, only if required |
+
+The actual listener ports are configurable. Check the WebAdmin configuration before changing firewall rules.
+
+Security recommendations:
+
+- Restrict WebAdmin access to a trusted IP or VPN.
+- Do not expose backend application ports publicly unless required.
+- Keep SSH access available during firewall changes.
+- Avoid multiple firewall managers overwriting one another.
+- Test from a second SSH session before closing the current one.
+
+## 8. Install LiteSpeed Enterprise
+
+### 8.1 Obtain a licence or trial
+
+A valid Enterprise licence is required for normal production use. LiteSpeed provides a trial licence for evaluation.
+
+Before installation:
+
+1. Obtain the licence serial number or trial key.
+2. Confirm the server can reach `https://license.litespeedtech.com`.
+3. Confirm the selected OS and architecture are supported.
+4. Decide whether to install standalone or through a control panel.
+
+### 8.2 Recommended installation method
+
+The official documentation recommends the `litespeed.sh` installer. For a new standalone installation, run as root:
+
+```bash
+bash <( curl https://get.litespeed.sh ) YOUR_SERIAL_NO
+```
+
+Replace `YOUR_SERIAL_NO` with the serial number from the LiteSpeed welcome email.
+
+For cPanel, Plesk and DirectAdmin, use the pre-configured installation options linked from the official installation documentation.
+
+Official guide: [Install LiteSpeed Web Server](https://docs.litespeedtech.com/lsws/installation/).
+
+### 8.3 Manual / failsafe installation
+
+If the recommended script cannot be used, the official documentation describes a manual installation path:
+
+1. Download the correct Enterprise tarball from LiteSpeed.
+2. Unpack the archive.
+3. Create a `serial.no` file containing the licence serial number or trial key.
+4. Run the install script.
+5. Answer the installer prompts.
+
+Illustrative commands from the documented manual workflow:
+
+```bash
+tar zxfv lsws-*-ent-x86_64-linux.tar.gz
+cd lsws-*
+echo "YOUR_SERIAL_NO" > serial.no
+./install.sh
+```
+
+Use the actual package filename and architecture from the official download page. Do not use an old version number copied from an unrelated tutorial.
+
+### 8.4 Installer choices
+
+The installer asks for settings such as:
+
+- Installation directory.
+- WebAdmin username and password.
+- Hosting control panel integration.
+- LiteSpeed process user and group.
+- HTTP listener port.
+- WebAdmin listener port.
+- PHP installation options.
+- Startup service behaviour.
+
+When replacing Apache, use the same process user and group as the existing Apache environment where appropriate. LiteSpeed documentation warns that choosing an unsuitable user/group can create file permission problems.
+
+Do not enable chroot unless you understand the required filesystem layout and application implications.
+
+## 9. Initial WebAdmin configuration
+
+The WebAdmin console commonly listens on port `7080` unless changed during installation.
+
+Example:
+
+```text
+https://SERVER-IP:7080/
+```
+
+After login:
+
+1. Change the initial administrator password if required.
+2. Configure a valid WebAdmin TLS certificate.
+3. Restrict access to trusted IPs or VPN.
+4. Confirm the licence is active.
+5. Review server-level settings.
+6. Configure listeners and virtual hosts.
+7. Configure external applications and PHP.
+8. Review logs and real-time statistics.
+9. Save changes and perform a graceful restart.
+
+Do not expose WebAdmin publicly without access restrictions.
+
+## 10. Apache migration and compatibility
+
+One of the main Enterprise benefits is its ability to read Apache configuration and `.htaccess` rules. This helps migrate Apache-based hosting environments.
+
+Before switching:
+
+1. Inventory Apache virtual hosts.
+2. Inventory rewrite rules and `.htaccess` files.
+3. Identify Apache modules used by applications.
+4. Identify custom proxy and authentication rules.
+5. Back up Apache configuration.
+6. Test LSWS on a staging server.
+7. Compare application behaviour.
+8. Plan a controlled listener and service switch.
+
+Not every third-party Apache module has a direct equivalent. Test applications that depend on unusual modules, custom authentication or advanced proxy behaviour.
+
+### 10.1 `.htaccess`
+
+Enterprise detects `.htaccess` changes and applies supported Apache directives without requiring a full server restart. Confirm compatibility for the specific directives used by your application.
+
+Avoid placing large, expensive rewrite expressions in `.htaccess` when they can be handled more efficiently in a supported server-level configuration.
+
+## 11. Listeners and virtual hosts
+
+A listener maps an IP address and port to virtual hosts.
+
+Typical listener design:
+
+- HTTP listener on port 80.
+- HTTPS listener on port 443.
+- TLS certificate and private key for HTTPS.
+- Virtual host mappings for each domain.
+
+For each virtual host, configure:
+
+- Domain names and aliases.
+- Document root.
+- Index files.
+- Access and error logs.
+- PHP handler.
+- Rewrite and access-control rules.
+- SSL settings.
+- Cache policy where appropriate.
+
+With a hosting panel, use the panel integration rather than manually creating conflicting virtual hosts.
+
+## 12. PHP and LSPHP
+
+LiteSpeed uses its own PHP integration, commonly through LSPHP and LSAPI.
+
+### 12.1 Install PHP
+
+Use the current LiteSpeed repository and installation instructions for your operating system. The official installation documentation links to the supported LSPHP setup process.
+
+Do not assume that distribution PHP-FPM packages and LSPHP packages are interchangeable.
+
+Official references:
+- [LiteSpeed PHP documentation](https://docs.litespeedtech.com/lsws/extapp/php/)
+- [LSPHP installation and configuration](https://docs.litespeedtech.com/lsws/extapp/php/)
+
+### 12.2 PHP versions and extensions
+
+Choose PHP versions based on application compatibility and active security support.
+
+Common extensions include:
+
+- `mysqli`
+- `pdo_mysql`
+- `curl`
+- `mbstring`
+- `xml`
+- `zip`
+- `gd` or `imagick`
+- `intl`
+- `opcache`
+- `fileinfo`
+- `openssl`
+
+Install only the extensions required by applications.
+
+### 12.3 LSAPI process tuning
+
+Tune LSPHP external application settings based on measured workload.
+
+Important concepts include:
+
+- Maximum connections.
+- Initial and spare processes.
+- Persistent connections.
+- Per-user process limits.
+- Memory use per PHP process.
+- Request timeout.
+- PHP opcode cache.
+
+Do not increase process limits without calculating memory consumption. A high worker count can exhaust RAM even when the web server itself uses little memory.
+
+## 13. LSCache architecture
+
+LSCache is LiteSpeed's server-level caching engine. It can work with application-specific plugins such as LiteSpeed Cache for WordPress.
+
+Caching layers may include:
+
+- Public full-page cache.
+- Private cache.
+- Object cache integration.
+- Browser cache headers.
+- ESI fragments where supported.
+- CDN integration.
+
+### 13.1 WordPress LSCache
+
+For WordPress:
+
+1. Install the LiteSpeed Cache plugin.
+2. Confirm the site is served by LiteSpeed Enterprise.
+3. Verify the plugin detects the server cache.
+4. Start with conservative cache settings.
+5. Test logged-in and logged-out behaviour.
+6. Test cookies, query strings and personalised pages.
+7. Verify purge behaviour after content updates.
+8. Review cache headers and hit/miss status.
+
+Do not cache private pages, account dashboards, shopping carts or personalised responses as public content.
+
+### 13.2 Object cache and Redis
+
+Redis can be used as an object cache backend for supported applications. Redis is separate from LSCache page caching.
+
+- Bind Redis to localhost or a private interface.
+- Do not expose Redis publicly.
+- Configure authentication and network controls where applicable.
+- Set memory limits and eviction policy deliberately.
+- Monitor memory, connections and hit ratio.
+- Test application cache invalidation.
+
+## 14. TLS, HTTP/2, HTTP/3 and QUIC
+
+LiteSpeed Enterprise supports modern HTTP protocols and TLS features. Enable protocols only after validating client and network compatibility.
+
+Review:
+
+- TLS certificate chain.
+- TLS protocol versions.
+- Cipher policy.
+- HTTP/2.
+- HTTP/3 and QUIC.
+- OCSP stapling.
+- HSTS.
+- Certificate renewal.
+- UDP 443 reachability for QUIC.
+
+HTTP/3 uses QUIC over UDP. Opening TCP 443 alone does not enable HTTP/3 connectivity through a restrictive firewall.
+
+## 15. Compression and static content
+
+LiteSpeed supports compression including GZIP and Brotli.
+
+Recommendations:
+
+- Enable compression for suitable text-based responses.
+- Avoid compressing already-compressed media formats.
+- Configure cache headers for static assets.
+- Use versioned asset filenames for long-lived caching.
+- Validate `Content-Encoding` and cache headers.
+- Avoid duplicating compression at multiple proxy layers without a reason.
+
+## 16. Security and ModSecurity
+
+LiteSpeed Enterprise supports ModSecurity rules and provides its own optimised engine.
+
+Security tasks:
+
+- Keep LiteSpeed patched.
+- Restrict WebAdmin.
+- Use valid TLS.
+- Enable a maintained WAF ruleset where appropriate.
+- Review false positives before blocking traffic.
+- Apply request and connection limits.
+- Protect PHP applications.
+- Monitor access and error logs.
+- Disable unused listeners and services.
+- Back up configuration before major changes.
+
+A WAF is not a replacement for secure application code, timely updates or least-privilege permissions.
+
+## 17. Performance tuning
+
+Tune based on measurements, not arbitrary values.
+
+### 17.1 Web server metrics
+
+Monitor:
+
+- Requests per second.
+- Concurrent connections.
+- Connection errors.
+- Response status distribution.
+- Request and response latency.
+- CPU and memory.
+- Cache hit ratio.
+- PHP external application utilisation.
+- Backend and database latency.
+
+### 17.2 Shared hosting
+
+For shared hosting:
+
+- Set sensible per-user PHP limits.
+- Avoid a single tenant consuming all worker capacity.
+- Use account-level resource controls where available.
+- Monitor noisy neighbours.
+- Keep cache policies tenant-safe.
+- Review request limits and abuse patterns.
+
+### 17.3 Large single-site deployments
+
+For large sites:
+
+- Benchmark static and dynamic requests separately.
+- Profile application and database latency.
+- Tune PHP concurrency to available memory.
+- Use Redis only where application behaviour benefits.
+- Test cache invalidation and warm-up.
+- Consider a separate database tier.
+- Use a load balancer or Web ADC when multiple web nodes are required.
+
+Official tuning guides:
+- [Shared hosting tuning](https://docs.litespeedtech.com/lsws/tuning/shared-hosting/)
+- [Large dedicated site tuning](https://docs.litespeedtech.com/lsws/tuning/dedicated/)
+
+## 18. Control panel integration
+
+LiteSpeed Enterprise integrates with supported hosting control panels. Use the product-specific guide for the panel.
+
+| Control panel | Integration guidance |
+|---|---|
+| cPanel / WHM | Use LiteSpeed WHM plugin and official cPanel guide |
+| DirectAdmin | Use official DirectAdmin integration |
+| Plesk | Use official Plesk integration |
+| CyberPanel | CyberPanel is commonly associated with OpenLiteSpeed; verify the exact edition and integration supported |
+| HestiaCP / CWP | Verify current official support and integration before attempting installation |
+
+Do not assume every panel has the same one-click Enterprise integration. A standalone install can conflict with panel-managed web services and PHP configuration.
+
+Official panel documentation:
+- [LiteSpeed control panel documentation](https://docs.litespeedtech.com/lsws/control-panel/)
+- [DirectAdmin integration](https://docs.litespeedtech.com/lsws/cp/directadmin/)
+- [cPanel integration](https://docs.litespeedtech.com/lsws/cp/cpanel/)
+
+## 19. Service management and diagnostics
+
+LiteSpeed provides command-line control scripts in its installation directory. The common installation path is `/usr/local/lsws`, but verify the actual path on your server.
+
+Common commands:
+
+```bash
+/usr/local/lsws/bin/lswsctrl status
+/usr/local/lsws/bin/lswsctrl start
+/usr/local/lsws/bin/lswsctrl stop
+/usr/local/lsws/bin/lswsctrl restart
+```
+
+Check listeners:
+
+```bash
+ss -tulpn
+```
+
+Check resource use:
+
+```bash
+uptime
+free -h
+df -h
+ps aux --sort=-%mem | head
+top
+```
+
+Check service logs and the configured LiteSpeed error log. Log paths can vary with installation and control panel integration.
+
+## 20. Backups and upgrades
+
+Back up:
+
+- LiteSpeed configuration.
+- Virtual host configuration.
+- Listener configuration.
+- PHP/LSPHP configuration.
+- Certificates and renewal configuration.
+- Application files.
+- Databases.
+- Custom templates and rewrite rules.
+
+Before upgrading:
+
+1. Review the release notes.
+2. Confirm licence validity.
+3. Take backups or snapshots.
+4. Check the supported upgrade path.
+5. Schedule a maintenance window where needed.
+6. Upgrade using the official method.
+7. Verify licence status and service health.
+8. Test websites, PHP, TLS and cache behaviour.
+9. Keep a rollback plan.
+
+LiteSpeed supports upgrade workflows that preserve configuration when the installer is used correctly. Follow the current official upgrade instructions.
+
+## 21. Troubleshooting
+
+### 21.1 Licence is not recognised
+
+- Verify the serial number or licence key.
+- Confirm server IP and licence assignment.
+- Confirm outbound access to the LiteSpeed licensing service.
+- Check system time.
+- Review licence status in WebAdmin.
+- Contact LiteSpeed support if activation remains unsuccessful.
+
+### 21.2 HTTP 503 errors
+
+- Check LSPHP external application status.
+- Check maximum connections and process limits.
+- Check memory exhaustion.
+- Review LiteSpeed error logs.
+- Verify PHP socket or listener configuration.
+- Check application and database health.
+
+### 21.3 Permission denied
+
+- Verify LiteSpeed process user and group.
+- Check file ownership and directory traversal permissions.
+- Check PHP suEXEC or per-user execution settings.
+- Avoid broad recursive permission changes.
+- Compare with the original Apache ownership model.
+
+### 21.4 Rewrite rules do not work
+
+- Confirm the virtual host uses the expected document root.
+- Check `.htaccess` syntax.
+- Confirm rewrite support is enabled.
+- Check for unsupported Apache directives.
+- Review rewrite logs and error logs.
+
+### 21.5 Cache is serving stale content
+
+- Purge the correct cache scope.
+- Check cache vary rules and cookies.
+- Check application purge integration.
+- Confirm the response is actually cacheable.
+- Test with logged-in and anonymous sessions.
+
+### 21.6 HTTP/3 does not work
+
+- Confirm HTTP/3 is enabled.
+- Confirm UDP 443 is allowed.
+- Check the client supports HTTP/3.
+- Check network or upstream proxy behaviour.
+- Test HTTPS over TCP separately.
+
+## 22. Production readiness checklist
+
+- [ ] Enterprise edition and licence tier selected.
+- [ ] Supported OS and architecture confirmed.
+- [ ] Static IP and DNS configured.
+- [ ] Licence activation connectivity verified.
+- [ ] Standalone or control-panel deployment model chosen.
+- [ ] Apache configuration inventoried if migrating.
+- [ ] Installation completed using official procedure.
+- [ ] WebAdmin restricted and protected by TLS.
+- [ ] HTTP and HTTPS listeners verified.
+- [ ] Virtual hosts tested.
+- [ ] PHP/LSPHP versions and extensions verified.
+- [ ] LSCache behaviour tested.
+- [ ] Redis secured if used.
+- [ ] TLS and HTTP/2 verified.
+- [ ] HTTP/3 and UDP 443 verified if enabled.
+- [ ] WAF rules tested if used.
+- [ ] Logs and monitoring configured.
+- [ ] Configuration and application backups completed.
+- [ ] Upgrade and rollback process documented.
+- [ ] Load and concurrency tests completed.
+
+## 23. Official documentation
+
+- [LiteSpeed Web Server documentation](https://docs.litespeedtech.com/lsws/)
+- [Installation guide](https://docs.litespeedtech.com/lsws/installation/)
+- [System requirements](https://docs.litespeedtech.com/lsws/)
+- [Licence overview](https://docs.litespeedtech.com/licenses/)
+- [Enterprise licence types](https://docs.litespeedtech.com/licenses/products/lsws/)
+- [Editions comparison](https://www.litespeedtech.com/products/litespeed-web-server/editions)
+- [PHP / LSPHP documentation](https://docs.litespeedtech.com/lsws/extapp/php/)
+- [LSCache documentation](https://docs.litespeedtech.com/lsws/lsapi/)
+- [Control panel integrations](https://docs.litespeedtech.com/lsws/control-panel/)
+- [LiteSpeed download page](https://litespeedtech.com/products/litespeed-web-server/download)
+
+Always verify current licence limits, OS support, installer options, PHP packages and control-panel integration instructions before deploying to production.

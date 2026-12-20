@@ -1,0 +1,2318 @@
+---
+title: Module 06 – ClickHouse Table Engines
+description: Practical ClickHouse DBA guide to table engine fundamentals, MergeTree family engines, replication, Distributed, Log family, Memory, Null, Buffer, File, URL, Kafka and materialized views.
+sidebar_position: 6
+---
+
+# Module 06 – ClickHouse Table Engines
+
+## Module objectives
+
+After completing this module, you should be able to:
+
+- Explain the role of a table engine in ClickHouse.
+- Select an appropriate engine for a workload.
+- Understand MergeTree and its specialized variants.
+- Explain how replacing, summing, aggregating and collapsing engines behave during merges.
+- Configure replicated and distributed tables.
+- Identify when lightweight or integration engines are appropriate.
+- Understand Kafka ingestion and materialized-view processing.
+- Diagnose common engine-related operational problems.
+- Design and test table-engine choices before production deployment.
+
+> **Version note:** ClickHouse table-engine behavior, syntax, feature maturity and supported settings change across releases. Verify every production DDL statement against the documentation for the installed version. Some engines are specialized, legacy, experimental or unsuitable for new production workloads.
+
+> **Core principle:** A table engine is not just a storage-format selection. It determines data lifecycle, query semantics, durability, replication, buffering, ingestion and operational behavior.
+
+# 1. Table Engine Fundamentals
+
+## 1.1 What is a table engine?
+
+A table engine defines how a ClickHouse table stores data and how it behaves when data is inserted, read, merged, replicated or removed.
+
+A table engine can determine:
+
+- Whether data is stored persistently or in memory.
+- Whether rows are sorted on disk.
+- Whether data parts are created and merged.
+- Whether old rows are replaced or aggregated during merges.
+- Whether data is replicated.
+- Whether a table reads from or writes to an external system.
+- Whether a table distributes queries across a cluster.
+- Whether a table is a temporary or intermediate processing object.
+
+## 1.2 Table engine categories
+
+| Category | Examples | Typical purpose |
+|---|---|---|
+| General analytical storage | `MergeTree` | Persistent analytical tables |
+| MergeTree variants | `ReplacingMergeTree`, `SummingMergeTree`, `AggregatingMergeTree` | Specialized merge-time data semantics |
+| Replicated storage | `ReplicatedMergeTree` and variants | Data replication across replicas |
+| Distributed access | `Distributed` | Query routing and distributed reads/writes |
+| Lightweight log storage | `TinyLog`, `StripeLog`, `Log` | Small or temporary datasets |
+| In-memory | `Memory` | Volatile data and testing |
+| Special-purpose | `Null`, `Buffer` | Pipelines and buffering |
+| External integration | `File`, `URL`, `Kafka` | External data sources and sinks |
+| Query transformation | Materialized views | Incremental processing and derived tables |
+
+## 1.3 Basic table-engine syntax
+
+```sql
+CREATE TABLE database_name.table_name
+(
+    id UInt64,
+    event_time DateTime,
+    value Float64
+)
+ENGINE = MergeTree
+ORDER BY (id, event_time);
+```
+
+The syntax after `ENGINE` depends on the selected engine.
+
+## 1.4 Inspect table engines
+
+```sql
+SELECT
+    database,
+    name AS table,
+    engine,
+    engine_full
+FROM system.tables
+WHERE database NOT IN ('system', 'INFORMATION_SCHEMA', 'information_schema')
+ORDER BY database, name;
+```
+
+Inspect a specific table:
+
+```sql
+SHOW CREATE TABLE database_name.table_name;
+```
+
+## 1.5 Choosing an engine
+
+Before selecting an engine, answer:
+
+1. Is the data persistent or temporary?
+2. Is it an analytical table or an ingestion interface?
+3. Does it require a sorting key?
+4. Does it need replication?
+5. Does it need distributed query access?
+6. Is data expected to be replaced, summed or aggregated?
+7. Does the source use Kafka or another external system?
+8. What are the expected insert rate and query patterns?
+9. What happens if a node or process fails?
+10. How will backups and recovery work?
+
+Do not choose an engine only because its name sounds suitable. Understand its consistency and lifecycle semantics.
+
+# 2. MergeTree
+
+`MergeTree` is the foundational persistent table engine for many ClickHouse analytical workloads.
+
+## 2.1 Main characteristics
+
+- Stores data in immutable parts.
+- Organizes data according to an `ORDER BY` sorting key.
+- Supports partitioning.
+- Uses sparse primary-index metadata.
+- Performs background merges.
+- Supports compression codecs.
+- Supports TTL and data-skipping indexes.
+- Supports a range of table settings.
+
+## 2.2 Create a MergeTree table
+
+```sql
+CREATE DATABASE IF NOT EXISTS engine_lab;
+
+CREATE TABLE engine_lab.events
+(
+    event_time DateTime,
+    event_date Date MATERIALIZED toDate(event_time),
+    tenant_id UInt32,
+    service LowCardinality(String),
+    status_code UInt16,
+    duration_ms UInt32
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_date)
+ORDER BY (tenant_id, event_time, service);
+```
+
+## 2.3 Insert sample data
+
+```sql
+INSERT INTO engine_lab.events
+    (event_time, tenant_id, service, status_code, duration_ms)
+SELECT
+    now() - toIntervalSecond(number),
+    number % 100,
+    if(number % 2 = 0, 'api', 'web'),
+    if(number % 10 = 0, 500, 200),
+    number % 1000
+FROM numbers(100000);
+```
+
+## 2.4 Query data
+
+```sql
+SELECT
+    service,
+    count() AS requests,
+    avg(duration_ms) AS avg_duration
+FROM engine_lab.events
+WHERE event_time >= now() - INTERVAL 1 DAY
+GROUP BY service
+ORDER BY requests DESC;
+```
+
+## 2.5 Inspect parts
+
+```sql
+SELECT
+    partition,
+    name,
+    rows,
+    marks,
+    bytes_on_disk,
+    active
+FROM system.parts
+WHERE database = 'engine_lab'
+  AND table = 'events'
+ORDER BY name;
+```
+
+## 2.6 When to use MergeTree
+
+Use it for:
+
+- Event and log analytics.
+- Time-series data.
+- Application telemetry.
+- Business intelligence.
+- Large append-oriented analytical datasets.
+- Tables where data can be modeled as immutable facts.
+
+## 2.7 Operational considerations
+
+- Batch inserts to avoid excessive small parts.
+- Design partition and sorting keys based on query and retention patterns.
+- Monitor merges and disk capacity.
+- Avoid frequent large mutations.
+- Plan backups independently of replication.
+- Benchmark actual queries rather than assuming the sorting key guarantees performance.
+
+# 3. ReplacingMergeTree
+
+`ReplacingMergeTree` is designed for datasets where newer rows should replace older rows with the same sorting key during background merges.
+
+It is often used for change-data-capture or latest-state data models, but it does not provide immediate uniqueness enforcement.
+
+## 3.1 Basic behavior
+
+- Rows are inserted as normal data.
+- Rows with matching sorting-key values may be deduplicated during merges.
+- An optional version column helps determine which row is retained.
+- Deduplication is asynchronous.
+- Duplicate rows may remain visible before merges complete.
+- `FINAL` can request query-time finalization in supported contexts, with additional cost.
+
+## 3.2 Create a table
+
+```sql
+CREATE TABLE engine_lab.customer_state
+(
+    customer_id UInt64,
+    customer_name String,
+    city String,
+    version UInt64,
+    updated_at DateTime
+)
+ENGINE = ReplacingMergeTree(version)
+ORDER BY customer_id;
+```
+
+The `ORDER BY` key defines the identity used for replacement. It must reflect the intended logical key.
+
+## 3.3 Insert multiple versions
+
+```sql
+INSERT INTO engine_lab.customer_state VALUES
+(1, 'Customer A', 'Hyderabad', 1, now() - INTERVAL 2 DAY),
+(1, 'Customer A', 'Secunderabad', 2, now()),
+(2, 'Customer B', 'Pune', 1, now());
+```
+
+## 3.4 Query without FINAL
+
+```sql
+SELECT *
+FROM engine_lab.customer_state
+ORDER BY customer_id, version;
+```
+
+Duplicate versions can be visible because background merges may not have consolidated them.
+
+## 3.5 Query with FINAL
+
+```sql
+SELECT *
+FROM engine_lab.customer_state FINAL
+ORDER BY customer_id;
+```
+
+`FINAL` applies engine-specific finalization at query time. It can increase CPU and memory cost, particularly on large tables. Test carefully.
+
+## 3.6 Version behavior
+
+The version column determines which row wins when multiple rows share the sorting key. If versions tie, the outcome can depend on part and processing details. Use a version value that gives deterministic ordering for the data model.
+
+## 3.7 Deletion semantics
+
+Some supported ReplacingMergeTree versions provide an optional deletion marker parameter. The exact syntax and behavior are version-dependent. A delete marker is not a substitute for understanding retention, query visibility and merge timing.
+
+## 3.8 When to use
+
+- Latest customer or account state.
+- CDC snapshots where updates arrive as new versions.
+- Deduplication of repeated logical records.
+- Slowly changing latest-state tables.
+
+## 3.9 When not to use
+
+Do not use it when:
+
+- Immediate uniqueness is mandatory.
+- Every historical version must remain queryable as a separate fact.
+- Applications assume inserts instantly replace prior rows.
+- The sorting key does not represent the logical identity.
+
+## 3.10 DBA checklist
+
+- [ ] Sorting key represents the replacement identity.
+- [ ] Version column is monotonic or otherwise deterministic.
+- [ ] Query behavior before merges is understood.
+- [ ] `FINAL` use is benchmarked.
+- [ ] Delete-marker semantics are tested if used.
+- [ ] Duplicate visibility is acceptable for the application model.
+
+# 4. SummingMergeTree
+
+`SummingMergeTree` combines rows with matching sorting-key values by summing eligible numeric columns during background merges.
+
+## 4.1 Main characteristics
+
+- Uses MergeTree part storage.
+- Rows with matching sorting keys can be consolidated.
+- Numeric columns can be summed.
+- Aggregation occurs during merges and is not necessarily immediate.
+- Query logic should not assume all duplicate groups have already merged.
+
+## 4.2 Create a table
+
+```sql
+CREATE TABLE engine_lab.daily_sales
+(
+    event_date Date,
+    product_id UInt32,
+    quantity UInt64,
+    revenue Decimal(14, 2)
+)
+ENGINE = SummingMergeTree
+PARTITION BY toYYYYMM(event_date)
+ORDER BY (event_date, product_id);
+```
+
+## 4.3 Insert data
+
+```sql
+INSERT INTO engine_lab.daily_sales VALUES
+('2026-12-01', 100, 2, 250.00),
+('2026-12-01', 100, 3, 375.00),
+('2026-12-01', 200, 1, 100.00);
+```
+
+## 4.4 Query correctly
+
+Because background merges are asynchronous, aggregate in the query:
+
+```sql
+SELECT
+    event_date,
+    product_id,
+    sum(quantity) AS quantity,
+    sum(revenue) AS revenue
+FROM engine_lab.daily_sales
+GROUP BY event_date, product_id
+ORDER BY event_date, product_id;
+```
+
+## 4.5 Column selection
+
+The engine can sum eligible numeric columns. You can specify columns in the engine parameters where supported:
+
+```sql
+ENGINE = SummingMergeTree((quantity, revenue))
+```
+
+Use the exact syntax supported by the installed version and ensure the selected columns have appropriate numeric types.
+
+## 4.6 When to use
+
+- Pre-aggregated counters.
+- Daily product totals.
+- Additive metric summaries.
+- Workloads where summing rows with the same key is semantically correct.
+
+## 4.7 Important cautions
+
+- Do not sum non-additive measures such as averages directly.
+- Do not use it for values that should be replaced rather than added.
+- Use query-time `GROUP BY` and `sum()` when correctness must not depend on merge completion.
+- Understand how nullable and non-numeric columns are treated.
+- Consider `AggregatingMergeTree` for aggregate states such as averages or quantiles.
+
+# 5. AggregatingMergeTree
+
+`AggregatingMergeTree` stores aggregate-function states and combines them during merges. It is commonly used with materialized views for incremental pre-aggregation.
+
+## 5.1 Aggregate states
+
+An aggregate state is an intermediate representation produced by an aggregate function. The state can later be merged and finalized.
+
+Examples include:
+
+- `sumState`
+- `countState`
+- `avgState`
+- `uniqState`
+- `quantileState`
+
+The matching merge functions include:
+
+- `sumMerge`
+- `countMerge`
+- `avgMerge`
+- `uniqMerge`
+- `quantileMerge`
+
+The exact function name and type should match the state being stored.
+
+## 5.2 Create an AggregatingMergeTree table
+
+```sql
+CREATE TABLE engine_lab.hourly_metrics
+(
+    event_hour DateTime,
+    service LowCardinality(String),
+    requests AggregateFunction(count),
+    latency_avg AggregateFunction(avg, UInt32),
+    unique_hosts AggregateFunction(uniq, String)
+)
+ENGINE = AggregatingMergeTree
+PARTITION BY toYYYYMM(event_hour)
+ORDER BY (event_hour, service);
+```
+
+## 5.3 Insert aggregate states
+
+```sql
+INSERT INTO engine_lab.hourly_metrics
+SELECT
+    toStartOfHour(now()) AS event_hour,
+    service,
+    countState() AS requests,
+    avgState(duration_ms) AS latency_avg,
+    uniqState(toString(tenant_id)) AS unique_hosts
+FROM engine_lab.events
+GROUP BY event_hour, service;
+```
+
+## 5.4 Read aggregate states
+
+```sql
+SELECT
+    event_hour,
+    service,
+    countMerge(requests) AS requests,
+    avgMerge(latency_avg) AS average_latency,
+    uniqMerge(unique_hosts) AS unique_hosts
+FROM engine_lab.hourly_metrics
+GROUP BY event_hour, service
+ORDER BY event_hour, service;
+```
+
+## 5.5 Why use aggregate states?
+
+Some aggregate functions cannot be safely combined by storing only their final numeric result. For example, an average requires both sum and count information or a suitable aggregate state. Approximate distinct counts and quantiles also need state-aware merging.
+
+## 5.6 When to use
+
+- Incremental rollups.
+- High-volume dashboards.
+- Pre-aggregated time-series data.
+- Approximate distinct counts.
+- Quantile and percentile summaries.
+- Materialized-view target tables.
+
+## 5.7 Common mistakes
+
+- Storing an aggregate state but querying it as a normal numeric column.
+- Using the wrong `...Merge` function.
+- Grouping by a different key from the target table design.
+- Assuming background merges have completed.
+- Creating a materialized view that double-counts replayed input.
+- Failing to understand aggregate-state type compatibility.
+
+# 6. CollapsingMergeTree
+
+`CollapsingMergeTree` uses a sign column to collapse pairs of rows representing state changes.
+
+It is useful for certain event models where a previous state is cancelled by a corresponding new state. It requires careful application-level design.
+
+## 6.1 Sign column
+
+A sign column is typically an integer type with values:
+
+- `1`: state row.
+- `-1`: cancellation row.
+
+The engine uses matching sorting-key values and sign semantics during merges.
+
+## 6.2 Create a table
+
+```sql
+CREATE TABLE engine_lab.account_changes
+(
+    account_id UInt64,
+    balance Decimal(14, 2),
+    sign Int8,
+    event_time DateTime
+)
+ENGINE = CollapsingMergeTree(sign)
+ORDER BY account_id;
+```
+
+## 6.3 Insert state and cancellation rows
+
+Illustrative state transition:
+
+```sql
+INSERT INTO engine_lab.account_changes VALUES
+(100, 500.00, 1, '2026-12-01 10:00:00'),
+(100, 500.00, -1, '2026-12-01 11:00:00'),
+(100, 650.00, 1, '2026-12-01 11:00:00');
+```
+
+The cancellation row represents the previous state. The new state row represents the updated value.
+
+## 6.4 Query semantics
+
+Before merges, raw rows can include both state and cancellation records. Query patterns must account for the sign column and the engine's collapse rules.
+
+A simple signed aggregation example:
+
+```sql
+SELECT
+    account_id,
+    sum(balance * sign) AS signed_balance
+FROM engine_lab.account_changes
+GROUP BY account_id;
+```
+
+This example is only valid for a data model where signed aggregation is semantically correct. It is not a universal replacement for the engine's collapse semantics.
+
+## 6.5 When to use
+
+- Carefully modeled state-change streams.
+- Event-sourced data with paired cancellation and replacement records.
+- Specialized workloads where sign-based collapse is well understood.
+
+## 6.6 Risks
+
+- Incorrect or missing cancellation records.
+- Out-of-order events.
+- Multiple state changes with ambiguous ordering.
+- Query results before merges differing from post-merge expectations.
+- Incorrect aggregation of non-additive values.
+
+Do not select this engine merely because the source system performs updates.
+
+# 7. VersionedCollapsingMergeTree
+
+`VersionedCollapsingMergeTree` extends sign-based collapsing with a version column. It is intended for state changes that may arrive out of order.
+
+## 7.1 Main characteristics
+
+- Uses a sign column.
+- Uses a version column to order state changes.
+- Collapses state and cancellation rows according to engine rules.
+- Requires consistent keys and version semantics.
+- Does not make arbitrary malformed change streams correct automatically.
+
+## 7.2 Create a table
+
+```sql
+CREATE TABLE engine_lab.versioned_account_changes
+(
+    account_id UInt64,
+    balance Decimal(14, 2),
+    version UInt64,
+    sign Int8
+)
+ENGINE = VersionedCollapsingMergeTree(sign, version)
+ORDER BY account_id;
+```
+
+## 7.3 Insert versions
+
+```sql
+INSERT INTO engine_lab.versioned_account_changes VALUES
+(100, 500.00, 1, 1),
+(100, 500.00, 1, -1),
+(100, 650.00, 2, 1);
+```
+
+The exact event protocol must be designed so cancellation records correspond to the intended prior state and version.
+
+## 7.4 When to use
+
+- Versioned state-change streams.
+- Out-of-order change arrival where version ordering is meaningful.
+- Specialized event-driven state modeling.
+
+## 7.5 Operational cautions
+
+- Define the identity key and version source carefully.
+- Ensure cancellation records are generated correctly.
+- Test out-of-order and duplicate delivery.
+- Validate raw and finalized query results.
+- Do not assume the engine provides transactional upsert semantics.
+
+# 8. ReplicatedMergeTree
+
+`ReplicatedMergeTree` stores MergeTree data with replication across replicas. It uses ClickHouse Keeper or a supported ZooKeeper-compatible coordination service to coordinate replica metadata and operations.
+
+## 8.1 Main components
+
+- Shard: a logical data partition in the cluster topology.
+- Replica: a copy of a shard's data.
+- Keeper: coordination and metadata service.
+- Replication log: coordinates replicated operations.
+- Part fetches: transfer parts between replicas.
+- Replication queue: tracks pending replica tasks.
+
+Replication is generally asynchronous. A successful insert on one replica does not necessarily mean every replica has already received the data.
+
+## 8.2 Example table
+
+```sql
+CREATE TABLE observability.events_local
+(
+    event_time DateTime,
+    tenant_id UInt32,
+    message String
+)
+ENGINE = ReplicatedMergeTree(
+    '/clickhouse/tables/{shard}/observability/events_local',
+    '{replica}'
+)
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (tenant_id, event_time);
+```
+
+This example requires correctly configured `{shard}` and `{replica}` macros and a healthy Keeper service. The path must be unique for the replicated table identity.
+
+## 8.3 Inspect replicas
+
+```sql
+SELECT
+    database,
+    table,
+    replica_name,
+    is_leader,
+    is_readonly,
+    queue_size,
+    absolute_delay
+FROM system.replicas
+WHERE database = 'observability';
+```
+
+Available columns vary by release. Inspect with:
+
+```sql
+DESCRIBE TABLE system.replicas;
+```
+
+## 8.4 Inspect replication queue
+
+```sql
+SELECT *
+FROM system.replication_queue
+WHERE database = 'observability'
+ORDER BY create_time;
+```
+
+## 8.5 Replication troubleshooting
+
+Check:
+
+- Keeper connectivity and health.
+- Replica readonly state.
+- Replication queue size.
+- Failed queue entries.
+- Disk space.
+- Network connectivity between replicas.
+- Replica configuration and macros.
+- Whether a replica is intentionally detached or unavailable.
+
+## 8.6 Replication is not backup
+
+Replication protects against certain node failures and improves availability. It does not protect against every accidental deletion, corruption, bad mutation or logical error. Maintain independent backups and test restoration.
+
+# 9. ReplicatedReplacingMergeTree
+
+`ReplicatedReplacingMergeTree` combines replicated storage with ReplacingMergeTree behavior.
+
+It is useful when a latest-state dataset must be replicated across replicas.
+
+## 9.1 Create a table
+
+```sql
+CREATE TABLE observability.customer_state_local
+(
+    customer_id UInt64,
+    customer_name String,
+    city String,
+    version UInt64
+)
+ENGINE = ReplicatedReplacingMergeTree(
+    '/clickhouse/tables/{shard}/observability/customer_state_local',
+    '{replica}',
+    version
+)
+ORDER BY customer_id;
+```
+
+Parameter syntax is version-dependent. Confirm the exact engine signature for your release.
+
+## 9.2 Behavior
+
+- Replication coordinates data parts across replicas.
+- Replacing semantics are applied during merges.
+- Duplicate versions can remain visible until merges complete.
+- Version column determines the winning row according to engine rules.
+- `FINAL` may be used for query-time finalization at additional cost.
+
+## 9.3 When to use
+
+- Replicated latest-state tables.
+- Replicated CDC snapshots.
+- Replicated deduplication workloads.
+
+## 9.4 Important design points
+
+- Ensure all replicas use matching table definitions and paths.
+- Define a deterministic version.
+- Understand asynchronous replication and replacement.
+- Monitor `system.replicas` and `system.replication_queue`.
+- Test failover and restore procedures.
+- Do not assume replication creates immediate uniqueness.
+
+# 10. Distributed Engine
+
+The `Distributed` engine provides a logical table interface across a cluster. It routes queries to remote tables on cluster nodes.
+
+It does not itself store the underlying table data.
+
+## 10.1 Architecture
+
+```text
+                 Client Query
+                      |
+                      v
+             Distributed Table
+                      |
+          Cluster / Shard Definition
+              /             \
+             v               v
+        Shard 1            Shard 2
+        /    \              /    \
+     Rep 1  Rep 2         Rep 1  Rep 2
+       |      |             |      |
+       +------ local MergeTree tables
+```
+
+## 10.2 Cluster configuration
+
+A cluster is typically defined in server configuration. Inspect configured clusters:
+
+```sql
+SELECT
+    cluster,
+    shard_num,
+    replica_num,
+    host_name,
+    port,
+    is_local
+FROM system.clusters
+ORDER BY cluster, shard_num, replica_num;
+```
+
+The cluster name used in DDL must exist in the server's effective cluster configuration.
+
+## 10.3 Create local tables
+
+On every node or through an appropriate cluster DDL workflow:
+
+```sql
+CREATE TABLE observability.events_local
+(
+    event_time DateTime,
+    tenant_id UInt32,
+    service String
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (tenant_id, event_time);
+```
+
+## 10.4 Create Distributed table
+
+```sql
+CREATE TABLE observability.events_all
+AS observability.events_local
+ENGINE = Distributed(
+    'analytics_cluster',
+    'observability',
+    'events_local',
+    rand()
+);
+```
+
+Replace `analytics_cluster` with a real configured cluster name. The sharding expression must reflect the data model and cluster topology.
+
+## 10.5 Query the Distributed table
+
+```sql
+SELECT
+    service,
+    count()
+FROM observability.events_all
+GROUP BY service
+ORDER BY count() DESC;
+```
+
+## 10.6 Insert through Distributed
+
+```sql
+INSERT INTO observability.events_all
+VALUES
+(now(), 10, 'api');
+```
+
+Insert routing depends on the sharding expression and engine settings. Understand whether writes are buffered, synchronous or asynchronous for the configured deployment.
+
+## 10.7 Distributed versus Replicated
+
+| Feature | Distributed | ReplicatedMergeTree |
+|---|---|---|
+| Main role | Query routing across cluster shards | Replication of table data across replicas |
+| Stores data itself | No, uses underlying tables | Yes |
+| Sharding | Uses cluster topology and sharding expression | Not a sharding engine by itself |
+| Replication | Does not provide replication by itself | Provides replica coordination |
+| Common architecture | Front-end logical table | Local replicated table on a shard |
+
+A common architecture combines local `ReplicatedMergeTree` tables with a `Distributed` table for cluster-wide access.
+
+## 10.8 Operational considerations
+
+- Cluster definitions must be consistent across nodes.
+- Sharding expressions must distribute data correctly.
+- Avoid accidental double-sharding or incorrect routing.
+- Monitor remote query failures and network latency.
+- Understand distributed insert delivery and retry behavior.
+- Test queries when a shard or replica is unavailable.
+- Use cluster DDL carefully and verify completion on every node.
+
+# 11. Log Engine Family
+
+The Log family provides lightweight storage engines with simpler data structures than MergeTree.
+
+Common members include:
+
+- `TinyLog`
+- `StripeLog`
+- `Log`
+
+These engines are generally intended for small tables, temporary datasets or specialized workloads rather than large, high-concurrency analytical storage.
+
+## 11.1 General characteristics
+
+- Simpler storage layout.
+- No MergeTree sorting-key and merge-part architecture.
+- Limited indexing and data-management features compared with MergeTree.
+- May be useful for small datasets or intermediate workflows.
+- Not the normal choice for large production fact tables.
+
+## 11.2 Log engine example
+
+```sql
+CREATE TABLE engine_lab.log_events
+(
+    event_time DateTime,
+    message String
+)
+ENGINE = Log;
+```
+
+## 11.3 When to use
+
+- Small datasets.
+- Temporary or intermediate data.
+- Specialized use cases where MergeTree features are unnecessary.
+
+## 11.4 When not to use
+
+Avoid choosing Log-family engines for large, high-ingest, high-concurrency or heavily queried production datasets without a clear benchmark and operational reason.
+
+# 12. TinyLog
+
+`TinyLog` is a simple table engine that stores columns in separate files and does not provide the MergeTree part and index architecture.
+
+## 12.1 Create a TinyLog table
+
+```sql
+CREATE TABLE engine_lab.tiny_events
+(
+    id UInt64,
+    message String
+)
+ENGINE = TinyLog;
+```
+
+## 12.2 Insert and query
+
+```sql
+INSERT INTO engine_lab.tiny_events VALUES
+(1, 'first'),
+(2, 'second');
+
+SELECT *
+FROM engine_lab.tiny_events;
+```
+
+## 12.3 Characteristics
+
+- Simple storage model.
+- No primary index or MergeTree sorting key.
+- Not designed for large-scale concurrent analytical workloads.
+- Limited data-management capabilities.
+
+## 12.4 Use cases
+
+- Small temporary datasets.
+- Simple local test tables.
+- Narrow workloads where minimal engine overhead is useful.
+
+## 12.5 DBA caution
+
+Do not use TinyLog as a general replacement for MergeTree. Confirm durability, concurrency and recovery expectations before using it in any operational workflow.
+
+# 13. StripeLog
+
+`StripeLog` stores data in a different lightweight layout from TinyLog. It is intended for simple, relatively small datasets and can be more efficient for some access patterns than TinyLog.
+
+## 13.1 Create a StripeLog table
+
+```sql
+CREATE TABLE engine_lab.stripe_events
+(
+    id UInt64,
+    event_time DateTime,
+    message String
+)
+ENGINE = StripeLog;
+```
+
+## 13.2 Insert data
+
+```sql
+INSERT INTO engine_lab.stripe_events
+SELECT
+    number,
+    now(),
+    concat('event-', toString(number))
+FROM numbers(10000);
+```
+
+## 13.3 Query
+
+```sql
+SELECT count()
+FROM engine_lab.stripe_events;
+```
+
+## 13.4 Characteristics
+
+- Lightweight storage engine.
+- Does not provide MergeTree primary-index and background-merge behavior.
+- Designed for simpler workloads.
+- Limited suitability for large analytical tables.
+
+## 13.5 TinyLog versus StripeLog
+
+| Characteristic | TinyLog | StripeLog |
+|---|---|---|
+| Storage model | Simple column files | Stripe-oriented storage |
+| MergeTree primary index | No | No |
+| Sorting key | No | No |
+| Typical fit | Very small/simple data | Small/simple data with stripe layout |
+| Large production analytics | Generally unsuitable | Generally unsuitable |
+
+Benchmark the actual workload if choosing between lightweight engines.
+
+# 14. Memory Engine
+
+The `Memory` engine stores data in RAM and loses its contents when the server process restarts.
+
+## 14.1 Create a Memory table
+
+```sql
+CREATE TABLE engine_lab.session_cache
+(
+    id UInt64,
+    value String
+)
+ENGINE = Memory;
+```
+
+## 14.2 Insert data
+
+```sql
+INSERT INTO engine_lab.session_cache VALUES
+(1, 'alpha'),
+(2, 'beta');
+```
+
+## 14.3 Query data
+
+```sql
+SELECT *
+FROM engine_lab.session_cache;
+```
+
+## 14.4 Characteristics
+
+- Data resides in memory.
+- Very fast for small datasets that fit in RAM.
+- Data is volatile.
+- No persistent on-disk recovery of table contents.
+- Memory usage must be controlled.
+
+## 14.5 When to use
+
+- Small temporary lookup data.
+- Test workloads.
+- Short-lived intermediate data.
+- Session-scoped or application-managed transient datasets.
+
+## 14.6 When not to use
+
+Do not use Memory for durable business records, large datasets or data that must survive a server restart.
+
+# 15. Null Engine
+
+The `Null` engine accepts inserts but discards the data. Reads return no stored rows.
+
+It is useful as an ingestion endpoint when materialized views process inserted blocks.
+
+## 15.1 Create a Null table
+
+```sql
+CREATE TABLE engine_lab.ingest_raw
+(
+    event_time DateTime,
+    service String,
+    duration_ms UInt32
+)
+ENGINE = Null;
+```
+
+## 15.2 Insert
+
+```sql
+INSERT INTO engine_lab.ingest_raw VALUES
+(now(), 'api', 42),
+(now(), 'web', 75);
+```
+
+## 15.3 Read
+
+```sql
+SELECT *
+FROM engine_lab.ingest_raw;
+```
+
+The table itself does not retain inserted rows.
+
+## 15.4 Null with materialized view
+
+Create a destination table:
+
+```sql
+CREATE TABLE engine_lab.service_totals
+(
+    service String,
+    requests UInt64
+)
+ENGINE = SummingMergeTree
+ORDER BY service;
+```
+
+Create a materialized view:
+
+```sql
+CREATE MATERIALIZED VIEW engine_lab.mv_ingest_totals
+TO engine_lab.service_totals
+AS
+SELECT
+    service,
+    count() AS requests
+FROM engine_lab.ingest_raw
+GROUP BY service;
+```
+
+Insert into the Null source:
+
+```sql
+INSERT INTO engine_lab.ingest_raw VALUES
+(now(), 'api', 42),
+(now(), 'api', 50),
+(now(), 'web', 75);
+```
+
+Query the target with aggregation:
+
+```sql
+SELECT service, sum(requests)
+FROM engine_lab.service_totals
+GROUP BY service;
+```
+
+The materialized view processes inserted blocks. The Null table does not retain the source rows.
+
+## 15.5 Use cases
+
+- Streaming ingestion into materialized views.
+- Transform-only ingestion pipelines.
+- Discarding raw data after deriving target records.
+- Controlled testing of materialized-view behavior.
+
+## 15.6 Important caution
+
+If raw data must be replayed or audited, a Null source is insufficient. Store raw data in a durable table or external system as required.
+
+# 16. Buffer Engine
+
+The `Buffer` engine accumulates inserted rows in memory and periodically flushes them to a destination table.
+
+It is designed to reduce the number of small inserts into the destination, but it introduces operational complexity and should not be selected automatically for modern ingestion systems.
+
+## 16.1 Conceptual architecture
+
+```text
+Client inserts
+      |
+      v
+Buffer table (memory layers)
+      |
+      | flush based on thresholds / timing
+      v
+Destination table (often MergeTree)
+      |
+      v
+Persistent data parts
+```
+
+## 16.2 Create a destination table
+
+```sql
+CREATE TABLE engine_lab.buffer_target
+(
+    event_time DateTime,
+    service String,
+    value UInt64
+)
+ENGINE = MergeTree
+ORDER BY (service, event_time);
+```
+
+## 16.3 Create a Buffer table
+
+Illustrative syntax:
+
+```sql
+CREATE TABLE engine_lab.buffer_events
+AS engine_lab.buffer_target
+ENGINE = Buffer(
+    engine_lab,
+    buffer_target,
+    16,
+    10,
+    100,
+    10000,
+    1000000,
+    10000000,
+    100000000
+);
+```
+
+The Buffer parameters define layer count and flush thresholds by time, rows and bytes. Verify the exact parameter order and supported limits in the documentation for your release before using this example.
+
+## 16.4 Insert into Buffer
+
+```sql
+INSERT INTO engine_lab.buffer_events VALUES
+(now(), 'api', 10),
+(now(), 'web', 20);
+```
+
+Read from the destination:
+
+```sql
+SELECT *
+FROM engine_lab.buffer_target;
+```
+
+Rows may not be present in the destination until a flush occurs. Reads from a Buffer table and destination behavior should be checked for the exact engine configuration.
+
+## 16.5 Operational risks
+
+- Buffered data is held in memory before flush.
+- Server failure can risk unflushed data.
+- Multiple Buffer layers and flush behavior complicate troubleshooting.
+- Flushes can create bursty writes.
+- It is not a substitute for durable ingestion or a message queue.
+
+## 16.6 When to use
+
+Only when its buffering behavior is specifically required and data-loss implications are acceptable. For many current workloads, client-side batching or a durable streaming platform is a better approach.
+
+# 17. File Engine
+
+The `File` engine reads from and writes to files using a supported format.
+
+## 17.1 Basic syntax
+
+```sql
+CREATE TABLE engine_lab.file_events
+(
+    id UInt64,
+    message String
+)
+ENGINE = File(CSV, 'events.csv');
+```
+
+The file path is interpreted according to ClickHouse file-engine configuration and server filesystem permissions. The server process must be allowed to access the file location.
+
+## 17.2 Read file data
+
+The table can read data from the configured file in the specified format. Exact lifecycle and read/write behavior depend on engine and format support.
+
+## 17.3 Common formats
+
+Examples of formats supported in ClickHouse include:
+
+- CSV
+- TSV
+- JSONEachRow
+- Parquet
+- Native
+
+Format availability and behavior depend on the build and version.
+
+## 17.4 Operational considerations
+
+- Protect file paths and permissions.
+- Avoid exposing sensitive data through shared directories.
+- Understand whether the engine appends, reads or rewrites data.
+- Do not assume a File table is a managed backup.
+- Validate file encoding, schema and format.
+- Use controlled import/export workflows for large datasets.
+
+## 17.5 Alternative: file table functions
+
+For one-off operations, ClickHouse table functions such as `file()` may be more appropriate than creating a persistent File-engine table, depending on the task and security configuration.
+
+# 18. URL Engine
+
+The `URL` engine provides table access to data at a URL using a supported format and HTTP method behavior.
+
+It is an integration engine, not a general replacement for a durable MergeTree table.
+
+## 18.1 Illustrative syntax
+
+```sql
+CREATE TABLE engine_lab.remote_feed
+(
+    id UInt64,
+    message String
+)
+ENGINE = URL(
+    'https://example.com/data/events.csv',
+    CSV
+);
+```
+
+This is an illustrative form. Authentication, headers, HTTP methods, format options and engine parameters are version-dependent.
+
+## 18.2 Typical use cases
+
+- Reading data from an HTTP endpoint.
+- Integrating with simple external data sources.
+- Specialized export or ingestion flows.
+
+## 18.3 Operational considerations
+
+- Network latency and endpoint availability affect query behavior.
+- Authentication credentials must be protected.
+- Do not assume remote URLs are stable or immutable.
+- Validate TLS and certificate behavior.
+- Use timeouts and retry controls supported by the engine.
+- Consider staging data into MergeTree for repeatable analytical workloads.
+
+## 18.4 Security
+
+- Restrict allowed outbound destinations where possible.
+- Avoid user-controlled arbitrary URLs.
+- Protect tokens and credentials.
+- Consider SSRF and network-boundary risks.
+- Do not expose sensitive internal endpoints to untrusted query users.
+
+# 19. Kafka Engine
+
+The `Kafka` engine connects ClickHouse to Apache Kafka topics. It is commonly used as an ingestion interface with materialized views that transform incoming messages into persistent ClickHouse tables.
+
+## 19.1 Typical architecture
+
+```text
+                 Producers
+                    |
+                    v
+                Kafka Topic
+                    |
+                    v
+            ClickHouse Kafka Table
+                    |
+             Materialized View
+                    |
+                    v
+          MergeTree / AggregatingMergeTree
+                    |
+                    v
+             Analytical Queries
+```
+
+The Kafka engine is generally used as a streaming source table. It is not normally queried as if it were a durable historical table.
+
+## 19.2 Create a destination table
+
+```sql
+CREATE TABLE engine_lab.kafka_events
+(
+    event_time DateTime,
+    service String,
+    status UInt16,
+    duration_ms UInt32
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (service, event_time);
+```
+
+## 19.3 Create a Kafka table
+
+Illustrative configuration:
+
+```sql
+CREATE TABLE engine_lab.kafka_source
+(
+    event_time DateTime,
+    service String,
+    status UInt16,
+    duration_ms UInt32
+)
+ENGINE = Kafka
+SETTINGS
+    kafka_broker_list = 'kafka01.example.net:9092',
+    kafka_topic_list = 'application-events',
+    kafka_group_name = 'clickhouse-engine-lab',
+    kafka_format = 'JSONEachRow',
+    kafka_num_consumers = 1;
+```
+
+This requires a reachable Kafka cluster, appropriate authentication and network access. Broker, topic and group values are examples and must be replaced.
+
+## 19.4 Create a materialized view
+
+```sql
+CREATE MATERIALIZED VIEW engine_lab.mv_kafka_events
+TO engine_lab.kafka_events
+AS
+SELECT
+    event_time,
+    service,
+    status,
+    duration_ms
+FROM engine_lab.kafka_source;
+```
+
+The materialized view processes incoming blocks from the Kafka table and inserts the transformed rows into the destination.
+
+## 19.5 Kafka ingestion settings
+
+Settings can include:
+
+- `kafka_broker_list`
+- `kafka_topic_list`
+- `kafka_group_name`
+- `kafka_format`
+- `kafka_num_consumers`
+- Authentication and TLS-related settings
+- Error handling and commit-related settings
+
+Names, availability and defaults vary by release. Use `SHOW CREATE TABLE` and the official Kafka engine documentation.
+
+## 19.6 Consumer group behavior
+
+Kafka consumer groups coordinate message consumption. A consumer group allows partitions to be distributed among consumers. Increasing the consumer count does not necessarily increase throughput if the topic has fewer partitions or downstream processing is the bottleneck.
+
+## 19.7 Delivery semantics and duplicates
+
+Do not assume end-to-end exactly-once delivery merely because Kafka offsets are committed. Failures, retries, block processing and materialized-view behavior can result in duplicate processing depending on configuration and version.
+
+Design ingestion to tolerate duplicates where possible:
+
+- Include stable event identifiers.
+- Understand Kafka offset and commit behavior.
+- Monitor consumer lag.
+- Test restarts and failures.
+- Use idempotent downstream logic where possible.
+- Avoid assuming ReplacingMergeTree instantly deduplicates records.
+
+## 19.8 Monitor Kafka ingestion
+
+Inspect table and view definitions:
+
+```sql
+SHOW CREATE TABLE engine_lab.kafka_source;
+SHOW CREATE TABLE engine_lab.mv_kafka_events;
+```
+
+Check destination growth:
+
+```sql
+SELECT
+    count() AS rows,
+    max(event_time) AS latest_event
+FROM engine_lab.kafka_events;
+```
+
+Inspect system tables and metrics available in your release for Kafka consumer status, errors and lag. Exact system-table names and fields may change; discover them:
+
+```sql
+SHOW TABLES FROM system;
+```
+
+## 19.9 Kafka troubleshooting
+
+**No rows arriving**
+
+- Verify broker connectivity.
+- Confirm topic name and topic permissions.
+- Check consumer group and offsets.
+- Validate message format and schema.
+- Check materialized view status and errors.
+- Check destination table permissions and storage.
+
+**Duplicate rows**
+
+- Review offset commit and retry behavior.
+- Check consumer restarts.
+- Check materialized-view processing.
+- Introduce stable event IDs and deduplication strategy.
+
+**Consumer lag**
+
+- Check partition count.
+- Check consumer count.
+- Review message size and processing complexity.
+- Check destination insert throughput.
+- Monitor ClickHouse CPU, memory and disk.
+
+**Parsing errors**
+
+- Validate JSONEachRow payload shape.
+- Check data types and nullable behavior.
+- Inspect error handling settings and logs.
+- Test with representative messages.
+
+# 20. Materialized View Engine
+
+A ClickHouse materialized view stores the result of a query or processes inserted blocks into a target table. In common incremental materialized views, the view runs when data is inserted into its source table.
+
+It is not the same as a conventional database view that re-executes its SELECT on every read.
+
+## 20.1 Incremental materialized view
+
+An incremental materialized view processes newly inserted data blocks from its source table and writes results to a target table.
+
+```text
+Source table
+     |
+     | INSERT block
+     v
+Materialized view SELECT
+     |
+     v
+Target table
+```
+
+## 20.2 Create a source table
+
+```sql
+CREATE TABLE engine_lab.raw_events
+(
+    event_time DateTime,
+    service LowCardinality(String),
+    status UInt16,
+    duration_ms UInt32
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (service, event_time);
+```
+
+## 20.3 Create an aggregate target
+
+```sql
+CREATE TABLE engine_lab.service_summary
+(
+    service LowCardinality(String),
+    requests UInt64,
+    errors UInt64,
+    total_duration UInt64
+)
+ENGINE = SummingMergeTree
+ORDER BY service;
+```
+
+## 20.4 Create the materialized view
+
+```sql
+CREATE MATERIALIZED VIEW engine_lab.mv_service_summary
+TO engine_lab.service_summary
+AS
+SELECT
+    service,
+    count() AS requests,
+    countIf(status >= 500) AS errors,
+    sum(duration_ms) AS total_duration
+FROM engine_lab.raw_events
+GROUP BY service;
+```
+
+## 20.5 Insert source data
+
+```sql
+INSERT INTO engine_lab.raw_events VALUES
+(now(), 'api', 200, 40),
+(now(), 'api', 500, 120),
+(now(), 'web', 200, 60);
+```
+
+## 20.6 Query target correctly
+
+```sql
+SELECT
+    service,
+    sum(requests) AS requests,
+    sum(errors) AS errors,
+    sum(total_duration) AS total_duration,
+    sum(total_duration) / nullIf(sum(requests), 0) AS avg_duration
+FROM engine_lab.service_summary
+GROUP BY service
+ORDER BY service;
+```
+
+The query aggregates target rows because SummingMergeTree background merges are asynchronous.
+
+## 20.7 Backfill existing data
+
+Creating an incremental materialized view does not automatically process all historical rows already in the source table.
+
+A common approach is to backfill explicitly:
+
+```sql
+INSERT INTO engine_lab.service_summary
+SELECT
+    service,
+    count() AS requests,
+    countIf(status >= 500) AS errors,
+    sum(duration_ms) AS total_duration
+FROM engine_lab.raw_events
+GROUP BY service;
+```
+
+Coordinate backfill and ongoing inserts carefully to avoid gaps or double counting. A production migration needs a clear cutover boundary and validation plan.
+
+## 20.8 Materialized view with AggregatingMergeTree
+
+For richer aggregate states, use an AggregatingMergeTree target:
+
+```sql
+CREATE TABLE engine_lab.service_aggregate_states
+(
+    service LowCardinality(String),
+    requests AggregateFunction(count),
+    latency_avg AggregateFunction(avg, UInt32),
+    unique_statuses AggregateFunction(uniq, UInt16)
+)
+ENGINE = AggregatingMergeTree
+ORDER BY service;
+```
+
+Create the view:
+
+```sql
+CREATE MATERIALIZED VIEW engine_lab.mv_service_states
+TO engine_lab.service_aggregate_states
+AS
+SELECT
+    service,
+    countState() AS requests,
+    avgState(duration_ms) AS latency_avg,
+    uniqState(status) AS unique_statuses
+FROM engine_lab.raw_events
+GROUP BY service;
+```
+
+Read:
+
+```sql
+SELECT
+    service,
+    countMerge(requests) AS requests,
+    avgMerge(latency_avg) AS avg_latency,
+    uniqMerge(unique_statuses) AS unique_statuses
+FROM engine_lab.service_aggregate_states
+GROUP BY service;
+```
+
+## 20.9 Materialized view failure considerations
+
+- A source insert and materialized-view processing are related, but failure and retry semantics must be understood for the selected configuration.
+- Multiple views can increase insert CPU and storage pressure.
+- A malformed row can affect processing depending on format and error-handling behavior.
+- Backfills must avoid overlap with live ingestion.
+- Target table changes must remain compatible with the view query.
+- Recreating a view does not automatically rebuild its historical target data.
+
+## 20.10 Inspect materialized views
+
+```sql
+SHOW TABLES FROM engine_lab;
+
+SHOW CREATE TABLE engine_lab.mv_service_summary;
+```
+
+Inspect table metadata:
+
+```sql
+SELECT
+    database,
+    name,
+    engine,
+    engine_full
+FROM system.tables
+WHERE database = 'engine_lab'
+ORDER BY name;
+```
+
+---
+
+# Engine Comparison and Selection
+
+## 21. MergeTree family comparison
+
+| Engine | Main behavior | Typical use |
+|---|---|---|
+| `MergeTree` | Persistent sorted parts | General analytical data |
+| `ReplacingMergeTree` | Replaces duplicate sorting keys during merges | Latest-state data |
+| `SummingMergeTree` | Sums selected numeric values during merges | Additive summaries |
+| `AggregatingMergeTree` | Merges aggregate states | Complex incremental rollups |
+| `CollapsingMergeTree` | Collapses sign-based state/cancellation rows | Specialized state-change streams |
+| `VersionedCollapsingMergeTree` | Collapses versioned sign-based rows | Out-of-order state-change streams |
+| `ReplicatedMergeTree` | Replicated MergeTree storage | HA local tables |
+| `ReplicatedReplacingMergeTree` | Replicated replacement semantics | Replicated latest-state data |
+
+## 22. Engine selection by workload
+
+| Workload | Starting point | Why |
+|---|---|---|
+| Application event analytics | MergeTree | Append-oriented analytical storage |
+| Latest customer state | ReplacingMergeTree | Merge-time replacement |
+| Additive daily counters | SummingMergeTree | Merge-time summation |
+| Distinct counts and quantiles | AggregatingMergeTree | Aggregate-state storage |
+| Specialized state transitions | CollapsingMergeTree | Sign-based collapse |
+| Versioned state transitions | VersionedCollapsingMergeTree | Version-aware collapse |
+| Replicated shard data | ReplicatedMergeTree | Replica coordination |
+| Cluster-wide query access | Distributed over local tables | Query routing |
+| Temporary small data | Memory or Log family | Simple transient use |
+| Transform-only ingestion | Null plus materialized view | Process without retaining raw source rows |
+| Kafka ingestion | Kafka plus materialized view | Stream consumption and transformation |
+| HTTP/file integration | URL or File | External source access |
+
+## 23. Common misconceptions
+
+### Misconception 1: ReplacingMergeTree is an immediate UPSERT table
+
+It is not a conventional transactional upsert store. Replacement happens during merges, and duplicates can remain visible.
+
+### Misconception 2: SummingMergeTree means queries do not need GROUP BY
+
+Background merges are asynchronous. Query-time aggregation is still needed when correctness must be independent of merge completion.
+
+### Misconception 3: Distributed replicates data
+
+Distributed routes queries to underlying tables. Replication is provided by replicated table engines and cluster design.
+
+### Misconception 4: Kafka engine is the historical storage table
+
+Kafka is typically the streaming source interface. Persistent history is usually written to a MergeTree-family target.
+
+### Misconception 5: Materialized views automatically backfill old rows
+
+Incremental materialized views process new inserted blocks. Existing source data needs an explicit backfill plan.
+
+### Misconception 6: Buffer guarantees durable batching
+
+Buffer holds rows in memory before flushing. Understand loss risk and do not treat it as a durable queue.
+
+### Misconception 7: Replication is backup
+
+Replication does not protect against all logical errors, accidental deletion or corruption. Maintain independent backups.
+
+---
+
+# Practical DBA Labs
+
+Complete these labs on a non-production ClickHouse server. Use a disposable database.
+
+## Lab 1 – Create a MergeTree table
+
+```sql
+CREATE DATABASE IF NOT EXISTS engine_lab;
+
+CREATE TABLE engine_lab.lab_events
+(
+    event_time DateTime,
+    tenant_id UInt32,
+    service String,
+    duration_ms UInt32
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(event_time)
+ORDER BY (tenant_id, event_time);
+```
+
+Insert:
+
+```sql
+INSERT INTO engine_lab.lab_events
+SELECT
+    now() - toIntervalSecond(number),
+    number % 20,
+    if(number % 2 = 0, 'api', 'web'),
+    number % 1000
+FROM numbers(10000);
+```
+
+**Expected outcome:** A persistent MergeTree table with parts and partition metadata.
+
+## Lab 2 – Test ReplacingMergeTree
+
+```sql
+CREATE TABLE engine_lab.lab_replacing
+(
+    id UInt64,
+    value String,
+    version UInt64
+)
+ENGINE = ReplacingMergeTree(version)
+ORDER BY id;
+
+INSERT INTO engine_lab.lab_replacing VALUES
+(1, 'old', 1),
+(1, 'new', 2);
+
+SELECT * FROM engine_lab.lab_replacing ORDER BY id, version;
+
+SELECT * FROM engine_lab.lab_replacing FINAL ORDER BY id;
+```
+
+**Expected outcome:** You can observe the distinction between raw versions and query-time finalization.
+
+## Lab 3 – Test SummingMergeTree
+
+```sql
+CREATE TABLE engine_lab.lab_summing
+(
+    key UInt32,
+    amount UInt64
+)
+ENGINE = SummingMergeTree
+ORDER BY key;
+
+INSERT INTO engine_lab.lab_summing VALUES
+(1, 10), (1, 20), (2, 5);
+
+SELECT key, sum(amount)
+FROM engine_lab.lab_summing
+GROUP BY key;
+```
+
+**Expected outcome:** Query-time aggregation returns correct totals independent of merge timing.
+
+## Lab 4 – Test AggregatingMergeTree
+
+```sql
+CREATE TABLE engine_lab.lab_aggregate
+(
+    key UInt32,
+    count_state AggregateFunction(count),
+    avg_state AggregateFunction(avg, UInt32)
+)
+ENGINE = AggregatingMergeTree
+ORDER BY key;
+
+INSERT INTO engine_lab.lab_aggregate
+SELECT
+    number % 5,
+    countState(),
+    avgState(toUInt32(number % 100))
+FROM numbers(1000)
+GROUP BY number % 5;
+
+SELECT
+    key,
+    countMerge(count_state),
+    avgMerge(avg_state)
+FROM engine_lab.lab_aggregate
+GROUP BY key
+ORDER BY key;
+```
+
+**Expected outcome:** You can create, store and finalize aggregate states.
+
+## Lab 5 – Explore a lightweight engine
+
+```sql
+CREATE TABLE engine_lab.lab_tiny
+(
+    id UInt64,
+    message String
+)
+ENGINE = TinyLog;
+
+INSERT INTO engine_lab.lab_tiny VALUES (1, 'test');
+
+SELECT * FROM engine_lab.lab_tiny;
+```
+
+**Expected outcome:** You can compare the basic behavior of TinyLog with MergeTree.
+
+## Lab 6 – Test Memory engine
+
+```sql
+CREATE TABLE engine_lab.lab_memory
+(
+    id UInt64,
+    message String
+)
+ENGINE = Memory;
+
+INSERT INTO engine_lab.lab_memory VALUES (1, 'temporary');
+
+SELECT * FROM engine_lab.lab_memory;
+```
+
+**Expected outcome:** You can identify volatile in-memory table behavior. Do not restart a production server to test data loss.
+
+## Lab 7 – Test Null and materialized view
+
+```sql
+CREATE TABLE engine_lab.lab_null
+(
+    service String,
+    amount UInt64
+)
+ENGINE = Null;
+
+CREATE TABLE engine_lab.lab_null_target
+(
+    service String,
+    amount UInt64
+)
+ENGINE = SummingMergeTree
+ORDER BY service;
+
+CREATE MATERIALIZED VIEW engine_lab.lab_null_mv
+TO engine_lab.lab_null_target
+AS
+SELECT service, sum(amount) AS amount
+FROM engine_lab.lab_null
+GROUP BY service;
+
+INSERT INTO engine_lab.lab_null VALUES
+('api', 10),
+('api', 20),
+('web', 5);
+
+SELECT service, sum(amount)
+FROM engine_lab.lab_null_target
+GROUP BY service;
+```
+
+**Expected outcome:** Inserted rows are transformed into the target even though the Null source stores no rows.
+
+## Lab 8 – Create a File-engine table
+
+Use a lab-approved path and format supported by your server. Confirm the ClickHouse service account can access the file. Insert and read a small test dataset.
+
+**Expected outcome:** You understand server-side file permissions and external-file lifecycle.
+
+## Lab 9 – Explore Distributed metadata
+
+If a test cluster is available:
+
+```sql
+SELECT *
+FROM system.clusters
+ORDER BY cluster, shard_num, replica_num;
+```
+
+Identify a configured cluster and inspect the underlying local tables before creating a Distributed table.
+
+**Expected outcome:** You can explain the relationship between cluster configuration, local tables and a Distributed table.
+
+## Lab 10 – Kafka integration
+
+On a lab Kafka cluster:
+
+1. Create a topic.
+2. Create a MergeTree destination.
+3. Create a Kafka engine table.
+4. Create an incremental materialized view.
+5. Publish valid JSONEachRow messages.
+6. Verify destination rows.
+7. Restart a lab consumer and observe offset and duplicate behavior.
+
+**Expected outcome:** You understand the streaming ingestion path and the need to test delivery semantics.
+
+## Lab 11 – Inspect engines
+
+```sql
+SELECT
+    database,
+    name,
+    engine,
+    engine_full
+FROM system.tables
+WHERE database = 'engine_lab'
+ORDER BY name;
+```
+
+**Expected outcome:** You can identify the engine and full engine parameters from system metadata.
+
+## Lab 12 – Clean up
+
+```sql
+DROP DATABASE IF EXISTS engine_lab;
+```
+
+Only run this command after confirming that `engine_lab` contains disposable lab objects.
+
+---
+
+# Production Troubleshooting Scenarios
+
+## Scenario 1 – ReplacingMergeTree returns duplicates
+
+**Symptoms**
+
+- Multiple versions of one logical key appear.
+- Users expect one current row.
+- Background merges have not consolidated parts.
+
+**Investigation**
+
+```sql
+SELECT
+    id,
+    count() AS versions,
+    max(version) AS latest_version
+FROM app.customer_state
+GROUP BY id
+HAVING versions > 1
+ORDER BY versions DESC;
+```
+
+**Actions**
+
+- Confirm the sorting key matches the logical identity.
+- Confirm version values are deterministic.
+- Decide whether query-time `FINAL` is acceptable.
+- Use an explicit aggregation or latest-version query where appropriate.
+- Monitor merge behavior.
+- Do not assume an insert is an immediate update.
+
+## Scenario 2 – SummingMergeTree reports inconsistent-looking rows
+
+**Symptoms**
+
+- Duplicate key rows are visible.
+- A query reads raw rows and expects a single consolidated row.
+
+**Actions**
+
+- Use `GROUP BY` with `sum()` for correct query results.
+- Confirm which numeric columns are intended to be summed.
+- Check sorting key and partition boundaries.
+- Understand that merges are asynchronous.
+
+## Scenario 3 – AggregatingMergeTree query returns wrong values
+
+**Possible causes**
+
+- State and finalization functions do not match.
+- Aggregate state is grouped incorrectly.
+- The view double-counted a backfill.
+- A target column type does not match the aggregate state.
+- Query uses a scalar function instead of the corresponding merge function.
+
+**Actions**
+
+- Inspect `SHOW CREATE TABLE`.
+- Validate aggregate-state types.
+- Compare source aggregation with target finalization.
+- Check materialized-view history and backfill procedure.
+
+## Scenario 4 – Replicated table is behind
+
+**Investigation**
+
+```sql
+SELECT *
+FROM system.replicas
+WHERE database = 'observability';
+```
+
+```sql
+SELECT *
+FROM system.replication_queue
+WHERE database = 'observability'
+ORDER BY create_time;
+```
+
+**Actions**
+
+- Check Keeper health.
+- Check network and DNS between replicas.
+- Check disk space and readonly state.
+- Inspect failed queue entries.
+- Avoid deleting Keeper metadata or part files manually.
+- Follow documented replica recovery procedures.
+
+## Scenario 5 – Distributed query fails on one shard
+
+**Possible causes**
+
+- Node unavailable.
+- Cluster configuration inconsistent.
+- Local table missing or schema mismatch.
+- Network or TLS problem.
+- Remote user privileges insufficient.
+- Sharding or replica configuration incorrect.
+
+**Actions**
+
+- Inspect `system.clusters`.
+- Test direct connections to each node.
+- Compare local table DDL.
+- Check server logs and query exceptions.
+- Validate credentials and network paths.
+
+## Scenario 6 – Kafka rows are not arriving
+
+**Possible causes**
+
+- Broker unreachable.
+- Topic mismatch.
+- Consumer group or offset issue.
+- Invalid message format.
+- Authentication failure.
+- Materialized view error.
+- Target table insert failure.
+
+**Actions**
+
+- Verify Kafka connectivity and topic permissions.
+- Validate JSONEachRow payloads.
+- Check consumer status and logs.
+- Inspect the materialized view.
+- Check destination table growth.
+- Test with a small controlled message.
+
+## Scenario 7 – Buffer data appears delayed or missing
+
+**Possible causes**
+
+- Data remains in an in-memory buffer.
+- Flush thresholds have not been reached.
+- Server restart or failure occurred before flush.
+- Destination table error.
+- Incorrect buffer configuration.
+
+**Actions**
+
+- Check Buffer engine settings and flush behavior.
+- Inspect destination table and server logs.
+- Evaluate whether Buffer is appropriate.
+- Prefer durable batching or streaming for important data.
+- Never manually delete Buffer or destination data files.
+
+---
+
+# Production DBA Checklist
+
+## Engine selection
+
+- [ ] Engine matches the data model and query pattern.
+- [ ] Durability requirements are documented.
+- [ ] Replication and sharding are designed separately.
+- [ ] Merge-time semantics are understood.
+- [ ] External dependencies are documented.
+- [ ] Version compatibility is confirmed.
+
+## MergeTree family
+
+- [ ] Sorting key represents the workload.
+- [ ] Partitioning supports retention and management.
+- [ ] Insert batching is appropriate.
+- [ ] Active part count is monitored.
+- [ ] Merge backlog is monitored.
+- [ ] Mutation and TTL behavior is tested.
+- [ ] `FINAL` usage is controlled.
+
+## Replication and Distributed
+
+- [ ] Keeper is monitored and backed up according to its operational design.
+- [ ] Replica paths and macros are unique and correct.
+- [ ] Replica lag and queues are monitored.
+- [ ] Cluster definitions are consistent.
+- [ ] Sharding expression is validated.
+- [ ] Distributed insert behavior is understood.
+- [ ] Independent backups are maintained.
+
+## Kafka and materialized views
+
+- [ ] Consumer group and topic design are documented.
+- [ ] Authentication and TLS are configured.
+- [ ] Message schema is validated.
+- [ ] Duplicate and retry behavior is tested.
+- [ ] Consumer lag is monitored.
+- [ ] Destination table capacity is sufficient.
+- [ ] Backfill and cutover are documented.
+- [ ] Raw data retention is defined.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What is a ClickHouse table engine?
+
+It defines table storage, data lifecycle and behavior for inserts, reads, merges, replication or external integrations.
+
+## 2. Which engine is the general starting point for analytical tables?
+
+`MergeTree` is the common starting point for persistent analytical tables.
+
+## 3. What is the difference between MergeTree and ReplacingMergeTree?
+
+ReplacingMergeTree adds merge-time replacement behavior for rows with matching sorting keys, optionally using a version column.
+
+## 4. Does ReplacingMergeTree enforce uniqueness at insert time?
+
+No. Duplicate rows may remain visible until merges occur. Query-time finalization or explicit query logic may be needed.
+
+## 5. What is SummingMergeTree?
+
+An engine that combines rows with matching sorting keys by summing eligible numeric columns during background merges.
+
+## 6. Why use AggregatingMergeTree?
+
+It stores aggregate-function states that can be merged later, supporting incremental rollups such as averages, distinct counts and quantiles.
+
+## 7. What is the sign column in CollapsingMergeTree?
+
+It identifies state rows and cancellation rows, commonly using `1` and `-1`.
+
+## 8. What does VersionedCollapsingMergeTree add?
+
+It adds a version column to the collapsing model to order state changes, including cases where events can arrive out of order.
+
+## 9. What does ReplicatedMergeTree require?
+
+A properly configured coordination service such as ClickHouse Keeper, unique replica identity and consistent cluster configuration.
+
+## 10. Is replication a backup?
+
+No. Replication improves availability and replica consistency but does not protect against every logical deletion or corruption.
+
+## 11. What is the Distributed engine?
+
+A logical engine that routes queries to underlying tables across a configured cluster. It does not itself store the underlying table data.
+
+## 12. What is the difference between sharding and replication?
+
+Sharding distributes different data across nodes. Replication keeps copies of a shard's data on multiple replicas.
+
+## 13. What is TinyLog?
+
+A lightweight table engine with simple storage and no MergeTree primary-index architecture.
+
+## 14. What is StripeLog?
+
+A lightweight storage engine with a stripe-oriented layout, intended for simpler workloads rather than large-scale MergeTree-style analytics.
+
+## 15. What is the Memory engine?
+
+A table engine that keeps data in RAM and loses it when the server process restarts.
+
+## 16. What is the Null engine?
+
+It discards stored rows. It can be used as an input table for materialized-view transformations.
+
+## 17. What is the Buffer engine?
+
+It accumulates inserted data in memory and flushes it to a destination table based on configured thresholds.
+
+## 18. Why can Buffer be risky?
+
+Unflushed data is held in memory and can be lost in failure scenarios. It is not a durable message queue.
+
+## 19. What is the File engine?
+
+It provides table access to files in supported formats using server-side file paths and permissions.
+
+## 20. What is the URL engine?
+
+It accesses data through a URL using supported formats and HTTP behavior.
+
+## 21. What is the Kafka engine used for?
+
+It connects ClickHouse to Kafka topics, commonly as an ingestion source for materialized views and persistent destination tables.
+
+## 22. Is a Kafka table the best place for long-term analytical history?
+
+Usually not. A MergeTree-family destination is commonly used to retain the ingested data.
+
+## 23. What is an incremental materialized view?
+
+A view that processes inserted blocks from a source table and writes transformed results to a target table.
+
+## 24. Does creating an incremental materialized view backfill old source rows?
+
+No. Existing data needs an explicit backfill plan.
+
+## 25. How do you avoid double counting during materialized-view backfill?
+
+Define a controlled cutover boundary, coordinate live inserts and historical backfill, and validate source and target totals.
+
+## 26. Can Distributed and ReplicatedMergeTree be used together?
+
+Yes. A common design uses local ReplicatedMergeTree tables on shards and a Distributed table for cluster-wide access.
+
+## 27. Why is `FINAL` expensive?
+
+It can require additional query-time work to apply merge-time engine semantics across selected data. Benchmark it on realistic data.
+
+## 28. How do you inspect a table's engine?
+
+Use `SHOW CREATE TABLE` or inspect `system.tables.engine` and `engine_full`.
+
+## 29. How do you inspect replication health?
+
+Use `system.replicas` and `system.replication_queue`, along with Keeper and host-level monitoring.
+
+## 30. How do you decide between SummingMergeTree and AggregatingMergeTree?
+
+Use SummingMergeTree for additive numeric values. Use AggregatingMergeTree when aggregate states are required, such as averages, quantiles or distinct-count states.
+
+---
+
+# Knowledge Assessment
+
+You should be able to:
+
+- [ ] Explain table engine fundamentals.
+- [ ] Create and operate a MergeTree table.
+- [ ] Explain ReplacingMergeTree's asynchronous replacement behavior.
+- [ ] Query SummingMergeTree data correctly.
+- [ ] Store and finalize aggregate states.
+- [ ] Explain sign-based collapsing and versioned collapsing.
+- [ ] Describe replicated table architecture.
+- [ ] Distinguish Distributed from ReplicatedMergeTree.
+- [ ] Identify suitable use cases for TinyLog and StripeLog.
+- [ ] Explain Memory, Null and Buffer behavior.
+- [ ] Understand File and URL integration risks.
+- [ ] Build a Kafka-to-MergeTree ingestion pipeline.
+- [ ] Create and validate incremental materialized views.
+- [ ] Diagnose engine-specific production problems.
+
+# Recommended Learning Sequence
+
+1. Start with MergeTree and its physical storage model.
+2. Learn ReplacingMergeTree and latest-state query patterns.
+3. Learn SummingMergeTree and AggregatingMergeTree.
+4. Study CollapsingMergeTree and VersionedCollapsingMergeTree only after understanding their data protocols.
+5. Learn replication and Distributed architecture.
+6. Explore lightweight engines and their limitations.
+7. Study Kafka ingestion and materialized views.
+8. Build failure, replay and recovery tests for every production integration.
+
+# Official Documentation
+
+Always use the documentation matching your server version:
+
+- [ClickHouse Documentation](https://clickhouse.com/docs)
+- [Table Engines](https://clickhouse.com/docs/engines/table-engines)
+- [MergeTree Family](https://clickhouse.com/docs/engines/table-engines/mergetree-family/mergetree)
+- [ReplacingMergeTree](https://clickhouse.com/docs/engines/table-engines/mergetree-family/replacingmergetree)
+- [SummingMergeTree](https://clickhouse.com/docs/engines/table-engines/mergetree-family/summingmergetree)
+- [AggregatingMergeTree](https://clickhouse.com/docs/engines/table-engines/mergetree-family/aggregatingmergetree)
+- [CollapsingMergeTree](https://clickhouse.com/docs/engines/table-engines/mergetree-family/collapsingmergetree)
+- [Replicated Tables](https://clickhouse.com/docs/engines/table-engines/mergetree-family/replication)
+- [Distributed Engine](https://clickhouse.com/docs/engines/table-engines/special/distributed)
+- [Kafka Engine](https://clickhouse.com/docs/engines/table-engines/integrations/kafka)
+- [Materialized Views](https://clickhouse.com/docs/materialized-view/incremental-materialized-view)
+- [System Tables](https://clickhouse.com/docs/operations/system-tables)
+
+---
+
+**Module 06 complete – ClickHouse Table Engines.**
+
+Next recommended module: **Module 07 – ClickHouse Data Types and SQL Fundamentals**, covering numeric, string, date/time, nullable, low-cardinality, array, tuple, map and JSON types, expressions, filtering, sorting, aggregation and practical SQL.

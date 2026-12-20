@@ -1,0 +1,2203 @@
+---
+title: Module 06 – PostgreSQL Storage and Tablespace Management
+description: Practical PostgreSQL DBA reference covering PGDATA, relation and segment files, tablespace architecture, storage operations, bloat, disk capacity, large objects and production storage planning.
+sidebar_position: 6
+---
+
+# Module 06 – PostgreSQL Storage and Tablespace Management
+
+## Module objective
+
+This module explains how PostgreSQL stores databases, tables, indexes, large values and large objects on disk. It connects PostgreSQL's logical objects to their physical files and gives DBAs practical methods to inspect, monitor, troubleshoot and plan storage.
+
+The emphasis is on safe production administration. PostgreSQL's data directory is managed by the server: do not manually rename, move, truncate or delete relation files while PostgreSQL is running.
+
+**Lab environment:** A disposable PostgreSQL instance on Linux, a non-production database and a filesystem dedicated to lab tablespaces. Use a PostgreSQL version that matches the documentation you consult.
+
+## Learning outcomes
+
+By the end of this module, you should be able to:
+
+- Explain the main directories and files under `PGDATA`.
+- Map database objects to relation files using PostgreSQL system functions.
+- Understand relation segments, forks and physical file growth.
+- Explain tablespace architecture and safely create and remove tablespaces.
+- Move tables and indexes between tablespaces.
+- Monitor database, table, index, WAL and filesystem usage.
+- Identify likely table and index bloat and choose safe remediation.
+- Diagnose disk-space pressure.
+- Manage PostgreSQL large objects.
+- Estimate storage growth and build a capacity plan.
+
+## Important operational rules
+
+1. Never manipulate live PostgreSQL relation files directly with `mv`, `rm`, `cp` or `truncate`.
+2. Never assume a relation's complete storage is represented by one file.
+3. Monitor the filesystem that actually contains each tablespace, not only the `PGDATA` filesystem.
+4. A table rewrite can require substantial temporary disk space and generate WAL.
+5. `VACUUM` normally makes space reusable inside a relation; it does not normally return that space to the operating system.
+6. `VACUUM FULL` rewrites a relation, requires an access-exclusive lock and needs additional disk space.
+7. A tablespace is a storage placement mechanism, not a backup or high-availability mechanism.
+8. Use supported PostgreSQL commands and tools for all storage changes.
+
+---
+
+# 1. PostgreSQL Data Directory Structure
+
+## 1.1 What is PGDATA?
+
+`PGDATA` is the main PostgreSQL cluster data directory. It contains cluster-wide metadata, per-database directories, transaction and WAL-related state, configuration files in common deployments, and other files required to operate the cluster.
+
+The exact layout and filenames can vary by PostgreSQL version, operating system package and configuration.
+
+Find the active data directory:
+
+```sql
+SHOW data_directory;
+```
+
+From `psql`:
+
+```text
+SHOW data_directory;
+```
+
+On Linux, inspect the service configuration and process command line if you need to confirm which cluster is running. Distribution packages may keep configuration files outside `PGDATA`.
+
+## 1.2 Common directory layout
+
+A typical cluster includes directories similar to:
+
+```text
+$PGDATA/
+├── base/
+├── global/
+├── pg_commit_ts/
+├── pg_dynshmem/
+├── pg_logical/
+├── pg_multixact/
+├── pg_notify/
+├── pg_replslot/
+├── pg_serial/
+├── pg_snapshots/
+├── pg_stat/
+├── pg_stat_tmp/
+├── pg_subtrans/
+├── pg_tblspc/
+├── pg_twophase/
+├── pg_wal/
+├── pg_xact/
+├── PG_VERSION
+├── postgresql.auto.conf
+├── postgresql.conf
+├── pg_hba.conf
+└── pg_ident.conf
+```
+
+This is an illustrative layout, not a guarantee that every directory or configuration file exists in every installation.
+
+## 1.3 Important directories
+
+| Directory or file | Purpose |
+|---|---|
+| `base/` | Per-database relation files for databases using the default tablespace |
+| `global/` | Cluster-wide system catalogs and control-related files |
+| `pg_wal/` | Write-ahead log files |
+| `pg_tblspc/` | Symbolic links representing user-defined tablespaces |
+| `pg_xact/` | Transaction commit status information |
+| `pg_multixact/` | Multi-transaction status and offset information |
+| `pg_subtrans/` | Subtransaction state |
+| `pg_twophase/` | State for prepared transactions |
+| `pg_logical/` | Logical decoding and replication-related state |
+| `pg_replslot/` | Replication slot state |
+| `pg_stat/` | Persistent statistics data where applicable |
+| `pg_stat_tmp/` | Temporary statistics files |
+| `PG_VERSION` | Cluster major version identifier |
+| `postgresql.auto.conf` | Settings written by `ALTER SYSTEM` |
+
+Some directories are transient or maintained internally. Do not edit or remove their contents manually.
+
+## 1.4 Inspect the data directory from Linux
+
+First obtain the actual path:
+
+```sql
+SHOW data_directory;
+```
+
+Then, using the appropriate operating-system account and path:
+
+```bash
+sudo -u postgres ls -lah /var/lib/postgresql/<version>/main
+sudo -u postgres du -sh /var/lib/postgresql/<version>/main
+```
+
+The example path is distribution-specific. Do not assume it is correct for your server.
+
+Inspect filesystems:
+
+```bash
+df -hT
+df -i
+```
+
+Inspect directory sizes:
+
+```bash
+sudo du -x -h --max-depth=1 /var/lib/postgresql/<version>/main
+```
+
+`du -x` stays on one filesystem. Tablespaces may be on other filesystems and must be inspected separately.
+
+## 1.5 Configuration files and their locations
+
+Find active configuration paths:
+
+```sql
+SHOW config_file;
+SHOW hba_file;
+SHOW ident_file;
+SHOW data_directory;
+SHOW external_pid_file;
+```
+
+Configuration may be stored outside `PGDATA`, particularly with distribution-managed clusters.
+
+## 1.6 Cluster version
+
+```sql
+SHOW server_version;
+SHOW server_version_num;
+```
+
+Linux:
+
+```bash
+cat /path/to/PGDATA/PG_VERSION
+```
+
+The `PG_VERSION` file identifies the cluster's major version. It does not prove that a particular binary is compatible with the cluster; use supported upgrade procedures.
+
+## 1.7 Why PGDATA must be protected
+
+The data directory contains the database's authoritative physical state. Incorrect filesystem operations can corrupt the cluster or make it impossible to start.
+
+Protect it with:
+
+- Correct ownership and restrictive permissions.
+- Reliable storage and filesystem configuration.
+- Monitoring and alerting.
+- Tested backup and recovery procedures.
+- Controlled operating-system access.
+- Documented maintenance and upgrade procedures.
+
+---
+
+# 2. Relation Files
+
+## 2.1 What is a relation?
+
+PostgreSQL stores tables, indexes, sequences, materialized views and some other storage-bearing objects as relations.
+
+A relation is a logical database object represented by one or more physical files. A relation's physical file name is not necessarily the same as its SQL object name.
+
+## 2.2 Relation file mapping
+
+PostgreSQL assigns a relation file identifier. The `pg_relation_filenode()` function can expose the file node for a relation.
+
+Example:
+
+```sql
+SELECT
+    'sales.orders'::regclass AS relation,
+    pg_relation_filenode('sales.orders'::regclass) AS filenode,
+    pg_relation_filepath('sales.orders'::regclass) AS path;
+```
+
+`pg_relation_filepath()` returns a path relative to the relevant data or tablespace location. It is a diagnostic function, not an invitation to manipulate the file.
+
+## 2.3 Database OID and relation filenode
+
+For relations in the default tablespace, physical files are commonly found under:
+
+```text
+PGDATA/base/<database_oid>/<filenode>
+```
+
+For shared relations, files are generally under:
+
+```text
+PGDATA/global/<filenode>
+```
+
+For user-defined tablespaces, the path is routed through the tablespace directory and version-specific database directory.
+
+Find a database OID:
+
+```sql
+SELECT oid, datname
+FROM pg_database
+ORDER BY datname;
+```
+
+Find relation details:
+
+```sql
+SELECT
+    c.oid,
+    n.nspname,
+    c.relname,
+    c.relkind,
+    c.reltablespace,
+    c.relfilenode,
+    pg_relation_filepath(c.oid) AS relation_path
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+ORDER BY n.nspname, c.relname;
+```
+
+A zero value in `pg_class.reltablespace` means the database default tablespace is used; the effective physical location depends on the database's default tablespace.
+
+## 2.4 Relation kinds
+
+Common `pg_class.relkind` values include:
+
+| Value | Meaning |
+|---|---|
+| `r` | Ordinary table |
+| `i` | Index |
+| `S` | Sequence |
+| `t` | TOAST table |
+| `m` | Materialized view |
+| `p` | Partitioned table |
+| `I` | Partitioned index |
+| `v` | View |
+| `f` | Foreign table |
+
+Not every relation kind has an independent ordinary storage file. For example, a view is a stored definition rather than a heap file.
+
+## 2.5 Relation forks
+
+A relation can have multiple forks:
+
+| Fork | Purpose |
+|---|---|
+| Main fork | Main relation data |
+| FSM fork | Free Space Map |
+| VM fork | Visibility Map |
+| Init fork | Initialization fork used for unlogged relations |
+
+The physical file names use suffixes to identify non-main forks. The main fork normally has no fork suffix.
+
+The Visibility Map and Free Space Map support vacuum and storage management. Their details are covered in the PostgreSQL architecture and maintenance modules.
+
+## 2.6 Inspect relation size by fork
+
+```sql
+SELECT
+    pg_size_pretty(pg_relation_size('sales.orders', 'main')) AS main_fork,
+    pg_size_pretty(pg_relation_size('sales.orders', 'fsm')) AS fsm_fork,
+    pg_size_pretty(pg_relation_size('sales.orders', 'vm')) AS vm_fork,
+    pg_size_pretty(pg_relation_size('sales.orders')) AS default_relation_size;
+```
+
+The default `pg_relation_size()` call measures the main fork unless another fork is specified. It does not include indexes or TOAST storage.
+
+## 2.7 Relation file path and file node changes
+
+Operations such as table rewrites, `TRUNCATE`, `VACUUM FULL`, `CLUSTER` and some forms of `ALTER TABLE` can replace a relation's physical storage. Do not treat a filenode as a permanent object identifier.
+
+Always query PostgreSQL catalogs and functions to identify the current mapping.
+
+## 2.8 Inspect relation storage
+
+```sql
+SELECT
+    n.nspname AS schema_name,
+    c.relname AS relation_name,
+    c.relkind,
+    pg_size_pretty(pg_relation_size(c.oid)) AS main_size,
+    pg_size_pretty(pg_total_relation_size(c.oid)) AS total_size,
+    pg_relation_filepath(c.oid) AS path
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'i', 'm', 'S', 't')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+ORDER BY pg_total_relation_size(c.oid) DESC;
+```
+
+---
+
+# 3. Segment Files
+
+## 3.1 Why relation files are segmented
+
+PostgreSQL limits the size of an individual relation segment file. When a relation grows beyond the segment size, PostgreSQL creates additional segment files.
+
+On common builds, the segment size is 1 GB, but this is a build-time implementation detail and should not be assumed universally.
+
+A large relation can therefore have physical files such as:
+
+```text
+12345
+12345.1
+12345.2
+12345.3
+```
+
+The suffix indicates the segment number. Fork suffixes may also appear for FSM, VM and initialization forks.
+
+## 3.2 Relation segments are not partitions
+
+Do not confuse physical relation segments with declarative table partitioning.
+
+- A segment is a physical file portion of one relation fork.
+- A partition is a separate database relation with its own metadata and storage.
+
+A partitioned table can have many child relation files, and each child relation can itself use multiple segment files.
+
+## 3.3 Inspect segment files
+
+Use PostgreSQL to identify the relation path:
+
+```sql
+SELECT pg_relation_filepath('sales.orders'::regclass);
+```
+
+Then inspect the relevant directory using Linux tools. For a default-tablespace relation, the path is commonly beneath `PGDATA/base/<database_oid>/`.
+
+```bash
+ls -lh /path/to/relation/directory
+```
+
+Do not infer relation ownership from a filename without mapping it through PostgreSQL catalogs.
+
+## 3.4 Segment-level disk inspection
+
+When investigating a large relation:
+
+1. Identify the relation with `pg_relation_filepath()`.
+2. Identify the database and tablespace.
+3. Inspect the physical directory read-only.
+4. Compare file sizes with PostgreSQL size functions.
+5. Check for multiple forks and segments.
+6. Do not modify the files.
+
+## 3.5 Why segment knowledge matters
+
+Segment awareness helps with:
+
+- Understanding filesystem listings.
+- Explaining why one relation appears as several files.
+- Diagnosing unexpected disk usage.
+- Understanding relation growth.
+- Interpreting file-level backup and storage behavior.
+
+For logical capacity reporting, prefer PostgreSQL size functions rather than manually summing guessed file paths.
+
+---
+
+# 4. Tablespace Architecture
+
+## 4.1 What is a tablespace?
+
+A tablespace is a cluster-wide logical name associated with a filesystem location. Database objects can be stored in a tablespace rather than the database's default tablespace.
+
+Tablespaces allow DBAs to place selected relations on different storage volumes. For example:
+
+- General-purpose storage.
+- High-IOPS storage for selected indexes.
+- Larger-capacity storage for archival tables.
+- Separate storage for reporting workloads.
+
+Tablespace placement does not automatically improve performance. Storage layout should be based on measured workload and tested infrastructure.
+
+## 4.2 Built-in tablespaces
+
+PostgreSQL provides two built-in tablespaces:
+
+- `pg_default`: default storage for database objects.
+- `pg_global`: storage for cluster-wide shared system catalogs.
+
+User-defined tablespaces are separate from these built-in locations.
+
+## 4.3 Tablespace mapping
+
+For a user-defined tablespace, PostgreSQL maintains a symbolic link under:
+
+```text
+PGDATA/pg_tblspc/
+```
+
+The link points to the physical tablespace location. The target contains version-specific PostgreSQL directory structures and per-database storage directories.
+
+Do not manually edit, replace or remove these symbolic links while the cluster is operating.
+
+## 4.4 Inspect tablespaces
+
+```sql
+SELECT
+    t.oid,
+    t.spcname,
+    pg_get_userbyid(t.spcowner) AS owner,
+    pg_tablespace_location(t.oid) AS location
+FROM pg_tablespace t
+ORDER BY t.spcname;
+```
+
+In `psql`:
+
+```text
+\db+
+```
+
+## 4.5 Database default tablespace
+
+Inspect the database's default tablespace:
+
+```sql
+SELECT
+    d.datname,
+    t.spcname AS default_tablespace
+FROM pg_database d
+JOIN pg_tablespace t ON t.oid = d.dattablespace
+ORDER BY d.datname;
+```
+
+The database default is normally `pg_default` unless configured otherwise.
+
+## 4.6 Relation tablespace
+
+Inspect relation placement:
+
+```sql
+SELECT
+    n.nspname,
+    c.relname,
+    c.relkind,
+    CASE
+      WHEN c.reltablespace = 0 THEN 'database default'
+      ELSE ts.spcname
+    END AS relation_tablespace,
+    pg_size_pretty(pg_total_relation_size(c.oid)) AS total_size
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+LEFT JOIN pg_tablespace ts ON ts.oid = c.reltablespace
+WHERE c.relkind IN ('r', 'i', 'm', 'S', 't')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+ORDER BY pg_total_relation_size(c.oid) DESC;
+```
+
+A relation's `reltablespace` can be zero when it uses the database default. Resolve the database default to understand the effective location.
+
+## 4.7 Tablespace security and operations
+
+- The location must be an absolute path.
+- The directory must exist and be empty at creation.
+- The PostgreSQL operating-system account must own or have the required access to it.
+- The filesystem must be available whenever PostgreSQL needs the tablespace.
+- Mount configuration must be reliable across reboot.
+- Monitor each tablespace filesystem independently.
+- Include tablespace storage in backup and recovery planning.
+
+---
+
+# 5. Creating Tablespaces
+
+## 5.1 Storage planning before creation
+
+Before creating a tablespace, confirm:
+
+- Filesystem and mount point.
+- Device type and storage performance.
+- Available capacity and growth headroom.
+- PostgreSQL OS account ownership.
+- Permissions and security controls.
+- Monitoring and alert thresholds.
+- Backup and recovery design.
+- Startup ordering and mount availability.
+
+Do not create a tablespace on an arbitrary directory under a user's home directory or on temporary storage.
+
+## 5.2 Prepare the directory on Linux
+
+Example only; adjust for the actual distribution and mount point:
+
+```bash
+sudo mkdir -p /pgdata_ts/fast
+sudo chown postgres:postgres /pgdata_ts/fast
+sudo chmod 700 /pgdata_ts/fast
+```
+
+Confirm mount and filesystem:
+
+```bash
+findmnt /pgdata_ts
+df -hT /pgdata_ts
+df -i /pgdata_ts
+```
+
+The target directory must be empty before `CREATE TABLESPACE`.
+
+## 5.3 Create a tablespace
+
+```sql
+CREATE TABLESPACE fast_ts
+OWNER postgres
+LOCATION '/pgdata_ts/fast';
+```
+
+The command requires the appropriate privilege, normally superuser. Verify the owner and filesystem path before running it.
+
+## 5.4 Create a database with a tablespace
+
+```sql
+CREATE DATABASE analytics
+OWNER analytics_owner
+TABLESPACE fast_ts;
+```
+
+The database default tablespace determines where new objects are stored unless a different placement is specified.
+
+## 5.5 Create a table in a tablespace
+
+```sql
+CREATE TABLE sales.orders_archive (
+    order_id bigint,
+    created_at timestamptz,
+    status text
+)
+TABLESPACE fast_ts;
+```
+
+## 5.6 Create an index in a tablespace
+
+```sql
+CREATE INDEX orders_archive_created_idx
+ON sales.orders_archive (created_at)
+TABLESPACE fast_ts;
+```
+
+## 5.7 Set default tablespace for a session
+
+```sql
+SET default_tablespace = 'fast_ts';
+```
+
+This affects subsequent object creation in the session where the setting applies. It does not move existing objects.
+
+Inspect:
+
+```sql
+SHOW default_tablespace;
+```
+
+## 5.8 Set a default tablespace for a role or database
+
+```sql
+ALTER ROLE app_migrator
+SET default_tablespace = 'fast_ts';
+```
+
+Or:
+
+```sql
+ALTER DATABASE analytics
+SET default_tablespace = 'fast_ts';
+```
+
+These settings apply to future sessions and object creation. They do not relocate existing tables or indexes.
+
+## 5.9 Verify tablespace creation
+
+```sql
+SELECT
+    spcname,
+    pg_get_userbyid(spcowner) AS owner,
+    pg_tablespace_location(oid) AS location
+FROM pg_tablespace
+WHERE spcname = 'fast_ts';
+```
+
+Inspect the symbolic link read-only:
+
+```bash
+ls -l /path/to/PGDATA/pg_tblspc/
+```
+
+Use the actual data directory returned by `SHOW data_directory`.
+
+## 5.10 Drop a tablespace
+
+A tablespace must be empty before it can be dropped.
+
+```sql
+DROP TABLESPACE fast_ts;
+```
+
+Find relations explicitly assigned to a tablespace in the current database:
+
+```sql
+SELECT
+    n.nspname,
+    c.relname,
+    c.relkind,
+    pg_size_pretty(pg_total_relation_size(c.oid)) AS size
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.reltablespace = (
+    SELECT oid
+    FROM pg_tablespace
+    WHERE spcname = 'fast_ts'
+)
+ORDER BY pg_total_relation_size(c.oid) DESC;
+```
+
+This checks the current database. Tablespaces are cluster-wide; inspect every database before dropping one.
+
+Do not delete the filesystem directory manually before PostgreSQL has successfully dropped the tablespace.
+
+---
+
+# 6. Moving Tables Between Tablespaces
+
+## 6.1 Why move a table?
+
+A DBA may move a table to:
+
+- A larger filesystem.
+- A storage tier with different performance characteristics.
+- A dedicated archival volume.
+- A separate volume to distribute I/O.
+- A new storage layout after capacity planning.
+
+A move should be justified by workload measurements and operational requirements.
+
+## 6.2 Move a table
+
+```sql
+ALTER TABLE sales.orders_archive
+SET TABLESPACE archive_ts;
+```
+
+This moves the table's storage to the target tablespace. It can rewrite the relation and acquire significant locks. Plan for I/O, WAL generation, temporary space and application impact.
+
+## 6.3 Move a partition
+
+For a partitioned table, move the physical child partition relation:
+
+```sql
+ALTER TABLE sales.orders_2024
+SET TABLESPACE archive_ts;
+```
+
+The partitioned parent itself has no ordinary heap storage. Move each required partition deliberately.
+
+## 6.4 Move a table and its indexes
+
+A table move does not automatically mean every associated index is moved to the same target tablespace. Inspect index placement separately and move indexes as required.
+
+## 6.5 Operational impact
+
+Before moving a large table:
+
+1. Measure table and index size.
+2. Confirm free space on source and target filesystems.
+3. Check WAL capacity and replication lag risk.
+4. Review lock and maintenance-window impact.
+5. Check backup and archive throughput.
+6. Confirm application tolerance for the operation.
+7. Test the exact command on a representative environment.
+8. Monitor the operation and validate afterward.
+
+## 6.6 Verify the move
+
+```sql
+SELECT
+    c.oid::regclass AS relation,
+    c.reltablespace,
+    pg_relation_filepath(c.oid) AS path,
+    pg_size_pretty(pg_total_relation_size(c.oid)) AS total_size
+FROM pg_class c
+WHERE c.oid = 'sales.orders_archive'::regclass;
+```
+
+Resolve a zero `reltablespace` through the database default tablespace.
+
+## 6.7 Move a database to another tablespace
+
+`ALTER DATABASE ... SET TABLESPACE` can relocate eligible database objects to another tablespace. The database must not have active connections during the operation.
+
+```sql
+ALTER DATABASE analytics SET TABLESPACE archive_ts;
+```
+
+This is a potentially large storage operation. Confirm version-specific behavior, capacity, connection state and recovery plan first.
+
+---
+
+# 7. Moving Indexes Between Tablespaces
+
+## 7.1 Why separate index storage?
+
+Indexes can be I/O intensive and can consume substantial space. A DBA may choose to place selected indexes on a different storage tier, but the decision should follow measurement rather than assumption.
+
+## 7.2 Move an existing index
+
+```sql
+ALTER INDEX sales.orders_created_idx
+SET TABLESPACE fast_ts;
+```
+
+The index is physically moved to the target tablespace. The operation can require I/O and locking.
+
+## 7.3 Create a new index in a tablespace
+
+```sql
+CREATE INDEX orders_customer_idx
+ON sales.orders (customer_id)
+TABLESPACE fast_ts;
+```
+
+## 7.4 Rebuild an index in a tablespace
+
+A standard rebuild can specify a target tablespace:
+
+```sql
+REINDEX INDEX sales.orders_customer_idx
+TABLESPACE fast_ts;
+```
+
+Check syntax and locking behavior for the PostgreSQL version. Concurrent reindexing has separate syntax and restrictions; do not assume all options can be combined.
+
+## 7.5 Move all indexes on a table
+
+There is no universal one-command `ALTER TABLE` operation that should be assumed to move all existing indexes. Inventory them and move each index deliberately, or use a tested scripted process.
+
+Inventory:
+
+```sql
+SELECT
+    schemaname,
+    tablename,
+    indexname,
+    tablespace,
+    pg_size_pretty(pg_relation_size(indexrelid)) AS index_size
+FROM pg_indexes
+JOIN pg_stat_user_indexes
+  ON indexrelname = indexname
+WHERE schemaname = 'sales'
+  AND tablename = 'orders';
+```
+
+For more reliable OID-based reporting:
+
+```sql
+SELECT
+    i.indexrelid::regclass AS index_name,
+    i.indrelid::regclass AS table_name,
+    COALESCE(NULLIF(t.spcname, ''), 'database default') AS tablespace,
+    pg_size_pretty(pg_relation_size(i.indexrelid)) AS size
+FROM pg_index i
+JOIN pg_class ic ON ic.oid = i.indexrelid
+LEFT JOIN pg_tablespace t ON t.oid = ic.reltablespace
+WHERE i.indrelid = 'sales.orders'::regclass
+ORDER BY pg_relation_size(i.indexrelid) DESC;
+```
+
+Remember that a zero relation tablespace means database default placement.
+
+## 7.6 Verify index placement
+
+```sql
+SELECT
+    indexrelid::regclass AS index_name,
+    pg_relation_filepath(indexrelid) AS path,
+    pg_size_pretty(pg_relation_size(indexrelid)) AS size
+FROM pg_index
+WHERE indrelid = 'sales.orders'::regclass;
+```
+
+## 7.7 Index move checklist
+
+- [ ] Index identified and confirmed valid.
+- [ ] Target filesystem has sufficient free space.
+- [ ] Workload and locking impact understood.
+- [ ] WAL and replica capacity checked.
+- [ ] Operation tested on representative data.
+- [ ] Placement verified after completion.
+- [ ] Query performance and replication health checked.
+
+---
+
+# 8. Database Storage Monitoring
+
+## 8.1 Monitoring layers
+
+A useful PostgreSQL storage dashboard should include:
+
+1. Cluster and database sizes.
+2. Table and index sizes.
+3. TOAST storage.
+4. Tablespace usage.
+5. Filesystem capacity and inode usage.
+6. WAL directory and archive growth.
+7. Temporary file activity.
+8. Replication slot retention.
+9. Backup storage.
+10. Growth rates and projected exhaustion.
+
+No single SQL function provides a complete view of all PostgreSQL-related disk usage.
+
+## 8.2 Database sizes
+
+```sql
+SELECT
+    datname,
+    pg_size_pretty(pg_database_size(datname)) AS database_size,
+    pg_database_size(datname) AS bytes
+FROM pg_database
+ORDER BY pg_database_size(datname) DESC;
+```
+
+## 8.3 Largest tables
+
+```sql
+SELECT
+    schemaname,
+    relname,
+    pg_size_pretty(pg_relation_size(relid)) AS heap_size,
+    pg_size_pretty(pg_indexes_size(relid)) AS indexes_size,
+    pg_size_pretty(pg_total_relation_size(relid)) AS total_size
+FROM pg_stat_user_tables
+ORDER BY pg_total_relation_size(relid) DESC
+LIMIT 25;
+```
+
+## 8.4 Heap, indexes and total relation size
+
+```sql
+SELECT
+    'sales.orders'::regclass AS relation,
+    pg_size_pretty(pg_relation_size('sales.orders')) AS main_relation,
+    pg_size_pretty(pg_indexes_size('sales.orders')) AS indexes,
+    pg_size_pretty(pg_total_relation_size('sales.orders')) AS total_including_toast;
+```
+
+`pg_total_relation_size()` includes the relation, indexes and associated TOAST storage. Avoid adding TOAST size a second time when using this total.
+
+## 8.5 Tablespace location and size
+
+PostgreSQL does not expose one universal built-in SQL function that reports the complete filesystem capacity and free space for each tablespace.
+
+List tablespace locations:
+
+```sql
+SELECT
+    spcname,
+    pg_tablespace_location(oid) AS location
+FROM pg_tablespace
+ORDER BY spcname;
+```
+
+Then inspect each mount from Linux:
+
+```bash
+df -hT /pgdata_ts/fast
+df -i /pgdata_ts/fast
+```
+
+Use the real tablespace location.
+
+## 8.6 Tablespace relation usage
+
+A cluster-wide report requires inspecting each database. In each database, run:
+
+```sql
+SELECT
+    t.spcname,
+    count(*) AS relation_count,
+    pg_size_pretty(sum(pg_total_relation_size(c.oid))) AS total_relation_size
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+JOIN pg_tablespace t
+  ON t.oid = CASE
+      WHEN c.reltablespace = 0 THEN (
+          SELECT dattablespace
+          FROM pg_database
+          WHERE datname = current_database()
+      )
+      ELSE c.reltablespace
+  END
+WHERE c.relkind IN ('r', 'i', 'm', 'S', 't')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+GROUP BY t.spcname
+ORDER BY sum(pg_total_relation_size(c.oid)) DESC;
+```
+
+This query estimates relation storage by effective tablespace for the current database. It does not replace filesystem-level measurement and may need adjustment for special relation types or version-specific behavior.
+
+## 8.7 WAL monitoring
+
+Inspect WAL directory from SQL:
+
+```sql
+SELECT
+    pg_size_pretty(sum(size)) AS wal_directory_size,
+    count(*) AS wal_file_count
+FROM pg_ls_waldir();
+```
+
+Access to directory listing functions is restricted. Use an appropriately privileged monitoring role and follow security policy.
+
+Inspect WAL-related settings:
+
+```sql
+SHOW wal_level;
+SHOW max_wal_size;
+SHOW min_wal_size;
+SHOW archive_mode;
+SHOW archive_command;
+```
+
+`max_wal_size` is a soft checkpoint-related target, not a hard filesystem quota. Replication slots, archiving failures and long-running transactions can cause WAL retention beyond expectations.
+
+## 8.8 Replication slot retention
+
+```sql
+SELECT
+    slot_name,
+    slot_type,
+    active,
+    restart_lsn,
+    confirmed_flush_lsn,
+    pg_size_pretty(
+      pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::bigint
+    ) AS retained_wal_estimate
+FROM pg_replication_slots;
+```
+
+The retained WAL estimate is based on the difference between the current WAL position and the slot's restart LSN. Interpret it with care, especially for inactive slots and version-specific slot fields.
+
+Do not drop replication slots simply to reclaim disk without understanding the consumer and recovery consequences.
+
+## 8.9 Temporary file monitoring
+
+Inspect statistics:
+
+```sql
+SELECT
+    datname,
+    temp_files,
+    pg_size_pretty(temp_bytes) AS temp_bytes,
+    stats_reset
+FROM pg_stat_database
+ORDER BY temp_bytes DESC;
+```
+
+These are cumulative statistics since the last reset, not a live inventory of temporary files.
+
+Review `log_temp_files` to log large temporary files:
+
+```sql
+SHOW log_temp_files;
+```
+
+Example configuration:
+
+```conf
+log_temp_files = 64MB
+```
+
+A setting change may require reload, depending on the parameter. Verify with `pg_settings`.
+
+## 8.10 Linux filesystem monitoring
+
+```bash
+df -hT
+df -i
+lsblk -f
+findmnt
+```
+
+Monitor all PostgreSQL-related filesystems:
+
+- PGDATA.
+- Every user tablespace.
+- WAL if separately located.
+- Archive destination.
+- Backup destination.
+- Log destination.
+
+## 8.11 Monitoring with Prometheus
+
+Useful signals include:
+
+- Filesystem available bytes and inodes.
+- PostgreSQL database and relation sizes.
+- WAL directory bytes.
+- Replication slot retained WAL.
+- Temporary file bytes and counts.
+- Backup success and age.
+- Tablespace mount availability.
+- Database growth rate.
+
+Use a maintained exporter and validate metric names against the installed exporter version. Do not build alerts around guessed metric names.
+
+## 8.12 Example alert conditions
+
+Define alert thresholds based on operational requirements:
+
+- Filesystem available capacity below a critical threshold.
+- Projected time to full below the required response window.
+- Tablespace mount unavailable.
+- WAL archive failures or backlog increasing.
+- Replication slot retained WAL increasing abnormally.
+- Database growth materially above baseline.
+- Backup age exceeds recovery objectives.
+
+A percentage-only alert may be insufficient on a very large volume. Combine free bytes, percentage and growth rate.
+
+---
+
+# 9. Table and Index Bloat
+
+## 9.1 What is bloat?
+
+PostgreSQL uses MVCC. Updates and deletes can leave obsolete tuple versions until vacuum determines they are no longer visible to any active transaction and can reclaim their space for reuse.
+
+Bloat is excess physical storage relative to the live data and workload needs. It can occur in heap tables and indexes.
+
+Not every unused page or free byte is harmful bloat. Some free space is useful for future inserts and updates.
+
+## 9.2 Common causes
+
+- Frequent updates and deletes.
+- Long-running transactions.
+- Idle-in-transaction sessions.
+- Replication slots retaining old horizons.
+- Autovacuum unable to keep up.
+- Inappropriate fillfactor for update patterns.
+- Large batch changes.
+- Index churn.
+- Maintenance configuration that does not match workload.
+
+## 9.3 MVCC and dead tuples
+
+Inspect table statistics:
+
+```sql
+SELECT
+    schemaname,
+    relname,
+    n_live_tup,
+    n_dead_tup,
+    n_tup_ins,
+    n_tup_upd,
+    n_tup_del,
+    last_vacuum,
+    last_autovacuum,
+    last_analyze,
+    last_autoanalyze
+FROM pg_stat_user_tables
+ORDER BY n_dead_tup DESC;
+```
+
+These tuple counts are statistics estimates, not exact page-level measurements.
+
+## 9.4 Check vacuum progress
+
+```sql
+SELECT *
+FROM pg_stat_progress_vacuum;
+```
+
+For analyze:
+
+```sql
+SELECT *
+FROM pg_stat_progress_analyze;
+```
+
+Availability and columns can vary by version. Inspect the relevant release documentation.
+
+## 9.5 Check long-running transactions
+
+```sql
+SELECT
+    pid,
+    usename,
+    datname,
+    state,
+    now() - xact_start AS transaction_age,
+    left(query, 200) AS query
+FROM pg_stat_activity
+WHERE xact_start IS NOT NULL
+ORDER BY xact_start;
+```
+
+Long-running transactions can prevent cleanup of old tuple versions. Investigate the application and transaction behavior before terminating sessions.
+
+## 9.6 Check replication slots
+
+```sql
+SELECT
+    slot_name,
+    slot_type,
+    active,
+    restart_lsn,
+    confirmed_flush_lsn
+FROM pg_replication_slots;
+```
+
+Inactive or lagging slots can retain WAL and can also be relevant to vacuum horizons depending on slot type and configuration. Review them as part of bloat and disk-pressure diagnosis.
+
+## 9.7 Vacuum
+
+```sql
+VACUUM sales.orders;
+```
+
+Vacuum makes dead-tuple space reusable within the relation and maintains visibility information. Standard vacuum generally does not return most freed space to the operating system.
+
+For routine maintenance, autovacuum should normally handle this. Manual vacuum is useful for controlled maintenance and diagnosis.
+
+## 9.8 VACUUM ANALYZE
+
+```sql
+VACUUM (ANALYZE) sales.orders;
+```
+
+This also refreshes planner statistics.
+
+## 9.9 VACUUM FULL
+
+```sql
+VACUUM FULL sales.orders;
+```
+
+`VACUUM FULL` rewrites the table to compact it and return space to the filesystem. It requires an access-exclusive lock and additional disk space. It can generate significant I/O and WAL.
+
+Do not use it as a routine substitute for fixing autovacuum or application churn.
+
+## 9.10 Reindex
+
+```sql
+REINDEX INDEX sales.orders_customer_idx;
+```
+
+Or:
+
+```sql
+REINDEX TABLE sales.orders;
+```
+
+Reindexing rebuilds indexes. It may require locks and extra disk space. Concurrent reindex options can reduce blocking in supported cases but have additional constraints and resource costs.
+
+## 9.11 CLUSTER
+
+```sql
+CLUSTER sales.orders USING orders_created_idx;
+```
+
+`CLUSTER` rewrites the table in the physical order of an index. It takes a strong lock and is not automatically maintained as rows change. Consider it only when the access pattern justifies the rewrite and lock.
+
+## 9.12 Fillfactor
+
+Fillfactor reserves some free space in pages to accommodate future updates.
+
+Example table:
+
+```sql
+ALTER TABLE sales.orders
+SET (fillfactor = 85);
+```
+
+Example index:
+
+```sql
+ALTER INDEX sales.orders_customer_idx
+SET (fillfactor = 90);
+```
+
+Changing fillfactor does not immediately rewrite existing pages. A rewrite or rebuild is needed for existing storage to reflect the new setting.
+
+Choose values through workload testing; lower fillfactor increases initial space consumption.
+
+## 9.13 Bloat estimation tools
+
+Extensions such as `pgstattuple` can provide more detailed relation statistics. They may require installation and privileges.
+
+Example:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pgstattuple;
+```
+
+Inspect a relation:
+
+```sql
+SELECT *
+FROM pgstattuple('sales.orders');
+```
+
+For an index, the extension provides index-specific inspection functions in supported releases. Consult the exact extension documentation and understand the I/O cost before scanning large relations.
+
+Bloat estimation queries found online can be approximate and version-sensitive. Validate their assumptions before using them for production decisions.
+
+## 9.14 Bloat remediation decision guide
+
+| Situation | First response | Potential action |
+|---|---|---|
+| Dead tuples rising | Check vacuum and transaction horizons | Fix autovacuum or long transactions |
+| Table has reusable free space | Confirm workload and growth pattern | Usually no rewrite required |
+| Severe heap bloat with outage window | Estimate rewrite requirements | `VACUUM FULL` or controlled rewrite |
+| Index bloat suspected | Validate index statistics | `REINDEX` or concurrent reindex where supported |
+| Repeated update churn | Review schema and workload | Tune fillfactor and update pattern |
+| Vacuum cannot advance | Inspect old transactions and slots | Resolve retention blocker safely |
+
+---
+
+# 10. Disk Space Management
+
+## 10.1 What consumes PostgreSQL disk space?
+
+PostgreSQL-related storage includes:
+
+- Heap tables.
+- Indexes.
+- TOAST tables and indexes.
+- Large objects.
+- WAL.
+- Temporary files.
+- Logs.
+- Archived WAL.
+- Replication-related retained files.
+- Backups.
+- User tablespaces.
+- Operating-system and package files.
+
+A database size query alone is not a complete capacity report.
+
+## 10.2 First response to a full filesystem
+
+If a PostgreSQL filesystem is nearly full:
+
+1. Identify the exact full mount with `df -hT`.
+2. Check inode exhaustion with `df -i`.
+3. Determine whether the mount contains PGDATA, WAL, a tablespace, logs or backups.
+4. Check PostgreSQL logs and archive status.
+5. Check replication slots and archiving backlog.
+6. Identify temporary files and active queries.
+7. Check recent backup or maintenance operations.
+8. Avoid deleting PostgreSQL files manually.
+9. Apply a controlled remediation.
+10. Verify PostgreSQL health and replication afterward.
+
+## 10.3 Inspect filesystem usage
+
+```bash
+df -hT
+df -i
+findmnt
+lsblk -f
+```
+
+Find large directories on a selected filesystem:
+
+```bash
+sudo du -x -h --max-depth=1 /mount/point
+```
+
+Use this carefully on large production systems. Directory scans can create I/O load.
+
+## 10.4 WAL growth investigation
+
+Check:
+
+```sql
+SELECT
+    slot_name,
+    slot_type,
+    active,
+    restart_lsn
+FROM pg_replication_slots;
+```
+
+Check archiver status:
+
+```sql
+SELECT *
+FROM pg_stat_archiver;
+```
+
+Inspect relevant settings:
+
+```sql
+SHOW archive_mode;
+SHOW archive_command;
+SHOW max_wal_size;
+SHOW wal_keep_size;
+```
+
+Possible causes include:
+
+- Archive command failure.
+- Inactive or lagging replication slots.
+- Replica outage.
+- Long-running backup or replication activity.
+- High write volume.
+- Checkpoint and WAL retention configuration.
+
+Never delete files in `pg_wal` manually to recover space.
+
+## 10.5 Temporary file growth
+
+Identify sessions and workload patterns that create large sorts, hashes or temporary relations.
+
+```sql
+SELECT
+    datname,
+    temp_files,
+    temp_bytes
+FROM pg_stat_database
+ORDER BY temp_bytes DESC;
+```
+
+Review query plans, `work_mem`, parallelism and workload concurrency. Raising `work_mem` globally can increase memory consumption because it may be used by multiple operations per query and by concurrent sessions.
+
+## 10.6 Log growth
+
+Use PostgreSQL log rotation and retention controls. Ensure logs are shipped or archived according to policy and old logs are removed only through the approved log-management mechanism.
+
+Do not delete active log files in a way that leaves a process writing to an unlinked file without understanding the impact.
+
+## 10.7 Extend a filesystem
+
+Filesystem expansion is an operating-system and storage-platform operation. A safe process normally includes:
+
+1. Identify volume, partition, filesystem and mount.
+2. Confirm backup and change approval.
+3. Expand the underlying block device or logical volume.
+4. Grow the partition if applicable.
+5. Grow the filesystem using filesystem-specific supported tools.
+6. Verify capacity and mount health.
+7. Confirm PostgreSQL access and monitoring.
+
+The commands differ for LVM, XFS, ext4, cloud volumes and other storage systems. Do not run generic resize commands without confirming the storage stack.
+
+## 10.8 Move a tablespace to new storage
+
+Use a supported PostgreSQL tablespace relocation procedure or planned object movement. Never simply move a live tablespace directory with a filesystem command.
+
+For a major storage relocation, evaluate downtime, database shutdown requirements, symbolic links, permissions, recovery and rollback.
+
+## 10.9 Avoid unsafe emergency actions
+
+Never:
+
+- Delete files from `base/` or `global/`.
+- Remove files from `pg_wal/` manually.
+- Delete unknown files from `pg_tblspc/`.
+- Truncate relation files.
+- Copy live relation files to another cluster as a migration method.
+- Delete replication slot state files manually.
+- Run `VACUUM FULL` on a nearly full filesystem without estimating temporary space.
+
+---
+
+# 11. Large Object Management
+
+## 11.1 What are PostgreSQL large objects?
+
+PostgreSQL large objects provide a mechanism for storing and accessing large binary or text data through the large object API. They are different from ordinary `bytea` columns and from TOAST storage.
+
+Large objects are stored internally in system catalogs, primarily `pg_largeobject` and `pg_largeobject_metadata`.
+
+## 11.2 Large objects versus bytea
+
+| Feature | Large object | `bytea` |
+|---|---|---|
+| Access model | Large object API and OID | Ordinary SQL value |
+| Storage | Large-object catalogs | Column value, potentially TOASTed |
+| Access | Supports partial read/write operations through LO APIs | SQL value operations and driver support |
+| Privileges | Large-object ownership and ACLs | Table/column privileges |
+| Lifecycle | Must manage object references and deletion | Follows row lifecycle |
+| Common use | Very large objects with API-based access | Binary values stored with rows |
+
+Choose based on application requirements, driver support, backup and lifecycle management.
+
+## 11.3 Inspect large object catalogs
+
+Count large objects:
+
+```sql
+SELECT count(*) AS large_object_count
+FROM pg_largeobject_metadata;
+```
+
+Inspect ownership:
+
+```sql
+SELECT
+    lom.oid,
+FROM pg_largeobject_metadata lom;
+```
+
+Corrected catalog query using the metadata owner field:
+
+```sql
+SELECT
+    oid,
+    pg_get_userbyid(lomowner) AS owner
+FROM pg_largeobject_metadata
+ORDER BY oid;
+```
+
+Inspect large object page storage:
+
+```sql
+SELECT
+    loid,
+    count(*) AS page_count,
+    pg_size_pretty(count(*) * current_setting('block_size')::int) AS approximate_page_storage
+FROM pg_largeobject
+GROUP BY loid
+ORDER BY count(*) DESC;
+```
+
+This estimates page payload storage from the number of stored pages. It does not include all catalog, index and filesystem overhead.
+
+## 11.4 Large object APIs
+
+PostgreSQL provides functions such as:
+
+- `lo_create`
+- `lo_import`
+- `lo_export`
+- `lo_unlink`
+- `lo_open`
+- `lo_close`
+- `lowrite`
+- `loread`
+
+Some functions have server-side file access implications and privilege restrictions. For example, importing a file from a server path is not the same as uploading a client-side file. Review security requirements and use client driver large-object APIs where appropriate.
+
+## 11.5 Create a large object
+
+A large object can be created using:
+
+```sql
+SELECT lo_create(0) AS large_object_oid;
+```
+
+The result is an OID identifying the object. Store the reference in an application table if the application needs to associate it with a business record.
+
+## 11.6 Large object ownership and privileges
+
+Inspect metadata:
+
+```sql
+SELECT
+    oid,
+    pg_get_userbyid(lomowner) AS owner,
+    lomacl
+FROM pg_largeobject_metadata
+ORDER BY oid;
+```
+
+Large object access is governed by large-object ownership and ACLs. It is not automatically equivalent to the permissions on a table that stores the OID.
+
+## 11.7 Delete a large object
+
+```sql
+SELECT lo_unlink(<large_object_oid>);
+```
+
+Only delete objects after confirming they are no longer referenced by application data or other systems. PostgreSQL does not automatically know every application-level reference stored as an OID in user tables.
+
+## 11.8 Find potentially orphaned large objects
+
+An orphaned large object is one that no longer has a valid application reference. PostgreSQL cannot infer application reference semantics automatically.
+
+Build an inventory of OIDs referenced by application tables and compare it with `pg_largeobject_metadata`. Do not delete objects based only on age or an assumption that an OID is unused.
+
+## 11.9 Backup and restore considerations
+
+`pg_dump` includes large objects by default unless options exclude them. Confirm dump options and restore behavior for the migration workflow.
+
+Test that:
+
+- Large object content is present after restore.
+- Application references still resolve.
+- Ownership and privileges are correct.
+- The application driver can read and write the restored objects.
+
+## 11.10 Large object operational checklist
+
+- [ ] Application documents why large objects are required.
+- [ ] OID references are maintained consistently.
+- [ ] Ownership and ACLs are reviewed.
+- [ ] Unlink operations are controlled.
+- [ ] Backup includes large objects.
+- [ ] Restore is tested.
+- [ ] Orphan cleanup is based on verified references.
+
+---
+
+# 12. Storage Capacity Planning
+
+## 12.1 Why capacity planning matters
+
+A PostgreSQL system can fail or become unstable when a filesystem fills, WAL cannot be written, a tablespace becomes unavailable, temporary files cannot be created or backups exhaust their destination.
+
+Capacity planning should consider data growth, workload behavior, maintenance overhead, recovery requirements and storage performance.
+
+## 12.2 Capacity planning inputs
+
+Collect:
+
+- Current database size.
+- Current table and index sizes.
+- Daily and monthly growth.
+- Peak write rate.
+- WAL generation rate.
+- Temporary file usage.
+- Index growth.
+- Bloat and maintenance behavior.
+- Backup size and retention.
+- Replication and archive retention.
+- Expected migration and maintenance headroom.
+- Filesystem and storage performance.
+
+## 12.3 Basic growth estimate
+
+A simple first-order estimate:
+
+**Formula:** `Projected Size = Current Size + (Average Daily Growth × Days)`
+
+Example:
+
+- Current database size: 800 GB.
+- Average daily growth: 8 GB.
+- Planning horizon: 90 days.
+
+**Formula:** `800 + (8 × 90) = 1520 GB`
+
+This is only a baseline. It excludes WAL, backups, temporary space, bloat, indexes not separately accounted for and operational headroom.
+
+## 12.4 Estimate growth from observations
+
+Capture database size daily:
+
+```sql
+SELECT
+    now() AS captured_at,
+    datname,
+    pg_database_size(datname) AS bytes
+FROM pg_database
+WHERE datistemplate = false;
+```
+
+Store the results in a monitoring system or capacity history table. Compare consistent snapshots over time.
+
+For tables:
+
+```sql
+SELECT
+    now() AS captured_at,
+    schemaname,
+    relname,
+    pg_total_relation_size(relid) AS bytes
+FROM pg_stat_user_tables;
+```
+
+Avoid running large catalog inventory queries at an excessive frequency.
+
+## 12.5 Storage components to plan separately
+
+| Component | Planning consideration |
+|---|---|
+| Heap tables | Data growth, update churn and fillfactor |
+| Indexes | Number, size, rebuild and growth requirements |
+| TOAST | Large variable-length values |
+| Large objects | Application upload and retention behavior |
+| WAL | Write rate, archiving and replication retention |
+| Temporary files | Sort/hash workload and concurrency |
+| Logs | Verbosity, rotation and retention |
+| Backups | Full/incremental strategy, retention and compression |
+| Tablespaces | Per-volume growth and performance |
+| Maintenance | Rewrite, reindex and migration temporary capacity |
+
+## 12.6 Plan for maintenance headroom
+
+Operations such as `VACUUM FULL`, `CLUSTER`, index rebuilds and large table rewrites can require substantial additional disk space.
+
+Estimate the target relation size, existing relation size, index size, WAL impact and concurrent workload. The exact requirement depends on the operation and PostgreSQL version.
+
+Never assume that a filesystem with only a small amount of free space can safely perform a rewrite just because the final object is expected to be smaller.
+
+## 12.7 WAL capacity planning
+
+WAL requirements depend on:
+
+- Write workload.
+- Checkpoint behavior.
+- `max_wal_size` and related settings.
+- Archive throughput.
+- Replica lag.
+- Replication slots.
+- Backup and recovery processes.
+- Long-running transactions and retention horizons.
+
+Use measured peak WAL generation and the longest credible retention or outage window to estimate required capacity.
+
+## 12.8 Backup capacity planning
+
+Plan separately for:
+
+- Base backups.
+- WAL archives.
+- Retained restore points.
+- Multiple backup generations.
+- Temporary backup staging.
+- Compression and deduplication behavior.
+- Off-site or object-storage copies.
+
+A backup stored on the same filesystem as PGDATA does not protect against filesystem or host loss.
+
+## 12.9 Capacity headroom
+
+A practical policy defines warning and critical thresholds for each filesystem and workload. The correct percentages depend on volume size, growth speed and how quickly storage can be expanded.
+
+Track both:
+
+- Absolute free bytes.
+- Percentage free.
+- Growth rate.
+- Projected time to full.
+- Storage expansion lead time.
+
+A 10% free threshold means very different things on a 100 GB filesystem and a 100 TB filesystem.
+
+## 12.10 Capacity planning worksheet
+
+| Item | Current | Growth rate | Planning horizon | Projected |
+|---|---:|---:|---:|---:|
+| Heap tables | Measure | Measure | Define | Calculate |
+| Indexes | Measure | Measure | Define | Calculate |
+| TOAST and large objects | Measure | Measure | Define | Calculate |
+| WAL retention | Measure | Peak/retention | Define | Calculate |
+| Temporary files | Measure | Peak workload | Define | Estimate |
+| Logs | Measure | Measure | Define | Calculate |
+| Backups | Measure | Retention policy | Define | Calculate |
+| Maintenance headroom | Estimate | Event-based | Define | Reserve |
+
+Do not use invented growth rates. Populate this worksheet from production observations and workload forecasts.
+
+## 12.11 Storage design patterns
+
+### Pattern A – Single storage volume
+
+Suitable for small or simple environments where operational simplicity is more important than separating storage tiers.
+
+Risks include contention and a shared failure/capacity domain.
+
+### Pattern B – Separate PGDATA and WAL volumes
+
+Can isolate WAL I/O and capacity from relation storage, but requires careful device, filesystem and recovery planning. Separate volumes do not automatically improve performance.
+
+### Pattern C – Dedicated tablespace for selected relations
+
+Can place selected large or high-I/O relations on a different volume. This adds operational complexity and requires per-tablespace monitoring and backup planning.
+
+### Pattern D – Separate backup and archive storage
+
+Recommended for recovery resilience. Backup and WAL archive destinations should not share the same single failure domain as the primary database storage.
+
+## 12.12 Capacity review cadence
+
+A production DBA should review:
+
+- Daily: filesystem and WAL alerts.
+- Weekly: database and tablespace growth.
+- Monthly: growth trends, top relations and forecast.
+- Quarterly: storage architecture, retention and expansion lead time.
+- Before maintenance: temporary space and WAL requirements.
+- Before migration: target sizing, transfer staging and rollback capacity.
+
+Adapt the cadence to service criticality and growth rate.
+
+---
+
+# 13. Integrated Storage Troubleshooting Runbooks
+
+## 13.1 PGDATA filesystem is full
+
+1. Confirm the mount and filesystem.
+2. Check inodes.
+3. Identify largest top-level directories without crossing mounts.
+4. Check relation growth and database sizes.
+5. Check WAL, logs and temporary files.
+6. Check replication slots and archive failures.
+7. Check recent maintenance and backup activity.
+8. Expand storage or apply a controlled remediation.
+9. Never delete relation or WAL files manually.
+10. Confirm database health and alerts.
+
+Useful commands:
+
+```bash
+df -hT
+df -i
+findmnt
+sudo du -x -h --max-depth=1 /path/to/PGDATA
+```
+
+Useful SQL:
+
+```sql
+SELECT datname, pg_size_pretty(pg_database_size(datname))
+FROM pg_database
+ORDER BY pg_database_size(datname) DESC;
+
+SELECT * FROM pg_stat_archiver;
+
+SELECT slot_name, active, restart_lsn
+FROM pg_replication_slots;
+```
+
+## 13.2 Tablespace filesystem is full
+
+1. Identify which tablespace maps to the full mount.
+2. List relations using the tablespace in every database.
+3. Identify the largest relations.
+4. Review growth and retention.
+5. Expand the filesystem or move selected objects through PostgreSQL.
+6. Confirm the mount is healthy and persistent.
+7. Verify PostgreSQL can access all relation paths.
+
+Do not remove files from the tablespace directory manually.
+
+## 13.3 WAL directory is growing
+
+1. Check archive status.
+2. Check inactive and lagging replication slots.
+3. Check replica status and retention.
+4. Check write workload and WAL rate.
+5. Check long-running transactions and backups.
+6. Resolve the underlying retention issue.
+7. Monitor WAL reduction and replication recovery.
+
+Never remove WAL segments manually.
+
+## 13.4 Table is unexpectedly large
+
+1. Measure heap, index and total size separately.
+2. Inspect dead tuple statistics.
+3. Check update/delete activity.
+4. Check autovacuum timestamps and settings.
+5. Inspect long-running transactions.
+6. Inspect replication slots and retention horizons.
+7. Use appropriate bloat inspection tools.
+8. Select a remediation based on measured evidence.
+
+## 13.5 Index is unexpectedly large
+
+1. Measure index size.
+2. Inspect index definition and usage statistics.
+3. Review write churn and duplicate/redundant indexes.
+4. Validate suspected bloat.
+5. Check whether the index is required by constraints or workload.
+6. Rebuild only when justified.
+7. Verify plans and application performance.
+
+Do not drop an index solely because `idx_scan` is low over a short observation window.
+
+---
+
+# 14. Practical DBA Labs
+
+Use a disposable lab cluster. Never create, move or delete production storage paths for these exercises.
+
+## Lab 1 – Explore PGDATA
+
+**Objective:** Understand the physical cluster layout.
+
+Tasks:
+
+1. Query `SHOW data_directory`.
+2. Query configuration file locations.
+3. Inspect `PG_VERSION`.
+4. List top-level directories.
+5. Check filesystem and inode usage.
+6. Identify `pg_wal`, `base`, `global` and `pg_tblspc`.
+
+**Deliverable:** Annotated PGDATA directory map.
+
+## Lab 2 – Map SQL relations to physical files
+
+**Objective:** Relate logical objects to relation paths.
+
+Tasks:
+
+1. Create a lab schema and table.
+2. Insert sample rows.
+3. Query `pg_relation_filenode()`.
+4. Query `pg_relation_filepath()`.
+5. Inspect `pg_class` and `pg_namespace`.
+6. Compare the SQL-reported size with Linux file sizes.
+
+**Deliverable:** Relation-to-file mapping report.
+
+## Lab 3 – Explore relation forks
+
+**Objective:** Understand main, FSM and VM forks.
+
+Tasks:
+
+1. Create a table and load data.
+2. Query main, FSM and VM sizes.
+3. Run `VACUUM`.
+4. Query sizes again.
+5. Explain what the fork files represent.
+
+**Deliverable:** Fork inspection notes.
+
+## Lab 4 – Observe segment files
+
+**Objective:** Understand segmented relation storage.
+
+Tasks:
+
+1. Identify a relation path.
+2. Inspect its directory.
+3. Find a sufficiently large lab relation if available.
+4. Observe segment naming where multiple segments exist.
+5. Explain why segment files are not table partitions.
+
+**Deliverable:** Segment-file explanation with evidence.
+
+Do not create an enormous dataset solely to force segmentation on a small lab host.
+
+## Lab 5 – Create a tablespace
+
+**Objective:** Create and verify a user-defined tablespace.
+
+Tasks:
+
+1. Prepare an empty lab directory on a mounted filesystem.
+2. Set ownership and permissions.
+3. Create `lab_fast_ts`.
+4. Query `pg_tablespace`.
+5. Inspect `PGDATA/pg_tblspc` read-only.
+6. Verify the target path.
+
+**Deliverable:** Tablespace provisioning record.
+
+## Lab 6 – Create objects in a tablespace
+
+**Objective:** Control object placement.
+
+Tasks:
+
+1. Create a table in `lab_fast_ts`.
+2. Create an index in another lab tablespace if available.
+3. Inspect relation paths.
+4. Inspect relation sizes.
+5. Compare effective database default and explicit placement.
+
+**Deliverable:** Object placement report.
+
+## Lab 7 – Move a table
+
+**Objective:** Move a table safely.
+
+Tasks:
+
+1. Measure the table.
+2. Confirm target free capacity.
+3. Move the table using `ALTER TABLE ... SET TABLESPACE`.
+4. Verify relation path.
+5. Confirm indexes' placement separately.
+6. Review locks and elapsed time.
+
+**Deliverable:** Table relocation runbook.
+
+## Lab 8 – Move and rebuild indexes
+
+**Objective:** Manage index storage.
+
+Tasks:
+
+1. Inventory indexes on a lab table.
+2. Record size and current placement.
+3. Move one index to a lab tablespace.
+4. Rebuild another index in a selected tablespace.
+5. Verify index validity and query behavior.
+
+**Deliverable:** Index placement report.
+
+## Lab 9 – Build a storage monitoring report
+
+**Objective:** Measure database and relation sizes.
+
+Tasks:
+
+1. Report database sizes.
+2. Report largest tables.
+3. Separate heap and index size.
+4. Report tablespace locations.
+5. Collect filesystem capacity.
+6. Record a baseline for future comparison.
+
+**Deliverable:** PostgreSQL storage dashboard specification.
+
+## Lab 10 – Investigate table bloat indicators
+
+**Objective:** Understand dead tuples and vacuum.
+
+Tasks:
+
+1. Create a table with sample data.
+2. Perform repeated updates and deletes.
+3. Inspect `pg_stat_user_tables`.
+4. Run `VACUUM (ANALYZE)`.
+5. Inspect statistics again.
+6. Explain why the filesystem may not shrink.
+
+**Deliverable:** Vacuum and dead-tuple analysis.
+
+## Lab 11 – Investigate index bloat
+
+**Objective:** Learn index maintenance.
+
+Tasks:
+
+1. Create an indexed lab table.
+2. Insert and delete sample rows.
+3. Inspect index size.
+4. Install `pgstattuple` only if approved for the lab.
+5. Inspect index statistics.
+6. Reindex and compare size and behavior.
+
+**Deliverable:** Index maintenance comparison.
+
+## Lab 12 – Large object lifecycle
+
+**Objective:** Create and inspect a large object.
+
+Tasks:
+
+1. Create a large object using `lo_create`.
+2. Record the OID.
+3. Inspect `pg_largeobject_metadata`.
+4. Associate the OID with a lab application record.
+5. Test application access using a supported driver/API.
+6. Remove the object using `lo_unlink` after confirming references are removed.
+
+**Deliverable:** Large object lifecycle notes.
+
+## Lab 13 – WAL and disk pressure investigation
+
+**Objective:** Diagnose WAL growth safely.
+
+Tasks:
+
+1. Inspect `pg_stat_archiver`.
+2. Inspect replication slots.
+3. Measure `pg_wal` directory size using approved methods.
+4. Inspect archive configuration.
+5. Explain how an inactive slot can retain WAL.
+6. Write a safe remediation plan.
+
+**Deliverable:** WAL growth incident runbook.
+
+## Lab 14 – Capacity planning project
+
+**Objective:** Produce a storage forecast.
+
+Tasks:
+
+1. Capture database sizes.
+2. Capture top relation sizes.
+3. Record daily growth over a study period.
+4. Estimate WAL and backup retention needs.
+5. Reserve maintenance headroom.
+6. Build a 90-day and 12-month forecast.
+7. Define warning and critical thresholds.
+8. Document storage expansion lead time.
+
+**Deliverable:** PostgreSQL storage capacity plan.
+
+---
+
+# 15. Production Storage Checklist
+
+## Data directory
+
+- [ ] Actual PGDATA path documented.
+- [ ] Configuration paths documented.
+- [ ] Filesystem and inode monitoring enabled.
+- [ ] Ownership and permissions verified.
+- [ ] Mount dependencies documented.
+- [ ] Backup and recovery tested.
+- [ ] No manual relation-file operations permitted.
+
+## Relations and segments
+
+- [ ] Large relations inventoried.
+- [ ] Relation paths mapped through PostgreSQL.
+- [ ] Heap, index and TOAST sizes separated.
+- [ ] Segment files understood.
+- [ ] Relation growth tracked.
+- [ ] Physical file inspection is read-only.
+
+## Tablespaces
+
+- [ ] Each tablespace has an owner and purpose.
+- [ ] Filesystem path and mount documented.
+- [ ] Startup mount availability verified.
+- [ ] Capacity and inode alerts configured.
+- [ ] Relation placement inventoried.
+- [ ] Backup and recovery coverage confirmed.
+- [ ] Tablespace drop and relocation procedures tested.
+
+## Bloat and maintenance
+
+- [ ] Autovacuum health monitored.
+- [ ] Dead tuple trends reviewed.
+- [ ] Long-running transactions monitored.
+- [ ] Replication slots reviewed.
+- [ ] Bloat estimates validated.
+- [ ] Rewrites and reindex operations planned.
+- [ ] Temporary space and WAL headroom assessed.
+
+## Disk and capacity
+
+- [ ] PGDATA, tablespaces, WAL, logs and backups monitored separately.
+- [ ] Free bytes and percentages tracked.
+- [ ] Growth rate and time-to-full estimated.
+- [ ] Backup retention capacity planned.
+- [ ] WAL archive capacity planned.
+- [ ] Maintenance headroom reserved.
+- [ ] Storage expansion lead time documented.
+
+## Large objects
+
+- [ ] Large object usage documented.
+- [ ] Ownership and ACLs reviewed.
+- [ ] Application references maintained.
+- [ ] Backup and restore tested.
+- [ ] Orphan cleanup is controlled.
+
+---
+
+# 16. DBA Quick Reference
+
+| Requirement | Command or function |
+|---|---|
+| Data directory | `SHOW data_directory;` |
+| Config path | `SHOW config_file;` |
+| Database OID | Query `pg_database` |
+| Relation path | `pg_relation_filepath()` |
+| Relation filenode | `pg_relation_filenode()` |
+| Relation size | `pg_relation_size()` |
+| Index size | `pg_indexes_size()` |
+| Total relation size | `pg_total_relation_size()` |
+| Database size | `pg_database_size()` |
+| List tablespaces | `\db+` |
+| Tablespace location | `pg_tablespace_location()` |
+| Create tablespace | `CREATE TABLESPACE` |
+| Move table | `ALTER TABLE ... SET TABLESPACE` |
+| Move index | `ALTER INDEX ... SET TABLESPACE` |
+| Reindex | `REINDEX` |
+| Vacuum | `VACUUM` |
+| Vacuum and analyze | `VACUUM (ANALYZE)` |
+| Table statistics | `pg_stat_user_tables` |
+| Vacuum progress | `pg_stat_progress_vacuum` |
+| Large object count | `pg_largeobject_metadata` |
+| Large object delete | `lo_unlink()` |
+| WAL directory listing | `pg_ls_waldir()` |
+| Archiver statistics | `pg_stat_archiver` |
+| Replication slots | `pg_replication_slots` |
+| Filesystem capacity | `df -hT` |
+| Inode capacity | `df -i` |
+| Mount details | `findmnt` |
+
+---
+
+# 17. What You Must Master
+
+Prioritize these practical skills:
+
+1. Locate and explain the PostgreSQL data directory.
+2. Map SQL objects to relation files safely.
+3. Understand relation forks and segment files.
+4. Explain default and user-defined tablespaces.
+5. Create and verify tablespaces.
+6. Move tables and indexes with an operational plan.
+7. Monitor database, relation and filesystem capacity.
+8. Diagnose table and index bloat indicators.
+9. Understand the difference between reusable space and filesystem-released space.
+10. Investigate WAL and temporary-file growth.
+11. Manage large object references and lifecycle.
+12. Build a realistic capacity forecast.
+
+You should be able to explain where a table is stored, identify which filesystem is filling, determine whether growth is caused by table data, indexes, WAL or another component, and choose a safe remediation.
+
+## Suggested study sequence
+
+| Stage | Topics | Suggested effort |
+|---|---|---:|
+| 1 | PGDATA and physical relation layout | 2 days |
+| 2 | Relation files, forks and segments | 2 days |
+| 3 | Tablespace architecture and creation | 2 days |
+| 4 | Moving tables and indexes | 2 days |
+| 5 | Storage monitoring | 2 days |
+| 6 | Bloat and maintenance | 2–3 days |
+| 7 | Disk space and large objects | 2 days |
+| 8 | Capacity planning and integrated labs | 2–3 days |
+
+**Suggested total:** Approximately 16–18 focused study days, including practical exercises.
+
+## Next module
+
+**Module 07 – PostgreSQL SQL Fundamentals for DBAs**
+
+Suggested topics:
+
+1. SQL command categories.
+2. SELECT and filtering.
+3. Sorting and limiting.
+4. INSERT, UPDATE and DELETE.
+5. Joins and subqueries.
+6. Aggregate functions and GROUP BY.
+7. Window functions.
+8. Views and materialized views.
+9. Constraints and data integrity.
+10. Transactions and savepoints.
+11. Query execution basics.
+12. EXPLAIN and EXPLAIN ANALYZE.
+
+---
+
+# Official Documentation and References
+
+Use the documentation for the PostgreSQL major version installed in your environment.
+
+- [PostgreSQL Documentation](https://www.postgresql.org/docs/)
+- [Database File Layout](https://www.postgresql.org/docs/current/storage-file-layout.html)
+- [Database Physical Storage](https://www.postgresql.org/docs/current/storage.html)
+- [Database Page Layout](https://www.postgresql.org/docs/current/storage-page-layout.html)
+- [Tablespaces](https://www.postgresql.org/docs/current/manage-ag-tablespaces.html)
+- [Database Object Size Functions](https://www.postgresql.org/docs/current/functions-admin.html)
+- [Monitoring Database Activity](https://www.postgresql.org/docs/current/monitoring-stats.html)
+- [Routine Vacuuming](https://www.postgresql.org/docs/current/routine-vacuuming.html)
+- [REINDEX](https://www.postgresql.org/docs/current/sql-reindex.html)
+- [Large Objects](https://www.postgresql.org/docs/current/largeobjects.html)
+- [Large Object Functions](https://www.postgresql.org/docs/current/lo-funcs.html)
+- [pgstattuple](https://www.postgresql.org/docs/current/pgstattuple.html)
+
+**Version and safety note:** Physical storage layout, relation file details, available monitoring views and command options are version- and build-dependent. Confirm them against the exact PostgreSQL release. Do not use filesystem operations to modify live database storage.

@@ -1,0 +1,2209 @@
+---
+title: Module 10 – PostgreSQL Performance Tuning
+description: Practical PostgreSQL DBA guide to query analysis, execution plans, scan and join methods, index design, bloat, memory, checkpoint, WAL and autovacuum tuning, slow-query analysis, optimization and benchmarking.
+sidebar_position: 10
+---
+
+# Module 10 – PostgreSQL Performance Tuning
+
+## Module objective
+
+This module develops the skills required to investigate PostgreSQL performance problems, read execution plans, design effective indexes, tune memory and background operations, and benchmark changes safely.
+
+Performance tuning is an evidence-based process. A slow query is not automatically an indexing problem, high CPU is not automatically a memory problem, and increasing a configuration value does not guarantee better throughput.
+
+The DBA must identify the bottleneck, establish a baseline, change one relevant variable, measure the result and verify that the change does not create a different problem.
+
+**Lab environment:** Use a disposable PostgreSQL instance with representative test data. Avoid running expensive benchmarks or changing global memory and checkpoint settings on production without an approved change plan.
+
+## Learning outcomes
+
+After completing this module, you should be able to:
+
+- Establish a PostgreSQL performance baseline.
+- Identify slow SQL and expensive statements.
+- Read `EXPLAIN` and `EXPLAIN ANALYZE` output.
+- Understand scan and join algorithms.
+- Design and evaluate B-tree, Hash, GIN, GiST and BRIN indexes.
+- Design composite, partial and expression indexes.
+- Detect index and table bloat.
+- Tune shared buffers and work memory.
+- Understand checkpoint, WAL and autovacuum performance.
+- Optimize queries based on plans and workload.
+- Benchmark changes and document results.
+
+## 1. PostgreSQL Performance Fundamentals
+
+### 1.1 What is database performance?
+
+Database performance describes how efficiently PostgreSQL executes workloads while meeting service expectations for response time, throughput, concurrency, availability and resource use.
+
+Key dimensions:
+
+- **Latency:** Time required to complete an operation.
+- **Throughput:** Work completed per unit of time.
+- **Concurrency:** Number of operations handled at once.
+- **Resource efficiency:** CPU, memory, I/O and network consumption.
+- **Predictability:** Stable performance during normal and peak load.
+
+### 1.2 Common performance symptoms
+
+| Symptom | Possible investigation area |
+|---|---|
+| Slow individual query | Execution plan, data volume, indexes, statistics |
+| High CPU | Expensive expressions, scans, joins, concurrency |
+| High disk latency | Random I/O, checkpoints, storage contention |
+| High memory pressure | Workload concurrency, sorts, hashes, OS cache |
+| Many active connections | Application pooling and connection management |
+| Frequent temporary files | Sort/hash spills, `work_mem`, query shape |
+| Growing table size | Dead tuples, vacuum, bloat, workload |
+| Sudden plan regression | Statistics, parameter values, data distribution |
+| Replica lag | WAL generation, standby I/O, network, replay capacity |
+
+A symptom is evidence to investigate, not a diagnosis.
+
+### 1.3 Performance investigation framework
+
+```text
+User reports performance problem
+              |
+              v
+      Define the symptom
+              |
+              v
+      Capture baseline data
+              |
+              v
+     Identify the bottleneck
+              |
+              v
+     Inspect SQL and plan
+              |
+              v
+       Form a hypothesis
+              |
+              v
+     Make one controlled change
+              |
+              v
+      Benchmark and compare
+              |
+              v
+    Validate correctness and load
+              |
+              v
+        Document the result
+```
+
+### 1.4 Establish a baseline
+
+Collect:
+
+- PostgreSQL version and configuration.
+- CPU and memory utilization.
+- Storage latency and throughput.
+- Connection counts.
+- Query latency and throughput.
+- Cache hit and read activity.
+- WAL generation and checkpoint statistics.
+- Autovacuum activity.
+- Lock waits and wait events.
+- Table and index sizes.
+- Replication lag where applicable.
+
+### 1.5 Workload types
+
+- OLTP: many short transactions and concurrent sessions.
+- OLAP: large scans, aggregations and joins.
+- Mixed workloads: combination of transactional and analytical queries.
+- Batch: scheduled bulk operations.
+- Reporting: read-intensive queries with complex joins and aggregations.
+
+Tune against the actual workload, not an abstract server-size formula.
+
+### 1.6 Performance and correctness
+
+An optimization must preserve query semantics. A faster query that returns different rows, violates transaction behavior or creates unacceptable maintenance overhead is not a valid optimization.
+
+---
+
+## 2. Query Performance Analysis
+
+### 2.1 Start with the actual query
+
+Collect:
+
+- Exact SQL statement.
+- Parameter values or representative parameter ranges.
+- Execution frequency.
+- Typical and worst-case latency.
+- Rows returned.
+- Tables and indexes involved.
+- Transaction context.
+- Application timeout and retry behavior.
+
+A query may perform well for one parameter and poorly for another because data distribution and selectivity differ.
+
+### 2.2 Identify expensive statements with pg_stat_statements
+
+`pg_stat_statements` tracks planning and execution statistics for SQL statements when installed and configured.
+
+Enable it through the supported shared preload configuration:
+
+```conf
+shared_preload_libraries = 'pg_stat_statements'
+```
+
+A restart is required when changing `shared_preload_libraries`.
+
+Then:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+```
+
+Example query:
+
+```sql
+SELECT
+    queryid,
+    calls,
+    total_exec_time,
+    mean_exec_time,
+    max_exec_time,
+    rows,
+    shared_blks_hit,
+    shared_blks_read,
+    temp_blks_read,
+    temp_blks_written,
+    query
+FROM pg_stat_statements
+ORDER BY total_exec_time DESC
+LIMIT 20;
+```
+
+Column availability can differ by PostgreSQL version. Review the installed extension documentation and view definition.
+
+### 2.3 Rank by more than average time
+
+Useful rankings include:
+
+- Highest total execution time.
+- Highest mean execution time.
+- Highest maximum execution time.
+- Most calls.
+- Most shared blocks read.
+- Most temporary blocks written.
+- Highest planning time where tracked.
+
+A query with a low average but millions of calls may consume more total resources than a rarely executed slow query.
+
+### 2.4 Reset statistics carefully
+
+Statistics reset operations affect observability and historical comparisons. Do not reset production statistics merely to make a dashboard look clean. Capture current values and coordinate any reset.
+
+### 2.5 PostgreSQL activity
+
+```sql
+SELECT
+    pid,
+    usename,
+    application_name,
+    state,
+    wait_event_type,
+    wait_event,
+    now() - query_start AS query_age,
+    left(query, 500) AS query
+FROM pg_stat_activity
+WHERE state <> 'idle'
+ORDER BY query_start;
+```
+
+This shows currently active sessions, not a complete history of slow queries.
+
+### 2.6 Lock analysis
+
+```sql
+SELECT
+    pid,
+    locktype,
+    mode,
+    granted,
+    relation::regclass AS relation
+FROM pg_locks
+WHERE NOT granted;
+```
+
+For deeper analysis, identify blockers and blocked sessions using `pg_blocking_pids(pid)` and inspect application transaction behavior.
+
+### 2.7 Wait events
+
+Wait events help distinguish CPU execution from waiting on locks, I/O, client activity, WAL or other resources.
+
+```sql
+SELECT
+    wait_event_type,
+    wait_event,
+    count(*) AS sessions
+FROM pg_stat_activity
+WHERE state = 'active'
+GROUP BY wait_event_type, wait_event
+ORDER BY sessions DESC;
+```
+
+Take repeated samples. A single snapshot can be misleading.
+
+---
+
+## 3. EXPLAIN and EXPLAIN ANALYZE
+
+### 3.1 What is EXPLAIN?
+
+`EXPLAIN` asks PostgreSQL to display the execution plan selected by the query planner.
+
+It shows the planned operations, estimated row counts, costs and scan/join methods.
+
+```sql
+EXPLAIN
+SELECT *
+FROM orders
+WHERE customer_id = 100;
+```
+
+### 3.2 What is EXPLAIN ANALYZE?
+
+`EXPLAIN ANALYZE` executes the statement and reports actual execution statistics alongside plan estimates.
+
+```sql
+EXPLAIN ANALYZE
+SELECT *
+FROM orders
+WHERE customer_id = 100;
+```
+
+**Warning:** `EXPLAIN ANALYZE` executes the query. For data-changing statements, it performs the change unless enclosed in a transaction that is rolled back. Do not run expensive or destructive statements casually on production.
+
+### 3.3 Useful options
+
+```sql
+EXPLAIN (
+    ANALYZE,
+    BUFFERS,
+    VERBOSE,
+    SETTINGS,
+    WAL,
+    TIMING
+)
+SELECT *
+FROM orders
+WHERE customer_id = 100;
+```
+
+Not every option is available in every PostgreSQL release. `WAL` reports WAL-related execution information when supported.
+
+For JSON output:
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+SELECT *
+FROM orders
+WHERE customer_id = 100;
+```
+
+### 3.4 Plan cost
+
+A plan node commonly reports:
+
+```text
+cost=startup_cost..total_cost
+```
+
+Planner cost is an estimate in arbitrary cost units, not milliseconds.
+
+### 3.5 Estimated rows versus actual rows
+
+Compare estimated and actual row counts. Large differences can lead to poor join order, scan choices and memory estimates.
+
+### 3.6 Actual time and loops
+
+A node may show:
+
+- Actual startup time.
+- Actual total time.
+- Actual rows.
+- Number of loops.
+
+For nodes executed repeatedly, interpret row and time values together with `loops`.
+
+### 3.7 Buffers
+
+With `BUFFERS`, PostgreSQL reports buffer activity such as:
+
+- Shared hits.
+- Shared reads.
+- Dirtied buffers.
+- Written buffers.
+- Temporary reads and writes.
+
+A shared buffer hit means the block was found in PostgreSQL shared buffers. A shared read means it had to be read into shared buffers; it does not necessarily prove physical disk I/O because the operating-system cache may satisfy the read.
+
+### 3.8 Common plan-reading mistakes
+
+- Treating cost as elapsed time.
+- Ignoring row-estimate errors.
+- Comparing plans with different parameters or data.
+- Assuming sequential scan is always bad.
+- Assuming index scan is always better.
+- Ignoring loops in nested loop plans.
+- Ignoring temporary I/O.
+- Looking only at the top-level node and not its children.
+
+---
+
+## 4. Query Execution Plans
+
+### 4.1 What is an execution plan?
+
+An execution plan is the tree of operations PostgreSQL chooses to execute a SQL statement.
+
+The planner evaluates possible scan paths, join strategies, ordering requirements and estimated costs.
+
+### 4.2 Plan tree
+
+```text
+                 Aggregate
+                     |
+                  Hash Join
+                 /         \
+             Seq Scan     Hash
+                            |
+                         Seq Scan
+```
+
+Read the plan from the leaf nodes upward to understand how rows are produced and combined.
+
+### 4.3 Planner statistics
+
+The planner uses statistics collected by `ANALYZE` and autovacuum.
+
+Inspect table statistics:
+
+```sql
+SELECT
+    schemaname,
+    tablename,
+    last_analyze,
+    last_autoanalyze,
+    n_live_tup,
+    n_dead_tup
+FROM pg_stat_user_tables
+ORDER BY n_live_tup DESC;
+```
+
+Statistics are estimates and may be stale or sampled.
+
+### 4.4 Improve statistics
+
+```sql
+ANALYZE public.orders;
+```
+
+Increase the statistics target for a skewed column when justified:
+
+```sql
+ALTER TABLE public.orders
+ALTER COLUMN status SET STATISTICS 500;
+
+ANALYZE public.orders;
+```
+
+Higher targets can improve estimates but require more analysis work and catalog storage.
+
+### 4.5 Extended statistics
+
+For correlated columns, extended statistics can help the planner estimate combinations more accurately.
+
+```sql
+CREATE STATISTICS orders_customer_status_stats
+    (dependencies, ndistinct, mcv)
+ON customer_id, status
+FROM public.orders;
+
+ANALYZE public.orders;
+```
+
+Select statistics kinds based on the correlation and query patterns.
+
+### 4.6 Plan stability
+
+Plan changes can result from:
+
+- Data growth or distribution changes.
+- Statistics refresh.
+- PostgreSQL upgrades.
+- Configuration changes.
+- Different parameter values.
+- Different prepared statement behavior.
+- Schema and index changes.
+
+Capture plans before and after a change.
+
+---
+
+## 5. Sequential Scan
+
+### 5.1 What is a sequential scan?
+
+A sequential scan reads a table's heap pages and evaluates the query condition against rows.
+
+Example:
+
+```sql
+EXPLAIN ANALYZE
+SELECT *
+FROM orders
+WHERE status = 'completed';
+```
+
+### 5.2 When sequential scan is appropriate
+
+- A large fraction of table rows is required.
+- The table is small.
+- The filter is not selective.
+- An index would cause many random page accesses.
+- The query needs most columns and rows.
+- The table is already cached and scanning is efficient.
+
+### 5.3 Why sequential scan is not automatically a problem
+
+If a query needs 70% of a table, reading the table sequentially may be cheaper than repeatedly accessing index and heap pages.
+
+The right plan depends on table size, selectivity, cache state, storage and query shape.
+
+### 5.4 Diagnose an unexpected sequential scan
+
+Check:
+
+- Predicate selectivity.
+- Statistics freshness.
+- Data type casts.
+- Function use on indexed columns.
+- Collation/operator compatibility.
+- Table size and row width.
+- Cost settings.
+- Whether the query needs many rows.
+
+Do not disable sequential scans as a general fix.
+
+---
+
+## 6. Index Scan
+
+### 6.1 What is an index scan?
+
+An index scan uses an index to find matching row locations and then retrieves heap tuples as needed.
+
+Example:
+
+```sql
+CREATE INDEX idx_orders_customer_id
+ON public.orders (customer_id);
+
+EXPLAIN ANALYZE
+SELECT *
+FROM public.orders
+WHERE customer_id = 100;
+```
+
+### 6.2 Index scan characteristics
+
+- Can be efficient for selective predicates.
+- May perform random heap access.
+- Can use index ordering.
+- Can become expensive when many rows match.
+- Can support index-only scans when visibility information permits.
+
+### 6.3 Index-only scan
+
+An index-only scan can return required values from the index without visiting the heap for every row, when the index contains the needed columns and the visibility map indicates that heap visibility checks can be skipped.
+
+Example:
+
+```sql
+CREATE INDEX idx_orders_customer_cover
+ON public.orders (customer_id)
+INCLUDE (order_date, total_amount);
+```
+
+Verify with `EXPLAIN ANALYZE`. `Heap Fetches` indicates whether heap access was still required.
+
+### 6.4 Index scan versus index-only scan
+
+An index-only scan is not guaranteed just because the index contains all selected columns. Visibility map state, query predicates and planner estimates matter.
+
+---
+
+## 7. Bitmap Scan
+
+### 7.1 What is a bitmap scan?
+
+A bitmap scan first identifies matching tuple locations through one or more indexes, builds a bitmap of heap locations, and then visits heap pages in a more organized order.
+
+### 7.2 Bitmap plan nodes
+
+Common nodes:
+
+- `Bitmap Index Scan`
+- `Bitmap Heap Scan`
+- `BitmapAnd`
+- `BitmapOr`
+
+### 7.3 Example
+
+```sql
+CREATE INDEX idx_orders_status
+ON public.orders (status);
+
+EXPLAIN ANALYZE
+SELECT *
+FROM public.orders
+WHERE status IN ('pending', 'processing');
+```
+
+The planner may choose a bitmap plan depending on selectivity and cost.
+
+### 7.4 Exact and lossy bitmap blocks
+
+A bitmap can represent exact tuple locations or lossy page-level matches. Lossy blocks require PostgreSQL to recheck the condition.
+
+Inspect `Rows Removed by Index Recheck` and memory-related behavior in the plan.
+
+### 7.5 When bitmap scans are useful
+
+- Medium selectivity.
+- Multiple index conditions.
+- Combining separate indexes.
+- Reducing random heap access compared with many individual index lookups.
+
+---
+
+## 8. Nested Loop Join
+
+### 8.1 What is a nested loop join?
+
+A nested loop join takes rows from an outer input and searches the inner input for matching rows.
+
+Conceptually:
+
+```text
+for each outer row:
+    find matching inner rows
+```
+
+### 8.2 Example
+
+```sql
+EXPLAIN ANALYZE
+SELECT c.customer_name, o.order_id
+FROM customers c
+JOIN orders o
+  ON o.customer_id = c.customer_id
+WHERE c.customer_id = 100;
+```
+
+### 8.3 When nested loop is effective
+
+- Outer input is small.
+- Inner input has a useful index.
+- Few rows need to be matched.
+- The join is highly selective.
+
+### 8.4 When it becomes expensive
+
+If the outer input contains many rows and the inner side is repeatedly scanned, execution can become costly.
+
+Inspect loops and actual row counts in `EXPLAIN ANALYZE`.
+
+### 8.5 Optimization
+
+- Reduce outer rows early where semantically valid.
+- Ensure join columns have appropriate indexes when beneficial.
+- Correct row estimates.
+- Avoid returning unnecessary columns or rows.
+- Compare alternative plans rather than forcing join settings.
+
+---
+
+## 9. Hash Join
+
+### 9.1 What is a hash join?
+
+A hash join builds a hash table from one input and probes it using rows from the other input.
+
+It is commonly used for equality joins when the planner estimates it is efficient.
+
+### 9.2 Example
+
+```sql
+EXPLAIN ANALYZE
+SELECT c.customer_id, o.order_id
+FROM customers c
+JOIN orders o
+  ON o.customer_id = c.customer_id;
+```
+
+### 9.3 Hash join phases
+
+1. Read the build input.
+2. Build hash table.
+3. Read probe input.
+4. Find matching hash entries.
+5. Produce joined rows.
+
+### 9.4 Hash memory and batching
+
+If the hash table does not fit in available memory, PostgreSQL may use multiple batches and temporary files.
+
+Inspect plan output for:
+
+- Buckets.
+- Batches.
+- Memory usage.
+- Temporary I/O.
+
+### 9.5 Optimization
+
+- Check estimated and actual row counts.
+- Check `work_mem` and hash memory behavior.
+- Reduce unnecessary input rows.
+- Improve statistics.
+- Avoid increasing memory globally without considering concurrent operations.
+
+---
+
+## 10. Merge Join
+
+### 10.1 What is a merge join?
+
+A merge join processes two inputs ordered by their join keys. It advances through both streams and matches equal values.
+
+### 10.2 Example
+
+```sql
+EXPLAIN ANALYZE
+SELECT c.customer_id, o.order_id
+FROM customers c
+JOIN orders o
+  ON o.customer_id = c.customer_id
+ORDER BY c.customer_id;
+```
+
+### 10.3 When merge join is effective
+
+- Inputs are already ordered or can be sorted efficiently.
+- Large ordered inputs are joined.
+- Join conditions support compatible ordering.
+- Existing indexes can provide useful order.
+
+### 10.4 Sort cost
+
+If PostgreSQL must sort large inputs, sorting can consume memory and spill to temporary files.
+
+Inspect sort method and disk usage in the plan.
+
+### 10.5 Compare join algorithms
+
+Do not force nested loop, hash or merge joins globally based on one query. The planner chooses based on estimated cost and workload.
+
+---
+
+## 11. Index Architecture
+
+### 11.1 Why indexes exist
+
+Indexes provide access paths that can avoid scanning every row in a table.
+
+They can improve:
+
+- Equality searches.
+- Range searches.
+- Joins.
+- Ordering.
+- Uniqueness enforcement.
+- Specialized searches such as JSONB and full-text.
+
+### 11.2 Index costs
+
+Indexes also introduce costs:
+
+- Additional storage.
+- Write amplification.
+- INSERT/UPDATE/DELETE maintenance.
+- Vacuum and maintenance overhead.
+- Cache pressure.
+- More complex planning choices.
+
+Create indexes to support measured workload, not simply every column.
+
+### 11.3 Inspect indexes
+
+```sql
+SELECT
+    schemaname,
+    tablename,
+    indexname,
+    indexdef
+FROM pg_indexes
+WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+ORDER BY schemaname, tablename, indexname;
+```
+
+### 11.4 Index usage statistics
+
+```sql
+SELECT
+    schemaname,
+    relname AS table_name,
+    indexrelname AS index_name,
+    idx_scan,
+    idx_tup_read,
+    idx_tup_fetch
+FROM pg_stat_user_indexes
+ORDER BY idx_scan DESC;
+```
+
+Low scan counts alone do not prove an index is unnecessary. Consider constraints, rare critical queries, statistics reset time and workload seasonality.
+
+### 11.5 Index size
+
+```sql
+SELECT
+    schemaname,
+    relname AS table_name,
+    indexrelname AS index_name,
+    pg_size_pretty(pg_relation_size(indexrelid)) AS index_size
+FROM pg_stat_user_indexes
+ORDER BY pg_relation_size(indexrelid) DESC;
+```
+
+---
+
+## 12. B-Tree Index
+
+### 12.1 What is B-tree?
+
+B-tree is PostgreSQL's default and most commonly used index method. It supports equality and range comparisons for operators with suitable operator classes.
+
+### 12.2 Create B-tree index
+
+```sql
+CREATE INDEX idx_orders_order_date
+ON public.orders (order_date);
+```
+
+### 12.3 Typical uses
+
+- `=`
+- `<`, `<=`, `>`, `>=`
+- `BETWEEN`
+- `ORDER BY` where ordering is compatible
+- Prefix pattern matching under appropriate collation/operator conditions
+
+### 12.4 Unique B-tree index
+
+```sql
+CREATE UNIQUE INDEX idx_customers_email_unique
+ON public.customers (email);
+```
+
+A unique index enforces uniqueness according to PostgreSQL's null and operator semantics.
+
+### 12.5 B-tree design
+
+Consider:
+
+- Predicate selectivity.
+- Column order.
+- Query ordering.
+- Included columns.
+- Index size.
+- Write overhead.
+- Existing indexes and constraints.
+
+---
+
+## 13. Hash Index
+
+### 13.1 What is a Hash index?
+
+A Hash index stores hash codes for indexed values and supports equality comparisons.
+
+```sql
+CREATE INDEX idx_customers_email_hash
+ON public.customers
+USING HASH (email);
+```
+
+### 13.2 Characteristics
+
+- Designed for equality lookups.
+- Does not support range ordering.
+- Does not provide B-tree ordering.
+- Must be evaluated against B-tree for the actual workload.
+
+### 13.3 When to consider it
+
+Only consider a Hash index after benchmarking equality-heavy workloads and reviewing operational requirements. B-tree is generally the more versatile default.
+
+---
+
+## 14. GIN Index
+
+### 14.1 What is GIN?
+
+GIN (Generalized Inverted Index) is designed for values containing multiple searchable components, such as arrays, JSONB and full-text search documents.
+
+### 14.2 JSONB example
+
+```sql
+CREATE INDEX idx_events_payload_gin
+ON public.events
+USING GIN (payload);
+```
+
+Query:
+
+```sql
+SELECT *
+FROM public.events
+WHERE payload @> '{"event_type":"login"}';
+```
+
+### 14.3 jsonb_path_ops
+
+A GIN index can use a specific operator class:
+
+```sql
+CREATE INDEX idx_events_payload_path
+ON public.events
+USING GIN (payload jsonb_path_ops);
+```
+
+Operator support differs from the default JSONB GIN operator class. Choose based on actual predicates.
+
+### 14.4 Array example
+
+```sql
+CREATE INDEX idx_products_tags_gin
+ON public.products
+USING GIN (tags);
+```
+
+### 14.5 Full-text example
+
+```sql
+CREATE INDEX idx_articles_search
+ON public.articles
+USING GIN (to_tsvector('english', coalesce(body, '')));
+```
+
+Use a matching expression in the query.
+
+### 14.6 GIN trade-offs
+
+- Can be large.
+- Can increase write and maintenance cost.
+- Pending-list behavior can affect performance.
+- Index build and vacuum strategy matter.
+
+---
+
+## 15. GiST Index
+
+### 15.1 What is GiST?
+
+GiST (Generalized Search Tree) is an extensible index framework supporting specialized operator classes, including geometric, range and some text-search use cases.
+
+### 15.2 Common use cases
+
+- Geometric data.
+- Range types.
+- Exclusion constraints.
+- PostGIS spatial workloads.
+- Similarity and specialized search with suitable operator classes.
+
+### 15.3 Range example
+
+```sql
+CREATE INDEX idx_reservations_period_gist
+ON public.reservations
+USING GIST (reservation_period);
+```
+
+Example overlap query:
+
+```sql
+SELECT *
+FROM public.reservations
+WHERE reservation_period && tstzrange(
+    '2026-12-20 10:00+00',
+    '2026-12-20 12:00+00'
+);
+```
+
+### 15.4 GiST considerations
+
+The effectiveness and supported operators depend on the operator class. Review extension documentation for PostGIS and other specialized types.
+
+---
+
+## 16. BRIN Index
+
+### 16.1 What is BRIN?
+
+BRIN (Block Range Index) summarizes values across ranges of table blocks. It is compact and can be effective when column values correlate with physical row order.
+
+### 16.2 Example
+
+```sql
+CREATE INDEX idx_events_created_brin
+ON public.events
+USING BRIN (created_at);
+```
+
+### 16.3 Common use cases
+
+- Very large append-oriented tables.
+- Time-correlated data.
+- Naturally ordered sequence or measurement columns.
+- Data warehouses and event tables.
+
+### 16.4 BRIN limitations
+
+- It is lossy and may require heap rechecks.
+- It is less useful when values are randomly distributed.
+- It does not provide the same precise lookup behavior as B-tree.
+
+### 16.5 pages_per_range
+
+BRIN summarization granularity can be adjusted:
+
+```sql
+CREATE INDEX idx_events_created_brin_32
+ON public.events
+USING BRIN (created_at)
+WITH (pages_per_range = 32);
+```
+
+Smaller ranges use more index space but can improve filtering precision. Benchmark the choice.
+
+---
+
+## 17. Composite Index
+
+### 17.1 What is a composite index?
+
+A composite index includes more than one key column.
+
+```sql
+CREATE INDEX idx_orders_customer_status_date
+ON public.orders (customer_id, status, order_date);
+```
+
+### 17.2 Column order matters
+
+For a B-tree index, leading columns strongly influence which query predicates can efficiently use the index.
+
+Compare query patterns:
+
+```sql
+SELECT *
+FROM orders
+WHERE customer_id = 100;
+```
+
+```sql
+SELECT *
+FROM orders
+WHERE customer_id = 100
+  AND status = 'completed';
+```
+
+```sql
+SELECT *
+FROM orders
+WHERE status = 'completed';
+```
+
+The third query may not benefit as much from an index whose leading column is `customer_id`.
+
+### 17.3 Equality and range patterns
+
+A common design pattern is equality columns first, followed by range or ordering columns, but the best order depends on the workload and selectivity.
+
+### 17.4 Avoid redundant indexes
+
+Before creating a composite index, inspect existing indexes and constraints. A new index can overlap with an existing one and add unnecessary write cost.
+
+---
+
+## 18. Partial Index
+
+### 18.1 What is a partial index?
+
+A partial index contains only rows satisfying a predicate.
+
+```sql
+CREATE INDEX idx_orders_pending
+ON public.orders (created_at)
+WHERE status = 'pending';
+```
+
+### 18.2 When useful
+
+- Small subset of rows is frequently queried.
+- Predicate is stable and selective.
+- Query predicate matches or implies the index predicate.
+- Reducing index size is valuable.
+
+### 18.3 Query example
+
+```sql
+SELECT *
+FROM public.orders
+WHERE status = 'pending'
+  AND created_at >= now() - interval '1 day';
+```
+
+### 18.4 Predicate matching
+
+The planner must prove that the query condition implies the partial-index predicate. Parameterized or differently expressed predicates can prevent index use.
+
+### 18.5 Avoid volatile predicates
+
+Partial-index predicates must use immutable expressions. A moving condition such as `WHERE created_at > now() - interval '7 days'` is not valid as an index predicate because `now()` is not immutable.
+
+---
+
+## 19. Expression Index
+
+### 19.1 What is an expression index?
+
+An expression index stores the result of an expression applied to table columns.
+
+```sql
+CREATE INDEX idx_users_lower_email
+ON public.users (lower(email));
+```
+
+Query using the same expression:
+
+```sql
+SELECT *
+FROM public.users
+WHERE lower(email) = lower('USER@example.com');
+```
+
+### 19.2 Common uses
+
+- Case-insensitive lookup.
+- Normalized text.
+- Date extraction or numeric expressions.
+- Frequently used deterministic calculations.
+
+### 19.3 Expression matching
+
+The query expression must be compatible with the index expression for the planner to use it. Data type, collation and operator semantics matter.
+
+### 19.4 Write cost
+
+Expression indexes require computing and maintaining expression values during relevant writes. Add them only when they support important query patterns.
+
+---
+
+## 20. Index Maintenance
+
+### 20.1 Why index maintenance matters
+
+Indexes grow and are maintained as rows are inserted, updated and deleted. Maintenance is part of normal database operations.
+
+### 20.2 REINDEX
+
+Rebuild an index:
+
+```sql
+REINDEX INDEX public.idx_orders_customer_id;
+```
+
+For a busy production system, evaluate `REINDEX CONCURRENTLY` where supported and appropriate:
+
+```sql
+REINDEX INDEX CONCURRENTLY public.idx_orders_customer_id;
+```
+
+Concurrent rebuilds have additional restrictions and resource costs. Check release documentation.
+
+### 20.3 CREATE INDEX CONCURRENTLY
+
+```sql
+CREATE INDEX CONCURRENTLY idx_orders_created_at
+ON public.orders (created_at);
+```
+
+This reduces blocking of ordinary writes compared with a regular index build, but takes longer, performs multiple phases and cannot run inside a transaction block.
+
+### 20.4 Drop unused indexes carefully
+
+Before dropping an index:
+
+- Review usage over a representative period.
+- Check whether it enforces a constraint.
+- Check foreign-key and query requirements.
+- Review seasonal and rare queries.
+- Confirm no application dependency.
+- Use a change and rollback plan.
+
+### 20.5 Index health
+
+Use supported catalog and size information. PostgreSQL does not provide a single universal built-in bloat percentage that is accurate for every workload and index type.
+
+---
+
+## 21. Table Bloat and Index Bloat
+
+### 21.1 What is table bloat?
+
+PostgreSQL uses MVCC. UPDATE and DELETE operations can leave obsolete tuple versions that are no longer visible to active transactions. Vacuum can make space reusable, but it does not necessarily return all space to the operating system.
+
+Accumulated unused space can contribute to table bloat.
+
+### 21.2 What is index bloat?
+
+Index pages can contain dead or less useful entries and fragmented free space due to workload and maintenance behavior. The characteristics vary by index type.
+
+### 21.3 Common causes
+
+- High update/delete workload.
+- Long-running transactions.
+- Long-lived snapshots.
+- Inadequate vacuum activity.
+- Autovacuum settings unsuitable for table churn.
+- Index maintenance patterns.
+- Poor fillfactor choices for update-heavy workloads.
+
+### 21.4 Inspect table activity
+
+```sql
+SELECT
+    schemaname,
+    relname,
+    n_live_tup,
+    n_dead_tup,
+    last_vacuum,
+    last_autovacuum,
+    last_analyze,
+    last_autoanalyze
+FROM pg_stat_user_tables
+ORDER BY n_dead_tup DESC;
+```
+
+These are estimates, not exact bloat measurements.
+
+### 21.5 Inspect relation sizes
+
+```sql
+SELECT
+    schemaname,
+    relname,
+    pg_size_pretty(pg_relation_size(relid)) AS table_size,
+    pg_size_pretty(pg_indexes_size(relid)) AS indexes_size,
+    pg_size_pretty(pg_total_relation_size(relid)) AS total_size
+FROM pg_catalog.pg_statio_user_tables
+ORDER BY pg_total_relation_size(relid) DESC;
+```
+
+### 21.6 Vacuum
+
+```sql
+VACUUM (VERBOSE, ANALYZE) public.orders;
+```
+
+Regular vacuum makes dead-tuple space reusable and updates visibility information. It normally does not compact a table to return all free space to the operating system.
+
+### 21.7 VACUUM FULL
+
+```sql
+VACUUM FULL public.orders;
+```
+
+`VACUUM FULL` rewrites the table and requires an access-exclusive lock. It needs additional disk space and can cause significant disruption. Use only with a planned maintenance window and validated space requirements.
+
+### 21.8 Long-running transactions
+
+Inspect transaction age:
+
+```sql
+SELECT
+    pid,
+    usename,
+    state,
+    xact_start,
+    now() - xact_start AS transaction_age,
+    left(query, 300) AS query
+FROM pg_stat_activity
+WHERE xact_start IS NOT NULL
+ORDER BY xact_start;
+```
+
+Long-running transactions and old snapshots can delay cleanup.
+
+---
+
+## 22. Shared Buffer Tuning
+
+### 22.1 What are shared buffers?
+
+`shared_buffers` is PostgreSQL's shared memory cache for database pages. PostgreSQL uses it to cache table and index blocks across backend processes.
+
+### 22.2 Inspect current setting
+
+```sql
+SHOW shared_buffers;
+```
+
+### 22.3 Why shared buffers matter
+
+- Reduces repeated reads from storage.
+- Provides shared caching across sessions.
+- Coordinates dirty page management.
+- Influences memory allocation and I/O behavior.
+
+PostgreSQL also relies on the operating-system page cache, so shared buffers are not the only cache.
+
+### 22.4 Initial sizing
+
+A common starting point for a dedicated database server is to allocate a portion of RAM to `shared_buffers`, then benchmark. A frequently cited starting point is around 25% of system memory, but it is not a universal target and can be inappropriate for some workloads or managed environments.
+
+Consider:
+
+- Total RAM.
+- Other processes.
+- Connection count.
+- Per-query memory.
+- OS cache needs.
+- Workload working set.
+- Container or cgroup limits.
+
+### 22.5 Change and restart
+
+`shared_buffers` requires a server restart.
+
+Check:
+
+```sql
+SELECT name, setting, unit, context, pending_restart
+FROM pg_settings
+WHERE name = 'shared_buffers';
+```
+
+Plan maintenance and verify available memory before changing it.
+
+### 22.6 Cache hit ratio caution
+
+A high cache hit ratio does not prove that the database is fast. It can hide slow CPU-bound queries, lock contention or inefficient plans. A low ratio may be normal for large analytical scans.
+
+---
+
+## 23. Work Memory Tuning
+
+### 23.1 What is work_mem?
+
+`work_mem` is the approximate memory available to an individual sort or hash operation before it needs to use temporary files or other spill mechanisms.
+
+It is not a per-server memory allocation and is not a strict total limit for a query or session.
+
+### 23.2 Inspect
+
+```sql
+SHOW work_mem;
+```
+
+### 23.3 Operations that may use work_mem
+
+- Sort operations.
+- Hash joins.
+- Hash aggregation.
+- Other executor operations that require working memory.
+
+A single query can have multiple such operations, and many sessions can run concurrently.
+
+### 23.4 Temporary file monitoring
+
+```sql
+SELECT
+    datname,
+    temp_files,
+    pg_size_pretty(temp_bytes) AS temp_written,
+    stats_reset
+FROM pg_stat_database
+ORDER BY temp_bytes DESC;
+```
+
+These counters are cumulative since reset.
+
+### 23.5 Identify spills in execution plans
+
+Use:
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT ...
+```
+
+Inspect sort method, disk usage, hash batches and temporary block activity.
+
+### 23.6 Per-query tuning
+
+For a controlled session or transaction:
+
+```sql
+BEGIN;
+SET LOCAL work_mem = '128MB';
+
+-- Run a validated test query here.
+
+COMMIT;
+```
+
+The value is illustrative. Use a measured value and account for concurrency.
+
+### 23.7 Memory risk
+
+If many sessions each run several memory-consuming operations, total memory use can greatly exceed `work_mem`.
+
+Do not set a very large global value based on one slow query.
+
+---
+
+## 24. Checkpoint Tuning
+
+### 24.1 Checkpoint purpose
+
+A checkpoint establishes a recovery point and coordinates writing dirty buffers to data files. It helps bound crash-recovery work.
+
+### 24.2 Important parameters
+
+```sql
+SHOW checkpoint_timeout;
+SHOW checkpoint_completion_target;
+SHOW max_wal_size;
+SHOW min_wal_size;
+```
+
+### 24.3 checkpoint_timeout
+
+Controls the maximum time between automatic checkpoints, subject to other triggers.
+
+### 24.4 checkpoint_completion_target
+
+Spreads checkpoint writes over a target portion of the checkpoint interval to smooth I/O.
+
+### 24.5 max_wal_size
+
+Influences when WAL volume triggers a checkpoint. It is a soft limit, not a strict cap on `pg_wal` directory size.
+
+### 24.6 Monitoring
+
+PostgreSQL 17 and later:
+
+```sql
+SELECT *
+FROM pg_stat_checkpointer;
+```
+
+Earlier releases include checkpoint statistics in `pg_stat_bgwriter`.
+
+Review logs and statistics for frequent or slow checkpoints.
+
+### 24.7 Tuning process
+
+- Measure WAL generation.
+- Measure checkpoint frequency and duration.
+- Review disk throughput and latency.
+- Check full-page image volume.
+- Adjust one parameter at a time.
+- Validate crash-recovery implications.
+- Retain enough storage headroom.
+
+Avoid forcing frequent manual checkpoints as a general performance fix.
+
+---
+
+## 25. WAL Tuning
+
+### 25.1 WAL performance factors
+
+WAL performance depends on:
+
+- Write workload.
+- WAL storage latency.
+- Commit synchronization.
+- Group commit.
+- WAL buffer pressure.
+- Full-page images.
+- Checkpoint frequency.
+- Archive and replication retention.
+- Storage durability.
+
+### 25.2 Key parameters
+
+```sql
+SHOW wal_buffers;
+SHOW wal_writer_delay;
+SHOW wal_writer_flush_after;
+SHOW synchronous_commit;
+SHOW wal_compression;
+SHOW full_page_writes;
+SHOW fsync;
+```
+
+Parameter availability and values depend on PostgreSQL release.
+
+### 25.3 WAL compression
+
+WAL compression can reduce full-page image volume at the cost of CPU. Supported algorithms depend on version and build.
+
+### 25.4 WAL storage
+
+Place WAL on storage with suitable latency, throughput, durability and failure characteristics. Separating WAL onto another device is not automatically beneficial; test the actual storage layout.
+
+### 25.5 Commit latency
+
+Commit latency can be affected by WAL flush time, storage synchronization, synchronous replication and transaction concurrency.
+
+Use `pg_stat_wal`, operating-system storage metrics and application timing together.
+
+### 25.6 Durability settings
+
+Do not disable `fsync` or `full_page_writes` in production as a generic tuning shortcut. Understand `synchronous_commit` before changing commit durability.
+
+---
+
+## 26. Autovacuum Tuning
+
+### 26.1 Why autovacuum matters
+
+Autovacuum performs routine vacuum and analyze work to control dead tuples, maintain planner statistics and prevent transaction ID wraparound.
+
+Poor autovacuum behavior can lead to bloat, bad plans and operational risk.
+
+### 26.2 Inspect settings
+
+```sql
+SHOW autovacuum;
+SHOW autovacuum_max_workers;
+SHOW autovacuum_naptime;
+SHOW autovacuum_vacuum_threshold;
+SHOW autovacuum_vacuum_scale_factor;
+SHOW autovacuum_analyze_threshold;
+SHOW autovacuum_analyze_scale_factor;
+```
+
+### 26.3 Inspect table activity
+
+```sql
+SELECT
+    schemaname,
+    relname,
+    n_live_tup,
+    n_dead_tup,
+    last_autovacuum,
+    last_autoanalyze,
+    vacuum_count,
+    autovacuum_count
+FROM pg_stat_user_tables
+ORDER BY n_dead_tup DESC;
+```
+
+### 26.4 Autovacuum thresholds
+
+Vacuum and analyze triggers combine a base threshold with a scale factor based on table size. A large table may need per-table settings to avoid waiting until an excessive number of dead tuples accumulates.
+
+### 26.5 Per-table tuning
+
+Example:
+
+```sql
+ALTER TABLE public.orders SET (
+    autovacuum_vacuum_scale_factor = 0.02,
+    autovacuum_analyze_scale_factor = 0.01
+);
+```
+
+These values are illustrative. Choose thresholds based on churn rate, table size, maintenance capacity and measured behavior.
+
+### 26.6 Cost and worker settings
+
+Review:
+
+- `autovacuum_max_workers`
+- `autovacuum_work_mem`
+- `autovacuum_vacuum_cost_limit`
+- `autovacuum_vacuum_cost_delay`
+
+Increasing workers or cost limits can improve cleanup throughput but also increase I/O and CPU contention.
+
+### 26.7 Transaction ID wraparound
+
+Vacuum freeze and transaction ID age management are essential to prevent wraparound. Monitor database and table age using the documented age functions and PostgreSQL monitoring views.
+
+Do not disable autovacuum as a performance shortcut.
+
+---
+
+## 27. Slow Query Analysis
+
+### 27.1 Enable slow statement logging
+
+Example:
+
+```conf
+log_min_duration_statement = '1000ms'
+```
+
+This logs statements that take at least the configured duration. Choose a threshold based on service objectives and log volume.
+
+### 27.2 Log execution details
+
+Other useful settings may include:
+
+```conf
+log_line_prefix = '%m [%p] %u@%d %a '
+log_checkpoints = on
+log_lock_waits = on
+```
+
+Parameter support and logging behavior vary by release. Ensure log storage, access controls and retention are planned.
+
+### 27.3 Use auto_explain
+
+`auto_explain` can log plans for slow statements. It is a module and must be configured according to the installed version.
+
+Example configuration concept:
+
+```conf
+shared_preload_libraries = 'pg_stat_statements,auto_explain'
+auto_explain.log_min_duration = '1000ms'
+auto_explain.log_analyze = on
+auto_explain.log_buffers = on
+```
+
+`auto_explain.log_analyze` adds overhead because actual execution instrumentation is required. Use carefully and test its impact.
+
+### 27.4 Slow-query workflow
+
+1. Identify the query from logs or `pg_stat_statements`.
+2. Capture representative parameters.
+3. Run a safe execution-plan analysis.
+4. Compare estimated and actual rows.
+5. Inspect buffers and temporary I/O.
+6. Check indexes and statistics.
+7. Check locks and wait events.
+8. Propose a targeted change.
+9. Benchmark and validate.
+10. Monitor after deployment.
+
+### 27.5 Parameter-sensitive behavior
+
+Prepared statements and parameter distributions can produce different plan behavior. Test representative parameter values, not only one convenient value.
+
+---
+
+## 28. Query Optimization
+
+### 28.1 Start with query shape
+
+Review:
+
+- Selected columns.
+- Filter conditions.
+- Join conditions.
+- Aggregations.
+- Sorting.
+- Pagination.
+- Subqueries and CTEs.
+- Repeated expressions.
+- Data type conversions.
+
+### 28.2 Avoid SELECT *
+
+Select only required columns when practical. This can reduce row width, network transfer and heap access and may enable more efficient index-only plans.
+
+### 28.3 Filter early where useful
+
+A selective predicate can reduce rows processed by joins and aggregations. The optimizer may reorder operations, so verify the actual plan rather than relying on SQL text order.
+
+### 28.4 Sargable predicates
+
+Prefer predicates that allow indexable comparisons.
+
+Potentially less index-friendly:
+
+```sql
+SELECT *
+FROM orders
+WHERE date_trunc('day', created_at) = DATE '2026-12-20';
+```
+
+Range form:
+
+```sql
+SELECT *
+FROM orders
+WHERE created_at >= TIMESTAMP '2026-12-20 00:00:00'
+  AND created_at <  TIMESTAMP '2026-12-21 00:00:00';
+```
+
+The correct boundary type and timezone semantics depend on the column type and application requirements.
+
+### 28.5 Avoid unnecessary casts
+
+A cast on an indexed column can prevent use of a normal index if the operator and expression do not match the index definition.
+
+Align parameter types with column types where possible.
+
+### 28.6 Pagination
+
+Large `OFFSET` values can require PostgreSQL to process and discard many rows.
+
+Keyset pagination example:
+
+```sql
+SELECT order_id, created_at, total_amount
+FROM orders
+WHERE (created_at, order_id) < (TIMESTAMP '2026-12-20 12:00:00', 500000)
+ORDER BY created_at DESC, order_id DESC
+LIMIT 50;
+```
+
+Create a compatible index and ensure the cursor columns form a stable ordering.
+
+### 28.7 CTEs and subqueries
+
+Modern PostgreSQL can inline many non-recursive CTEs. `MATERIALIZED` and `NOT MATERIALIZED` influence behavior. Check the plan before rewriting a query based on old assumptions.
+
+### 28.8 EXISTS versus joins
+
+`EXISTS`, `IN` and joins can be transformed by the optimizer. Choose the form that expresses the intended semantics clearly, then compare plans.
+
+### 28.9 Avoid premature hints
+
+PostgreSQL does not provide a built-in general-purpose optimizer hint syntax like some database systems. First fix statistics, schema, indexes and query structure. Extensions that provide hints should be treated as specialized tools, not a default tuning strategy.
+
+### 28.10 Query optimization checklist
+
+- [ ] Correct result set preserved.
+- [ ] Representative parameters tested.
+- [ ] Plan captured before and after.
+- [ ] Estimated versus actual rows reviewed.
+- [ ] Buffer and temporary I/O reviewed.
+- [ ] Index write overhead considered.
+- [ ] Concurrency impact considered.
+- [ ] Application behavior validated.
+
+---
+
+## 29. Performance Benchmarking
+
+### 29.1 Why benchmark?
+
+Benchmarking measures system behavior under a defined workload. It helps compare configuration or query changes objectively.
+
+### 29.2 Benchmark tools
+
+- `pgbench`: PostgreSQL workload generation and benchmarking.
+- `EXPLAIN ANALYZE`: Individual query execution analysis.
+- `pg_stat_statements`: Workload-level query statistics.
+- `fio`: Storage benchmarking outside PostgreSQL.
+- `iostat`, `vmstat`, `pidstat`: Linux resource observation.
+- Prometheus and Grafana: Time-series monitoring.
+
+Never run destructive storage benchmarks against a production data volume.
+
+### 29.3 pgbench initialization
+
+In a lab database:
+
+```bash
+pgbench -i -s 10 appdb
+```
+
+The scale factor controls test dataset size. Initialization creates benchmark tables and data; do not run it against an application database.
+
+### 29.4 Run a benchmark
+
+```bash
+pgbench -c 20 -j 4 -T 120 appdb
+```
+
+This example runs 20 clients and 4 worker threads for 120 seconds. Adjust based on available resources.
+
+### 29.5 Custom workload
+
+A custom pgbench script can represent application transactions:
+
+```sql
+\set customer_id random(1, 100000)
+SELECT customer_id, status
+FROM customers
+WHERE customer_id = :customer_id;
+```
+
+Run it with the appropriate `pgbench -f` option.
+
+### 29.6 Benchmark metrics
+
+Record:
+
+- Transactions per second.
+- Latency average and percentiles where available.
+- Failed transactions.
+- CPU utilization.
+- Memory use.
+- Disk IOPS and latency.
+- WAL generation.
+- Checkpoint activity.
+- Temporary file activity.
+- Connection count.
+
+### 29.7 Fair comparison
+
+For a valid before/after comparison:
+
+- Use the same dataset.
+- Use the same workload.
+- Keep concurrency constant.
+- Control cache warm-up.
+- Run multiple trials.
+- Avoid unrelated system activity.
+- Record PostgreSQL and OS versions.
+- Change one variable at a time.
+- Compare percentiles, not only averages.
+
+### 29.8 Benchmark limitations
+
+A synthetic workload is not necessarily representative of the application. Validate improvements using real query patterns and production-safe observation after deployment.
+
+---
+
+# 30. Practical DBA Labs
+
+Use a dedicated lab database. The following labs build from query analysis toward system tuning.
+
+## Lab 1 – Establish a performance baseline
+
+**Objective:** Record database and operating-system performance.
+
+Tasks:
+
+1. Record PostgreSQL version.
+2. Capture important configuration settings.
+3. Collect `pg_stat_database`.
+4. Capture active sessions and wait events.
+5. Record CPU, memory and disk metrics.
+6. Record table and index sizes.
+7. Document baseline workload and latency.
+
+**Deliverable:** Baseline performance report.
+
+## Lab 2 – Configure pg_stat_statements
+
+**Objective:** Identify expensive statements.
+
+Tasks:
+
+1. Configure `shared_preload_libraries`.
+2. Restart the lab server.
+3. Create the extension.
+4. Generate test workload.
+5. Rank statements by total and mean execution time.
+6. Identify high-call-count statements.
+7. Export a report.
+
+**Deliverable:** Top SQL workload report.
+
+## Lab 3 – Read EXPLAIN plans
+
+**Objective:** Understand plan structure.
+
+Tasks:
+
+1. Create sample customer and order tables.
+2. Load representative data.
+3. Run `EXPLAIN`.
+4. Run `EXPLAIN ANALYZE`.
+5. Compare estimated and actual rows.
+6. Enable `BUFFERS`.
+7. Identify the most expensive plan nodes.
+
+**Deliverable:** Annotated execution plan.
+
+## Lab 4 – Compare sequential and index scans
+
+**Objective:** Understand scan selection.
+
+Tasks:
+
+1. Query a selective predicate.
+2. Query a low-selectivity predicate.
+3. Create an appropriate B-tree index.
+4. Compare plans.
+5. Observe actual time and buffers.
+6. Explain why a sequential scan may remain preferable.
+
+**Deliverable:** Scan comparison report.
+
+## Lab 5 – Compare join algorithms
+
+**Objective:** Understand nested loop, hash and merge joins.
+
+Tasks:
+
+1. Create two related tables.
+2. Load enough rows for meaningful plans.
+3. Run representative joins.
+4. Inspect selected join method.
+5. Compare row estimates and actual rows.
+6. Review hash batches and sort spills.
+7. Explain the plan selected by the optimizer.
+
+**Deliverable:** Join plan comparison.
+
+## Lab 6 – Design a composite index
+
+**Objective:** Optimize multi-column predicates.
+
+Tasks:
+
+1. Create a realistic orders table.
+2. Test queries using different predicate combinations.
+3. Create alternative composite indexes.
+4. Compare plans and index sizes.
+5. Measure write overhead in the lab.
+6. Select the best design for the query workload.
+
+**Deliverable:** Composite index design note.
+
+## Lab 7 – Test GIN, GiST and BRIN
+
+**Objective:** Understand specialized indexes.
+
+Tasks:
+
+1. Create JSONB test data and a GIN index.
+2. Create a range column and GiST index.
+3. Create time-correlated rows and a BRIN index.
+4. Test supported operators.
+5. Compare index size and query behavior.
+6. Document when each index is appropriate.
+
+**Deliverable:** Specialized index comparison.
+
+## Lab 8 – Create partial and expression indexes
+
+**Objective:** Optimize targeted predicates.
+
+Tasks:
+
+1. Create a selective partial index.
+2. Run matching and non-matching predicates.
+3. Create a `lower(email)` expression index.
+4. Test normalized lookup.
+5. Compare plans.
+6. Record write and storage overhead.
+
+**Deliverable:** Targeted index report.
+
+## Lab 9 – Investigate table and index bloat
+
+**Objective:** Observe MVCC cleanup.
+
+Tasks:
+
+1. Create a lab table.
+2. Insert rows and record size.
+3. Perform repeated updates and deletes.
+4. Inspect dead tuple estimates.
+5. Run `VACUUM (ANALYZE)`.
+6. Observe reusable space and size.
+7. Compare with a controlled `VACUUM FULL` exercise.
+
+**Deliverable:** Bloat observation report.
+
+## Lab 10 – Evaluate shared_buffers
+
+**Objective:** Understand database cache behavior.
+
+Tasks:
+
+1. Record current setting.
+2. Run a repeatable read workload.
+3. Capture buffer and OS metrics.
+4. Change `shared_buffers` only in the lab.
+5. Restart and rerun the workload.
+6. Compare throughput and latency.
+7. Document memory and cache effects.
+
+**Deliverable:** Shared buffer benchmark.
+
+## Lab 11 – Evaluate work_mem
+
+**Objective:** Observe sort and hash spills.
+
+Tasks:
+
+1. Create a large lab dataset.
+2. Run a sort and hash aggregation query.
+3. Inspect the execution plan and temporary blocks.
+4. Test a controlled session-level `work_mem` value.
+5. Compare runtime and temporary I/O.
+6. Estimate concurrency memory risk.
+
+**Deliverable:** Work memory analysis.
+
+## Lab 12 – Investigate checkpoint and WAL behavior
+
+**Objective:** Understand write-path tuning.
+
+Tasks:
+
+1. Capture WAL statistics.
+2. Capture checkpoint statistics for the installed version.
+3. Generate controlled writes.
+4. Observe WAL generation and checkpoint activity.
+5. Review storage latency.
+6. Change one lab checkpoint setting.
+7. Repeat and compare.
+
+**Deliverable:** WAL/checkpoint tuning report.
+
+## Lab 13 – Tune autovacuum for a high-churn table
+
+**Objective:** Evaluate table-specific vacuum settings.
+
+Tasks:
+
+1. Create an update-heavy lab table.
+2. Observe dead tuples and autovacuum timestamps.
+3. Inspect current table-level settings.
+4. Apply a test scale factor.
+5. Generate a repeatable churn workload.
+6. Observe vacuum frequency and I/O.
+7. Document the trade-off.
+
+**Deliverable:** Autovacuum tuning report.
+
+## Lab 14 – Slow-query investigation
+
+**Objective:** Complete an end-to-end investigation.
+
+Tasks:
+
+1. Enable a suitable slow-statement threshold.
+2. Generate a deliberately inefficient lab query.
+3. Identify it in logs or `pg_stat_statements`.
+4. Capture execution plan.
+5. Form a hypothesis.
+6. Apply a query or index improvement.
+7. Compare before and after.
+8. Validate result correctness.
+
+**Deliverable:** Slow-query case study.
+
+## Lab 15 – Benchmark with pgbench
+
+**Objective:** Compare workload throughput.
+
+Tasks:
+
+1. Initialize a dedicated benchmark database.
+2. Run a baseline test.
+3. Record transactions per second and latency.
+4. Change one lab configuration or schema variable.
+5. Repeat at the same client count and duration.
+6. Run multiple trials.
+7. Compare resource utilization.
+8. Document test limitations.
+
+**Deliverable:** Benchmark report.
+
+## Lab 16 – Production performance review
+
+**Objective:** Create a repeatable DBA review.
+
+Tasks:
+
+1. Review top SQL by total execution time.
+2. Review slowest queries.
+3. Review wait events and blocked sessions.
+4. Review largest tables and indexes.
+5. Review dead tuples and vacuum history.
+6. Review WAL and checkpoint metrics.
+7. Review temporary file activity.
+8. Review replication health if configured.
+9. Identify the top three bottlenecks.
+10. Propose changes with expected benefit and risk.
+
+**Deliverable:** PostgreSQL performance assessment.
+
+---
+
+# 31. Production Performance Review Checklist
+
+## Query workload
+
+- [ ] `pg_stat_statements` configured where appropriate.
+- [ ] High-total-time statements reviewed.
+- [ ] High-call-count statements reviewed.
+- [ ] Slow query logging configured.
+- [ ] Representative query parameters captured.
+- [ ] Execution plans reviewed for important queries.
+
+## Execution plans
+
+- [ ] Estimated and actual rows compared.
+- [ ] Expensive nodes identified.
+- [ ] Buffer activity reviewed.
+- [ ] Temporary spills reviewed.
+- [ ] Join methods understood.
+- [ ] Statistics freshness checked.
+
+## Indexes
+
+- [ ] Indexes support measured query patterns.
+- [ ] Composite column order validated.
+- [ ] Partial and expression indexes evaluated.
+- [ ] Specialized indexes used only where appropriate.
+- [ ] Index size and usage monitored.
+- [ ] Redundant indexes reviewed carefully.
+- [ ] Index build and reindex impact planned.
+
+## Memory and storage
+
+- [ ] Shared buffers sized and tested.
+- [ ] OS cache needs considered.
+- [ ] Work memory concurrency risk understood.
+- [ ] Temporary file activity monitored.
+- [ ] Storage latency monitored.
+- [ ] Checkpoint behavior reviewed.
+- [ ] WAL generation and disk headroom monitored.
+
+## Maintenance
+
+- [ ] Autovacuum enabled.
+- [ ] High-churn tables reviewed.
+- [ ] Long-running transactions monitored.
+- [ ] Transaction ID age monitored.
+- [ ] Table and index bloat investigated.
+- [ ] Analyze statistics kept current.
+
+## Benchmarking and change control
+
+- [ ] Baseline recorded.
+- [ ] Workload is representative.
+- [ ] One change tested at a time.
+- [ ] Multiple runs compared.
+- [ ] Correctness validated.
+- [ ] Rollback plan documented.
+- [ ] Post-change monitoring completed.
+
+---
+
+# 32. What You Must Master
+
+Prioritize these capabilities:
+
+1. Identify expensive SQL using workload statistics.
+2. Read `EXPLAIN ANALYZE` confidently.
+3. Understand row estimates, loops, buffers and temporary I/O.
+4. Explain sequential, index and bitmap scans.
+5. Explain nested loop, hash and merge joins.
+6. Design B-tree indexes for real query patterns.
+7. Understand GIN, GiST and BRIN use cases.
+8. Design composite, partial and expression indexes.
+9. Detect and manage table/index bloat.
+10. Tune shared buffers based on workload evidence.
+11. Tune work memory without creating concurrency memory pressure.
+12. Understand checkpoint and WAL effects.
+13. Tune autovacuum for high-churn tables.
+14. Investigate slow queries end to end.
+15. Benchmark and document performance changes.
+
+## Suggested study sequence
+
+| Stage | Topics | Suggested effort |
+|---|---|---:|
+| 1 | Performance fundamentals and baseline | 2 days |
+| 2 | Query analysis and pg_stat_statements | 2 days |
+| 3 | EXPLAIN and execution plans | 3 days |
+| 4 | Scan and join algorithms | 3 days |
+| 5 | Index types and index design | 4–5 days |
+| 6 | Bloat and index maintenance | 2 days |
+| 7 | Memory, checkpoint and WAL tuning | 3–4 days |
+| 8 | Autovacuum tuning | 2 days |
+| 9 | Slow-query optimization and benchmarking | 3–4 days |
+
+**Suggested total:** Approximately 24–27 focused study days including practical labs.
+
+## Next module
+
+**Module 11 – PostgreSQL Vacuum and Autovacuum Management**
+
+Suggested topics:
+
+1. MVCC and dead tuples.
+2. VACUUM fundamentals.
+3. VACUUM operation and visibility.
+4. VACUUM FULL.
+5. ANALYZE and statistics.
+6. Autovacuum architecture.
+7. Autovacuum launcher and workers.
+8. Autovacuum configuration.
+9. Table and index bloat.
+10. Transaction ID wraparound.
+11. Freeze and vacuum freeze.
+12. Vacuum monitoring and troubleshooting.
+
+---
+
+# Official Documentation and References
+
+Always use documentation matching the installed PostgreSQL major version.
+
+- [PostgreSQL Documentation](https://www.postgresql.org/docs/)
+- [Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html)
+- [Indexes](https://www.postgresql.org/docs/current/indexes.html)
+- [Index Types](https://www.postgresql.org/docs/current/indexes-types.html)
+- [Indexes and ORDER BY](https://www.postgresql.org/docs/current/indexes-ordering.html)
+- [Multicolumn Indexes](https://www.postgresql.org/docs/current/indexes-multicolumn.html)
+- [Partial Indexes](https://www.postgresql.org/docs/current/indexes-partial.html)
+- [Expression Indexes](https://www.postgresql.org/docs/current/indexes-expressional.html)
+- [Routine Vacuuming](https://www.postgresql.org/docs/current/routine-vacuuming.html)
+- [Resource Consumption](https://www.postgresql.org/docs/current/runtime-config-resource.html)
+- [WAL Configuration](https://www.postgresql.org/docs/current/runtime-config-wal.html)
+- [Query Planning Configuration](https://www.postgresql.org/docs/current/runtime-config-query.html)
+- [Monitoring Statistics](https://www.postgresql.org/docs/current/monitoring-stats.html)
+- [pg_stat_statements](https://www.postgresql.org/docs/current/pgstatstatements.html)
+- [pgbench](https://www.postgresql.org/docs/current/pgbench.html)
+
+## Version and operational notes
+
+- PostgreSQL planner, statistics and monitoring features evolve between major versions.
+- Checkpoint statistics moved to `pg_stat_checkpointer` in PostgreSQL 17; earlier releases expose them through `pg_stat_bgwriter`.
+- `pg_stat_statements` columns depend on extension and server version.
+- Index operator support depends on operator classes and data types.
+- `EXPLAIN ANALYZE` executes the statement and can have instrumentation overhead.
+- `work_mem` applies to individual operations, so concurrent memory consumption can be much larger than its configured value.
+- `shared_buffers` requires restart when changed.
+- Avoid disabling `fsync`, `full_page_writes` or autovacuum as generic performance fixes.
+- Benchmark with representative data and concurrency, and verify correctness before deployment.

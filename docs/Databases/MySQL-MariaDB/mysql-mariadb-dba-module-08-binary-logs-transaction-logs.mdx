@@ -1,0 +1,1455 @@
+---
+title: Module 08 – Binary Logs and Transaction Logs
+description: Practical MySQL and MariaDB DBA guide to binary logging, log formats, rotation, retention, purging, relay logs, InnoDB redo and undo logs, monitoring, recovery and troubleshooting.
+sidebar_position: 8
+---
+
+# Module 08 – Binary Logs and Transaction Logs
+
+## Module objectives
+
+This module explains the transaction and logging mechanisms that support replication, crash recovery, rollback and point-in-time recovery in MySQL and MariaDB.
+
+After completing this module, you should be able to:
+
+- Explain binary logging and its role in replication and recovery.
+- Understand the binary-log architecture and event flow.
+- Compare statement-based, row-based and mixed logging.
+- Monitor binary-log files, sizes and positions.
+- Manage log rotation, retention and purging safely.
+- Understand relay logs on replica servers.
+- Explain InnoDB redo and undo logs.
+- Distinguish binary logs, relay logs, redo logs and undo records.
+- Monitor log activity and diagnose log-related problems.
+- Recover from supported log and replication incidents.
+- Protect log files and preserve required recovery history.
+
+> **Important distinction:** Binary logs, relay logs, InnoDB redo logs and undo information serve different purposes. They are not interchangeable and must not be managed as if they were ordinary application log files.
+
+> **Version note:** MySQL and MariaDB have diverged in terminology, defaults, variables, GTID behavior, log-event details and administrative commands. Verify every setting and procedure against the exact server release.
+
+> **Safety:** Never manually delete active binary logs, relay logs, redo files or undo tablespace files. Use supported SQL and documented recovery procedures. Preserve logs required by replicas and point-in-time recovery.
+
+# 1. Binary Logging Fundamentals
+
+## 1.1 What is binary logging?
+
+Binary logging records database events that modify data or database structure, according to the server's logging configuration.
+
+Binary logs are primarily used for:
+- Replication.
+- Point-in-time recovery (PITR).
+- Auditing and change analysis in selected workflows.
+- Data movement and recovery tooling.
+
+Binary logs are separate from InnoDB redo logs.
+
+## 1.2 Why binary logging is important
+
+Without binary logs, a server may still use InnoDB redo and undo for local transactional behavior, but it loses the normal binary-log event stream used by traditional replication and PITR workflows.
+
+## 1.3 Check binary logging status
+
+```sql
+SHOW VARIABLES LIKE 'log_bin';
+SHOW VARIABLES LIKE 'log_bin_basename';
+SHOW VARIABLES LIKE 'log_bin_index';
+```
+
+Check current binary-log files:
+
+```sql
+SHOW BINARY LOGS;
+```
+
+Some command names and output details differ between releases. Use the version-matched client and server documentation.
+
+## 1.4 Enable binary logging
+
+A common MySQL/MariaDB configuration pattern is:
+
+```ini
+[mysqld]
+server-id = 101
+log_bin = mysql-bin
+```
+
+The exact configuration file path and service restart procedure depend on the Linux distribution and installation.
+
+`server-id` must be unique in a replication topology. Enabling binary logging normally requires a controlled server restart when changing startup configuration.
+
+## 1.5 Confirm after restart
+
+```sql
+SHOW VARIABLES LIKE 'log_bin';
+SHOW VARIABLES LIKE 'server_id';
+SHOW BINARY LOGS;
+```
+
+## 1.6 Binary-log naming
+
+A typical setup may create files such as:
+
+```text
+mysql-bin.000001
+mysql-bin.000002
+mysql-bin.000003
+mysql-bin.index
+```
+
+The index file tracks the binary-log file list. Do not edit or delete it manually.
+
+## 1.7 What is logged?
+
+Depending on format and configuration, binary logs can contain:
+- Data modification events.
+- DDL statements.
+- Transaction boundaries.
+- Metadata needed for replication.
+- GTID-related events.
+- Row images or statement text.
+
+Not every read-only statement is logged as a data-changing event. Exact behavior depends on the statement, format and server version.
+
+## 1.8 Binary logging and durability
+
+Binary logging interacts with transaction commit and storage-engine durability. MySQL commonly exposes `sync_binlog` and InnoDB flush settings to control synchronization behavior.
+
+Inspect:
+
+```sql
+SHOW VARIABLES LIKE 'sync_binlog';
+SHOW VARIABLES LIKE 'innodb_flush_log_at_trx_commit';
+```
+
+Do not change durability settings solely to improve benchmark results without understanding the crash-loss trade-off.
+
+# 2. Binary Log Architecture
+
+## 2.1 High-level architecture
+
+```text
++------------------------------+
+|        Client Session        |
++---------------+--------------+
+                |
+          SQL Statement
+                |
++---------------v--------------+
+|       SQL / Execution        |
++---------------+--------------+
+                |
+          Transaction
+                |
+       +--------+--------+
+       |                 |
++------v------+   +------v------+
+| InnoDB      |   | Binary Log  |
+| Redo / Undo |   | Events      |
++------+------+   +------+------+
+       |                 |
+       +--------+--------+
+                |
+         Commit / Flush
+                |
++---------------v--------------+
+| Binary Log Files + Index     |
++---------------+--------------+
+                |
+       Replication / PITR
+```
+
+This is a conceptual view. Actual internal ordering and synchronization are version-specific.
+
+## 2.2 Binary-log event flow
+
+A data-changing transaction is processed by the SQL layer and storage engine. Depending on configuration, the server writes corresponding binary-log events and coordinates commit so the engine and binary log remain consistent according to the server's transaction protocol.
+
+## 2.3 Transaction boundaries
+
+Binary logs can contain events that identify transaction boundaries. For transactional workloads, preserving complete transaction event sequences is essential for replication and recovery.
+
+## 2.4 Binary log index
+
+The binary-log index file records the binary-log file names. The server uses it to manage the active log set.
+
+Inspect the index path:
+
+```sql
+SHOW VARIABLES LIKE 'log_bin_index';
+```
+
+## 2.5 Binary log coordinates
+
+Traditional replication and PITR workflows may use:
+- Binary-log file name.
+- Byte position within the file.
+
+Example:
+
+```text
+mysql-bin.000125
+Position: 987654
+```
+
+Record coordinates from supported status or backup metadata. Do not guess them.
+
+## 2.6 GTID relationship
+
+GTID (Global Transaction Identifier) provides transaction identity that can simplify replication positioning and recovery in supported configurations.
+
+MySQL and MariaDB have different GTID implementations and syntax. Do not assume GTIDs are interchangeable across the two products.
+
+# 3. Binary Log Formats
+
+## 3.1 Available formats
+
+Common binary-log formats are:
+1. Statement-based logging (SBR).
+2. Row-based logging (RBR).
+3. Mixed logging.
+
+Inspect the current setting:
+
+```sql
+SHOW VARIABLES LIKE 'binlog_format';
+```
+
+Defaults and whether a setting can be changed dynamically depend on server release.
+
+## 3.2 Statement-based logging
+
+Records SQL statements that caused data changes.
+
+## 3.3 Row-based logging
+
+Records row changes rather than relying on the replica to execute the original SQL statement.
+
+## 3.4 Mixed logging
+
+Uses statement or row logging according to server rules and statement characteristics.
+
+## 3.5 Format comparison
+
+| Format | What is logged | Main benefit | Main concern |
+|---|---|---|---|
+| Statement | SQL statements | Can be compact for some workloads | Nondeterministic statement behavior |
+| Row | Changed row images | More precise data-change representation | Can produce larger logs |
+| Mixed | Statement or row depending on rules | Balances selected trade-offs | Actual format may vary by statement |
+
+## 3.6 Choose a format
+
+Consider:
+- Replication correctness.
+- Workload characteristics.
+- Data volume.
+- Statement determinism.
+- Compatibility with downstream consumers.
+- Recovery and auditing requirements.
+
+Row-based logging is widely used in modern deployments, but verify defaults and behavior for the actual server release.
+
+# 4. Statement-Based Logging
+
+## 4.1 Overview
+
+Statement-based logging records the SQL statement that changed data.
+
+Example:
+
+```sql
+UPDATE accounts
+SET status = 'ACTIVE'
+WHERE account_id = 1001;
+```
+
+The statement is recorded so that a replica can execute the statement.
+
+## 4.2 Advantages
+
+- Can be compact when a statement changes many rows.
+- Can be easier to inspect as SQL.
+- May reduce log volume for some workloads.
+
+## 4.3 Risks
+
+Statements that depend on nondeterministic values, environment or execution order can be unsafe or produce different results in some replication situations.
+
+Examples of concerns include:
+- Nondeterministic functions.
+- Queries relying on unordered result selection.
+- Environment-dependent behavior.
+- Statements with side effects or version-specific behavior.
+
+The server has rules and warnings for unsafe statement logging, but DBAs must still understand the workload.
+
+## 4.4 Inspect binary log
+
+```bash
+mysqlbinlog mysql-bin.000125
+```
+
+The output may include statement text and metadata.
+
+## 4.5 DBA considerations
+
+- Review warnings about unsafe statements.
+- Test replication with actual application queries.
+- Confirm time-zone and SQL-mode consistency where relevant.
+- Prefer deterministic application SQL.
+- Consider row-based logging where correctness and compatibility require it.
+
+# 5. Row-Based Logging
+
+## 5.1 Overview
+
+Row-based logging records row changes. The binary log contains row events describing inserted, updated or deleted row images.
+
+## 5.2 Advantages
+
+- Avoids many statement nondeterminism issues.
+- Represents the actual row changes made by the source.
+- Often improves replication correctness for complex statements.
+
+## 5.3 Considerations
+
+- Large updates or deletes can create large logs.
+- Row images can increase network and storage usage.
+- Decoding requires table metadata and compatible tools.
+- Minimal, full or other row-image settings affect event content where supported.
+
+## 5.4 Inspect row-image setting
+
+```sql
+SHOW VARIABLES LIKE 'binlog_row_image';
+```
+
+Common MySQL settings include `FULL`, `MINIMAL` and `NOBLOB`; support and behavior should be verified for the target product and release.
+
+## 5.5 Example
+
+```sql
+UPDATE customers
+SET email = 'new@example.com'
+WHERE customer_id = 500;
+```
+
+With row-based logging, the binary log records the row change rather than relying only on replaying this SQL statement.
+
+## 5.6 Row-based log inspection
+
+```bash
+mysqlbinlog --base64-output=DECODE-ROWS -vv mysql-bin.000125
+```
+
+Decoded row events may be shown as pseudo-SQL comments. This is for inspection and is not necessarily directly executable SQL.
+
+# 6. Mixed Logging
+
+## 6.1 Overview
+
+Mixed logging allows the server to use statement-based logging for some statements and row-based logging for others.
+
+## 6.2 Configure
+
+A common configuration pattern is:
+
+```ini
+[mysqld]
+binlog_format = MIXED
+```
+
+Verify exact support and configuration rules for the installed release.
+
+## 6.3 Advantages
+
+- Can reduce log volume for suitable statements.
+- Can use row events for statements that require safer row-based representation.
+
+## 6.4 Limitations
+
+- The actual format can vary by statement.
+- Troubleshooting requires understanding event types.
+- Format selection rules are server-version-specific.
+
+## 6.5 Inspect actual events
+
+```bash
+mysqlbinlog -vv mysql-bin.000125
+```
+
+Do not infer the event format from the configured setting alone.
+
+# 7. Binary Log Rotation
+
+## 7.1 What is binary-log rotation?
+
+Rotation closes the current binary-log file and creates a new one. It allows the server to manage logs as separate sequential files.
+
+## 7.2 Manual rotation
+
+A common administrative command is:
+
+```sql
+FLUSH BINARY LOGS;
+```
+
+Check the exact syntax and privileges for the target release.
+
+## 7.3 Automatic rotation
+
+MySQL-family servers commonly support a binary-log size threshold such as:
+
+```sql
+SHOW VARIABLES LIKE 'max_binlog_size';
+```
+
+The server rotates when the applicable threshold is reached. A transaction may cause a file to exceed the nominal limit because a transaction is not split arbitrarily across binary-log files.
+
+## 7.4 Inspect log list
+
+```sql
+SHOW BINARY LOGS;
+```
+
+## 7.5 Rotation considerations
+
+- Rotation does not itself mean old logs are safe to delete.
+- Replicas may still need earlier logs.
+- PITR may require historical logs.
+- Backup tools may record file and position.
+- Log storage must be monitored.
+
+## 7.6 Rotation and backups
+
+A backup process can use a controlled rotation point to simplify identifying completed files, but coordinate with the backup tool and replication architecture. Do not assume rotation alone makes a backup consistent.
+
+# 8. Binary Log Retention
+
+## 8.1 What is retention?
+
+Retention defines how long binary logs remain available before supported automatic expiration or administrative purging removes them.
+
+## 8.2 Why retention matters
+
+Binary logs may be required by:
+- Replicas that have not yet consumed events.
+- Point-in-time recovery.
+- Backup and migration workflows.
+- Audit or incident investigation policies.
+
+## 8.3 Inspect retention variables
+
+MySQL commonly uses:
+
+```sql
+SHOW VARIABLES LIKE 'binlog_expire_logs_seconds';
+```
+
+MariaDB may expose:
+
+```sql
+SHOW VARIABLES LIKE 'expire_logs_days';
+SHOW VARIABLES LIKE 'binlog_expire_logs_seconds';
+```
+
+Variable availability and precedence vary by release.
+
+## 8.4 Configure retention
+
+Illustrative MySQL configuration:
+
+```ini
+[mysqld]
+binlog_expire_logs_seconds = 604800
+```
+
+This is seven days. It is an example only; set retention according to replica lag, PITR objectives and policy.
+
+## 8.5 Retention calculation
+
+Retention must exceed the longest period for which a replica or recovery workflow may need logs, with operational safety margin.
+
+Example:
+- Maximum expected replica outage: 2 days.
+- Recovery and catch-up allowance: 1 day.
+- PITR requirement: 7 days.
+
+A seven-day setting may be insufficient if the replica outage and PITR windows overlap. Design retention from the combined recovery requirements, not a single number.
+
+## 8.6 Monitor disk impact
+
+```sql
+SHOW BINARY LOGS;
+```
+
+On Linux, check the filesystem containing the binary logs:
+
+```bash
+df -hT
+```
+
+# 9. Binary Log Purging
+
+## 9.1 What is purging?
+
+Purging removes old binary-log files through supported database administration commands.
+
+## 9.2 Purge before a file
+
+Illustrative syntax:
+
+```sql
+PURGE BINARY LOGS TO 'mysql-bin.000125';
+```
+
+This removes earlier logs while retaining the named file and later logs, subject to server rules.
+
+## 9.3 Purge before a date
+
+```sql
+PURGE BINARY LOGS BEFORE '2026-12-01 00:00:00';
+```
+
+Verify syntax and time interpretation for the server release.
+
+## 9.4 Critical checks before purging
+
+- Confirm all replicas have consumed the logs.
+- Confirm no replica is disconnected and still depends on them.
+- Confirm the required PITR window is preserved.
+- Confirm backups have the required coordinates.
+- Confirm external consumers no longer need the files.
+- Confirm retention and legal requirements.
+
+## 9.5 Never delete binary logs manually
+
+Do not use `rm` to delete binary-log files or edit the index file. This can desynchronize the server's internal log index and cause replication or startup problems.
+
+## 9.6 Purge incident procedure
+
+1. Check `SHOW BINARY LOGS`.
+2. Review replica status and executed coordinates.
+3. Review backup and PITR requirements.
+4. Identify the oldest safe file.
+5. Use the supported purge command.
+6. Verify the remaining list.
+7. Check replica and database health.
+
+# 10. Relay Logs
+
+## 10.1 What are relay logs?
+
+Relay logs are files written by a replication replica after it receives binary-log events from its source. The replica's applier processes those events.
+
+## 10.2 Replication flow
+
+```text
++-------------------+
+| Source Database   |
+| Binary Log        |
++---------+---------+
+          |
+      Replication
+       Receiver
+          |
++---------v---------+
+| Replica Relay Log |
++---------+---------+
+          |
+      Applier
+          |
++---------v---------+
+| Replica Database  |
++-------------------+
+```
+
+MySQL and MariaDB use different terminology and replication implementations in some releases. The diagram shows the general asynchronous replication model.
+
+## 10.3 Relay-log files
+
+A replica may have files similar to:
+
+```text
+replica-relay-bin.000001
+replica-relay-bin.000002
+replica-relay-bin.index
+```
+
+Names depend on configuration.
+
+## 10.4 Inspect relay-log settings
+
+```sql
+SHOW VARIABLES LIKE 'relay_log%';
+SHOW VARIABLES LIKE 'relay_log_purge';
+SHOW VARIABLES LIKE 'relay_log_recovery';
+```
+
+## 10.5 Inspect replica status
+
+MySQL versions commonly provide:
+
+```sql
+SHOW REPLICA STATUS\G
+```
+
+Older releases may use `SHOW SLAVE STATUS`. MariaDB commonly uses `SHOW REPLICA STATUS` or legacy terminology depending on version.
+
+Use the command supported by the exact release.
+
+## 10.6 Relay-log purge
+
+Relay-log cleanup is normally managed by the replication server. Avoid manual deletion.
+
+## 10.7 Relay-log recovery
+
+Relay-log recovery settings can affect startup behavior after a replica crash. Understand the exact release semantics and replication metadata repository before changing them.
+
+## 10.8 Relay-log disk growth
+
+Possible causes:
+- Replica applier stopped.
+- Source is generating events faster than replica can apply.
+- Long-running transactions.
+- SQL thread or worker errors.
+- Network or receiver problems.
+- Large row-based transactions.
+
+Check both receiver and applier status, not only whether the I/O connection is running.
+
+# 11. Redo Log Architecture
+
+## 11.1 What is an InnoDB redo log?
+
+Redo logs record changes required to recover InnoDB pages after a crash. They support write-ahead logging so that recovery can replay changes that were committed or otherwise need to be resolved after restart.
+
+Redo logs are not SQL statements and are not used as the normal replication event stream.
+
+## 11.2 Redo log role
+
+```text
+Transaction modifies data
+          |
+     Buffer Pool
+          |
+     Redo Records
+          |
+      Redo Log
+          |
+   Data pages flushed
+          |
+    Checkpoint advances
+```
+
+This is a conceptual sequence. Actual internal implementation differs by release.
+
+## 11.3 Write-ahead logging
+
+The write-ahead logging principle requires the relevant redo information to be durable before the corresponding modified data page is considered safely written according to InnoDB's recovery rules.
+
+## 11.4 Redo and crash recovery
+
+At startup after an unclean shutdown, InnoDB uses redo information to bring data pages to a consistent recovery state, then handles incomplete transactions using undo information as required.
+
+## 11.5 Inspect redo-related variables
+
+```sql
+SHOW VARIABLES LIKE 'innodb%log%';
+```
+
+Depending on version, relevant variables may include:
+- `innodb_redo_log_capacity`
+- `innodb_log_file_size`
+- `innodb_log_files_in_group`
+- Other product-specific redo controls.
+
+Do not assume all variables apply to all releases.
+
+## 11.6 Redo capacity
+
+Redo capacity affects checkpoint behavior and the amount of redo that can be retained. Too little capacity for a write-intensive workload can increase checkpoint pressure; more capacity does not fix slow storage or poor workload design.
+
+## 11.7 Redo operational safety
+
+- Never delete active redo files.
+- Never rename redo files manually.
+- Do not copy live redo files as a standalone backup.
+- Use supported configuration and upgrade procedures.
+- Preserve error logs during recovery incidents.
+
+# 12. Undo Log Architecture
+
+## 12.1 What is undo information?
+
+Undo information stores the prior state needed for transaction rollback and consistent reads.
+
+It supports:
+- Rollback of uncommitted changes.
+- MVCC consistent reads.
+- Reconstruction of older row versions.
+- Transaction recovery.
+
+## 12.2 Undo and MVCC
+
+A transaction may need to read a row version that existed before another transaction modified it. Undo information allows InnoDB to reconstruct the required older version while preserving isolation semantics.
+
+## 12.3 Undo and purge
+
+When no active transaction needs an old row version, purge can remove obsolete undo information.
+
+Long-running transactions and read views can delay purge and contribute to undo growth.
+
+## 12.4 Inspect active transactions
+
+```sql
+SELECT *
+FROM information_schema.innodb_trx;
+```
+
+## 12.5 Inspect InnoDB status
+
+```sql
+SHOW ENGINE INNODB STATUS\G
+```
+
+Review transaction, history-list and purge-related information where exposed by the release.
+
+## 12.6 Undo tablespaces
+
+Undo information may be stored in dedicated undo tablespaces or other configured locations depending on product and version.
+
+Inspect supported variables:
+
+```sql
+SHOW VARIABLES LIKE '%undo%';
+```
+
+## 12.7 Undo troubleshooting
+
+Investigate:
+- Long-running transactions.
+- Idle sessions with open transactions.
+- Large updates and deletes.
+- Purge progress.
+- History-list growth.
+- Workload spikes.
+- Undo configuration.
+
+Never remove undo files manually.
+
+# 13. Transaction Log Management
+
+## 13.1 Understand the log types
+
+| Log type | Main purpose | Typical management |
+|---|---|---|
+| Binary log | Replication and PITR | Retention, archive and supported purge |
+| Relay log | Events received by replica | Replication-managed cleanup |
+| InnoDB redo | Crash recovery | InnoDB-managed lifecycle and supported configuration |
+| Undo information | Rollback and MVCC | InnoDB-managed lifecycle and purge |
+
+## 13.2 Transaction commit and logs
+
+A transaction commit coordinates storage-engine changes and binary-log events. The exact ordering, synchronization and crash guarantees depend on server implementation and configuration.
+
+## 13.3 Durability settings
+
+Inspect:
+
+```sql
+SHOW VARIABLES LIKE 'sync_binlog';
+SHOW VARIABLES LIKE 'innodb_flush_log_at_trx_commit';
+```
+
+Common MySQL guidance for strong durability often uses `sync_binlog=1` and `innodb_flush_log_at_trx_commit=1`, but the appropriate setting must be selected against the server version, hardware, latency and business requirements.
+
+Do not change these values without a documented durability decision.
+
+## 13.4 Transaction size
+
+Large transactions can:
+- Generate large binary-log events.
+- Increase undo requirements.
+- Hold locks longer.
+- Increase replica apply time.
+- Cause longer recovery and rollback work.
+
+Prefer appropriately sized transactions for bulk operations, while preserving application correctness.
+
+## 13.5 DDL considerations
+
+DDL can be logged and replicated. Some DDL operations have special transaction and metadata-lock behavior. Coordinate schema changes with backup and replication operations.
+
+# 14. Log Monitoring
+
+## 14.1 Monitoring objectives
+
+Monitor:
+- Binary-log generation rate.
+- Number and size of binary-log files.
+- Filesystem capacity and inode usage.
+- Log retention and purge progress.
+- Replica receive and apply progress.
+- Relay-log size.
+- Redo activity and checkpoint pressure.
+- Long-running transactions and undo growth.
+- Errors and recovery events.
+
+## 14.2 Binary-log inventory
+
+```sql
+SHOW BINARY LOGS;
+SHOW VARIABLES LIKE 'log_bin_basename';
+SHOW VARIABLES LIKE 'log_bin_index';
+```
+
+## 14.3 Calculate total listed binary-log size
+
+The following query uses `SHOW BINARY LOGS` output directly in the client. A monitoring system can collect the file sizes and calculate totals.
+
+```sql
+SHOW BINARY LOGS;
+```
+
+Use a script or monitoring exporter to sum the returned `File_size` values. Avoid relying on a hard-coded log path.
+
+## 14.4 Filesystem monitoring
+
+```bash
+df -hT
+df -i
+```
+
+Find large files under the actual configured log directory:
+
+```bash
+sudo du -xhd1 /var/lib/mysql 2>/dev/null | sort -h
+```
+
+Replace the example path with the actual data directory.
+
+## 14.5 Monitor replica status
+
+MySQL:
+
+```sql
+SHOW REPLICA STATUS\G
+```
+
+MariaDB:
+
+```sql
+SHOW REPLICA STATUS\G
+```
+
+On older versions, legacy command names may be required. Review:
+- Receiver/I/O thread status.
+- Applier/SQL thread status.
+- Last I/O error.
+- Last SQL error.
+- Retrieved and executed coordinates.
+- GTID state.
+- Lag indicators.
+
+A lag field alone is not sufficient to prove replication health.
+
+## 14.6 Monitor active transactions
+
+```sql
+SELECT
+    trx_id,
+    trx_state,
+    trx_started,
+    trx_mysql_thread_id,
+    trx_rows_modified
+FROM information_schema.innodb_trx
+ORDER BY trx_started;
+```
+
+Column availability can vary by release.
+
+## 14.7 InnoDB status
+
+```sql
+SHOW ENGINE INNODB STATUS\G
+```
+
+Use it to review transactions, locks, deadlocks, I/O and log-related diagnostics.
+
+## 14.8 Alert examples
+
+Set environment-specific alerts for:
+- Binary-log filesystem above threshold.
+- Rapid log growth.
+- Replica receiver or applier stopped.
+- Replica lag above service objective.
+- Relay-log growth.
+- Long-running transactions.
+- Undo/history-list pressure.
+- Repeated database recovery or log errors.
+
+Thresholds should be based on actual workload and recovery requirements.
+
+# 15. Log Recovery
+
+## 15.1 Binary logs and PITR
+
+Binary logs can be replayed after restoring a base backup to recover to a selected point in time.
+
+Requirements:
+- Valid base backup.
+- Complete required binary logs.
+- Correct file/position or GTID metadata.
+- Correct event order.
+- Compatible server and client tools.
+
+## 15.2 Inspect binary logs
+
+```bash
+mysqlbinlog mysql-bin.000125
+```
+
+For row-based events:
+
+```bash
+mysqlbinlog --base64-output=DECODE-ROWS -vv mysql-bin.000125
+```
+
+## 15.3 Replay logs
+
+A simplified example:
+
+```bash
+mysqlbinlog mysql-bin.000125 mysql-bin.000126 | mysql
+```
+
+Use the proper client and log set for the target server. Do not replay logs blindly on production.
+
+## 15.4 Recover to a time
+
+Illustrative command:
+
+```bash
+mysqlbinlog \
+  --stop-datetime="2026-12-20 10:30:00" \
+  mysql-bin.000125 mysql-bin.000126 \
+  | mysql
+```
+
+Ensure the time zone and event interpretation are correct. For critical recovery, test the command against a copy and use precise event positions or GTID-aware procedures as appropriate.
+
+## 15.5 Relay-log recovery
+
+Relay logs are normally managed by the replica. After a crash or corruption, follow the server-version-specific relay-log recovery procedure and verify replication metadata.
+
+Do not manually delete relay logs as an initial troubleshooting action.
+
+## 15.6 Redo recovery
+
+InnoDB performs redo recovery during startup after an unclean shutdown. Review the database error log and allow recovery to complete unless the vendor documentation directs otherwise.
+
+Do not delete or replace redo files to force startup.
+
+## 15.7 Undo recovery
+
+InnoDB uses undo information to roll back incomplete transactions and support consistent state. Preserve undo storage and follow supported recovery procedures.
+
+## 15.8 Recovery documentation
+
+Record:
+- Incident time.
+- Source backup.
+- Log files used.
+- Starting coordinates.
+- Recovery target.
+- Replay command and filters.
+- Final coordinates.
+- Validation results.
+- Any missing log interval.
+
+# 16. Binary Log Troubleshooting
+
+## 16.1 Binary logging is disabled
+
+Check:
+
+```sql
+SHOW VARIABLES LIKE 'log_bin';
+SHOW VARIABLES LIKE 'server_id';
+```
+
+Possible causes:
+- `log_bin` not configured.
+- Startup configuration not loaded.
+- Server started with a conflicting option.
+- Configuration file syntax or path issue.
+
+Review startup logs and the active configuration. Enabling binary logging may require a restart.
+
+## 16.2 Binary logs consume too much disk
+
+Investigate:
+- Retention setting.
+- Replica lag or disconnection.
+- PITR retention requirement.
+- Backup archive status.
+- Binary-log generation rate.
+- Log filesystem capacity.
+
+Do not delete files manually. Purge only after verifying every dependency.
+
+## 16.3 Replica reports missing binary log
+
+Possible causes:
+- Required source log was purged.
+- Retention was too short.
+- Replica was offline beyond retention.
+- Log archive is incomplete.
+- Replication metadata points to an unavailable file.
+
+Recovery may require restoring missing logs from a protected archive or rebuilding the replica from a new backup. Do not guess a new position.
+
+## 16.4 Binary-log index inconsistency
+
+Symptoms may include missing-file or index-related errors.
+
+Actions:
+1. Preserve the data directory and logs.
+2. Capture database error logs.
+3. Check configured log basename and index path.
+4. Check file ownership and filesystem state.
+5. Follow vendor recovery instructions.
+
+Do not edit the index file casually.
+
+## 16.5 Relay logs grow continuously
+
+Investigate:
+- Applier stopped or failing.
+- Long-running transactions.
+- Slow replica storage.
+- Large row events.
+- Replication worker errors.
+- Source event rate.
+- Network and receiver health.
+
+## 16.6 Replica I/O thread stopped
+
+Check:
+- Network connectivity.
+- Source availability.
+- Replication credentials.
+- TLS configuration.
+- Source host and port.
+- Source binary-log availability.
+- Last I/O error.
+
+Do not reset replication metadata without a recovery plan.
+
+## 16.7 Replica SQL/applier thread stopped
+
+Check:
+- Last SQL error.
+- Conflicting local writes.
+- Schema differences.
+- Missing objects.
+- Data inconsistency.
+- Unsupported statements or functions.
+- Worker-specific errors in parallel replication.
+
+Resolve the root cause before restarting the applier.
+
+## 16.8 Unexpectedly large binary logs
+
+Possible causes:
+- Large batch updates or deletes.
+- Row-based logging of many changed rows.
+- Large BLOB or TEXT values.
+- Bulk data loads.
+- High write volume.
+- Transaction bursts.
+
+Identify the workload and evaluate transaction sizing, logging format, retention and storage capacity. Do not disable logging to solve a capacity incident without assessing replication and PITR impact.
+
+## 16.9 Redo log pressure
+
+Investigate:
+- Write throughput.
+- Checkpoint progress.
+- Dirty-page flushing.
+- Storage latency.
+- Redo capacity.
+- Large transactions.
+
+Use InnoDB status and version-specific metrics. Do not manipulate redo files.
+
+## 16.10 Undo growth
+
+Investigate:
+- Long-running transactions.
+- Idle open transactions.
+- Purge lag.
+- Large DML.
+- Long consistent-read snapshots.
+
+Resolve application transaction problems carefully. Killing sessions can trigger expensive rollbacks.
+
+## 16.11 Database fails during log recovery
+
+Actions:
+1. Preserve all database files.
+2. Capture the complete error log.
+3. Check filesystem and device health.
+4. Confirm required mounts are present.
+5. Avoid repeated destructive startup attempts.
+6. Check the exact server version and documented recovery procedure.
+7. Restore from a verified backup if required.
+
+Never delete redo, undo or tablespace files to bypass recovery.
+
+---
+
+# Practical DBA Labs
+
+Use a disposable MySQL or MariaDB environment. Keep production binary logs and data files untouched.
+
+## Lab 1 – Check binary-log status
+
+Inspect `log_bin`, basename, index and current log list.
+
+**Expected outcome:** Document the active binary-log configuration.
+
+## Lab 2 – Enable binary logging
+
+Enable binary logging on a disposable server with a unique server ID, restart safely and verify the result.
+
+**Expected outcome:** A working binary-log configuration.
+
+## Lab 3 – Inspect binary-log events
+
+Create a test database, table and a few rows. Inspect the generated log using `mysqlbinlog`.
+
+**Expected outcome:** Recognize DDL, DML and transaction events.
+
+## Lab 4 – Compare statement and row formats
+
+In a lab environment, execute controlled DML under statement-based and row-based formats, then inspect the logs.
+
+**Expected outcome:** Understand the difference between statement and row events.
+
+## Lab 5 – Inspect mixed format
+
+Configure mixed logging in a disposable server and inspect actual event types.
+
+**Expected outcome:** Confirm that configured mixed mode does not mean every event has the same format.
+
+## Lab 6 – Rotate binary logs
+
+Run `FLUSH BINARY LOGS` and inspect the new file list.
+
+**Expected outcome:** Understand log rotation and index updates.
+
+## Lab 7 – Review retention
+
+Inspect the applicable retention variables and calculate a retention period from replica and PITR requirements.
+
+**Expected outcome:** A documented retention decision.
+
+## Lab 8 – Purge old logs safely
+
+On a disposable instance, create multiple log files, confirm no replica or recovery dependency exists, and use the supported purge command.
+
+**Expected outcome:** Safe binary-log purging.
+
+## Lab 9 – Inspect relay logs
+
+Configure a test replica and inspect relay-log configuration and status.
+
+**Expected outcome:** Understand receiver and applier flow.
+
+## Lab 10 – Observe replica lag
+
+Generate controlled writes and observe replica receive/apply progress.
+
+**Expected outcome:** Identify indicators of replication lag.
+
+## Lab 11 – Inspect redo configuration
+
+Query redo-related variables and review `SHOW ENGINE INNODB STATUS`.
+
+**Expected outcome:** Record version-specific redo settings.
+
+## Lab 12 – Observe undo and active transactions
+
+Open a controlled transaction and inspect `information_schema.innodb_trx`.
+
+**Expected outcome:** Connect active transactions with undo requirements.
+
+## Lab 13 – Monitor filesystem growth
+
+Generate a small test workload and compare binary-log list sizes and filesystem usage.
+
+**Expected outcome:** Understand log growth monitoring.
+
+## Lab 14 – Point-in-time recovery
+
+Restore a test backup and replay binary logs to a selected point before a controlled data change.
+
+**Expected outcome:** Demonstrate a tested PITR process.
+
+## Lab 15 – Simulate a missing source log
+
+In a disposable replication environment, study the error produced when a replica requests a log that is no longer available. Rebuild or recover using a documented process.
+
+**Expected outcome:** Understand missing-log recovery options.
+
+## Lab 16 – Build a log troubleshooting runbook
+
+Document procedures for disk growth, stopped replication, missing logs, redo pressure and undo growth.
+
+**Expected outcome:** A safe operational runbook.
+
+---
+
+# Production DBA Checklist
+
+## Binary logging
+
+- [ ] Binary logging enabled where required.
+- [ ] Unique server ID configured.
+- [ ] Log format selected and documented.
+- [ ] Binary-log location documented.
+- [ ] Rotation behavior understood.
+- [ ] Retention matches replica and PITR requirements.
+- [ ] Purging uses supported commands only.
+- [ ] Binary logs archived when required.
+
+## Replication logs
+
+- [ ] Relay-log path and naming documented.
+- [ ] Receiver and applier health monitored.
+- [ ] Replica lag monitored.
+- [ ] Required source logs protected.
+- [ ] Relay-log cleanup left to supported server management.
+- [ ] Replication recovery procedures tested.
+
+## InnoDB transaction logs
+
+- [ ] Redo settings documented.
+- [ ] Redo pressure monitored.
+- [ ] Undo growth monitored.
+- [ ] Long-running transactions reviewed.
+- [ ] Durability settings approved.
+- [ ] No manual redo or undo file manipulation.
+
+## Recovery
+
+- [ ] Base backups available.
+- [ ] Binary-log chain complete.
+- [ ] Backup coordinates recorded.
+- [ ] PITR procedure tested.
+- [ ] Recovery target and time zone verified.
+- [ ] Restore validation documented.
+- [ ] Error logs preserved during incidents.
+
+## Capacity and security
+
+- [ ] Log filesystem monitored.
+- [ ] Growth alerts configured.
+- [ ] Retention and purge policy approved.
+- [ ] Log access restricted.
+- [ ] Sensitive log content protected.
+- [ ] Off-host log archive protected where required.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What is binary logging?
+
+Binary logging records database events used primarily for replication and point-in-time recovery.
+
+## 2. Is a binary log the same as an InnoDB redo log?
+
+No. Binary logs record server-level events for replication and PITR. Redo logs support InnoDB crash recovery.
+
+## 3. What are the three common binary-log formats?
+
+Statement-based, row-based and mixed.
+
+## 4. What is statement-based logging?
+
+It records SQL statements that modify data.
+
+## 5. What is row-based logging?
+
+It records row changes rather than relying on the replica to execute the original statement.
+
+## 6. What is mixed logging?
+
+It allows the server to choose statement or row logging according to server rules and statement characteristics.
+
+## 7. Which format is more resistant to statement nondeterminism?
+
+Row-based logging generally avoids many statement nondeterminism problems because it records the row changes.
+
+## 8. What is binary-log rotation?
+
+Closing the current binary-log file and creating a new sequential file.
+
+## 9. How can you rotate binary logs manually?
+
+Use the supported command, commonly `FLUSH BINARY LOGS`, after verifying release syntax and privileges.
+
+## 10. What is binary-log retention?
+
+The period for which binary logs are preserved before supported automatic expiration or purging.
+
+## 11. Why should binary logs not be purged too early?
+
+Replicas may need them to catch up, and PITR may require them to recover to a historical point.
+
+## 12. How do you purge binary logs safely?
+
+Check replica positions and recovery requirements, identify the oldest safe file, then use the supported `PURGE BINARY LOGS` command.
+
+## 13. Can binary-log files be deleted with Linux `rm`?
+
+No. Manual deletion can desynchronize the server's log index and break replication or recovery.
+
+## 14. What is a relay log?
+
+A file on a replication replica that stores events received from the source before they are applied.
+
+## 15. What are the two main replication processes?
+
+The receiver/I/O process fetches source events, and the applier/SQL process executes them. Terminology differs by version.
+
+## 16. Why can relay logs grow?
+
+The applier may be stopped, slow or blocked while the receiver continues fetching events.
+
+## 17. What is redo logging?
+
+InnoDB's mechanism for recording changes needed to recover data pages after a crash.
+
+## 18. What is undo logging?
+
+The mechanism that stores prior row information for rollback and MVCC consistent reads.
+
+## 19. What is the relationship between redo and undo?
+
+Redo supports recovery of changes to pages; undo supports rollback and reconstruction of older row versions.
+
+## 20. What is write-ahead logging?
+
+A principle that relevant log information must be written durably before associated modified data pages are considered safely written under the recovery rules.
+
+## 21. What is `sync_binlog`?
+
+A setting that controls binary-log synchronization behavior. Its value affects durability and performance trade-offs.
+
+## 22. What is `innodb_flush_log_at_trx_commit`?
+
+An InnoDB setting that controls redo-log flushing behavior at transaction commit and affects durability/performance trade-offs.
+
+## 23. What is GTID?
+
+A Global Transaction Identifier used to identify transactions and support replication positioning in supported configurations.
+
+## 24. Are MySQL and MariaDB GTIDs identical?
+
+No. They use different GTID implementations and syntax.
+
+## 25. What is a binary-log coordinate?
+
+A binary-log file name and byte position identifying a point in the event stream.
+
+## 26. What is point-in-time recovery?
+
+Restoring a backup and replaying binary-log events to a selected point.
+
+## 27. What is `mysqlbinlog`?
+
+A utility for reading, decoding and processing MySQL-family binary-log files, with product/version-specific behavior.
+
+## 28. Why can row-based logs become large?
+
+Large updates, deletes, bulk changes and row images can generate many row events.
+
+## 29. What causes missing binary-log errors on a replica?
+
+The replica may request a file that was purged, deleted, lost or is otherwise unavailable.
+
+## 30. What should be done if a required binary log is missing?
+
+Check protected archives and recovery options. If unavailable, rebuild the replica from a valid backup and correct recovery position rather than guessing coordinates.
+
+## 31. Why can undo tablespaces grow?
+
+Long-running transactions and read views can prevent purge from removing older row versions.
+
+## 32. Does a long-running transaction affect replication?
+
+It can affect source workload and recovery behavior; large or long transactions can also delay replica application and contribute to lag.
+
+## 33. Why should redo files not be deleted manually?
+
+They are essential to InnoDB crash recovery. Removing them can cause data loss or prevent startup.
+
+## 34. How do you monitor binary-log disk usage?
+
+Inspect `SHOW BINARY LOGS`, monitor the log filesystem with operating-system tools and track growth over time.
+
+## 35. What is the safest way to troubleshoot log growth?
+
+Identify the log type and dependency, check replication and PITR requirements, inspect workload and filesystem usage, then use supported lifecycle controls.
+
+---
+
+# Recommended Learning Sequence
+
+1. Understand binary logging and its role.
+2. Study binary-log architecture and transaction events.
+3. Compare statement, row and mixed formats.
+4. Practice reading binary logs with `mysqlbinlog`.
+5. Learn rotation and retention.
+6. Practice safe binary-log purging.
+7. Understand relay logs and replication receiver/applier flow.
+8. Study InnoDB redo architecture.
+9. Study undo, MVCC and purge.
+10. Understand transaction durability settings.
+11. Build monitoring for logs and filesystems.
+12. Practice log-based recovery and PITR.
+13. Troubleshoot missing logs, relay growth and redo/undo pressure.
+
+# Official Documentation and References
+
+## MySQL
+
+- [MySQL Reference Manual](https://dev.mysql.com/doc/refman/en/)
+- [Binary Log](https://dev.mysql.com/doc/refman/en/binary-log.html)
+- [Binary Log Formats](https://dev.mysql.com/doc/refman/en/binary-log-formats.html)
+- [mysqlbinlog Utility](https://dev.mysql.com/doc/refman/en/mysqlbinlog.html)
+- [Purging Binary Log Files](https://dev.mysql.com/doc/refman/en/purge-binary-logs.html)
+- [Replication Relay and Status](https://dev.mysql.com/doc/refman/en/replication.html)
+- [InnoDB Redo Log](https://dev.mysql.com/doc/refman/en/innodb-redo-log.html)
+- [InnoDB Undo Logs](https://dev.mysql.com/doc/refman/en/innodb-undo-logs.html)
+- [InnoDB Parameters](https://dev.mysql.com/doc/refman/en/innodb-parameters.html)
+
+## MariaDB
+
+- [MariaDB Server Documentation](https://mariadb.com/docs/server/)
+- [Binary Log](https://mariadb.com/docs/server/server-management/server-monitoring-logs/binary-log/)
+- [Binary Log Formats](https://mariadb.com/docs/server/server-management/server-monitoring-logs/binary-log/binary-log-formats/)
+- [mysqlbinlog / mariadb-binlog](https://mariadb.com/docs/server/clients-and-utilities/logging-tools/mariadb-binlog/)
+- [PURGE BINARY LOGS](https://mariadb.com/docs/server/reference/sql-statements/administrative-sql-statements/purge-binary-logs/)
+- [Replication](https://mariadb.com/docs/server/ha-and-performance/standard-replication/)
+- [InnoDB](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/)
+
+---
+
+**Module 08 complete – Binary Logs and Transaction Logs.**
+
+Next recommended module: **Module 09 – Replication and High Availability**, covering source/replica architecture, replication setup, GTID, replication filters, semi-synchronous replication, lag monitoring, failover and recovery.

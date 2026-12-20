@@ -1,0 +1,360 @@
+---
+title: Module 15.1 – AI Application Architecture and Backend Development
+description: Learn AI application architecture, Python backend design, REST APIs, FastAPI and Pydantic.
+sidebar_position: 1
+---
+
+# AI Application Architecture and Backend Development
+
+## 1. Learning objectives
+
+By the end of this lesson, you should be able to:
+
+- Explain the main layers of an AI application.
+- Design a backend service around model and business capabilities.
+- Understand the role of Python, FastAPI and Pydantic.
+- Design REST endpoints for AI features.
+- Separate API, service, model and data-access responsibilities.
+- Build a basic backend project structure.
+
+## 2. What is an AI application?
+
+An AI application combines conventional software engineering with one or more AI capabilities. The AI model may generate text, classify information, extract structured data, interpret images or help users search a knowledge base.
+
+A production AI application commonly includes:
+
+- A frontend.
+- An API backend.
+- Authentication and authorization.
+- Model provider or self-hosted inference service.
+- Business logic.
+- Database and cache.
+- File and document processing.
+- Background workers.
+- Logging, metrics and tracing.
+
+The model is one component, not the whole application.
+
+## 3. High-level architecture
+
+```text
+Browser / Mobile client
+          |
+          v
+     Frontend UI
+          |
+          v
+     API Gateway
+          |
+          v
+     FastAPI backend
+      /    |      \
+     /     |       \
+    v      v        v
+ Model   Business  Auth / Policy
+ API     Services
+          |
+    +-----+-------+
+    |      |      |
+    v      v      v
+ Postgres Redis ClickHouse
+    |
+    v
+File / Object Storage
+
+Background queue ---> Worker ---> Model / Document services
+```
+
+Responsibilities should be explicit. The frontend should not contain provider secrets. The backend should enforce access rules and validate all requests.
+
+## 4. Application architecture patterns
+
+### Monolithic application
+
+A single deployable service contains API routes, business logic and integrations. This can be a sensible starting point for a small team.
+
+### Modular monolith
+
+A single deployable application has clearly separated modules, such as authentication, conversations, model integration and document processing.
+
+### Microservices
+
+Independent services are deployed separately. This can help when components have different scaling or ownership needs, but introduces network, deployment and operational complexity.
+
+Start with the simplest architecture that satisfies the requirements.
+
+## 5. Python backend
+
+Python is widely used for AI application backends because it has mature libraries for model APIs, data processing, retrieval, evaluation and machine learning.
+
+Important areas to learn:
+
+- Modules and packages.
+- Type hints.
+- Classes and data models.
+- Exceptions.
+- Context managers.
+- Async and await.
+- HTTP clients.
+- Environment configuration.
+- Logging and testing.
+- Dependency management.
+
+Use a supported Python version and pin dependencies for repeatable deployments.
+
+## 6. FastAPI
+
+FastAPI is a Python framework for building APIs using type hints and Pydantic-based validation.
+
+It provides:
+
+- Path operations.
+- Request validation.
+- Response models.
+- Dependency injection.
+- OpenAPI documentation.
+- Async endpoint support.
+
+Install in a virtual environment:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install fastapi uvicorn
+```
+
+On Windows PowerShell:
+
+```powershell
+.venv\Scripts\Activate.ps1
+python -m pip install fastapi uvicorn
+```
+
+## 7. Your first API
+
+Create `main.py`:
+
+```python
+from fastapi import FastAPI
+from pydantic import BaseModel, Field
+
+app = FastAPI(title="AI Application API")
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=8000)
+
+class ChatResponse(BaseModel):
+    reply: str
+    request_id: str
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+@app.post("/api/v1/chat", response_model=ChatResponse)
+async def chat(request: ChatRequest):
+    # Replace this placeholder with a model service call.
+    return ChatResponse(
+        reply=f"Received: {request.message}",
+        request_id="demo-001"
+    )
+```
+
+Run:
+
+```bash
+uvicorn main:app --reload
+```
+
+Open:
+
+- `http://127.0.0.1:8000/health`
+- `http://127.0.0.1:8000/docs`
+
+The example is a backend skeleton. It does not call an AI model yet.
+
+## 8. REST API development
+
+REST APIs expose resources and operations through HTTP.
+
+Common methods:
+
+| Method | Purpose | Example |
+|---|---|---|
+| GET | Read a resource | `GET /conversations` |
+| POST | Create or process | `POST /chat` |
+| PUT | Replace a resource | `PUT /conversations/123` |
+| PATCH | Partially update | `PATCH /conversations/123` |
+| DELETE | Delete a resource | `DELETE /conversations/123` |
+
+Use resource-oriented names and version public APIs when compatibility matters.
+
+Example endpoint design:
+
+```text
+POST   /api/v1/chat
+POST   /api/v1/conversations
+GET    /api/v1/conversations/{id}
+GET    /api/v1/conversations/{id}/messages
+DELETE /api/v1/conversations/{id}
+POST   /api/v1/files
+GET    /api/v1/jobs/{job_id}
+```
+
+## 9. Request and response models
+
+Use Pydantic to validate incoming data and define response contracts.
+
+```python
+from pydantic import BaseModel, Field
+
+class MessageInput(BaseModel):
+    content: str = Field(min_length=1, max_length=8000)
+    conversation_id: str | None = None
+
+class MessageOutput(BaseModel):
+    message_id: str
+    conversation_id: str
+    status: str
+```
+
+Do not assume validation proves authorization. A syntactically valid conversation ID may still belong to another user.
+
+## 10. API error design
+
+Return predictable error responses.
+
+Common HTTP status codes:
+
+- `200`: request completed.
+- `201`: resource created.
+- `202`: request accepted for asynchronous processing.
+- `400`: invalid request.
+- `401`: authentication required.
+- `403`: authenticated but not permitted.
+- `404`: resource not found or not visible.
+- `409`: state conflict.
+- `413`: upload too large.
+- `422`: schema validation failure.
+- `429`: rate limit exceeded.
+- `500`: unexpected server error.
+- `503`: dependent service unavailable.
+
+Do not expose stack traces, tokens, provider credentials or internal exception details to clients.
+
+## 11. Recommended project structure
+
+```text
+ai_app/
+├── app/
+│   ├── main.py
+│   ├── api/
+│   │   └── routes/
+│   ├── schemas/
+│   ├── services/
+│   │   ├── model_service.py
+│   │   └── conversation_service.py
+│   ├── repositories/
+│   ├── core/
+│   │   ├── config.py
+│   │   └── security.py
+│   └── workers/
+├── tests/
+├── migrations/
+├── pyproject.toml
+├── .env.example
+└── README.md
+```
+
+Keep route handlers thin. Put model calls in a service layer, persistence in repositories and configuration in a central module.
+
+## 12. Configuration management
+
+Do not hardcode API keys, database passwords or signing secrets.
+
+Use environment variables or a managed secret store.
+
+Example `.env.example`:
+
+```dotenv
+APP_ENV=development
+DATABASE_URL=postgresql://app_user:change_me@localhost:5432/ai_app
+REDIS_URL=redis://localhost:6379/0
+MODEL_API_KEY=replace_with_secret
+```
+
+The example file must contain placeholders, not real secrets. Add local `.env` files to `.gitignore`.
+
+## 13. Async backend basics
+
+Use asynchronous endpoints when the libraries involved support non-blocking I/O.
+
+```python
+import httpx
+
+async def fetch_status(url: str):
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        response = await client.get(url)
+        response.raise_for_status()
+        return response.json()
+```
+
+Do not call blocking libraries directly inside an async endpoint if they can stall the event loop. Use an async client or move blocking work to a suitable worker.
+
+## 14. Practical lab
+
+Build a small AI backend skeleton:
+
+1. Create a Python virtual environment.
+2. Install FastAPI and Uvicorn.
+3. Add `/health`.
+4. Add a validated `/api/v1/chat` endpoint.
+5. Add request and response models.
+6. Add consistent error responses.
+7. Separate route and service code.
+8. Add environment-based configuration.
+9. Add unit tests.
+10. Document the API using OpenAPI.
+
+## 15. Troubleshooting
+
+| Problem | Likely cause | Action |
+|---|---|---|
+| Import error | Wrong environment or module path | Activate the correct virtual environment |
+| 422 response | Request schema mismatch | Inspect validation details |
+| API hangs | Blocking call in async path | Use async I/O or a worker |
+| CORS failure | Browser origin not allowed | Configure exact trusted origins |
+| Secret missing | Environment not loaded | Check runtime configuration |
+| Unexpected 500 | Unhandled exception | Inspect server logs with request ID |
+
+## 16. Knowledge check
+
+1. What are the main layers of an AI application?
+2. Why should model calls be placed in a service layer?
+3. What is FastAPI?
+4. What does Pydantic validate?
+5. How do `401` and `403` differ?
+6. When should an API return `202`?
+7. Why use API versioning?
+8. Why should secrets not be stored in source code?
+9. What is the risk of blocking I/O in an async endpoint?
+10. Why keep route handlers thin?
+
+## 17. Lesson checklist
+
+- [ ] Explain AI application architecture.
+- [ ] Create a Python backend project.
+- [ ] Build FastAPI endpoints.
+- [ ] Define Pydantic schemas.
+- [ ] Design REST resources.
+- [ ] Handle API errors.
+- [ ] Separate routes, services and repositories.
+- [ ] Configure secrets safely.
+- [ ] Understand async I/O.
+
+## 18. References
+
+- [Python documentation](https://docs.python.org/3/)
+- [FastAPI documentation](https://fastapi.tiangolo.com/)
+- [Pydantic documentation](https://docs.pydantic.dev/)
+- [HTTP Semantics – RFC 9110](https://www.rfc-editor.org/rfc/rfc9110)

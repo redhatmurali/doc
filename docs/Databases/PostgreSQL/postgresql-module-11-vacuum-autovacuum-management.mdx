@@ -1,0 +1,1794 @@
+---
+title: Module 11 – PostgreSQL Vacuum and Autovacuum Management
+description: Practical PostgreSQL DBA guide to MVCC, dead tuples, VACUUM, VACUUM FULL, ANALYZE, autovacuum architecture and thresholds, freezing, transaction ID wraparound, visibility and free space maps, bloat, monitoring and troubleshooting.
+sidebar_position: 11
+---
+
+# Module 11 – PostgreSQL Vacuum and Autovacuum Management
+
+## Module objective
+
+This module explains how PostgreSQL manages obsolete row versions, reuses table space, maintains planner statistics and prevents transaction ID wraparound.
+
+Vacuum is not an optional cleanup task. It is part of PostgreSQL's normal storage and transaction maintenance. Poor vacuum behavior can cause table and index growth, inefficient query plans, increased I/O and, in severe cases, transaction ID wraparound risk.
+
+The goal is to understand when vacuum runs, how autovacuum decides what to process, how to monitor its progress and how to troubleshoot tables that are not being cleaned quickly enough.
+
+**Lab environment:** Use a disposable PostgreSQL instance and a dedicated test database. Generate update/delete workloads and observe vacuum behavior. Never disable autovacuum globally as a routine performance fix.
+
+## Learning outcomes
+
+After completing this module, you should be able to:
+
+- Explain MVCC and tuple visibility.
+- Understand live and dead tuples.
+- Explain VACUUM, VACUUM FULL, ANALYZE and VACUUM ANALYZE.
+- Describe autovacuum launcher and worker behavior.
+- Configure autovacuum globally and per table.
+- Calculate vacuum and analyze thresholds.
+- Explain freezing and transaction ID wraparound.
+- Understand visibility maps and free space maps.
+- Investigate table and index bloat.
+- Monitor vacuum progress and statistics.
+- Diagnose blocked, delayed or ineffective autovacuum.
+- Build production maintenance and troubleshooting procedures.
+
+## 1. MVCC Fundamentals
+
+### 1.1 What is MVCC?
+
+MVCC stands for Multi-Version Concurrency Control. PostgreSQL uses MVCC to allow transactions to see a consistent view of data while other transactions insert, update or delete rows.
+
+Instead of overwriting every row in place, PostgreSQL can create new tuple versions. Different transactions may see different versions depending on their snapshot and transaction visibility rules.
+
+### 1.2 Why MVCC matters
+
+MVCC supports:
+
+- Concurrent reads and writes.
+- Transaction isolation.
+- Consistent query snapshots.
+- Reduced read/write blocking in common workloads.
+- Safe visibility of committed and uncommitted changes.
+
+The cost is that obsolete tuple versions need to be cleaned up after they are no longer visible to any active transaction.
+
+### 1.3 Tuple version example
+
+Suppose a row contains:
+
+```text
+customer_id = 100
+status      = pending
+```
+
+An UPDATE changes the status:
+
+```sql
+UPDATE customers
+SET status = 'active'
+WHERE customer_id = 100;
+```
+
+Conceptually, PostgreSQL creates a new tuple version. The previous version may remain until no transaction can need it.
+
+```text
+Before UPDATE:
+    Tuple version A: status = pending
+
+After UPDATE:
+    Old tuple version A: status = pending
+    New tuple version B: status = active
+
+After old version is no longer visible:
+    Old version A becomes removable by VACUUM
+```
+
+This is a conceptual view; tuple headers and visibility rules are more detailed.
+
+### 1.4 Transaction IDs
+
+PostgreSQL assigns transaction IDs to transactions. Tuple metadata and transaction status are used to determine whether a tuple version is visible to a given snapshot.
+
+Transaction IDs are finite-width values and require freezing to prevent wraparound.
+
+### 1.5 xmin and xmax
+
+Tuple headers contain transaction-related fields such as:
+
+- `xmin`: transaction ID associated with tuple insertion.
+- `xmax`: transaction ID associated with deletion or update-related visibility state.
+
+These fields are internal implementation details. Do not treat them as simple timestamps or direct proof that a row is currently visible.
+
+### 1.6 Why VACUUM is necessary
+
+Without vacuum:
+
+- Dead tuple space can accumulate.
+- Tables and indexes can grow.
+- Scans may process more pages.
+- Transaction ID age can increase.
+- Visibility information may become less useful.
+- Wraparound protection can eventually become urgent.
+
+### 1.7 MVCC and long-running transactions
+
+An old transaction snapshot can prevent PostgreSQL from removing tuple versions that might still be visible to that snapshot.
+
+Monitor old transactions:
+
+```sql
+SELECT
+    pid,
+    usename,
+    application_name,
+    state,
+    xact_start,
+    now() - xact_start AS transaction_age,
+    backend_xmin,
+    left(query, 300) AS query
+FROM pg_stat_activity
+WHERE xact_start IS NOT NULL
+ORDER BY xact_start;
+```
+
+Long-lived transactions, idle-in-transaction sessions and replication feedback can delay cleanup.
+
+---
+
+## 2. Dead Tuples
+
+### 2.1 What are dead tuples?
+
+A dead tuple is an obsolete row version that is no longer visible to any active transaction and can eventually be reclaimed by vacuum.
+
+Dead tuples can result from:
+
+- UPDATE operations.
+- DELETE operations.
+- Certain maintenance and internal operations.
+
+### 2.2 UPDATE and dead tuples
+
+An UPDATE normally creates a new row version. The old version becomes removable only when no active snapshot can still need it.
+
+### 2.3 DELETE and dead tuples
+
+A DELETE marks a tuple as deleted by a transaction. The tuple cannot be physically removed until it is safe to do so.
+
+### 2.4 Dead tuples versus free disk space
+
+Vacuum normally makes space reusable within the relation. It does not necessarily shrink the table file or return all unused space to the operating system.
+
+### 2.5 Inspect dead tuple estimates
+
+```sql
+SELECT
+    schemaname,
+    relname,
+    n_live_tup,
+    n_dead_tup,
+    n_mod_since_analyze,
+    last_vacuum,
+    last_autovacuum
+FROM pg_stat_user_tables
+ORDER BY n_dead_tup DESC;
+```
+
+These counters are estimates and statistics may be stale or reset.
+
+### 2.6 Dead tuple causes
+
+Investigate:
+
+- High UPDATE/DELETE volume.
+- Long-running transactions.
+- Old replication feedback horizons.
+- Inadequate autovacuum thresholds.
+- Insufficient vacuum worker capacity.
+- Storage I/O saturation.
+- Locks or maintenance conflicts.
+- Very large tables with default scale factors.
+
+### 2.7 Dead tuple impact
+
+Excess dead tuples can increase relation size and make scans more expensive. The actual impact depends on page density, query patterns, visibility and whether dead space can be reused.
+
+---
+
+## 3. VACUUM
+
+### 3.1 What is VACUUM?
+
+`VACUUM` identifies and removes dead tuple versions that are no longer needed, makes their space reusable and updates maintenance-related visibility information.
+
+It is part of routine PostgreSQL operation.
+
+### 3.2 Basic command
+
+```sql
+VACUUM public.orders;
+```
+
+### 3.3 Verbose vacuum
+
+```sql
+VACUUM (VERBOSE) public.orders;
+```
+
+This provides additional information in the client output or server messages, depending on execution context and release.
+
+### 3.4 Vacuum and analyze together
+
+```sql
+VACUUM (VERBOSE, ANALYZE) public.orders;
+```
+
+This performs vacuum maintenance and refreshes planner statistics.
+
+### 3.5 What regular VACUUM does
+
+- Removes dead tuple versions when safe.
+- Makes space available for reuse.
+- Updates visibility map information.
+- Performs index cleanup as required.
+- Advances freezing-related maintenance.
+- Helps control relation growth.
+
+### 3.6 What regular VACUUM does not normally do
+
+- It does not rewrite the entire table into a compact file.
+- It does not normally return all reusable space to the operating system.
+- It does not replace backup.
+- It does not guarantee every index is fully compacted.
+- It does not resolve every source of table growth.
+
+### 3.7 VACUUM options
+
+Examples:
+
+```sql
+VACUUM (VERBOSE, ANALYZE) public.orders;
+```
+
+```sql
+VACUUM (FREEZE, VERBOSE) public.orders;
+```
+
+`FREEZE` requests aggressive freezing behavior. Use it with understanding of transaction visibility and workload impact.
+
+### 3.8 Vacuum and locks
+
+Regular vacuum uses locks that permit ordinary reads and writes in common cases, but it still consumes I/O and can interact with other maintenance operations.
+
+It can wait on or be affected by other activity. Monitor progress and logs.
+
+### 3.9 Vacuum cost controls
+
+Vacuum cost delay and cost limit settings can regulate how aggressively vacuum consumes I/O resources. Tuning must consider cleanup urgency and storage capacity.
+
+---
+
+## 4. VACUUM FULL
+
+### 4.1 What is VACUUM FULL?
+
+`VACUUM FULL` rewrites a table into a compact form, reclaiming unused space from the relation file. It requires an access-exclusive lock on the table.
+
+### 4.2 Example
+
+```sql
+VACUUM FULL public.orders;
+```
+
+### 4.3 Difference from regular VACUUM
+
+| Regular VACUUM | VACUUM FULL |
+|---|---|
+| Makes dead-tuple space reusable | Rewrites table into a compact form |
+| Usually permits normal concurrent reads/writes | Requires an access-exclusive lock |
+| Usually does not shrink relation file substantially | Can return space to filesystem |
+| Lower disruption | High operational impact |
+| Suitable for routine maintenance | Use for exceptional, planned reclamation |
+
+### 4.4 Risks
+
+- Blocks concurrent table access while operating.
+- Needs additional disk space for rewrite.
+- Can take a long time on large tables.
+- Can create significant I/O.
+- May affect application availability.
+- Requires a maintenance plan.
+
+### 4.5 When to consider VACUUM FULL
+
+Only consider it when substantial space reclamation is required and the operational impact is acceptable.
+
+Before running:
+
+1. Confirm the table is actually bloated.
+2. Confirm disk space for the rewrite.
+3. Check table size and workload.
+4. Identify application downtime requirements.
+5. Schedule a maintenance window.
+6. Verify backups and recovery options.
+7. Monitor locks and I/O.
+8. Validate application behavior afterward.
+
+### 4.6 Alternatives
+
+Depending on requirements, consider:
+
+- Regular vacuum and better autovacuum settings.
+- `REINDEX` for index-specific problems.
+- `REINDEX CONCURRENTLY` where appropriate.
+- Table-rewrite tools designed for online operation.
+- Partition lifecycle management.
+- Schema and workload changes to reduce churn.
+
+Evaluate third-party rewrite tools carefully; they introduce their own operational and compatibility requirements.
+
+---
+
+## 5. ANALYZE
+
+### 5.1 What is ANALYZE?
+
+`ANALYZE` collects statistics about table contents so the query planner can estimate row counts and selectivity.
+
+Good statistics help PostgreSQL choose appropriate scans, join methods and join order.
+
+### 5.2 Basic command
+
+```sql
+ANALYZE public.orders;
+```
+
+### 5.3 Analyze selected columns
+
+```sql
+ANALYZE public.orders (customer_id, status, created_at);
+```
+
+### 5.4 Why statistics matter
+
+The planner uses statistics to estimate:
+
+- Number of rows matching a predicate.
+- Data distribution.
+- Distinct values.
+- Null fraction.
+- Most common values.
+- Histograms and selectivity.
+- Column correlation.
+
+### 5.5 Inspect statistics
+
+```sql
+SELECT
+    schemaname,
+    tablename,
+    attname,
+    null_frac,
+    n_distinct,
+    most_common_vals,
+    histogram_bounds
+FROM pg_stats
+WHERE schemaname = 'public'
+  AND tablename = 'orders';
+```
+
+The `pg_stats` view exposes planner statistics subject to permissions and data type display behavior.
+
+### 5.6 Statistics target
+
+```sql
+ALTER TABLE public.orders
+ALTER COLUMN status SET STATISTICS 500;
+
+ANALYZE public.orders;
+```
+
+Higher targets can improve estimates for skewed distributions but increase analysis work and statistics storage.
+
+### 5.7 Extended statistics
+
+For correlated columns:
+
+```sql
+CREATE STATISTICS orders_customer_status_stats
+    (dependencies, ndistinct, mcv)
+ON customer_id, status
+FROM public.orders;
+
+ANALYZE public.orders;
+```
+
+Use extended statistics when evidence shows that single-column statistics do not represent important multi-column relationships.
+
+---
+
+## 6. VACUUM ANALYZE
+
+### 6.1 What is VACUUM ANALYZE?
+
+`VACUUM ANALYZE` runs vacuum maintenance and collects planner statistics for the selected relation.
+
+```sql
+VACUUM ANALYZE public.orders;
+```
+
+Equivalent option form:
+
+```sql
+VACUUM (VERBOSE, ANALYZE) public.orders;
+```
+
+### 6.2 When to use
+
+- After a large data load.
+- After a substantial data change.
+- During maintenance when both cleanup and statistics refresh are useful.
+- When query plans appear to be using stale estimates.
+
+### 6.3 Vacuum and analyze are different tasks
+
+VACUUM addresses tuple cleanup and maintenance. ANALYZE collects planner statistics. One does not replace the other.
+
+### 6.4 Full database maintenance
+
+```sql
+VACUUM (ANALYZE);
+```
+
+Run this only with awareness of the database workload and maintenance window. Autovacuum normally performs routine table-level maintenance automatically.
+
+---
+
+## 7. Autovacuum Architecture
+
+### 7.1 What is autovacuum?
+
+Autovacuum is PostgreSQL's automatic maintenance framework. It launches background workers to vacuum and analyze tables when configured thresholds are reached.
+
+It also performs transaction ID freezing to protect the cluster from wraparound.
+
+### 7.2 Main components
+
+- **Autovacuum launcher:** Background process that schedules work.
+- **Autovacuum workers:** Processes that vacuum and analyze selected tables.
+- **Statistics system:** Provides modification and tuple estimates used by scheduling.
+- **Table storage/catalog metadata:** Provides per-table settings and maintenance state.
+
+### 7.3 Architecture diagram
+
+```text
+          PostgreSQL server
+                 |
+                 v
+        Autovacuum launcher
+                 |
+        Inspect maintenance need
+                 |
+       +---------+---------+
+       |                   |
+       v                   v
+   Table needs         Table needs
+    VACUUM              ANALYZE
+       |                   |
+       +---------+---------+
+                 |
+                 v
+       Autovacuum worker
+                 |
+                 v
+        Process table pages
+                 |
+                 v
+     Update maintenance/statistics
+```
+
+This is a conceptual diagram. Worker scheduling and maintenance decisions involve additional rules.
+
+### 7.4 Inspect processes
+
+```sql
+SELECT
+    pid,
+    backend_type,
+    state,
+    wait_event_type,
+    wait_event,
+    query
+FROM pg_stat_activity
+WHERE backend_type ILIKE '%autovacuum%';
+```
+
+`backend_type` availability and labels depend on PostgreSQL version.
+
+### 7.5 Enable autovacuum
+
+```sql
+SHOW autovacuum;
+```
+
+Autovacuum should normally remain enabled. Disabling it can lead to bloat and wraparound risk.
+
+### 7.6 Worker capacity
+
+Inspect:
+
+```sql
+SHOW autovacuum_max_workers;
+SHOW autovacuum_naptime;
+```
+
+More workers can increase maintenance throughput but also consume CPU and I/O. A high worker count is not automatically better.
+
+### 7.7 Worker scheduling
+
+The launcher considers tables needing vacuum or analyze and starts workers subject to configured limits. Very large tables, busy systems and aggressive workloads can cause maintenance backlogs.
+
+---
+
+## 8. Autovacuum Configuration
+
+### 8.1 Inspect key parameters
+
+```sql
+SELECT
+    name,
+    setting,
+    unit,
+    context,
+    pending_restart
+FROM pg_settings
+WHERE name LIKE 'autovacuum%'
+ORDER BY name;
+```
+
+### 8.2 Common settings
+
+| Parameter | Purpose |
+|---|---|
+| `autovacuum` | Enables autovacuum |
+| `autovacuum_max_workers` | Maximum concurrent autovacuum workers |
+| `autovacuum_naptime` | Delay between launcher scheduling cycles |
+| `autovacuum_vacuum_threshold` | Base dead-tuple threshold |
+| `autovacuum_vacuum_scale_factor` | Table-size multiplier for vacuum trigger |
+| `autovacuum_analyze_threshold` | Base modification threshold for analyze |
+| `autovacuum_analyze_scale_factor` | Table-size multiplier for analyze trigger |
+| `autovacuum_vacuum_cost_limit` | Vacuum cost limit for autovacuum |
+| `autovacuum_vacuum_cost_delay` | Vacuum cost delay |
+| `autovacuum_work_mem` | Memory available to autovacuum workers, subject to version behavior |
+| `autovacuum_freeze_max_age` | Transaction age at which aggressive freezing is forced |
+
+Exact defaults and parameter contexts vary by release.
+
+### 8.3 Example configuration
+
+Illustrative settings:
+
+```conf
+autovacuum = on
+autovacuum_max_workers = 5
+autovacuum_naptime = '30s'
+autovacuum_vacuum_scale_factor = 0.05
+autovacuum_analyze_scale_factor = 0.02
+```
+
+Do not copy these values without workload measurements.
+
+### 8.4 Global versus table-level settings
+
+Global settings provide defaults. Table-level reloptions can override selected maintenance parameters for a specific relation.
+
+### 8.5 Per-table configuration
+
+```sql
+ALTER TABLE public.orders SET (
+    autovacuum_vacuum_threshold = 1000,
+    autovacuum_vacuum_scale_factor = 0.02,
+    autovacuum_analyze_threshold = 500,
+    autovacuum_analyze_scale_factor = 0.01
+);
+```
+
+These are example values. Select them using table size, write churn and maintenance capacity.
+
+### 8.6 Inspect table reloptions
+
+```sql
+SELECT
+    schemaname,
+    tablename,
+    reloptions
+FROM pg_tables
+WHERE schemaname = 'public'
+  AND reloptions IS NOT NULL;
+```
+
+### 8.7 Configuration change process
+
+1. Measure table churn.
+2. Inspect current autovacuum activity.
+3. Identify tables accumulating dead tuples.
+4. Check long-running transactions.
+5. Check storage and I/O headroom.
+6. Adjust one table or parameter at a time.
+7. Monitor vacuum frequency and duration.
+8. Verify bloat and query behavior over time.
+
+---
+
+## 9. Vacuum Thresholds
+
+### 9.1 Vacuum trigger formula
+
+A common threshold model for a table is:
+
+```text
+Vacuum threshold =
+    autovacuum_vacuum_threshold
+    + autovacuum_vacuum_scale_factor × estimated table tuples
+```
+
+The actual scheduling logic includes additional conditions and version-specific behavior.
+
+### 9.2 Analyze trigger formula
+
+```text
+Analyze threshold =
+    autovacuum_analyze_threshold
+    + autovacuum_analyze_scale_factor × estimated table tuples
+```
+
+### 9.3 Example calculation
+
+Assume:
+
+- Estimated table tuples: 10,000,000
+- Vacuum threshold: 50
+- Vacuum scale factor: 0.05
+
+Then:
+
+```text
+50 + (0.05 × 10,000,000)
+= 500,050
+```
+
+This simplified calculation illustrates why default scale factors can allow a large table to accumulate many changes before a threshold is reached.
+
+### 9.4 Why large tables need attention
+
+A fixed scale factor means the trigger grows with table size. For a very large, frequently updated table, a lower per-table scale factor may be appropriate.
+
+### 9.5 Small tables
+
+For small tables, the base threshold can dominate. Do not lower scale factors without understanding how often the table changes and the overhead of maintenance.
+
+### 9.6 Insert-triggered vacuum
+
+Modern PostgreSQL releases also support insert-triggered vacuum behavior, with parameters such as:
+
+- `autovacuum_vacuum_insert_threshold`
+- `autovacuum_vacuum_insert_scale_factor`
+
+This helps vacuum newly inserted data, including to advance freezing and visibility information. Check the exact release documentation.
+
+### 9.7 Threshold tuning mistakes
+
+- Applying one scale factor to every table.
+- Ignoring update/delete rates.
+- Ignoring insert-only workloads.
+- Tuning thresholds without checking old snapshots.
+- Increasing workers without storage capacity.
+- Assuming a threshold guarantees immediate vacuum.
+
+---
+
+## 10. Freeze and Transaction ID Wraparound
+
+### 10.1 Why freezing is required
+
+PostgreSQL transaction IDs are finite. To keep transaction visibility correct over time, old tuple transaction IDs must be frozen so they no longer depend on ordinary transaction ID age comparisons.
+
+### 10.2 What is freezing?
+
+Freezing marks sufficiently old tuple transaction IDs as permanently old for visibility purposes. Vacuum performs freezing as part of routine maintenance.
+
+### 10.3 Transaction ID wraparound
+
+If transaction IDs advance far enough without required freezing, visibility ambiguity can occur. PostgreSQL has protective mechanisms and can force aggressive vacuum to prevent wraparound.
+
+Wraparound prevention is a critical database safety function.
+
+### 10.4 Freeze-related parameters
+
+Inspect:
+
+```sql
+SHOW vacuum_freeze_min_age;
+SHOW vacuum_freeze_table_age;
+SHOW autovacuum_freeze_max_age;
+```
+
+Some releases expose additional multixact freeze settings.
+
+### 10.5 Database age
+
+```sql
+SELECT
+    datname,
+    age(datfrozenxid) AS xid_age
+FROM pg_database
+ORDER BY xid_age DESC;
+```
+
+### 10.6 Table age
+
+```sql
+SELECT
+    n.nspname,
+    c.relname,
+    age(c.relfrozenxid) AS xid_age
+FROM pg_class c
+JOIN pg_namespace n
+  ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'm')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+ORDER BY xid_age DESC
+LIMIT 30;
+```
+
+### 10.7 Multixact age
+
+PostgreSQL also manages multixact IDs, which are used for certain row-locking scenarios. Monitor multixact age using the relevant database and catalog fields documented for the installed version.
+
+### 10.8 Wraparound warnings
+
+Take wraparound warnings seriously. They indicate that protective vacuum work is required.
+
+Do not postpone required freezing maintenance for ordinary workload convenience.
+
+### 10.9 Emergency response
+
+If transaction age is approaching protective limits:
+
+1. Identify databases and tables with the highest age.
+2. Review PostgreSQL logs for wraparound warnings.
+3. Check whether autovacuum workers are running.
+4. Check long-running transactions and old snapshots.
+5. Check disk and I/O capacity.
+6. Allow or schedule required aggressive vacuum.
+7. Avoid actions that prevent cleanup.
+8. Monitor age reduction and maintenance completion.
+9. Escalate before the server enters protective shutdown behavior.
+
+### 10.10 Do not disable freeze protection
+
+Never disable autovacuum or freeze-related protection to avoid maintenance I/O. The consequence can be database unavailability.
+
+---
+
+## 11. Visibility Map
+
+### 11.1 What is the visibility map?
+
+The visibility map is a per-heap-page structure that tracks visibility-related properties used by vacuum and index-only scans.
+
+It is stored alongside relation storage metadata and helps PostgreSQL avoid unnecessary work.
+
+### 11.2 Visibility map bits
+
+Conceptually, the visibility map tracks whether a page is:
+
+- All-visible: all tuples on the page are visible to all current and future transactions, subject to PostgreSQL's visibility rules.
+- All-frozen: all tuples on the page are frozen.
+
+The exact implementation is internal and version-specific.
+
+### 11.3 Why all-visible matters
+
+An index-only scan can avoid visiting the heap for visibility checks on pages marked all-visible.
+
+### 11.4 Why all-frozen matters
+
+All-frozen pages can reduce future freezing work because tuple transaction IDs on those pages no longer need ordinary freezing maintenance.
+
+### 11.5 Vacuum and visibility map
+
+Vacuum updates visibility map information when it can establish the required page properties. Writes can clear visibility bits when page contents change.
+
+### 11.6 Observe index-only scan
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT customer_id, order_date
+FROM orders
+WHERE customer_id = 100;
+```
+
+Inspect the plan for `Index Only Scan` and `Heap Fetches`.
+
+### 11.7 Visibility map inspection
+
+The `pg_visibility` extension provides functions to inspect visibility map information.
+
+Example:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_visibility;
+```
+
+Then use the extension's documented functions for the installed version, such as relation visibility summaries. Extension access and privileges must be managed carefully.
+
+---
+
+## 12. Free Space Map
+
+### 12.1 What is the free space map?
+
+The free space map (FSM) tracks approximate free space available in relation pages so PostgreSQL can find space for new tuple versions and inserts.
+
+### 12.2 Why FSM matters
+
+It helps PostgreSQL reuse free space in existing pages instead of always extending the relation.
+
+### 12.3 FSM and VACUUM
+
+Vacuum updates free-space information as it processes pages and identifies reusable space.
+
+### 12.4 FSM is not exact
+
+The FSM is an approximate summary used to find candidate pages. It is not a complete, exact inventory of every free byte.
+
+### 12.5 Inspect relation size and free-space behavior
+
+Use relation size functions and supported inspection extensions. The `pg_freespacemap` extension can expose free-space map information.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_freespacemap;
+```
+
+Example function usage should be checked against the installed extension documentation:
+
+```sql
+SELECT *
+FROM pg_freespace('public.orders'::regclass)
+LIMIT 20;
+```
+
+### 12.6 FSM and bloat
+
+A table can contain reusable free space while the relation file remains large. Reuse and returning disk space to the operating system are different outcomes.
+
+---
+
+## 13. Table Bloat
+
+### 13.1 What is table bloat?
+
+Table bloat is excess space occupied by obsolete or inefficiently arranged tuple storage compared with the space needed for the current live data and expected reuse.
+
+Bloat is not simply the same as a high dead tuple estimate.
+
+### 13.2 Causes
+
+- Frequent updates and deletes.
+- Long-running transactions.
+- Vacuum not keeping up.
+- Poor fillfactor for the workload.
+- Large row updates and page movement.
+- Ineffective table lifecycle design.
+- Retention of old snapshots.
+
+### 13.3 Table size inspection
+
+```sql
+SELECT
+    schemaname,
+    relname,
+    pg_size_pretty(pg_relation_size(relid)) AS heap_size,
+    pg_size_pretty(pg_indexes_size(relid)) AS index_size,
+    pg_size_pretty(pg_total_relation_size(relid)) AS total_size
+FROM pg_catalog.pg_statio_user_tables
+ORDER BY pg_total_relation_size(relid) DESC;
+```
+
+### 13.4 Dead tuple estimate
+
+```sql
+SELECT
+    schemaname,
+    relname,
+    n_live_tup,
+    n_dead_tup,
+    round(
+        100.0 * n_dead_tup /
+        NULLIF(n_live_tup + n_dead_tup, 0),
+        2
+    ) AS estimated_dead_tuple_percent
+FROM pg_stat_user_tables
+ORDER BY n_dead_tup DESC;
+```
+
+This percentage is an estimate and is not a precise bloat measurement.
+
+### 13.5 Diagnose table bloat
+
+Review:
+
+- Table size trend.
+- Live and dead tuple estimates.
+- Vacuum frequency and duration.
+- Long-running transactions.
+- Table update/delete pattern.
+- Page density and fillfactor.
+- Query performance.
+- Storage and visibility-map information.
+
+### 13.6 Fillfactor
+
+Fillfactor controls how full PostgreSQL initially packs pages for certain storage structures.
+
+Example:
+
+```sql
+ALTER TABLE public.orders
+SET (fillfactor = 85);
+```
+
+This affects future page packing and does not automatically rewrite existing pages. A lower fillfactor may help update-heavy workloads where new tuple versions can remain on the same page, but it increases storage usage.
+
+### 13.7 Table bloat remediation
+
+Possible approaches:
+
+- Improve autovacuum thresholds and capacity.
+- Resolve long-running transactions.
+- Reduce unnecessary updates.
+- Use HOT-update-friendly schema and index design.
+- Consider fillfactor.
+- Use partitioning and retention policies.
+- Plan a rewrite only when measured bloat justifies the impact.
+
+---
+
+## 14. Index Bloat
+
+### 14.1 What is index bloat?
+
+Index bloat refers to excess or inefficiently used space in index pages. Its characteristics depend on index type and workload.
+
+### 14.2 Causes
+
+- High update/delete churn.
+- Dead index entries awaiting cleanup.
+- Random insert patterns.
+- Page splits.
+- Index fillfactor.
+- Long-lived snapshots delaying cleanup.
+- Workload-specific index behavior.
+
+### 14.3 Inspect index size
+
+```sql
+SELECT
+    schemaname,
+    relname AS table_name,
+    indexrelname AS index_name,
+    pg_size_pretty(pg_relation_size(indexrelid)) AS index_size,
+    idx_scan
+FROM pg_stat_user_indexes
+ORDER BY pg_relation_size(indexrelid) DESC;
+```
+
+### 14.4 Index size is not bloat
+
+A large index may be appropriate for a large table. A low-use index may still be required for a constraint or an infrequent critical query.
+
+Do not diagnose bloat from size alone.
+
+### 14.5 Reindex
+
+```sql
+REINDEX INDEX public.idx_orders_customer_id;
+```
+
+Concurrent alternative where supported:
+
+```sql
+REINDEX INDEX CONCURRENTLY public.idx_orders_customer_id;
+```
+
+Review locking, disk space, replication impact and version-specific restrictions.
+
+### 14.6 Index fillfactor
+
+B-tree index fillfactor can influence page density and page-split behavior.
+
+```sql
+CREATE INDEX idx_orders_customer_date
+ON public.orders (customer_id, order_date)
+WITH (fillfactor = 90);
+```
+
+The appropriate value depends on insertion patterns and update behavior. It is not a universal bloat fix.
+
+---
+
+## 15. Vacuum Monitoring
+
+### 15.1 Monitoring objectives
+
+Monitor:
+
+- Dead tuple estimates.
+- Vacuum and analyze timestamps.
+- Autovacuum worker activity.
+- Vacuum duration and progress.
+- Transaction ID and multixact age.
+- Long-running transactions.
+- Table and index size trends.
+- Vacuum cancellation and failure messages.
+- Storage I/O and maintenance backlog.
+
+### 15.2 pg_stat_user_tables
+
+```sql
+SELECT
+    schemaname,
+    relname,
+    n_live_tup,
+    n_dead_tup,
+    n_mod_since_analyze,
+    last_vacuum,
+    last_autovacuum,
+    last_analyze,
+    last_autoanalyze,
+    vacuum_count,
+    autovacuum_count
+FROM pg_stat_user_tables
+ORDER BY n_dead_tup DESC;
+```
+
+### 15.3 Active vacuum progress
+
+```sql
+SELECT
+    p.pid,
+    p.datname,
+    p.relid::regclass AS relation,
+    p.phase,
+    p.heap_blks_total,
+    p.heap_blks_scanned,
+    p.heap_blks_vacuumed,
+    p.index_vacuum_count
+FROM pg_stat_progress_vacuum p;
+```
+
+Column availability can vary by version. Check the installed view definition.
+
+### 15.4 Active sessions
+
+```sql
+SELECT
+    pid,
+    backend_type,
+    state,
+    wait_event_type,
+    wait_event,
+    query_start,
+    left(query, 300) AS query
+FROM pg_stat_activity
+WHERE backend_type ILIKE '%autovacuum%';
+```
+
+### 15.5 Database transaction age
+
+```sql
+SELECT
+    datname,
+    age(datfrozenxid) AS xid_age
+FROM pg_database
+ORDER BY xid_age DESC;
+```
+
+### 15.6 Oldest tables
+
+```sql
+SELECT
+    n.nspname,
+    c.relname,
+    age(c.relfrozenxid) AS xid_age
+FROM pg_class c
+JOIN pg_namespace n
+  ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'm')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+ORDER BY xid_age DESC
+LIMIT 20;
+```
+
+### 15.7 Vacuum logs
+
+Useful logging settings include:
+
+```conf
+log_autovacuum_min_duration = '1s'
+```
+
+This example logs autovacuum operations that reach the configured duration. Choose a threshold based on log volume and operational requirements. Parameter defaults and behavior vary by release.
+
+### 15.8 Prometheus and Grafana
+
+A PostgreSQL exporter can expose statistics relevant to vacuum and table maintenance. Metric names depend on exporter version and enabled collectors.
+
+Suggested dashboard panels:
+
+- Dead tuple estimates by table.
+- Last autovacuum age.
+- Last autoanalyze age.
+- Autovacuum worker count.
+- Vacuum progress.
+- Database XID age.
+- Oldest table XID age.
+- Table and index size trends.
+- Long-running transaction age.
+- Autovacuum log events.
+- Storage I/O and free space.
+
+### 15.9 Alerting
+
+Create alerts for:
+
+- XID age approaching operational warning thresholds.
+- Autovacuum not keeping up with table churn.
+- Old transactions lasting beyond policy.
+- Rapid dead tuple growth.
+- Critical table not vacuumed for an unusually long period.
+- Storage approaching capacity.
+- Repeated vacuum cancellation or failure.
+
+Set thresholds based on database age, workload and PostgreSQL safety margins. Do not wait until wraparound protection becomes urgent.
+
+---
+
+## 16. Autovacuum Troubleshooting
+
+### 16.1 Autovacuum is not running
+
+Check:
+
+```sql
+SHOW autovacuum;
+```
+
+Then inspect:
+
+```sql
+SELECT
+    pid,
+    backend_type,
+    state,
+    wait_event_type,
+    wait_event,
+    query
+FROM pg_stat_activity
+WHERE backend_type ILIKE '%autovacuum%';
+```
+
+Review PostgreSQL logs and launcher/worker configuration. Also check whether the table has reached its trigger threshold.
+
+### 16.2 Dead tuples continue growing
+
+Possible causes:
+
+- Table threshold too high.
+- Worker capacity insufficient.
+- Vacuum cost throttling too restrictive.
+- High write churn.
+- Long-running transaction.
+- Old replication feedback horizon.
+- Storage saturation.
+- Vacuum repeatedly canceled.
+- Table-specific autovacuum disabled.
+
+Investigate before changing settings.
+
+### 16.3 Long-running transaction blocks cleanup
+
+Inspect:
+
+```sql
+SELECT
+    pid,
+    usename,
+    state,
+    xact_start,
+    backend_xmin,
+    now() - xact_start AS age,
+    left(query, 300) AS query
+FROM pg_stat_activity
+WHERE xact_start IS NOT NULL
+ORDER BY xact_start;
+```
+
+Identify application owner and transaction purpose. Terminating a session may roll back work and must follow operational policy.
+
+### 16.4 Autovacuum cannot keep up
+
+Evaluate:
+
+- More worker capacity.
+- Per-table lower scale factors.
+- Cost limit and delay.
+- `autovacuum_work_mem`.
+- Disk latency and throughput.
+- Table partitioning.
+- Application churn.
+- Long-lived snapshots.
+
+Increasing workers can increase I/O contention. Benchmark the change.
+
+### 16.5 Vacuum blocked or delayed
+
+Inspect relation locks and wait events:
+
+```sql
+SELECT
+    pid,
+    relation::regclass AS relation,
+    mode,
+    granted
+FROM pg_locks
+WHERE relation IS NOT NULL
+ORDER BY relation::regclass::text;
+```
+
+Correlate with `pg_stat_activity`, progress views and logs. Some vacuum phases can also wait for old snapshots or other maintenance conditions.
+
+### 16.6 Transaction ID age is increasing
+
+Check database and table age, autovacuum activity and old transactions. Review wraparound warnings in logs. Ensure required freezing vacuum can complete.
+
+Do not use manual deletion of files or catalog changes to address transaction ID age.
+
+### 16.7 Table remains large after VACUUM
+
+This is often expected. Regular vacuum makes space reusable but does not generally shrink the relation file. Confirm whether space is reusable and whether a rewrite is truly required.
+
+### 16.8 Index remains large after VACUUM
+
+Index cleanup and page reuse do not guarantee that the index file shrinks. Measure the index and query behavior. Consider reindex only if there is evidence and an acceptable maintenance plan.
+
+### 16.9 Autovacuum repeatedly cancels
+
+Investigate:
+
+- Conflicting DDL.
+- Lock acquisition.
+- Recovery conflicts on standby.
+- Server shutdown/restart.
+- Resource exhaustion.
+- Table access and storage errors.
+
+Use logs to identify the actual cancellation reason.
+
+### 16.10 Production incident workflow
+
+1. Identify affected database and relation.
+2. Check dead tuple estimates and table size.
+3. Check autovacuum settings and table reloptions.
+4. Check active vacuum workers and progress.
+5. Check long-running transactions and old snapshots.
+6. Check XID and multixact age.
+7. Check disk capacity and I/O.
+8. Review PostgreSQL logs.
+9. Choose a safe remediation.
+10. Verify maintenance completes and metrics improve.
+
+---
+
+# 17. Practical DBA SQL Reference
+
+## 17.1 Top tables by estimated dead tuples
+
+```sql
+SELECT
+    schemaname,
+    relname,
+    n_live_tup,
+    n_dead_tup,
+    last_autovacuum
+FROM pg_stat_user_tables
+ORDER BY n_dead_tup DESC
+LIMIT 20;
+```
+
+## 17.2 Top tables by size
+
+```sql
+SELECT
+    schemaname,
+    relname,
+    pg_size_pretty(pg_total_relation_size(relid)) AS total_size
+FROM pg_catalog.pg_statio_user_tables
+ORDER BY pg_total_relation_size(relid) DESC
+LIMIT 20;
+```
+
+## 17.3 Old transactions
+
+```sql
+SELECT
+    pid,
+    usename,
+    state,
+    now() - xact_start AS transaction_age,
+    backend_xmin,
+    left(query, 300) AS query
+FROM pg_stat_activity
+WHERE xact_start IS NOT NULL
+ORDER BY xact_start;
+```
+
+## 17.4 Database XID age
+
+```sql
+SELECT
+    datname,
+    age(datfrozenxid) AS xid_age
+FROM pg_database
+ORDER BY xid_age DESC;
+```
+
+## 17.5 Active vacuum workers
+
+```sql
+SELECT
+    pid,
+    backend_type,
+    state,
+    wait_event_type,
+    wait_event,
+    query
+FROM pg_stat_activity
+WHERE backend_type ILIKE '%autovacuum%';
+```
+
+## 17.6 Vacuum progress
+
+```sql
+SELECT *
+FROM pg_stat_progress_vacuum;
+```
+
+## 17.7 Table reloptions
+
+```sql
+SELECT
+    schemaname,
+    tablename,
+    reloptions
+FROM pg_tables
+WHERE reloptions IS NOT NULL;
+```
+
+## 17.8 Planner statistics freshness
+
+```sql
+SELECT
+    schemaname,
+    relname,
+    n_mod_since_analyze,
+    last_analyze,
+    last_autoanalyze
+FROM pg_stat_user_tables
+ORDER BY n_mod_since_analyze DESC;
+```
+
+---
+
+# 18. Practical DBA Labs
+
+Use a disposable cluster. Record initial table sizes and statistics before each lab.
+
+## Lab 1 – Observe MVCC tuple versions
+
+**Objective:** Understand how UPDATE and DELETE create obsolete tuple versions.
+
+Tasks:
+
+1. Create a lab table.
+2. Insert sample rows.
+3. Open a transaction and read a snapshot.
+4. Update rows from another session.
+5. Observe visibility from both sessions.
+6. Commit or roll back the older transaction.
+7. Run vacuum and observe cleanup.
+
+**Deliverable:** MVCC behavior notes.
+
+## Lab 2 – Generate and inspect dead tuples
+
+**Objective:** Observe dead tuple growth.
+
+Tasks:
+
+1. Create a table with a substantial row count.
+2. Record table size and statistics.
+3. Update a large subset.
+4. Delete another subset.
+5. Inspect `n_dead_tup`.
+6. Run `VACUUM`.
+7. Compare estimates and reusable space.
+
+**Deliverable:** Dead tuple report.
+
+## Lab 3 – Compare VACUUM and VACUUM FULL
+
+**Objective:** Understand space reuse versus file compaction.
+
+Tasks:
+
+1. Create a dedicated table.
+2. Insert rows and record size.
+3. Delete a large percentage.
+4. Run regular vacuum.
+5. Record relation size.
+6. Run `VACUUM FULL` in the lab.
+7. Compare size and locking behavior.
+
+**Deliverable:** Vacuum comparison report.
+
+## Lab 4 – Analyze planner statistics
+
+**Objective:** Understand statistics and plans.
+
+Tasks:
+
+1. Create a table with skewed values.
+2. Run a selective query.
+3. Capture the execution plan.
+4. Run `ANALYZE`.
+5. Compare row estimates.
+6. Adjust a column statistics target.
+7. Analyze again and compare.
+
+**Deliverable:** Planner statistics report.
+
+## Lab 5 – Configure autovacuum thresholds
+
+**Objective:** Understand trigger calculations.
+
+Tasks:
+
+1. Create a lab table with known approximate row count.
+2. Inspect current autovacuum settings.
+3. Calculate the simplified vacuum threshold.
+4. Set table-level scale factors.
+5. Generate updates/deletes.
+6. Observe autovacuum activity.
+7. Compare actual behavior with the simplified threshold.
+
+**Deliverable:** Threshold calculation and observation.
+
+## Lab 6 – Observe autovacuum workers
+
+**Objective:** Inspect launcher and worker activity.
+
+Tasks:
+
+1. Generate sufficient lab table churn.
+2. Query `pg_stat_activity`.
+3. Observe worker processes.
+4. Query `pg_stat_progress_vacuum`.
+5. Review logs.
+6. Record worker duration and relation processed.
+
+**Deliverable:** Autovacuum activity report.
+
+## Lab 7 – Investigate transaction ID age
+
+**Objective:** Understand freeze monitoring.
+
+Tasks:
+
+1. Query database XID age.
+2. Query table `relfrozenxid` age.
+3. Inspect freeze settings.
+4. Review vacuum logs.
+5. Run controlled vacuum maintenance.
+6. Observe age and freeze-related effects.
+
+**Deliverable:** XID age monitoring report.
+
+## Lab 8 – Observe visibility map behavior
+
+**Objective:** Understand all-visible and all-frozen pages.
+
+Tasks:
+
+1. Install `pg_visibility` in a lab database.
+2. Inspect visibility information.
+3. Run vacuum.
+4. Inspect visibility information again.
+5. Modify rows.
+6. Recheck visibility map.
+7. Test an index-only scan.
+
+**Deliverable:** Visibility map report.
+
+## Lab 9 – Inspect free space map
+
+**Objective:** Understand reusable page space.
+
+Tasks:
+
+1. Install `pg_freespacemap`.
+2. Create and populate a lab table.
+3. Delete selected rows.
+4. Run vacuum.
+5. Inspect free-space information.
+6. Insert additional rows.
+7. Observe relation size and page reuse.
+
+**Deliverable:** FSM observation report.
+
+## Lab 10 – Investigate table bloat
+
+**Objective:** Build a table bloat investigation.
+
+Tasks:
+
+1. Create an update-heavy table.
+2. Record heap size and dead tuple estimates.
+3. Generate repeated updates.
+4. Inspect old transactions.
+5. Run vacuum.
+6. Compare table size and tuple statistics.
+7. Evaluate fillfactor in a separate lab table.
+
+**Deliverable:** Table bloat case study.
+
+## Lab 11 – Investigate index bloat
+
+**Objective:** Understand index maintenance.
+
+Tasks:
+
+1. Create a B-tree index on a lab table.
+2. Generate insert/update/delete activity.
+3. Record index size and usage.
+4. Run vacuum.
+5. Compare index size.
+6. Reindex a disposable test index.
+7. Compare results and I/O impact.
+
+**Deliverable:** Index maintenance report.
+
+## Lab 12 – Troubleshoot blocked cleanup
+
+**Objective:** Understand long-lived snapshots.
+
+Tasks:
+
+1. Open a long-running transaction in session A.
+2. Update/delete rows from session B.
+3. Observe vacuum behavior.
+4. Inspect `backend_xmin` and transaction age.
+5. End the older transaction.
+6. Run vacuum.
+7. Document why cleanup was delayed.
+
+**Deliverable:** Old snapshot troubleshooting report.
+
+## Lab 13 – Tune a high-churn table
+
+**Objective:** Configure per-table autovacuum.
+
+Tasks:
+
+1. Create a high-churn table.
+2. Record current vacuum frequency.
+3. Apply a lower scale factor in the lab.
+4. Generate a controlled workload.
+5. Measure vacuum frequency and duration.
+6. Observe disk I/O.
+7. Compare with the original configuration.
+
+**Deliverable:** Per-table tuning report.
+
+## Lab 14 – Build vacuum monitoring
+
+**Objective:** Create a DBA monitoring view.
+
+Tasks:
+
+1. Collect dead tuple estimates.
+2. Collect last vacuum/analyze timestamps.
+3. Collect XID age.
+4. Collect active vacuum progress.
+5. Collect table and index sizes.
+6. Export metrics through a suitable exporter.
+7. Build dashboard panels and alerts.
+
+**Deliverable:** Vacuum and autovacuum dashboard.
+
+## Lab 15 – Autovacuum incident tabletop
+
+**Objective:** Respond to a maintenance backlog.
+
+Scenario: A large, frequently updated table has rising dead tuples, increasing size and stale planner statistics.
+
+Tasks:
+
+1. Inspect table statistics.
+2. Check active autovacuum workers.
+3. Review thresholds and table reloptions.
+4. Identify long-running transactions.
+5. Check XID age.
+6. Review I/O capacity.
+7. Propose safe tuning.
+8. Define monitoring and rollback.
+
+**Deliverable:** Autovacuum incident runbook.
+
+## Lab 16 – Production vacuum health review
+
+**Objective:** Create a repeatable DBA review.
+
+Tasks:
+
+1. Rank tables by dead tuple estimates.
+2. Rank tables by XID age.
+3. Identify tables with stale analyze timestamps.
+4. Review long-running transactions.
+5. Review autovacuum worker utilization.
+6. Review largest heap and index relations.
+7. Identify maintenance backlogs.
+8. Recommend changes with risks and expected outcomes.
+
+**Deliverable:** Vacuum health assessment.
+
+---
+
+# 19. Production Vacuum and Autovacuum Checklist
+
+## MVCC and transaction health
+
+- [ ] MVCC and dead tuple behavior understood.
+- [ ] Long-running transactions monitored.
+- [ ] Idle-in-transaction sessions reviewed.
+- [ ] Old snapshot horizons investigated.
+- [ ] XID and multixact age monitored.
+
+## Vacuum
+
+- [ ] Autovacuum enabled.
+- [ ] Vacuum activity monitored.
+- [ ] High-churn tables identified.
+- [ ] Per-table thresholds reviewed.
+- [ ] Vacuum worker capacity sized.
+- [ ] Vacuum cost settings reviewed.
+- [ ] Vacuum failures and cancellations monitored.
+- [ ] Freeze maintenance completing.
+
+## Statistics
+
+- [ ] Analyze activity monitored.
+- [ ] Stale statistics investigated.
+- [ ] Skewed columns have appropriate targets.
+- [ ] Extended statistics evaluated where useful.
+- [ ] Query plan estimates reviewed.
+
+## Storage and bloat
+
+- [ ] Table and index sizes monitored.
+- [ ] Dead tuple estimates reviewed.
+- [ ] Reusable space distinguished from filesystem free space.
+- [ ] Bloat diagnosis based on evidence.
+- [ ] Reindex operations planned.
+- [ ] VACUUM FULL reserved for controlled cases.
+
+## Monitoring and incident readiness
+
+- [ ] `pg_stat_user_tables` reviewed.
+- [ ] `pg_stat_progress_vacuum` monitored.
+- [ ] Autovacuum logs available.
+- [ ] XID age alerts configured.
+- [ ] Storage headroom maintained.
+- [ ] Incident runbook documented.
+- [ ] Maintenance changes tested.
+
+---
+
+# 20. What You Must Master
+
+Prioritize these DBA capabilities:
+
+1. Explain PostgreSQL MVCC and tuple visibility.
+2. Understand how UPDATE and DELETE create dead tuples.
+3. Distinguish regular VACUUM from VACUUM FULL.
+4. Understand ANALYZE and planner statistics.
+5. Explain autovacuum launcher and worker behavior.
+6. Calculate simplified vacuum and analyze thresholds.
+7. Tune autovacuum for large and high-churn tables.
+8. Understand freezing and transaction ID wraparound.
+9. Explain visibility map and free space map.
+10. Diagnose table and index bloat.
+11. Monitor vacuum progress and maintenance history.
+12. Investigate long-running transactions that delay cleanup.
+13. Troubleshoot autovacuum backlog safely.
+14. Build a vacuum health dashboard and runbook.
+
+## Suggested study sequence
+
+| Stage | Topics | Suggested effort |
+|---|---|---:|
+| 1 | MVCC and dead tuples | 2 days |
+| 2 | VACUUM, VACUUM FULL and ANALYZE | 2 days |
+| 3 | Autovacuum architecture and configuration | 3 days |
+| 4 | Thresholds and high-churn table tuning | 2 days |
+| 5 | Freeze and transaction ID wraparound | 2 days |
+| 6 | Visibility map and free space map | 2 days |
+| 7 | Table and index bloat | 2 days |
+| 8 | Monitoring and troubleshooting | 3 days |
+| 9 | Practical labs and production review | 2–3 days |
+
+**Suggested total:** Approximately 20–21 focused study days including practical labs.
+
+## Next module
+
+**Module 12 – PostgreSQL Security and Access Control**
+
+Suggested topics:
+
+1. PostgreSQL security architecture.
+2. Roles and users.
+3. LOGIN and role attributes.
+4. Role inheritance and membership.
+5. Database and schema privileges.
+6. Object ownership.
+7. GRANT and REVOKE.
+8. Row-Level Security.
+9. pg_hba.conf.
+10. SCRAM authentication.
+11. TLS and SSL.
+12. Client certificate authentication.
+13. Password and secret management.
+14. Auditing and logging.
+15. Security hardening.
+16. Access review and troubleshooting.
+
+---
+
+# Official Documentation and References
+
+Use documentation matching the installed PostgreSQL major release.
+
+- [PostgreSQL Documentation](https://www.postgresql.org/docs/)
+- [Routine Vacuuming](https://www.postgresql.org/docs/current/routine-vacuuming.html)
+- [VACUUM](https://www.postgresql.org/docs/current/sql-vacuum.html)
+- [ANALYZE](https://www.postgresql.org/docs/current/sql-analyze.html)
+- [Autovacuum Configuration](https://www.postgresql.org/docs/current/runtime-config-autovacuum.html)
+- [Monitoring Statistics](https://www.postgresql.org/docs/current/monitoring-stats.html)
+- [Progress Reporting](https://www.postgresql.org/docs/current/progress-reporting.html)
+- [System Information Functions](https://www.postgresql.org/docs/current/functions-info.html)
+- [pg_visibility](https://www.postgresql.org/docs/current/pgvisibility.html)
+- [pg_freespacemap](https://www.postgresql.org/docs/current/pgfreespacemap.html)
+
+## Version and operational notes
+
+- Autovacuum parameters, monitoring columns and progress views can change between PostgreSQL major releases.
+- PostgreSQL 17 moved checkpoint statistics to `pg_stat_checkpointer`; older releases expose checkpoint-related statistics through `pg_stat_bgwriter`.
+- Insert-triggered vacuum settings and other maintenance behavior depend on release.
+- Transaction ID and multixact wraparound protection are essential safety mechanisms.
+- `VACUUM FULL` takes an access-exclusive lock and requires extra disk space.
+- `n_dead_tup` and `n_live_tup` are estimates, not exact counts.
+- Regular vacuum normally makes space reusable; it does not generally shrink a relation file.
+- Never disable autovacuum as a general performance fix.

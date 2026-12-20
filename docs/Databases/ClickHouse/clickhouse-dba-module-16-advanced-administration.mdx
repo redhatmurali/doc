@@ -1,0 +1,1676 @@
+---
+title: Module 16 – Advanced ClickHouse Administration
+description: Advanced ClickHouse DBA reference covering database engines, named collections, dictionaries, table functions, external data sources, advanced SQL, projections, deletes, mutations, backup internals and integrations.
+sidebar_position: 16
+---
+
+# Module 16 – Advanced ClickHouse Administration
+
+## Module objectives
+
+After completing this module, you should be able to:
+
+- Explain Atomic, Replicated and Shared database engines.
+- Select a database engine based on deployment architecture.
+- Use named collections to manage reusable connection parameters.
+- Create and operate dictionaries and external dictionary sources.
+- Understand dictionary lifetime, refresh and cache behavior.
+- Use table functions for remote, object-storage and file access.
+- Work with external data sources.
+- Use window functions and advanced aggregation.
+- Understand approximate query processing trade-offs.
+- Use projections to accelerate analytical queries.
+- Apply lightweight deletes and mutations safely.
+- Understand backup and restore internals at an operational level.
+- Evaluate ClickHouse extensions and integrations.
+
+> **Version and deployment note:** Database engines, Shared database capabilities, named collection support, table-function syntax, projection behavior, lightweight-delete settings and backup implementation details can vary by release and deployment model. Validate all examples against the installed ClickHouse version and official documentation.
+
+> **Operational principle:** Advanced features should be selected because they solve a defined workload or operational problem. Test failure behavior, resource consumption, security and recovery before using them in production.
+
+# 1. Replicated Database Engine
+
+## 1.1 Purpose
+
+The `Replicated` database engine replicates database metadata operations across servers using ClickHouse Keeper or ZooKeeper coordination. It is designed to keep database-level DDL operations consistent across replicas.
+
+It is distinct from table-level data replication. ReplicatedMergeTree-family table engines handle table data replication.
+
+## 1.2 Architecture
+
+```text
+              ClickHouse Keeper
+                     |
+          +----------+----------+
+          |                     |
+          v                     v
+    ClickHouse node A     ClickHouse node B
+          |                     |
+     Replicated DB          Replicated DB
+          |                     |
+     Table metadata        Table metadata
+          |                     |
+ ReplicatedMergeTree    ReplicatedMergeTree
+          |                     |
+       Data replica          Data replica
+```
+
+## 1.3 Example
+
+An illustrative database definition:
+
+```sql
+CREATE DATABASE analytics
+ENGINE = Replicated(
+    '/clickhouse/databases/{uuid}',
+    '{shard}',
+    '{replica}'
+);
+```
+
+Macro names, path conventions and supported syntax depend on the cluster configuration and ClickHouse version. Use a unique, stable Keeper path for the database.
+
+## 1.4 How it works
+
+- Database metadata operations are coordinated through Keeper.
+- DDL operations are propagated to participating replicas according to the engine's semantics.
+- Table data replication is handled by the table engines.
+- Keeper availability is important for metadata coordination.
+- Replication state and table state must be monitored separately.
+
+## 1.5 Operational considerations
+
+- Ensure macros identify the intended shard and replica.
+- Use consistent Keeper paths.
+- Verify Keeper quorum and connectivity.
+- Understand how database DDL is propagated.
+- Plan database migration and removal carefully.
+- Do not confuse metadata replication with data replication.
+- Test behavior during node restart and Keeper interruption.
+
+## 1.6 When to use
+
+Use a Replicated database where database-level metadata consistency is required across nodes in a supported replicated cluster design.
+
+# 2. Atomic Database Engine
+
+## 2.1 Purpose
+
+`Atomic` is a commonly used ClickHouse database engine. It supports atomic database operations and table UUID-based metadata management.
+
+## 2.2 Key characteristics
+
+- Tables have UUID identities.
+- Table rename and exchange operations can be atomic within supported behavior.
+- Dropped tables can enter a delayed cleanup lifecycle.
+- Database metadata operations are managed locally rather than replicated through the database engine.
+- It is commonly used with replicated table engines in cluster deployments.
+
+## 2.3 Create an Atomic database
+
+```sql
+CREATE DATABASE analytics
+ENGINE = Atomic;
+```
+
+## 2.4 Inspect database engine
+
+```sql
+SELECT
+    name,
+    engine
+FROM system.databases
+WHERE name = 'analytics';
+```
+
+## 2.5 Atomic rename and exchange
+
+Supported table operations can use atomic metadata behavior. For example:
+
+```sql
+EXCHANGE TABLES analytics.events_new
+AND analytics.events;
+```
+
+Confirm availability and exact semantics for the installed version and database engine.
+
+## 2.6 Drop and cleanup behavior
+
+Dropping a table from an Atomic database may detach metadata immediately while physical data cleanup occurs later. Do not assume the disk space is reclaimed at the exact moment the DROP statement returns.
+
+## 2.7 Operational considerations
+
+- Understand table UUID and metadata lifecycle.
+- Monitor delayed cleanup and disk usage.
+- Use supported DDL rather than manipulating metadata files.
+- Include metadata and data in backup planning.
+- Test rename, exchange and drop procedures.
+
+# 3. Shared Database Engine
+
+## 3.1 Purpose
+
+The `Shared` database engine is associated with ClickHouse Cloud and shared-data architecture capabilities. Availability and behavior depend on the service and release.
+
+It should not be treated as a general replacement for Atomic or Replicated databases in every self-managed deployment.
+
+## 3.2 Architectural concept
+
+Shared database functionality is designed for environments where database metadata and data access are coordinated across compute resources while using shared storage architecture.
+
+The exact storage, compute and metadata behavior depends on the platform.
+
+## 3.3 Selection considerations
+
+- Managed service support.
+- Shared storage architecture.
+- Compute separation and scaling.
+- DDL coordination.
+- Compatibility with required table engines and features.
+- Platform-specific limitations.
+- Service-level availability and recovery model.
+
+## 3.4 Operational guidance
+
+Before adopting Shared:
+1. Confirm it is supported by the target ClickHouse service.
+2. Review the service-specific documentation.
+3. Understand data placement and storage lifecycle.
+4. Test table engine compatibility.
+5. Validate security and access behavior.
+6. Test scaling and recovery.
+
+# 4. Database Engine Selection
+
+## 4.1 Comparison
+
+| Engine | Main purpose | Typical environment |
+|---|---|---|
+| Atomic | Local atomic metadata operations and UUID-based table identity | General self-managed deployments |
+| Replicated | Replicated database metadata coordination | Supported multi-replica cluster designs |
+| Shared | Shared-data architecture capabilities | Supported managed/shared-storage environments |
+| Ordinary | Traditional database metadata behavior | Compatibility or specific legacy requirements |
+
+## 4.2 Selection questions
+
+- Is this a self-managed or managed deployment?
+- Is database DDL metadata required to replicate?
+- Are table engines replicated independently?
+- Is Keeper available and correctly deployed?
+- Does the service support Shared databases?
+- Are application and migration tools compatible?
+- What are the backup and restore requirements?
+- What happens when a node is unavailable?
+
+## 4.3 Important distinction
+
+Database engine choice does not by itself determine the replication behavior of table data. Review database metadata coordination and table engine data replication as separate design decisions.
+
+# 5. Named Collections
+
+## 5.1 Purpose
+
+Named collections provide reusable named sets of parameters for supported features and integrations. They can reduce repeated connection configuration and centralize endpoint details.
+
+Support and syntax depend on the ClickHouse version and feature using the collection.
+
+## 5.2 Example configuration shape
+
+Illustrative XML:
+
+```xml
+<clickhouse>
+    <named_collections>
+        <analytics_s3>
+            <url>https://s3.example.com/analytics/</url>
+            <format>Parquet</format>
+        </analytics_s3>
+    </named_collections>
+</clickhouse>
+```
+
+Do not put long-lived credentials in an unprotected configuration file. Use supported secret-management or environment-based mechanisms.
+
+## 5.3 Use with supported features
+
+A named collection may be referenced by a feature that supports named collections, such as a table function or integration. The exact syntax is feature- and version-specific.
+
+## 5.4 Benefits
+
+- Reuse connection parameters.
+- Reduce duplicated SQL.
+- Centralize endpoint configuration.
+- Simplify environment-specific deployment.
+- Improve configuration consistency.
+
+## 5.5 Security
+
+- Restrict access to collection definitions.
+- Protect credentials.
+- Avoid exposing secrets in query logs.
+- Use minimum required remote permissions.
+- Audit configuration changes.
+- Validate behavior after configuration reload or restart.
+
+# 6. Dictionaries
+
+## 6.1 What is a dictionary?
+
+A ClickHouse dictionary is a key-value structure used to look up attributes efficiently. Dictionaries are commonly used for reference data, dimension enrichment and lookup workloads.
+
+## 6.2 Common use cases
+
+- Country and region lookup.
+- Product attributes.
+- Customer segments.
+- Status-code descriptions.
+- IP-to-location mappings.
+- Small or medium reference datasets.
+- Fast enrichment of fact data.
+
+## 6.3 Dictionary architecture
+
+```text
+Source data
+    |
+    v
+Dictionary source
+    |
+    v
+Dictionary loading / refresh
+    |
+    v
+In-memory or cache representation
+    |
+    v
+dictGet / dictHas / dictGetOrDefault
+    |
+    v
+Analytical query
+```
+
+## 6.4 Dictionary layouts
+
+Common layout families include:
+- Flat.
+- Hashed.
+- Complex-key hashed.
+- Range-hashed.
+- Cache.
+- SSD cache or other specialized layouts, depending on version.
+
+Choose based on key type, cardinality, memory, lookup pattern and refresh requirements.
+
+## 6.5 Create a simple dictionary
+
+Illustrative SQL:
+
+```sql
+CREATE DICTIONARY analytics.country_dict
+(
+    country_id UInt16,
+    country_name String,
+    region String
+)
+PRIMARY KEY country_id
+SOURCE(CLICKHOUSE(
+    HOST 'localhost'
+    PORT 9000
+    USER 'default'
+    TABLE 'countries'
+    DB 'reference'
+))
+LAYOUT(HASHED())
+LIFETIME(MIN 300 MAX 600);
+```
+
+Dictionary source syntax varies by source type and version. Use the official dictionary documentation for the exact form.
+
+## 6.6 Dictionary lookup
+
+```sql
+SELECT
+    dictGet(
+        'analytics.country_dict',
+        'country_name',
+        toUInt16(91)
+    ) AS country_name;
+```
+
+## 6.7 Check key existence
+
+```sql
+SELECT dictHas(
+    'analytics.country_dict',
+    toUInt16(91)
+);
+```
+
+## 6.8 Get a default value
+
+```sql
+SELECT dictGetOrDefault(
+    'analytics.country_dict',
+    'country_name',
+    toUInt16(999),
+    'Unknown'
+);
+```
+
+Ensure the default value matches the attribute type.
+
+# 7. External Dictionaries
+
+## 7.1 Definition
+
+An external dictionary loads or retrieves lookup data from an external source such as a database, file or supported remote service.
+
+## 7.2 Potential sources
+
+Depending on the installed release, dictionary sources can include:
+- ClickHouse.
+- PostgreSQL.
+- MySQL.
+- Files.
+- HTTP.
+- Executable programs.
+- Other supported source connectors.
+
+## 7.3 Why use external dictionaries?
+
+- Enrich fact data without repeatedly joining a large dimension table.
+- Keep reference data in an authoritative external system.
+- Refresh lookup data independently.
+- Support low-latency key-based access.
+
+## 7.4 External dictionary design considerations
+
+- Source availability.
+- Refresh interval.
+- Full versus incremental load.
+- Key and attribute types.
+- Dictionary layout.
+- Memory use.
+- Network and authentication.
+- Stale-data tolerance.
+- Missing-key behavior.
+
+## 7.5 Dictionary inspection
+
+```sql
+SELECT *
+FROM system.dictionaries
+ORDER BY database, name;
+```
+
+The exact fields vary. Inspect the schema:
+
+```sql
+DESCRIBE TABLE system.dictionaries;
+```
+
+# 8. Dictionary Sources
+
+## 8.1 ClickHouse source
+
+A dictionary can read reference data from another ClickHouse table or query, depending on supported syntax.
+
+## 8.2 File source
+
+A file-based source can load a reference dataset from a configured file location. Protect the file and control its update process.
+
+## 8.3 PostgreSQL source
+
+A PostgreSQL dictionary source can retrieve reference attributes from a PostgreSQL database.
+
+Operational requirements:
+- Network access.
+- Database credentials.
+- TLS where appropriate.
+- Least-privilege SELECT access.
+- Connection and query capacity.
+- Refresh behavior.
+
+## 8.4 MySQL source
+
+A MySQL dictionary source follows similar principles. Use dedicated read-only credentials and secure transport.
+
+## 8.5 HTTP source
+
+An HTTP dictionary source can load data from an endpoint. Protect the endpoint, validate TLS and control response format and size.
+
+## 8.6 Executable source
+
+Executable sources can run an external program to produce dictionary data. Treat this as a privileged integration:
+- Restrict executable path and permissions.
+- Validate input and output.
+- Avoid shell injection.
+- Limit runtime and resource use.
+- Monitor failures.
+- Do not execute untrusted commands.
+
+## 8.7 Source selection matrix
+
+| Source | Good fit | Key risk |
+|---|---|---|
+| ClickHouse | Internal reference data | Source workload |
+| PostgreSQL | Existing relational master data | Network and DB dependency |
+| MySQL | Existing application reference data | Network and DB dependency |
+| File | Static or controlled reference file | Stale or replaced file |
+| HTTP | API-served reference data | Endpoint reliability |
+| Executable | Custom source adapter | Code execution and operational complexity |
+
+# 9. Dictionary Lifetime and Refresh
+
+## 9.1 Lifetime concept
+
+Dictionary lifetime controls when ClickHouse attempts to refresh dictionary data. Depending on layout and source, the lifetime can be fixed or randomized within a configured range.
+
+## 9.2 Example
+
+```sql
+LIFETIME(MIN 300 MAX 600)
+```
+
+This is an illustrative lifetime configuration. Exact syntax and refresh behavior depend on dictionary definition and version.
+
+## 9.3 Refresh behavior
+
+A refresh can:
+- Load new source data.
+- Replace the current dictionary representation.
+- Fail if the source is unavailable.
+- Retain or expose prior data according to implementation and configuration.
+
+Understand the behavior for the selected layout.
+
+## 9.4 Manual reload
+
+A supported dictionary can be reloaded using:
+
+```sql
+SYSTEM RELOAD DICTIONARY analytics.country_dict;
+```
+
+Reload behavior and privileges should be checked for the release.
+
+## 9.5 Inspect status
+
+```sql
+SELECT
+    database,
+    name,
+    status,
+    element_count,
+    load_factor,
+    last_successful_update_time,
+    last_exception
+FROM system.dictionaries;
+```
+
+Use only columns available in the installed version.
+
+## 9.6 Staleness and refresh design
+
+Choose a refresh interval based on:
+- How frequently source values change.
+- How stale data may be.
+- Source-system capacity.
+- Dictionary size.
+- Network reliability.
+- Recovery behavior after failure.
+
+A very short lifetime can overload the source. A very long lifetime can leave stale attributes in analytical results.
+
+# 10. Table Functions
+
+## 10.1 What are table functions?
+
+Table functions expose data as a table for a query without necessarily creating a permanent table object.
+
+They are useful for:
+- Reading external files.
+- Querying remote ClickHouse servers.
+- Reading object-storage data.
+- Accessing external datasets.
+- Temporary ingestion and validation.
+
+## 10.2 Common functions
+
+Examples include:
+- `remote`
+- `remoteSecure`
+- `s3`
+- `file`
+- `url`
+- `numbers`
+- `generateRandom`
+- Other functions supported by the release.
+
+## 10.3 Example pattern
+
+```sql
+SELECT *
+FROM numbers(10);
+```
+
+The `numbers` table function generates a sequence and is useful for tests and query examples.
+
+## 10.4 Security
+
+Table functions can access external systems and files. Restrict:
+- Allowed URLs and hosts.
+- File paths.
+- Credentials.
+- Network egress.
+- User privileges.
+- External endpoint access.
+
+# 11. Remote and RemoteSecure
+
+## 11.1 Purpose
+
+`remote` and `remoteSecure` allow queries to read from remote ClickHouse servers.
+
+`remoteSecure` uses a secure native connection when supported and correctly configured.
+
+## 11.2 Example
+
+```sql
+SELECT
+    count()
+FROM remote(
+    'clickhouse-remote.example.internal:9000',
+    'analytics',
+    'events',
+    'reader',
+    'REPLACE_WITH_SECRET'
+);
+```
+
+This illustrates the function shape. Avoid putting passwords directly in SQL, scripts or query logs. Prefer supported named collections or secure credential injection.
+
+## 11.3 Secure remote access
+
+```sql
+SELECT
+    count()
+FROM remoteSecure(
+    'clickhouse-remote.example.internal:9440',
+    'analytics',
+    'events',
+    'reader',
+    'REPLACE_WITH_SECRET'
+);
+```
+
+Confirm secure port, certificate validation and function syntax for your release.
+
+## 11.4 Common use cases
+
+- Ad hoc cross-server query.
+- Data validation between clusters.
+- Migration.
+- Federated reads.
+- Controlled data copy.
+
+## 11.5 Remote function versus Distributed engine
+
+| Feature | remote / remoteSecure | Distributed engine |
+|---|---|---|
+| Definition | Query-time table function | Persistent table engine |
+| Configuration | Supplied in query or collection | Cluster configuration |
+| Typical use | Ad hoc access and transfer | Reusable distributed table |
+| Query routing | Explicit function arguments | Distributed engine topology |
+
+## 11.6 Operational risks
+
+- Network timeout.
+- Remote authentication failure.
+- Schema mismatch.
+- Query fan-out.
+- Remote server overload.
+- Credentials in query text.
+- Unbounded data transfer.
+
+# 12. S3 Table Function
+
+## 12.1 Purpose
+
+The `s3` table function reads from or writes to supported S3-compatible object storage.
+
+## 12.2 Read Parquet data
+
+Illustrative syntax:
+
+```sql
+SELECT *
+FROM s3(
+    'https://s3.example.com/bucket/events/*.parquet',
+    'Parquet'
+)
+LIMIT 10;
+```
+
+Authentication, endpoint and format arguments depend on the release and object-storage provider.
+
+## 12.3 Read CSV
+
+```sql
+SELECT *
+FROM s3(
+    'https://s3.example.com/bucket/events.csv',
+    'CSVWithNames'
+)
+LIMIT 10;
+```
+
+## 12.4 Insert data into S3
+
+Where supported:
+
+```sql
+INSERT INTO FUNCTION s3(
+    'https://s3.example.com/bucket/export/events.parquet',
+    'Parquet'
+)
+SELECT *
+FROM analytics.events;
+```
+
+Use a unique output object or a documented overwrite strategy. Do not assume repeated inserts append safely to the same object.
+
+## 12.5 S3 considerations
+
+- IAM role or credential configuration.
+- TLS certificate validation.
+- Bucket and prefix permissions.
+- File format and schema.
+- Object naming.
+- Multipart upload.
+- Network throughput.
+- Cost and lifecycle.
+- Retry and partial-failure behavior.
+
+# 13. File Table Function
+
+## 13.1 Purpose
+
+The `file` table function reads or writes files on the ClickHouse server filesystem, subject to path restrictions and server permissions.
+
+## 13.2 Read a CSV file
+
+```sql
+SELECT *
+FROM file(
+    'events.csv',
+    'CSVWithNames'
+);
+```
+
+The file must be accessible through the configured user-files path or supported file-access configuration.
+
+## 13.3 Read a Parquet file
+
+```sql
+SELECT *
+FROM file(
+    'events.parquet',
+    'Parquet'
+);
+```
+
+## 13.4 Export query results
+
+```sql
+INSERT INTO FUNCTION file(
+    'events-export.csv',
+    'CSVWithNames'
+)
+SELECT *
+FROM analytics.events;
+```
+
+## 13.5 Security and operations
+
+- Restrict user-files paths.
+- Protect file ownership and permissions.
+- Avoid arbitrary filesystem exposure.
+- Control file size.
+- Avoid concurrent writers to the same path.
+- Validate output and cleanup procedures.
+- Do not use file access as a substitute for a secure backup design.
+
+# 14. External Data Sources
+
+## 14.1 External data integration
+
+ClickHouse can query or ingest data from external systems through supported table functions, table engines, dictionaries and integrations.
+
+## 14.2 Common sources
+
+- PostgreSQL.
+- MySQL.
+- S3-compatible object storage.
+- HTTP endpoints.
+- Kafka and streaming systems.
+- Local files.
+- Remote ClickHouse clusters.
+- JDBC or ODBC integrations, depending on deployment.
+
+## 14.3 Integration patterns
+
+| Pattern | Example |
+|---|---|
+| Query external data | Table function |
+| Enrich facts | Dictionary |
+| Stream events | Kafka table engine |
+| Copy data | INSERT SELECT |
+| Periodic refresh | Refreshable materialized view |
+| Federated query | Remote or external connector |
+
+## 14.4 External source risks
+
+- Source outage.
+- Network latency.
+- Credential expiry.
+- Schema evolution.
+- Data type mismatch.
+- Inconsistent snapshots.
+- Source-side query load.
+- Duplicate ingestion.
+
+## 14.5 Integration checklist
+
+- Document source owner.
+- Define data freshness.
+- Use read-only credentials where possible.
+- Enable TLS.
+- Set timeouts.
+- Validate schema.
+- Monitor errors and latency.
+- Plan source outage behavior.
+- Define retry and idempotency.
+
+# 15. Window Functions
+
+## 15.1 Purpose
+
+Window functions calculate values across a set of related rows while retaining the individual rows in the result.
+
+They are useful for:
+- Ranking.
+- Running totals.
+- Moving averages.
+- Previous and next values.
+- Period-over-period comparison.
+- Session and event analysis.
+
+## 15.2 ROW_NUMBER
+
+```sql
+SELECT
+    tenant_id,
+    event_time,
+    event_type,
+    row_number() OVER
+    (
+        PARTITION BY tenant_id
+        ORDER BY event_time
+    ) AS sequence_number
+FROM analytics.events;
+```
+
+## 15.3 RANK and DENSE_RANK
+
+```sql
+SELECT
+    tenant_id,
+    user_id,
+    count() AS events,
+    rank() OVER (ORDER BY count() DESC) AS rank_value,
+    dense_rank() OVER (ORDER BY count() DESC) AS dense_rank_value
+FROM analytics.events
+GROUP BY tenant_id, user_id;
+```
+
+## 15.4 Running total
+
+```sql
+SELECT
+    tenant_id,
+    event_time,
+    amount,
+    sum(amount) OVER
+    (
+        PARTITION BY tenant_id
+        ORDER BY event_time
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS running_amount
+FROM analytics.events;
+```
+
+## 15.5 LAG and LEAD
+
+```sql
+SELECT
+    tenant_id,
+    event_time,
+    amount,
+    lagInFrame(amount, 1, 0) OVER
+    (
+        PARTITION BY tenant_id
+        ORDER BY event_time
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+    ) AS previous_amount
+FROM analytics.events;
+```
+
+Function names and frame semantics should be checked for the release. `lag` and `lead` may also be available depending on version.
+
+## 15.6 Window frame concepts
+
+- `ROWS`: frame based on row positions.
+- `RANGE`: frame based on ordering values and range semantics.
+- `PARTITION BY`: divides rows into independent groups.
+- `ORDER BY`: defines row order within a partition.
+- Frame boundaries: define which rows contribute.
+
+## 15.7 Performance considerations
+
+- Large partitions can require substantial memory.
+- Sorting can be expensive.
+- Reduce input rows before window computation where semantics allow.
+- Use appropriate partition keys.
+- Avoid unnecessarily wide rows.
+- Test on realistic data volumes.
+
+# 16. Advanced Aggregation
+
+## 16.1 GROUPING SETS
+
+`GROUPING SETS` can calculate multiple grouping levels in one query where supported.
+
+```sql
+SELECT
+    tenant_id,
+    event_type,
+    count() AS events
+FROM analytics.events
+GROUP BY GROUPING SETS
+(
+    (tenant_id, event_type),
+    (tenant_id),
+    ()
+);
+```
+
+## 16.2 ROLLUP
+
+```sql
+SELECT
+    tenant_id,
+    event_type,
+    sum(amount) AS amount
+FROM analytics.events
+GROUP BY ROLLUP(tenant_id, event_type);
+```
+
+## 16.3 CUBE
+
+```sql
+SELECT
+    tenant_id,
+    event_type,
+    count() AS events
+FROM analytics.events
+GROUP BY CUBE(tenant_id, event_type);
+```
+
+CUBE can generate many grouping combinations. Use it carefully with high-cardinality dimensions.
+
+## 16.4 Conditional aggregation
+
+```sql
+SELECT
+    tenant_id,
+    countIf(event_type = 'purchase') AS purchases,
+    countIf(event_type = 'page_view') AS page_views,
+    sumIf(amount, event_type = 'purchase') AS revenue
+FROM analytics.events
+GROUP BY tenant_id;
+```
+
+## 16.5 Aggregate combinators
+
+Combinators such as `If`, `State`, `Merge` and `Array` can make complex aggregation pipelines more concise. Verify each function's supported combinators.
+
+## 16.6 Aggregation optimization
+
+- Filter early when semantics permit.
+- Reduce input columns.
+- Choose suitable grouping keys.
+- Avoid unbounded high-cardinality groups.
+- Use pre-aggregation for repeated workloads.
+- Consider approximate algorithms where acceptable.
+- Monitor memory and external aggregation behavior.
+
+# 17. Approximate Query Processing
+
+## 17.1 Why approximate processing?
+
+Approximate algorithms can reduce CPU, memory or execution time for large analytical datasets when exact results are not required.
+
+## 17.2 Common examples
+
+- Approximate distinct counts such as `uniq`.
+- Approximate quantiles such as `quantile` or `quantileTDigest`.
+- Sampling-based analysis where valid for the data model.
+- Other probabilistic or approximate aggregate functions supported by ClickHouse.
+
+## 17.3 Approximate distinct count
+
+```sql
+SELECT
+    uniq(user_id) AS estimated_users,
+    uniqExact(user_id) AS exact_users
+FROM analytics.events;
+```
+
+## 17.4 Approximate percentile
+
+```sql
+SELECT
+    quantile(0.95)(duration_ms) AS p95_estimate,
+    quantileExact(0.95)(duration_ms) AS p95_exact
+FROM observability.api_events;
+```
+
+Function behavior, accuracy and memory characteristics vary. Benchmark with representative data.
+
+## 17.5 Choosing exact or approximate
+
+Use exact calculations when:
+- Results are financial or compliance-sensitive.
+- Exact uniqueness is required.
+- Dataset size and resource cost are acceptable.
+
+Use approximate calculations when:
+- Small error is acceptable.
+- The workload is large.
+- Latency or resource use matters.
+- Error bounds and behavior are understood.
+
+## 17.6 Communicate uncertainty
+
+Do not label approximate values as exact. Document algorithm, expected accuracy and business acceptance.
+
+# 18. Projections
+
+## 18.1 Purpose
+
+Projections provide alternative data layouts or pre-aggregated representations within a table to accelerate queries with different access patterns.
+
+## 18.2 Projection types
+
+Conceptually, projections can store:
+- An alternative ordering of rows.
+- Aggregated data for a query pattern.
+
+Exact capabilities and optimizer behavior depend on ClickHouse version.
+
+## 18.3 Example alternative ordering projection
+
+```sql
+ALTER TABLE analytics.events
+ADD PROJECTION by_user
+(
+    SELECT
+        user_id,
+        event_time,
+        tenant_id,
+        event_type,
+        amount
+    ORDER BY (user_id, event_time)
+);
+```
+
+## 18.4 Materialize projection for existing data
+
+```sql
+ALTER TABLE analytics.events
+MATERIALIZE PROJECTION by_user;
+```
+
+Materialization can consume substantial resources on large tables. Plan capacity and monitor progress.
+
+## 18.5 Inspect projections
+
+```sql
+SELECT
+    database,
+    table,
+    name,
+    type
+FROM system.projections
+ORDER BY database, table, name;
+```
+
+System table columns vary. Inspect the schema first.
+
+## 18.6 Projection versus materialized view
+
+| Feature | Projection | Materialized view |
+|---|---|---|
+| Main purpose | Alternative layout or aggregate representation for a table | Transform data into a target table or refreshed result |
+| Query use | Optimizer can select suitable projection | Application or query explicitly reads target |
+| Data ownership | Part of source table storage | Separate target table |
+| Operational scope | Source table projection lifecycle | Separate object and pipeline lifecycle |
+
+## 18.7 Projection trade-offs
+
+- Extra storage.
+- Additional insert and merge work.
+- Materialization cost.
+- Optimizer selection depends on query shape and version.
+- More complex table maintenance.
+
+Use `EXPLAIN` and query logs to confirm whether a projection is used.
+
+# 19. Lightweight Deletes
+
+## 19.1 Purpose
+
+Lightweight deletes provide a logical row-removal mechanism in supported MergeTree tables. ClickHouse can mark rows as deleted and filter them from normal reads, while physical cleanup is handled separately.
+
+## 19.2 Example
+
+```sql
+DELETE FROM analytics.events
+WHERE event_type = 'test';
+```
+
+The exact execution model and settings depend on version and table engine.
+
+## 19.3 Lightweight delete versus mutation
+
+Lightweight deletes can avoid the immediate full-part rewrite behavior associated with traditional mutation-based deletes, but they still have storage and background cleanup implications.
+
+## 19.4 Operational considerations
+
+- Confirm engine and version support.
+- Review predicate selectivity.
+- Understand delete bitmap or marker overhead.
+- Monitor disk and background cleanup.
+- Test query performance after large deletes.
+- Plan physical reclamation and retention.
+- Do not assume disk space is reclaimed immediately.
+
+## 19.5 Verify deleted rows
+
+```sql
+SELECT count()
+FROM analytics.events
+WHERE event_type = 'test';
+```
+
+Normal query results should exclude logically deleted rows when the feature is supported and enabled.
+
+# 20. Mutations and Data Management
+
+## 20.1 What are mutations?
+
+Mutations are asynchronous operations that modify existing MergeTree data parts, such as updates, deletes and certain schema-related changes.
+
+## 20.2 UPDATE example
+
+```sql
+ALTER TABLE analytics.events
+UPDATE event_type = 'page_view'
+WHERE event_type = 'old_view';
+```
+
+## 20.3 DELETE mutation example
+
+```sql
+ALTER TABLE analytics.events
+DELETE WHERE event_type = 'test';
+```
+
+## 20.4 Monitor mutations
+
+```sql
+SELECT
+    database,
+    table,
+    mutation_id,
+    command,
+    create_time,
+    parts_to_do,
+    is_done,
+    latest_fail_reason
+FROM system.mutations
+ORDER BY create_time DESC;
+```
+
+Confirm field availability for the release.
+
+## 20.5 Mutation risks
+
+- Rewriting many parts.
+- High disk I/O.
+- CPU and memory consumption.
+- Temporary disk-space requirements.
+- Long completion time.
+- Impact on merges and foreground queries.
+- Failure or backlog.
+
+## 20.6 Prefer lifecycle operations where appropriate
+
+For whole-partition data removal, a partition operation may be more efficient than a row-by-row mutation when it matches the required semantics.
+
+Example:
+
+```sql
+ALTER TABLE analytics.events
+DROP PARTITION '202612';
+```
+
+Verify the partition expression and exact partition identifier before executing. This is destructive.
+
+## 20.7 Mutation best practices
+
+- Test large mutations.
+- Scope predicates carefully.
+- Estimate affected data.
+- Monitor progress.
+- Avoid repeated overlapping mutations.
+- Maintain a recovery path.
+- Do not manually edit or delete part files.
+
+# 21. Backup and Restore Internals
+
+## 21.1 Backup layers
+
+A ClickHouse backup may involve:
+- Object metadata.
+- Table definitions.
+- Data parts.
+- Backup metadata and references.
+- Destination storage.
+- Incremental dependency information.
+
+Exact internal representation depends on backup method and version.
+
+## 21.2 Part-based backup concept
+
+MergeTree data is stored in parts. Native backup mechanisms can leverage table metadata and part-level storage behavior rather than requiring a naive full filesystem copy.
+
+Understand the backup documentation for the installed release rather than relying on assumptions about hard links, remote objects or file copying.
+
+## 21.3 Incremental backup dependency
+
+An incremental backup can depend on an earlier base backup. Retention must preserve the full dependency chain required for each recovery point.
+
+## 21.4 Restore process
+
+A restore operation must:
+- Read backup metadata.
+- Resolve required data.
+- Create or restore objects.
+- Make data available to the target server.
+- Handle name and metadata conflicts according to selected options.
+
+## 21.5 Backup internals operational checks
+
+- Source and destination compatibility.
+- Required disks and credentials.
+- Backup completeness.
+- Base-backup availability.
+- Metadata consistency.
+- Restore privileges.
+- Available disk capacity.
+- Version compatibility.
+- Recovery validation.
+
+## 21.6 Do not manipulate backup internals manually
+
+Avoid changing backup files, metadata or part directories outside documented procedures. Use supported backup and restore statements and tools.
+
+# 22. ClickHouse Extensions and Integrations
+
+## 22.1 Integration categories
+
+ClickHouse can integrate with:
+- Kafka and Redpanda.
+- PostgreSQL and MySQL.
+- S3-compatible storage.
+- Prometheus and Grafana.
+- BI tools.
+- JDBC and ODBC clients.
+- HTTP applications.
+- Spark and data-processing platforms.
+- dbt and orchestration tools.
+- Other supported data systems.
+
+Availability depends on version, build, deployment and connector.
+
+## 22.2 Integration selection
+
+Evaluate:
+- Data volume.
+- Latency.
+- Delivery guarantees.
+- Schema evolution.
+- Authentication and TLS.
+- Retry and duplicate behavior.
+- Monitoring.
+- Operational ownership.
+- Vendor and version compatibility.
+
+## 22.3 Connector security
+
+- Use dedicated identities.
+- Restrict network access.
+- Enable TLS.
+- Protect secrets.
+- Grant minimum privileges.
+- Monitor connector failures.
+- Track schema and version changes.
+
+## 22.4 Extensions and custom integrations
+
+Before deploying a plugin, extension or external adapter:
+1. Confirm compatibility with the ClickHouse version.
+2. Review source and publisher trust.
+3. Understand code execution and permissions.
+4. Test resource impact.
+5. Define upgrade and rollback.
+6. Monitor failures.
+7. Document ownership.
+
+---
+
+# Practical Advanced DBA Labs
+
+Perform these labs in a test environment.
+
+## Lab 1 – Compare database engines
+
+Create test databases using supported Atomic and Ordinary engines. Inspect `system.databases`.
+
+**Expected outcome:** Understand metadata behavior and database engine identification.
+
+## Lab 2 – Explore Replicated database
+
+In a test Keeper-backed cluster, create a Replicated database using unique test paths and correct macros.
+
+**Expected outcome:** Observe database DDL coordination separately from table data replication.
+
+## Lab 3 – Validate database metadata replication
+
+Create a test table in the replicated database and inspect metadata on each participating node.
+
+**Expected outcome:** Confirm the expected database-level DDL behavior.
+
+## Lab 4 – Inspect Shared database support
+
+Check whether the target ClickHouse service supports Shared databases. Review platform restrictions and document the architecture.
+
+**Expected outcome:** Distinguish supported managed/shared-storage functionality from self-managed database engines.
+
+## Lab 5 – Create a named collection
+
+Create a non-secret named collection for a test endpoint using the supported configuration syntax.
+
+**Expected outcome:** Reuse connection parameters without duplicating them in queries.
+
+## Lab 6 – Create a dictionary
+
+Create a dictionary from a test ClickHouse reference table and query it with `dictGet`.
+
+**Expected outcome:** Understand dictionary definition and lookup.
+
+## Lab 7 – Test missing dictionary keys
+
+Use `dictHas` and `dictGetOrDefault` for known and unknown keys.
+
+**Expected outcome:** Handle missing lookup values safely.
+
+## Lab 8 – Test dictionary refresh
+
+Change a reference source value and observe dictionary refresh behavior. Test a controlled manual reload.
+
+**Expected outcome:** Understand dictionary staleness and refresh.
+
+## Lab 9 – Create an external dictionary
+
+Connect to a test PostgreSQL, MySQL or file source using least-privilege access.
+
+**Expected outcome:** Understand external source configuration and failure dependencies.
+
+## Lab 10 – Query remote ClickHouse
+
+Use `remote` to query a test server. Repeat with `remoteSecure` after TLS is configured.
+
+**Expected outcome:** Compare remote and secure remote access.
+
+## Lab 11 – Read a Parquet object with S3
+
+Use the S3 table function to inspect a controlled test object.
+
+**Expected outcome:** Read external object-storage data without first creating a permanent table.
+
+## Lab 12 – Read a local file
+
+Use the `file` table function against a permitted test file under the configured user-files path.
+
+**Expected outcome:** Understand local file access restrictions.
+
+## Lab 13 – Window function practice
+
+Calculate row numbers, ranks, running totals and previous values over test events.
+
+**Expected outcome:** Understand partitioning and window frames.
+
+## Lab 14 – Advanced grouping
+
+Compare `GROUPING SETS`, `ROLLUP` and `CUBE` on a small test dataset.
+
+**Expected outcome:** Understand multi-level aggregation output and cardinality.
+
+## Lab 15 – Compare exact and approximate aggregates
+
+Measure `uniq` versus `uniqExact` and approximate versus exact quantiles on representative data.
+
+**Expected outcome:** Evaluate accuracy and resource trade-offs.
+
+## Lab 16 – Add a projection
+
+Create an alternative-ordering projection, materialize it and compare query plans with `EXPLAIN`.
+
+**Expected outcome:** Confirm whether the optimizer can use the projection.
+
+## Lab 17 – Test lightweight delete
+
+On a disposable MergeTree table, delete a small subset and validate normal query results and storage behavior.
+
+**Expected outcome:** Understand logical deletion and later cleanup.
+
+## Lab 18 – Monitor a mutation
+
+Run a controlled mutation on test data and inspect `system.mutations` and server logs.
+
+**Expected outcome:** Understand asynchronous mutation progress.
+
+## Lab 19 – Test partition removal
+
+Create multiple test partitions and drop one using its exact partition identifier.
+
+**Expected outcome:** Understand partition-level data lifecycle operations.
+
+## Lab 20 – Review backup internals
+
+Perform a native test backup, inspect available backup metadata and restore it into an isolated target.
+
+**Expected outcome:** Understand backup dependencies and restore validation.
+
+## Lab 21 – Build an integration inventory
+
+Document every external source, connector, identity, endpoint, owner, freshness requirement and monitoring mechanism.
+
+**Expected outcome:** Produce an integration register.
+
+## Lab 22 – Create an advanced-feature runbook
+
+Choose a dictionary, projection, external table function or mutation. Document configuration, security, monitoring, failure modes and recovery.
+
+**Expected outcome:** Produce a production-ready operational guide.
+
+---
+
+# Production Advanced Administration Checklist
+
+## Database engines
+
+- [ ] Database engine selected deliberately.
+- [ ] Metadata replication distinguished from table data replication.
+- [ ] Keeper paths and macros validated.
+- [ ] Shared database support confirmed for the deployment.
+- [ ] DDL behavior tested during node and Keeper failure.
+
+## Dictionaries
+
+- [ ] Source owner and purpose documented.
+- [ ] Dictionary layout selected for workload.
+- [ ] Refresh interval appropriate.
+- [ ] Missing-key behavior defined.
+- [ ] Source credentials protected.
+- [ ] Dictionary load failures monitored.
+- [ ] Staleness acceptable to business.
+
+## Table functions and external sources
+
+- [ ] External endpoints approved.
+- [ ] File paths restricted.
+- [ ] Network egress controlled.
+- [ ] Credentials protected.
+- [ ] TLS enabled where applicable.
+- [ ] Timeouts and retry behavior understood.
+- [ ] Schema and type compatibility tested.
+
+## SQL and analytics
+
+- [ ] Window queries tested at realistic scale.
+- [ ] Grouping cardinality assessed.
+- [ ] Approximate metrics labelled appropriately.
+- [ ] Exactness requirements documented.
+- [ ] Projection use verified with query plans.
+
+## Data changes
+
+- [ ] Lightweight delete support verified.
+- [ ] Mutation scope reviewed.
+- [ ] Partition operations checked before execution.
+- [ ] Disk headroom considered.
+- [ ] Recovery path documented.
+- [ ] No manual part-file manipulation.
+
+## Backup and integrations
+
+- [ ] Backup dependencies preserved.
+- [ ] Restore tested.
+- [ ] Integration ownership documented.
+- [ ] Connector authentication secured.
+- [ ] External system failures monitored.
+- [ ] Version compatibility reviewed.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What is the Replicated database engine?
+
+It coordinates database-level metadata operations across ClickHouse servers using Keeper or ZooKeeper, according to its supported configuration.
+
+## 2. Is a Replicated database the same as ReplicatedMergeTree?
+
+No. The database engine coordinates database metadata. ReplicatedMergeTree-family engines replicate table data.
+
+## 3. What is the Atomic database engine?
+
+It provides atomic metadata operations and UUID-based table identity and is commonly used in ClickHouse deployments.
+
+## 4. What is the Shared database engine?
+
+It is associated with supported shared-data ClickHouse architectures, particularly managed environments. Its availability and behavior are platform-dependent.
+
+## 5. How do you choose a database engine?
+
+Consider deployment type, metadata coordination, Keeper requirements, supported features, operational behavior and recovery requirements.
+
+## 6. What are named collections?
+
+Reusable named configuration parameter sets for supported ClickHouse features and integrations.
+
+## 7. What is a ClickHouse dictionary?
+
+A key-value lookup structure used to enrich data or perform efficient attribute retrieval.
+
+## 8. What is an external dictionary?
+
+A dictionary whose source data comes from an external system such as a database, file or supported endpoint.
+
+## 9. What is dictionary lifetime?
+
+It controls when ClickHouse attempts to refresh dictionary data from its source.
+
+## 10. How do you check dictionary status?
+
+Inspect `system.dictionaries`, including available status, element count, update time and exception fields.
+
+## 11. What does dictGet do?
+
+It retrieves an attribute from a dictionary for a specified key.
+
+## 12. What does dictHas do?
+
+It checks whether a key exists in a dictionary.
+
+## 13. What is a table function?
+
+A function that exposes a data source as a table for querying or inserting without necessarily creating a permanent table object.
+
+## 14. What is the difference between remote and remoteSecure?
+
+They query remote ClickHouse servers, with `remoteSecure` using a secure native connection when correctly configured.
+
+## 15. What is the S3 table function used for?
+
+It reads or writes data in supported S3-compatible object storage using a table-function interface.
+
+## 16. What is the file table function used for?
+
+It reads or writes supported file formats through an allowed server filesystem path.
+
+## 17. What is a window function?
+
+A function that calculates values across a related set of rows while preserving individual rows in the result.
+
+## 18. What is the difference between RANK and DENSE_RANK?
+
+Both assign ranking values, but DENSE_RANK does not leave gaps after ties.
+
+## 19. What is a running total?
+
+A cumulative aggregation over an ordered window of rows.
+
+## 20. What is GROUPING SETS?
+
+It calculates multiple specified grouping combinations in a single aggregation query.
+
+## 21. What is the difference between ROLLUP and CUBE?
+
+ROLLUP generates hierarchical subtotals, while CUBE generates combinations across the specified dimensions.
+
+## 22. What is approximate query processing?
+
+It uses algorithms that trade some accuracy for lower resource consumption or faster results.
+
+## 23. When should you use uniqExact?
+
+When exact distinct counts are required and the resource cost is acceptable.
+
+## 24. What is a projection?
+
+An alternative ordering or pre-aggregated representation stored as part of a table to accelerate suitable queries.
+
+## 25. How do you verify projection use?
+
+Inspect the query plan with `EXPLAIN` and compare performance using representative queries.
+
+## 26. What is a lightweight delete?
+
+A supported logical row-deletion mechanism that can defer physical cleanup rather than immediately rewriting all affected data parts.
+
+## 27. What is a mutation?
+
+An asynchronous operation that changes existing MergeTree data parts, such as an update or delete.
+
+## 28. Why can mutations be expensive?
+
+They can rewrite large amounts of data and consume CPU, memory, disk I/O and temporary disk capacity.
+
+## 29. When should you use DROP PARTITION?
+
+When the required operation is to remove an entire partition and the partition boundary matches the intended deletion scope.
+
+## 30. Why should backup internals not be modified manually?
+
+Backup metadata and data dependencies must remain consistent. Use supported backup and restore operations to avoid corrupting recovery points.
+
+---
+
+# Knowledge Assessment
+
+You should be able to:
+
+- [ ] Explain Atomic, Replicated and Shared database engines.
+- [ ] Select an engine for a deployment architecture.
+- [ ] Configure and protect named collections.
+- [ ] Create and query dictionaries.
+- [ ] Configure external dictionary sources and refresh.
+- [ ] Use remote and remoteSecure table functions.
+- [ ] Read and write S3 and local file data.
+- [ ] Integrate external data sources securely.
+- [ ] Use window functions.
+- [ ] Use advanced grouping and aggregation.
+- [ ] Evaluate approximate query processing.
+- [ ] Create and validate projections.
+- [ ] Understand lightweight deletes and mutations.
+- [ ] Explain backup and restore internals.
+- [ ] Evaluate and operate external integrations.
+
+# Recommended Learning Sequence
+
+1. Review database engines and metadata coordination.
+2. Compare Atomic and Replicated behavior in a test cluster.
+3. Review Shared database support for managed environments.
+4. Learn named collections and secure configuration.
+5. Create dictionaries from ClickHouse and external sources.
+6. Practice dictionary lookups and refresh operations.
+7. Use remote and remoteSecure.
+8. Read and write S3 and file data.
+9. Practice window functions and advanced grouping.
+10. Compare exact and approximate aggregates.
+11. Create and validate projections.
+12. Test lightweight deletes and mutations.
+13. Review backup and restore dependencies.
+14. Document external integrations and operational runbooks.
+
+# Official Documentation
+
+Use the documentation for the exact ClickHouse version and deployment:
+
+- [ClickHouse Documentation](https://clickhouse.com/docs)
+- [Database Engines](https://clickhouse.com/docs/engines/database-engines)
+- [Atomic Database Engine](https://clickhouse.com/docs/engines/database-engines/atomic)
+- [Replicated Database Engine](https://clickhouse.com/docs/engines/database-engines/replicated)
+- [Dictionaries](https://clickhouse.com/docs/dictionary)
+- [External Dictionaries](https://clickhouse.com/docs/sql-reference/dictionaries)
+- [Named Collections](https://clickhouse.com/docs/operations/named-collections)
+- [Table Functions](https://clickhouse.com/docs/sql-reference/table-functions)
+- [Remote Table Function](https://clickhouse.com/docs/sql-reference/table-functions/remote)
+- [S3 Table Function](https://clickhouse.com/docs/sql-reference/table-functions/s3)
+- [File Table Function](https://clickhouse.com/docs/sql-reference/table-functions/file)
+- [Window Functions](https://clickhouse.com/docs/sql-reference/window-functions)
+- [Aggregate Functions](https://clickhouse.com/docs/sql-reference/aggregate-functions)
+- [Projections](https://clickhouse.com/docs/data-modeling/projections)
+- [Lightweight Deletes](https://clickhouse.com/docs/sql-reference/statements/delete)
+- [Mutations](https://clickhouse.com/docs/sql-reference/statements/alter)
+
+---
+
+**Module 16 complete – Advanced ClickHouse Administration.**
+
+Next recommended module: **Module 17 – ClickHouse Cluster Operations and Production Engineering**, covering cluster deployment standards, rolling maintenance, capacity planning, configuration management, workload isolation, observability, incident response, scaling and operational automation.

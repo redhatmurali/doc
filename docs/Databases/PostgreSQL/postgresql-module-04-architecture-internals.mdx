@@ -1,0 +1,2398 @@
+---
+title: Module 04 – PostgreSQL Architecture and Internals
+description: DBA-focused reference covering PostgreSQL processes, memory, storage, database catalogs, heap pages, tuples, TOAST, free space maps and visibility maps, with practical SQL, Linux inspection commands and labs.
+sidebar_position: 4
+---
+
+# Module 04 – PostgreSQL Architecture and Internals
+
+## Module objective
+
+This module explains how PostgreSQL works internally, from the server processes and shared memory to database files, heap pages, tuples, TOAST storage and visibility metadata. It is designed for PostgreSQL DBAs who need to understand the reasons behind performance behavior, storage growth, vacuum activity, checkpoint I/O and query execution.
+
+The emphasis is on understanding the architecture and being able to inspect a live PostgreSQL server safely. It is not necessary to memorize every internal structure. You should understand what each component does, how to observe it and which operational symptoms it can explain.
+
+**Lab environment:** A disposable Linux VM with a supported PostgreSQL release, `psql`, shell access and permission to inspect PostgreSQL statistics.
+
+**Version note:** PostgreSQL internals evolve. Process names, statistics views, catalog columns, page layout details and implementation behavior can vary by major release. SQL examples should be checked against the documentation for the installed release. Never modify PostgreSQL relation files directly.
+
+## Learning outcomes
+
+After this module, you should be able to:
+
+- Explain PostgreSQL's process-per-connection architecture.
+- Identify the postmaster, backend and background processes.
+- Explain the roles of the background writer, checkpointer, WAL writer and autovacuum.
+- Understand PostgreSQL shared memory and backend-local memory.
+- Distinguish `shared_buffers`, `work_mem`, `maintenance_work_mem` and `wal_buffers`.
+- Trace a SQL operation through memory, heap storage and WAL.
+- Understand clusters, databases, schemas, tablespaces and relation files.
+- Explain heap pages, tuples, MVCC row versions and TOAST.
+- Inspect page-level metadata using supported tools.
+- Explain the purpose of the free space map and visibility map.
+- Relate internal behavior to common DBA performance and maintenance problems.
+
+---
+
+# 1. PostgreSQL Process Architecture
+
+## 1.1 Overview
+
+PostgreSQL uses a process-based server architecture. A main server process supervises a group of cooperating processes. A client connection is normally handled by a dedicated backend process.
+
+The server processes coordinate through shared memory, lightweight locks, heavyweight locks, operating-system facilities and files.
+
+A simplified view:
+
+```text
+                 Applications and DBA clients
+                  psql / JDBC / ODBC / APIs
+                             |
+                    TCP or Unix socket
+                             |
+                    PostgreSQL server
+                             |
+                         Postmaster
+                             |
+       +---------------------+----------------------+
+       |                     |                      |
+  Client backends       Background processes    Auxiliary workers
+       |                     |                      |
+       |               +-----+------+               |
+       |               |            |               |
+       |          Background     Checkpointer     Autovacuum
+       |           writer                         launcher/workers
+       |               |
+       |            WAL writer
+       |
+       +--------------------+
+                            |
+                       Shared memory
+                 shared buffers / WAL buffers
+                            |
+                     Storage manager
+                            |
+             Heap, indexes, catalogs, WAL files
+                            |
+                      Linux filesystem
+```
+
+The diagram is conceptual. Some process roles and implementation details vary by PostgreSQL release.
+
+## 1.2 Why PostgreSQL uses separate processes
+
+The process model provides isolation between sessions and allows different activities to proceed concurrently.
+
+For example:
+
+- One backend executes an application query.
+- Another backend executes a reporting query.
+- The checkpointer writes dirty buffers as part of checkpoint processing.
+- The WAL writer flushes WAL buffers.
+- An autovacuum worker removes obsolete row versions and updates maintenance metadata.
+- A WAL sender streams WAL to a standby.
+
+The processes share database state through carefully synchronized shared memory and durable files.
+
+## 1.3 Inspect PostgreSQL processes on Linux
+
+Find the server processes:
+
+```bash
+ps -ef | grep '[p]ostgres'
+```
+
+Or:
+
+```bash
+pgrep -a postgres
+```
+
+Example process roles may appear in the process title:
+
+```text
+postgres: checkpointer
+postgres: background writer
+postgres: walwriter
+postgres: autovacuum launcher
+postgres: postgres appdb 10.20.30.15(54321) idle
+```
+
+The exact process title format is version-dependent.
+
+## 1.4 Inspect processes from SQL
+
+PostgreSQL exposes backend and auxiliary process information through `pg_stat_activity` and other views.
+
+```sql
+SELECT pid,
+       backend_type,
+       usename,
+       datname,
+       application_name,
+       client_addr,
+       state,
+       wait_event_type,
+       wait_event
+FROM pg_stat_activity
+ORDER BY backend_type, pid;
+```
+
+The `backend_type` column is available in modern PostgreSQL releases. Check the installed release if using an older version.
+
+## 1.5 Process architecture and capacity
+
+A large number of client backends consumes process and memory resources. PostgreSQL's traditional process-per-connection model makes connection pooling important for applications that create many short-lived or concurrent connections.
+
+Do not assume that increasing `max_connections` automatically increases throughput. It can increase memory pressure, context switching and contention.
+
+---
+
+# 2. Postmaster Process
+
+## 2.1 What is the postmaster?
+
+The postmaster is the main PostgreSQL server process. It is started when the PostgreSQL instance starts and supervises the server's process family.
+
+Its responsibilities include:
+
+- Initializing shared memory and server-wide state.
+- Starting background and auxiliary processes.
+- Listening for client connections on configured endpoints.
+- Creating or assigning backend processes for new connections.
+- Monitoring child processes.
+- Coordinating shutdown.
+- Initiating recovery during startup when necessary.
+
+The main server process is commonly shown as `postgres` in the operating-system process list.
+
+## 2.2 Startup sequence
+
+A simplified startup sequence:
+
+1. The service manager starts the PostgreSQL server executable.
+2. PostgreSQL reads startup options and configuration.
+3. It validates the data directory and control information.
+4. It initializes shared memory and internal structures.
+5. It starts required auxiliary processes.
+6. It performs crash recovery if required.
+7. It begins accepting client connections when startup is complete.
+
+Actual startup behavior depends on configuration, recovery state, replication role and release.
+
+## 2.3 Postmaster PID and start time
+
+From SQL:
+
+```sql
+SELECT pg_postmaster_start_time();
+```
+
+From the operating system, inspect the main server process:
+
+```bash
+pgrep -a -x postgres
+```
+
+A systemd-managed installation can also be inspected with:
+
+```bash
+systemctl status <postgresql-unit>
+```
+
+Do not assume that the first process returned by a broad `pgrep` command is the correct cluster if multiple instances are running.
+
+## 2.4 postmaster.pid
+
+While the server is running, the data directory normally contains `postmaster.pid`. It records runtime information including the server PID and data-directory-related state.
+
+Inspect it only for diagnosis:
+
+```bash
+sudo -u postgres cat <data-directory>/postmaster.pid
+```
+
+Do not remove this file to force startup. A stale PID file can be a symptom of an unclean shutdown, but you must verify that no PostgreSQL process is using the directory before taking any recovery action. Follow the documented startup and recovery procedure.
+
+## 2.5 Postmaster and service management
+
+The postmaster is usually managed by systemd or distribution-specific cluster tooling. The service manager should remain the authority for lifecycle operations.
+
+Use:
+
+```bash
+systemctl status <postgresql-unit>
+```
+
+For a package-managed Debian/Ubuntu cluster, inspect:
+
+```bash
+pg_lsclusters
+```
+
+---
+
+# 3. Backend Processes
+
+## 3.1 What is a backend?
+
+A backend is a PostgreSQL server process that handles a client session. It authenticates the connection, processes SQL, accesses shared memory and storage, and returns results.
+
+In the traditional model, each active client connection has a dedicated backend process.
+
+## 3.2 Backend lifecycle
+
+A simplified lifecycle:
+
+1. Client opens a TCP or Unix-socket connection.
+2. PostgreSQL accepts the connection.
+3. Authentication rules are evaluated.
+4. A backend process is assigned or created.
+5. The backend processes commands from the client.
+6. The backend waits for the next command while the session remains connected.
+7. The process exits when the session disconnects.
+
+## 3.3 Inspect active backends
+
+```sql
+SELECT pid,
+       usename,
+       datname,
+       application_name,
+       client_addr,
+       backend_start,
+       xact_start,
+       query_start,
+       state,
+       wait_event_type,
+       wait_event
+FROM pg_stat_activity
+WHERE backend_type = 'client backend'
+ORDER BY backend_start;
+```
+
+For older releases without `backend_type`, filter by other available columns and inspect the release-specific view definition.
+
+## 3.4 Backend states
+
+Common states include:
+
+| State | Meaning |
+|---|---|
+| `active` | Executing a query |
+| `idle` | Waiting for a client command |
+| `idle in transaction` | Transaction is open but no statement is currently executing |
+| `idle in transaction (aborted)` | Transaction failed and is awaiting rollback |
+| `fastpath function call` | Executing a fast-path function call |
+| `disabled` | Statistics collection is disabled for the backend in relevant contexts |
+
+An idle connection is not necessarily a problem. Long-lived idle transactions can prevent vacuum from removing obsolete row versions and can contribute to table and index bloat.
+
+## 3.5 Backend memory
+
+Each backend uses private memory in addition to shared memory. Query operations may allocate memory for sorts, hashes and other executor operations.
+
+This is why `work_mem` must be understood as a per-operation budget, not a fixed per-server allocation.
+
+## 3.6 Connection pooling
+
+Connection poolers such as PgBouncer can reduce the number of PostgreSQL backend processes needed by applications.
+
+Common pooling modes include:
+
+- Session pooling.
+- Transaction pooling.
+- Statement pooling.
+
+Each mode has different application compatibility implications. Session features, temporary tables, prepared statements and session-level settings may behave differently under transaction pooling.
+
+---
+
+# 4. Background Writer
+
+## 4.1 Purpose
+
+The background writer helps write dirty pages from shared buffers to relation files. A dirty buffer is a shared buffer whose in-memory contents have changed and are not yet reflected in the corresponding data file.
+
+The background writer can reduce the amount of dirty-buffer work that client backends must perform when they need reusable buffers.
+
+## 4.2 Why it exists
+
+Without background writing, a backend that needs a clean reusable buffer might have to write a dirty buffer itself. The background writer helps spread some write activity over time.
+
+It does not replace the checkpointer. Checkpoint processing has separate durability and recovery responsibilities.
+
+## 4.3 Important settings
+
+Common settings include:
+
+- `bgwriter_delay`
+- `bgwriter_lru_maxpages`
+- `bgwriter_lru_multiplier`
+- `bgwriter_flush_after`
+
+Check availability and defaults for the installed major release.
+
+```sql
+SHOW bgwriter_delay;
+SHOW bgwriter_lru_maxpages;
+SHOW bgwriter_lru_multiplier;
+SHOW bgwriter_flush_after;
+```
+
+## 4.4 Inspect background-writer statistics
+
+Modern releases expose background writer statistics through `pg_stat_bgwriter`, though the statistics layout changed in PostgreSQL 17. Some checkpoint statistics moved to `pg_stat_checkpointer`.
+
+Inspect the available view:
+
+```sql
+SELECT *
+FROM pg_stat_bgwriter;
+```
+
+For PostgreSQL 17 and later, inspect checkpoint statistics separately:
+
+```sql
+SELECT *
+FROM pg_stat_checkpointer;
+```
+
+Check the exact release documentation before interpreting counters.
+
+## 4.5 Operational interpretation
+
+Do not tune background-writer settings based on one counter. Compare statistics over a meaningful interval and correlate them with:
+
+- Workload throughput.
+- Buffer allocation rate.
+- Checkpoint activity.
+- Storage latency.
+- Backend writes.
+- CPU and I/O saturation.
+
+A high number of backend writes is a signal to investigate, not automatic proof that the background writer is misconfigured.
+
+---
+
+# 5. Checkpointer
+
+## 5.1 What is a checkpoint?
+
+A checkpoint is a recovery-related operation that establishes a known point in the WAL stream up to which relevant dirty data pages have been written to durable storage according to PostgreSQL's durability protocol.
+
+After a crash, PostgreSQL can begin recovery from a checkpoint rather than replaying the entire WAL history.
+
+## 5.2 Checkpoint responsibilities
+
+The checkpointer:
+
+- Coordinates checkpoint processing.
+- Ensures required dirty buffers are written.
+- Writes checkpoint records and related state.
+- Updates control information as part of checkpoint completion.
+- Helps bound crash-recovery work.
+
+A checkpoint does not mean every transaction is committed or that WAL is no longer needed.
+
+## 5.3 Important settings
+
+```sql
+SHOW checkpoint_timeout;
+SHOW max_wal_size;
+SHOW min_wal_size;
+SHOW checkpoint_completion_target;
+SHOW checkpoint_warning;
+```
+
+Parameter names and behavior should be checked against the installed release.
+
+## 5.4 Checkpoint triggers
+
+Checkpoints can be triggered by time, WAL volume or administrative actions. PostgreSQL can also perform shutdown and other special checkpoints.
+
+Too-frequent checkpoints can cause bursts of write I/O and reduce performance. Too-infrequent checkpoints can increase the amount of WAL that may need replay after a crash.
+
+## 5.5 Inspect checkpoint statistics
+
+PostgreSQL 17 and later expose checkpoint statistics in `pg_stat_checkpointer`:
+
+```sql
+SELECT *
+FROM pg_stat_checkpointer;
+```
+
+Earlier releases expose checkpoint-related counters in `pg_stat_bgwriter`.
+
+Use the matching release documentation to interpret timing and write counters.
+
+## 5.6 Checkpoint tuning principles
+
+- Avoid forcing frequent checkpoints without evidence.
+- Monitor checkpoint frequency and duration.
+- Monitor WAL generation.
+- Size `max_wal_size` according to workload and storage capacity.
+- Evaluate write latency and recovery objectives.
+- Do not disable required durability behavior to hide I/O problems.
+
+Manual `CHECKPOINT` is an administrative command, not a routine performance-tuning tool.
+
+---
+
+# 6. WAL Writer
+
+## 6.1 What is WAL?
+
+Write-Ahead Logging records changes in a sequential log before the corresponding modified data pages are required to be written to their final relation files.
+
+The WAL principle is central to PostgreSQL crash recovery and durability.
+
+A simplified write path:
+
+```text
+SQL modifies a row
+       |
+       v
+Backend changes a shared buffer
+       |
+       +---- WAL record is generated
+       |
+       v
+WAL record enters WAL buffers
+       |
+       v
+WAL is flushed to pg_wal
+       |
+       v
+Commit can be acknowledged according to
+the configured durability policy
+       |
+       v
+Dirty data page is written later
+```
+
+The diagram is conceptual. WAL insertion, flushing, commit behavior and synchronous replication depend on transaction and server settings.
+
+## 6.2 WAL writer responsibilities
+
+The WAL writer periodically writes WAL buffers to WAL files. Backends can also write or flush WAL when required, particularly around commit processing.
+
+The WAL writer helps reduce the amount of WAL-writing work that individual backends need to perform.
+
+## 6.3 Important WAL settings
+
+```sql
+SHOW wal_level;
+SHOW wal_buffers;
+SHOW wal_writer_delay;
+SHOW wal_writer_flush_after;
+SHOW synchronous_commit;
+```
+
+Not all settings are reloadable. Check `pg_settings.context`.
+
+## 6.4 WAL directory
+
+The active WAL directory is commonly:
+
+```text
+PGDATA/pg_wal/
+```
+
+Inspect the path:
+
+```sql
+SHOW data_directory;
+```
+
+Then inspect the directory at the operating-system level using read-only commands.
+
+Never delete WAL files manually. PostgreSQL manages WAL recycling and removal. Incorrect manual deletion can make the cluster unrecoverable.
+
+## 6.5 WAL and durability
+
+The commit acknowledgment behavior is influenced by `synchronous_commit`, `fsync`, `full_page_writes`, storage guarantees and synchronous replication configuration.
+
+Do not disable `fsync` or other durability settings on a production system as a shortcut for performance.
+
+---
+
+# 7. Autovacuum Launcher and Workers
+
+## 7.1 Why vacuum is required
+
+PostgreSQL uses MVCC (Multi-Version Concurrency Control). UPDATE and DELETE operations can leave older row versions in the heap while transactions may still need to see them.
+
+Vacuum reclaims or makes reusable space from dead tuples when they are no longer visible to any relevant transaction. It also updates visibility and free-space metadata and helps prevent transaction ID wraparound.
+
+## 7.2 Autovacuum architecture
+
+The autovacuum launcher supervises automatic maintenance and starts workers when tables need vacuum or analyze activity.
+
+Workers operate on selected tables. The number of workers and their behavior are controlled by configuration and workload.
+
+## 7.3 Important settings
+
+```sql
+SHOW autovacuum;
+SHOW autovacuum_max_workers;
+SHOW autovacuum_naptime;
+SHOW autovacuum_vacuum_threshold;
+SHOW autovacuum_vacuum_scale_factor;
+SHOW autovacuum_analyze_threshold;
+SHOW autovacuum_analyze_scale_factor;
+SHOW autovacuum_work_mem;
+SHOW autovacuum_freeze_max_age;
+```
+
+Check parameter availability in the installed release.
+
+## 7.4 Inspect autovacuum workers
+
+```sql
+SELECT pid,
+       backend_type,
+       datname,
+       state,
+       query,
+       wait_event_type,
+       wait_event
+FROM pg_stat_activity
+WHERE backend_type IN ('autovacuum launcher', 'autovacuum worker')
+ORDER BY backend_type, pid;
+```
+
+## 7.5 Inspect table vacuum statistics
+
+```sql
+SELECT schemaname,
+       relname,
+       n_live_tup,
+       n_dead_tup,
+       last_vacuum,
+       last_autovacuum,
+       last_analyze,
+       last_autoanalyze,
+       vacuum_count,
+       autovacuum_count
+FROM pg_stat_user_tables
+ORDER BY n_dead_tup DESC;
+```
+
+These are statistics estimates and counters, not exact physical row counts. Statistics can reset and may be delayed.
+
+## 7.6 Long-running transactions and vacuum
+
+A transaction with an old snapshot can prevent vacuum from removing row versions that might still be visible to it.
+
+Find long-running transactions:
+
+```sql
+SELECT pid,
+       usename,
+       datname,
+       xact_start,
+       now() - xact_start AS transaction_age,
+       state,
+       wait_event_type,
+       wait_event,
+       left(query, 200) AS query
+FROM pg_stat_activity
+WHERE xact_start IS NOT NULL
+ORDER BY xact_start;
+```
+
+Investigate idle-in-transaction sessions and replication slots when dead tuples or WAL retention grow unexpectedly.
+
+## 7.7 Autovacuum is not optional maintenance
+
+Disabling autovacuum on production tables can lead to severe bloat and transaction ID wraparound risk. Tune it based on workload and table behavior rather than turning it off globally.
+
+---
+
+# 8. Statistics Collector and Statistics Architecture
+
+## 8.1 Purpose of statistics
+
+PostgreSQL maintains statistics used for query planning and operational monitoring.
+
+Statistics help the planner estimate:
+
+- Number of rows returned by a filter.
+- Data distribution.
+- Distinct values.
+- Null fractions.
+- Most common values.
+- Histograms.
+- Correlation between logical order and physical row order.
+
+Operational statistics also help DBAs understand scans, writes, vacuum, replication, WAL and activity.
+
+## 8.2 Statistics architecture changed across releases
+
+Older PostgreSQL versions used a statistics collector process and a collector-based architecture. Modern PostgreSQL releases use shared-memory-based statistics mechanisms rather than the historical standalone collector process.
+
+Do not expect to find a process named `stats collector` on current releases. Use the statistics views and documentation for the installed major version.
+
+## 8.3 Planner statistics
+
+Run `ANALYZE` to collect table and column statistics:
+
+```sql
+ANALYZE;
+```
+
+For one table:
+
+```sql
+ANALYZE public.orders;
+```
+
+Inspect column statistics:
+
+```sql
+SELECT schemaname,
+       tablename,
+       attname,
+       null_frac,
+       n_distinct,
+       most_common_vals,
+       histogram_bounds
+FROM pg_stats
+WHERE schemaname = 'public'
+  AND tablename = 'orders';
+```
+
+`pg_stats` is a user-readable view of planner statistics. Access can be restricted for security and privacy.
+
+## 8.4 Extended statistics
+
+For correlated columns, PostgreSQL supports extended statistics:
+
+```sql
+CREATE STATISTICS orders_region_status_stats
+    (dependencies, ndistinct, mcv)
+ON region_id, status
+FROM public.orders;
+
+ANALYZE public.orders;
+```
+
+The planner can use these statistics to improve estimates for combinations of columns. They do not guarantee a better plan in every workload; validate with `EXPLAIN`.
+
+## 8.5 Operational statistics views
+
+Common views include:
+
+- `pg_stat_activity`
+- `pg_stat_database`
+- `pg_stat_user_tables`
+- `pg_stat_user_indexes`
+- `pg_stat_io` (release-dependent)
+- `pg_stat_wal`
+- `pg_stat_replication`
+- `pg_stat_archiver`
+- `pg_stat_bgwriter`
+- `pg_stat_checkpointer` (newer releases)
+
+Inspect available views:
+
+```sql
+SELECT schemaname, viewname
+FROM pg_catalog.pg_views
+WHERE schemaname = 'pg_catalog'
+  AND viewname LIKE 'pg_stat%'
+ORDER BY viewname;
+```
+
+## 8.6 Statistics are not a transactionally consistent audit log
+
+Statistics views are intended for monitoring and planning, not exact accounting. Counters can reset, update asynchronously or represent estimates. For exact business counts, query application tables with appropriate transactional semantics.
+
+## 8.7 Statistics reset
+
+Some statistics can be reset by administrative functions. Resetting counters destroys the previous measurement baseline.
+
+Before resetting statistics:
+
+- Record the current values.
+- Confirm the reason.
+- Understand which counters will be reset.
+- Coordinate with monitoring dashboards.
+- Avoid resets merely to make graphs look clean.
+
+---
+
+# 9. Shared Buffers
+
+## 9.1 What are shared buffers?
+
+`shared_buffers` controls the size of PostgreSQL's shared buffer cache. It stores copies of database pages in shared memory so multiple backend processes can access cached data.
+
+When PostgreSQL needs a page, it can find it in shared buffers or read it from storage into a buffer.
+
+## 9.2 Buffer lifecycle
+
+```text
+Query requests a page
+       |
+       v
+Look for page in shared buffers
+       |
+   +---+---+
+   |       |
+  Hit     Miss
+   |       |
+   |    Read page from storage
+   |       |
+   +---+---+
+       |
+       v
+Backend reads/modifies page
+       |
+       v
+Buffer may become dirty
+       |
+       v
+Writer/checkpointer eventually writes page
+```
+
+A buffer hit does not necessarily mean the data came from physical storage recently. The Linux page cache is another caching layer.
+
+## 9.3 Configure shared_buffers
+
+Example:
+
+```conf
+shared_buffers = '2GB'
+```
+
+This is an illustration, not a universal recommendation. Sizing depends on RAM, workload, operating system, other services and concurrency.
+
+Check:
+
+```sql
+SHOW shared_buffers;
+```
+
+The parameter normally requires a restart.
+
+## 9.4 Buffer statistics
+
+Database-level buffer counters:
+
+```sql
+SELECT datname,
+       blks_hit,
+       blks_read,
+       round(
+         100.0 * blks_hit / NULLIF(blks_hit + blks_read, 0),
+         2
+       ) AS buffer_hit_percent
+FROM pg_stat_database
+ORDER BY datname;
+```
+
+This is a database-level ratio and must be interpreted carefully. `blks_read` does not necessarily equal physical disk reads because the OS page cache can satisfy reads.
+
+## 9.5 Inspect relation buffer usage
+
+The `pg_buffercache` extension can expose current shared-buffer contents.
+
+Install the extension package if required, then in an authorized database:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_buffercache;
+```
+
+Example query:
+
+```sql
+SELECT c.relname,
+       count(*) AS cached_buffers
+FROM pg_buffercache b
+JOIN pg_class c
+  ON b.relfilenode = pg_relation_filenode(c.oid)
+WHERE b.reldatabase IN (
+    SELECT oid
+    FROM pg_database
+    WHERE datname = current_database()
+)
+GROUP BY c.relname
+ORDER BY cached_buffers DESC
+LIMIT 20;
+```
+
+This simplified example does not handle every tablespace, fork and relation-mapping edge case. Use the extension's documented joins and functions for precise analysis. The extension can require elevated privileges.
+
+## 9.6 Shared buffers and the OS page cache
+
+PostgreSQL shared buffers and the Linux page cache are distinct. PostgreSQL typically uses buffered I/O, so the operating system can cache relation-file data as well.
+
+Do not assume that a page absent from shared buffers must be read from physical media.
+
+---
+
+# 10. Work Memory
+
+## 10.1 What is work_mem?
+
+`work_mem` is a memory budget used by individual query operations such as sorts, hash joins, hash aggregation and related executor operations before they spill to temporary files.
+
+It is not a per-session fixed allocation and is not a global pool reserved once at startup.
+
+## 10.2 Why it matters
+
+If a sort or hash operation exceeds its available memory, PostgreSQL may use temporary files. Disk-based operations can be significantly slower than in-memory operations.
+
+However, setting `work_mem` too high can cause memory exhaustion when many sessions and operations run concurrently.
+
+## 10.3 Inspect work_mem
+
+```sql
+SHOW work_mem;
+```
+
+Inspect source and context:
+
+```sql
+SELECT name, setting, unit, context, source
+FROM pg_settings
+WHERE name = 'work_mem';
+```
+
+## 10.4 Example session-level adjustment
+
+```sql
+SET work_mem = '64MB';
+```
+
+Run a controlled query and inspect its plan:
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT customer_id, sum(amount)
+FROM public.orders
+GROUP BY customer_id
+ORDER BY sum(amount) DESC;
+```
+
+`EXPLAIN ANALYZE` executes the query. Use caution with statements that modify data.
+
+## 10.5 Temporary file evidence
+
+Enable or inspect logging of temporary files where appropriate:
+
+```conf
+log_temp_files = 0
+```
+
+A value of `0` logs all temporary files. Consider log volume and privacy implications before enabling it broadly.
+
+You can also inspect database statistics and query plans for sort/hash disk usage.
+
+## 10.6 Memory planning
+
+A rough risk model is:
+
+```text
+Potential executor memory pressure
+  ≈ concurrent active sessions
+    × memory-consuming operations per query
+    × work_mem per operation
+```
+
+This is not an exact allocation formula. Actual memory depends on plan shape, parallel workers, operator behavior and concurrency.
+
+Use workload measurements rather than setting `work_mem` to a large value globally.
+
+---
+
+# 11. Maintenance Work Memory
+
+## 11.1 Purpose
+
+`maintenance_work_mem` controls memory available to certain maintenance operations, including operations such as VACUUM and CREATE INDEX. Exact consumers and behavior depend on release and operation.
+
+Autovacuum workers can use `autovacuum_work_mem` when configured; otherwise the maintenance setting can be relevant.
+
+## 11.2 Inspect settings
+
+```sql
+SHOW maintenance_work_mem;
+SHOW autovacuum_work_mem;
+```
+
+## 11.3 Example
+
+```conf
+maintenance_work_mem = '512MB'
+```
+
+This is only an example. Consider the number of concurrent maintenance operations and autovacuum workers when sizing memory.
+
+## 11.4 CREATE INDEX and VACUUM
+
+A controlled index build:
+
+```sql
+CREATE INDEX orders_customer_id_idx
+ON public.orders (customer_id);
+```
+
+A manual vacuum:
+
+```sql
+VACUUM (VERBOSE, ANALYZE) public.orders;
+```
+
+The exact memory use depends on operation, table and server settings. Do not assume the configured value is allocated in full at all times.
+
+## 11.5 Parallel maintenance
+
+Parallel maintenance can multiply resource consumption. Consider:
+
+- Concurrent index builds.
+- Autovacuum workers.
+- Manual maintenance jobs.
+- CPU and storage throughput.
+- Available RAM.
+- Application workload.
+
+Schedule large maintenance operations and monitor their impact.
+
+---
+
+# 12. WAL Buffers
+
+## 12.1 What are WAL buffers?
+
+WAL buffers are shared memory buffers that temporarily hold WAL records before those records are written to WAL segment files.
+
+They are separate from shared data buffers.
+
+## 12.2 Inspect wal_buffers
+
+```sql
+SHOW wal_buffers;
+```
+
+A common configuration uses an automatically selected value, but defaults and limits are version-dependent.
+
+## 12.3 WAL buffer behavior
+
+When a transaction modifies data, PostgreSQL generates WAL records. These records are inserted into WAL buffers. The records must be flushed to durable WAL storage according to transaction durability rules before commit acknowledgment when synchronous commit semantics require it.
+
+The data page itself can be written later.
+
+## 12.4 Inspect WAL statistics
+
+```sql
+SELECT *
+FROM pg_stat_wal;
+```
+
+The view is available in modern PostgreSQL releases. Inspect the release-specific column definitions and statistics reset behavior.
+
+## 12.5 WAL buffer tuning
+
+Do not change `wal_buffers` without evidence. Consider:
+
+- WAL generation rate.
+- Transaction throughput.
+- Commit latency.
+- Checkpoint and storage behavior.
+- Server version and automatic sizing.
+- Synchronous replication requirements.
+
+WAL tuning is covered in greater depth in a dedicated WAL and recovery module.
+
+---
+
+# 13. PostgreSQL Memory Architecture
+
+## 13.1 Memory areas
+
+PostgreSQL memory is commonly divided into:
+
+1. Shared memory.
+2. Backend-local memory.
+3. Process and operating-system memory.
+4. Operating-system page cache.
+
+A simplified view:
+
+```text
+Linux host memory
+|
++-- PostgreSQL shared memory
+|   +-- Shared buffers
+|   +-- WAL buffers
+|   +-- Lock and transaction structures
+|   +-- Other shared structures
+|
++-- Backend-local memory
+|   +-- Query executor contexts
+|   +-- Sort/hash operation memory
+|   +-- Catalog and metadata caches
+|   +-- Session and transaction state
+|
++-- Background worker memory
+|
++-- Other host services
+|
++-- Linux kernel and page cache
+```
+
+The exact allocations are more complex than this diagram.
+
+## 13.2 Shared memory
+
+Shared memory is visible to multiple PostgreSQL processes. It contains shared buffers, WAL-related state, lock structures and other coordination data.
+
+## 13.3 Backend-local memory
+
+Each backend has private memory contexts. Memory is allocated and released as queries, transactions and internal operations progress.
+
+Useful inspection:
+
+```sql
+SELECT name, setting, unit, context
+FROM pg_settings
+WHERE name IN (
+  'shared_buffers',
+  'work_mem',
+  'maintenance_work_mem',
+  'autovacuum_work_mem',
+  'temp_buffers',
+  'wal_buffers',
+  'max_connections'
+)
+ORDER BY name;
+```
+
+## 13.4 Parallel query memory
+
+Parallel query can involve a leader and worker processes. Each process may perform memory-consuming operations. Memory budgeting must consider parallel workers and concurrent queries.
+
+## 13.5 Operating-system memory inspection
+
+```bash
+free -h
+vmstat 1 5
+ps -o pid,ppid,rss,vsz,cmd -C postgres
+```
+
+For a specific PID:
+
+```bash
+cat /proc/<pid>/status
+```
+
+RSS values can include shared pages. Do not sum every PostgreSQL process RSS and treat the result as unique physical memory consumption.
+
+## 13.6 Memory troubleshooting
+
+Symptoms include:
+
+- Linux OOM-killer activity.
+- Swap pressure.
+- Query spills to temporary files.
+- Backend process termination.
+- Slow sorts and hash joins.
+- Memory pressure during concurrent maintenance.
+
+Correlate database settings, workload, OS memory and logs before changing parameters.
+
+---
+
+# 14. PostgreSQL Storage Architecture
+
+## 14.1 Logical and physical storage
+
+PostgreSQL presents logical database objects such as tables and indexes. Their contents are stored in physical relation files managed by PostgreSQL's storage manager.
+
+A table is not necessarily represented by one file. Large relations are split into segments, and indexes, TOAST relations and forks use their own storage structures.
+
+## 14.2 Relation files
+
+A relation's physical file is identified through PostgreSQL metadata and storage mapping. Do not infer a table's filename by guessing.
+
+Use supported functions:
+
+```sql
+SELECT pg_relation_filepath('public.orders'::regclass);
+```
+
+Inspect size:
+
+```sql
+SELECT pg_size_pretty(pg_relation_size('public.orders')) AS main_fork_size,
+       pg_size_pretty(pg_total_relation_size('public.orders')) AS total_size;
+```
+
+`pg_relation_size` defaults to the main fork. `pg_total_relation_size` includes associated indexes and TOAST storage.
+
+## 14.3 Relation forks
+
+Common relation forks include:
+
+| Fork | Purpose |
+|---|---|
+| Main fork | Main relation data, such as heap pages or index pages |
+| FSM fork | Free Space Map |
+| VM fork | Visibility Map, for supported relation types |
+| Init fork | Initialization fork used for unlogged relations |
+
+Not every relation has every fork.
+
+## 14.4 File segmentation
+
+Large relation files are divided into segments, commonly with a default segment size of 1 GB, though build-time configuration can affect it.
+
+A relation file can therefore appear as multiple numbered segments in the filesystem.
+
+Do not rename or remove relation segments.
+
+## 14.5 WAL versus data files
+
+Data files store table and index pages. WAL files record changes for recovery and replication.
+
+WAL is not a substitute for a backup. A backup strategy must include a valid base backup and the WAL required for the intended recovery window when using point-in-time recovery.
+
+## 14.6 Storage inspection
+
+```sql
+SELECT relname,
+       pg_size_pretty(pg_relation_size(oid)) AS relation_size,
+       pg_size_pretty(pg_indexes_size(oid)) AS indexes_size,
+       pg_size_pretty(pg_total_relation_size(oid)) AS total_size
+FROM pg_class
+WHERE relkind IN ('r', 'm')
+  AND relnamespace = 'public'::regnamespace
+ORDER BY pg_total_relation_size(oid) DESC;
+```
+
+This query lists ordinary and materialized relations in the `public` schema. Extend it for partitions, other schemas and special relation types as needed.
+
+---
+
+# 15. Database Cluster Structure
+
+## 15.1 What is a PostgreSQL database cluster?
+
+A PostgreSQL database cluster is a collection of databases managed by one PostgreSQL server instance and stored under one data directory.
+
+It includes:
+
+- Shared system catalogs.
+- Per-database catalogs.
+- Relation files.
+- Transaction status information.
+- WAL.
+- Configuration and control information.
+- Tablespace metadata.
+
+A PostgreSQL database cluster is not synonymous with a multi-node HA cluster.
+
+## 15.2 Cluster-wide versus database-local objects
+
+Some objects are shared across the cluster, such as roles and tablespaces. Other objects are local to a database, such as schemas, tables, views and functions.
+
+Inspect databases:
+
+```sql
+SELECT oid, datname, datdba, encoding, datcollate, datctype
+FROM pg_database
+ORDER BY datname;
+```
+
+Inspect roles:
+
+```sql
+SELECT rolname, rolsuper, rolcreatedb, rolcreaterole, rolcanlogin
+FROM pg_roles
+ORDER BY rolname;
+```
+
+## 15.3 System catalogs
+
+PostgreSQL stores metadata in system catalogs, many of which are tables in the `pg_catalog` schema.
+
+Examples:
+
+- `pg_database`
+- `pg_class`
+- `pg_namespace`
+- `pg_attribute`
+- `pg_type`
+- `pg_index`
+- `pg_tablespace`
+- `pg_roles` (view over role catalog information)
+
+Use documented catalog views and SQL interfaces. Avoid directly modifying system catalogs.
+
+## 15.4 Database OIDs and relation OIDs
+
+PostgreSQL assigns object identifiers to many catalog objects. OIDs are useful for internal references and diagnostic queries, but should not be treated as permanent application identifiers.
+
+Inspect relation metadata:
+
+```sql
+SELECT c.oid,
+       n.nspname AS schema_name,
+       c.relname,
+       c.relkind,
+       c.relpersistence
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+ORDER BY n.nspname, c.relname;
+```
+
+---
+
+# 16. Database, Schema and Tablespace Internals
+
+## 16.1 Database
+
+A database is a logical container for schemas and objects. A client connection is connected to one database at a time.
+
+List databases:
+
+```sql
+\l
+```
+
+Or:
+
+```sql
+SELECT datname
+FROM pg_database
+ORDER BY datname;
+```
+
+## 16.2 Schema
+
+A schema is a namespace inside a database. It groups objects such as tables, views, functions, types and sequences.
+
+Create a schema:
+
+```sql
+CREATE SCHEMA sales AUTHORIZATION app_owner;
+```
+
+Inspect schemas:
+
+```sql
+SELECT nspname, nspowner::regrole
+FROM pg_namespace
+ORDER BY nspname;
+```
+
+The `search_path` controls unqualified name resolution. It is a security-sensitive setting when schemas are writable by untrusted roles.
+
+```sql
+SHOW search_path;
+```
+
+## 16.3 Tablespace
+
+A tablespace is a named storage location for database objects. It maps PostgreSQL-managed relation storage to a filesystem location.
+
+Inspect tablespaces:
+
+```sql
+SELECT spcname,
+       pg_tablespace_location(oid) AS location
+FROM pg_tablespace
+ORDER BY spcname;
+```
+
+Create a lab tablespace only when the target directory exists and has correct ownership:
+
+```sql
+CREATE TABLESPACE fastspace
+LOCATION '/data/pg-tablespaces/fastspace';
+```
+
+The directory must be owned by the PostgreSQL operating-system account and meet PostgreSQL's permission requirements. Do not use a directory containing unrelated files.
+
+Create a table in the tablespace:
+
+```sql
+CREATE TABLE sales.orders_archive (
+    order_id bigint,
+    created_at timestamptz
+) TABLESPACE fastspace;
+```
+
+## 16.4 Storage design considerations
+
+Tablespaces can help organize storage, but they do not automatically provide performance or high availability. Consider:
+
+- Device and filesystem latency.
+- Failure domains.
+- Backup coverage.
+- Mount availability at startup.
+- Capacity monitoring.
+- Ownership and permissions.
+- Operational complexity.
+
+Losing a tablespace mount can prevent the server from accessing objects stored there.
+
+## 16.5 Database object relationship
+
+```text
+Cluster / PGDATA
+|
++-- Database: appdb
+|   |
+|   +-- Schema: public
+|   |   +-- Tables
+|   |   +-- Indexes
+|   |
+|   +-- Schema: sales
+|       +-- Tables
+|       +-- Views
+|       +-- Functions
+|
++-- Database: reporting
+|
++-- Shared cluster objects
+    +-- Roles
+    +-- Tablespaces
+```
+
+---
+
+# 17. Heap Storage
+
+## 17.1 What is a heap?
+
+A PostgreSQL ordinary table is generally stored as a heap relation. Rows are stored in heap pages without requiring the physical order to match a primary key or index order.
+
+Indexes store references to heap tuples using tuple identifiers (TIDs), which identify a block and an item offset.
+
+## 17.2 Heap and index relationship
+
+A simplified index lookup:
+
+1. PostgreSQL traverses an index.
+2. The index entry identifies a heap tuple location.
+3. PostgreSQL visits the heap page.
+4. MVCC visibility rules determine whether the tuple is visible to the current snapshot.
+5. The row is returned if visible.
+
+An index entry does not by itself prove that the referenced tuple is visible.
+
+## 17.3 Heap relation files
+
+Find a table's relation path:
+
+```sql
+SELECT pg_relation_filepath('public.orders'::regclass);
+```
+
+Inspect table size:
+
+```sql
+SELECT pg_size_pretty(pg_relation_size('public.orders'));
+```
+
+The path is for diagnosis only. Never edit the relation file.
+
+## 17.4 Heap tuple versions and MVCC
+
+An UPDATE commonly creates a new tuple version rather than overwriting the old row in place. The old version becomes dead when no active snapshot needs it. VACUUM can later reclaim or make space reusable.
+
+A simplified view:
+
+```text
+UPDATE row
+    |
+    +-- Old tuple version remains temporarily
+    |
+    +-- New tuple version is inserted
+    |
+    +-- Index entries may be updated as needed
+    |
+    +-- VACUUM later cleans obsolete versions
+```
+
+HOT (Heap-Only Tuple) updates can reduce index maintenance when conditions are met, such as when indexed columns are not changed and there is suitable space on the page. HOT behavior is covered more deeply in the indexing and vacuum modules.
+
+## 17.5 Heap storage and bloat
+
+Frequent updates/deletes, long-running transactions, poor vacuum progress and unsuitable fillfactor can contribute to wasted space.
+
+Use statistics and size measurements as clues, not definitive bloat measurements.
+
+---
+
+# 18. TOAST
+
+## 18.1 What is TOAST?
+
+TOAST means The Oversized-Attribute Storage Technique. It handles large variable-length values that do not fit efficiently in a normal heap tuple.
+
+Examples include large `text`, `bytea`, `jsonb` and other variable-length attributes.
+
+## 18.2 Why TOAST is needed
+
+PostgreSQL heap tuples must fit within a page. Large attribute values can make a tuple too large for normal storage.
+
+TOAST can compress values and/or store them out of line in a separate TOAST relation associated with the main table.
+
+## 18.3 TOAST strategies
+
+The storage strategy for a column controls whether values may be compressed or stored externally.
+
+Common strategies:
+
+| Strategy | General behavior |
+|---|---|
+| `PLAIN` | No compression or out-of-line storage |
+| `EXTENDED` | Compression and out-of-line storage are allowed |
+| `EXTERNAL` | Out-of-line storage is allowed, without compression |
+| `MAIN` | Prefer inline storage and compression; out-of-line storage is a last resort |
+
+Exact behavior is documented in the PostgreSQL storage documentation.
+
+Inspect a column's storage setting:
+
+```sql
+SELECT attname,
+       attstorage
+FROM pg_attribute
+WHERE attrelid = 'public.documents'::regclass
+  AND attnum > 0
+  AND NOT attisdropped;
+```
+
+## 18.4 Inspect TOAST relation
+
+```sql
+SELECT c.relname AS table_name,
+       c.reltoastrelid::regclass AS toast_relation
+FROM pg_class c
+WHERE c.oid = 'public.documents'::regclass;
+```
+
+Inspect total size:
+
+```sql
+SELECT pg_size_pretty(pg_relation_size('public.documents')) AS heap_size,
+       pg_size_pretty(pg_total_relation_size('public.documents')) AS total_size;
+```
+
+The total includes associated indexes and TOAST storage.
+
+## 18.5 Change column storage strategy
+
+Example:
+
+```sql
+ALTER TABLE public.documents
+ALTER COLUMN body SET STORAGE EXTENDED;
+```
+
+This controls future tuple storage decisions. It does not necessarily rewrite all existing values immediately.
+
+## 18.6 TOAST operational considerations
+
+- Large values can increase I/O and backup volume.
+- Compression consumes CPU.
+- Out-of-line values require additional access.
+- Frequently accessed large columns can affect query performance.
+- Table size alone may not reveal total storage usage.
+
+Use `pg_total_relation_size` when assessing the full storage footprint.
+
+---
+
+# 19. Page and Block Structure
+
+## 19.1 PostgreSQL pages
+
+PostgreSQL stores relation data in fixed-size pages, commonly 8 KB in standard builds. Page size is a build-time property and should not be assumed for every custom build.
+
+A page contains a page header, item identifier array, free space and tuple data.
+
+## 19.2 Simplified page layout
+
+```text
++--------------------------------------+
+| Page header                          |
++--------------------------------------+
+| Item identifiers (line pointers)     |
+|  Item 1                              |
+|  Item 2                              |
+|  Item 3                              |
++--------------------------------------+
+|                                      |
+| Free space                           |
+|                                      |
++--------------------------------------+
+| Tuple data                           |
+|  Tuple C                             |
+|  Tuple B                             |
+|  Tuple A                             |
++--------------------------------------+
+| Special space (where used)           |
++--------------------------------------+
+```
+
+The item identifier array grows from the beginning of the page, while tuple data is allocated from the other side. Free space remains between them.
+
+## 19.3 Page header fields
+
+The page header contains metadata such as:
+
+- `pd_lsn`: WAL location associated with page changes.
+- `pd_checksum`: page checksum when enabled and applicable.
+- `pd_lower`: boundary below which item identifiers are stored.
+- `pd_upper`: boundary above which tuple data is stored.
+- `pd_special`: boundary for special space.
+- `pd_pagesize_version`: page size and layout version information.
+- `pd_prune_xid`: pruning-related transaction metadata.
+
+These fields are internal implementation details. Their exact interpretation should use source and documentation matching the target release.
+
+## 19.4 Block numbers and tuple identifiers
+
+A tuple identifier (TID) consists of a block number and an item offset within that block.
+
+In SQL, the system column `ctid` exposes the physical location of a row version:
+
+```sql
+SELECT ctid, order_id
+FROM public.orders
+LIMIT 20;
+```
+
+`ctid` is not a stable primary key. UPDATE can change it, and VACUUM FULL or table rewrites can change physical locations.
+
+## 19.5 Inspect page size
+
+```sql
+SHOW block_size;
+```
+
+Or:
+
+```sql
+SELECT current_setting('block_size');
+```
+
+The usual default is 8192 bytes, but use the value from the running server.
+
+## 19.6 Inspect pages using pageinspect
+
+The `pageinspect` extension provides low-level inspection functions. It should be used carefully in a lab or controlled diagnostic session.
+
+Install the extension package if required, then:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pageinspect;
+```
+
+Inspect a page:
+
+```sql
+SELECT *
+FROM page_header(get_raw_page('public.orders', 0));
+```
+
+Inspect line pointers and tuple details using the documented `heap_page_items` function:
+
+```sql
+SELECT lp,
+       lp_off,
+       lp_flags,
+       lp_len,
+       t_xmin,
+       t_xmax,
+       t_ctid
+FROM heap_page_items(get_raw_page('public.orders', 0));
+```
+
+The functions and returned columns can vary by release. Use the matching `pageinspect` documentation.
+
+## 19.7 Safety
+
+Page inspection is read-only when using the documented functions, but low-level output is easy to misinterpret. Do not use page inspection as a reason to modify relation files directly.
+
+---
+
+# 20. Tuple and Row Storage
+
+## 20.1 What is a tuple?
+
+A tuple is PostgreSQL's internal representation of a row version. A logical row can have multiple physical tuple versions because of MVCC.
+
+A heap tuple contains a tuple header and attribute data. The header includes transaction visibility information and other metadata.
+
+## 20.2 Tuple header concepts
+
+Important fields include:
+
+- `xmin`: transaction ID that inserted the tuple version.
+- `xmax`: transaction ID or related state associated with deletion/update.
+- `ctid`: physical tuple location or next version location in relevant cases.
+- `t_infomask` and `t_infomask2`: flags describing tuple state and properties.
+- `t_hoff`: offset to user data in the tuple representation.
+
+These fields are internal and must be interpreted with the target release's documentation and tools.
+
+## 20.3 MVCC example
+
+Suppose a table contains:
+
+```sql
+CREATE TABLE inventory (
+    item_id integer PRIMARY KEY,
+    quantity integer NOT NULL
+);
+
+INSERT INTO inventory VALUES (1, 10);
+```
+
+An update:
+
+```sql
+UPDATE inventory
+SET quantity = 12
+WHERE item_id = 1;
+```
+
+Conceptually, PostgreSQL creates a new row version. Different transactions can see different versions depending on their snapshots.
+
+## 20.4 Inspect ctid and transaction columns
+
+```sql
+SELECT ctid, xmin, xmax, item_id, quantity
+FROM inventory;
+```
+
+System columns are useful for learning and diagnostics. Do not build application logic around `xmin`, `xmax` or `ctid` as permanent identifiers.
+
+## 20.5 Tuple alignment and null bitmap
+
+Tuple storage includes alignment requirements and can include a null bitmap. The exact layout depends on data types, alignment, nullability and PostgreSQL's internal representation.
+
+Column order and data types can affect tuple size. Avoid simplistic assumptions that every row is exactly the sum of visible column lengths.
+
+## 20.6 Row width and storage
+
+Estimate table storage with PostgreSQL size functions:
+
+```sql
+SELECT pg_column_size(t)
+FROM public.orders AS t
+LIMIT 20;
+```
+
+`pg_column_size` reports storage size for a value or row representation; it is not the same as total on-disk relation size.
+
+---
+
+# 21. Free Space Map (FSM)
+
+## 21.1 What is the FSM?
+
+The Free Space Map tracks approximate available free space in relation pages. PostgreSQL uses it to find pages that may have enough space for new tuples or tuple updates.
+
+The FSM helps avoid scanning every page to find space.
+
+## 21.2 FSM file
+
+The free space map is stored in a relation fork, commonly represented by an `_fsm` file for the relation.
+
+Do not edit or remove FSM files manually. PostgreSQL maintains them.
+
+## 21.3 How FSM is used
+
+A simplified insertion path:
+
+1. PostgreSQL needs space for a new tuple.
+2. It consults the relation's free space map.
+3. The FSM identifies a page likely to have enough free space.
+4. PostgreSQL checks and uses the page.
+5. The FSM is updated as page free space changes.
+
+FSM information is approximate and can become stale; PostgreSQL verifies the actual page.
+
+## 21.4 Inspect FSM using pg_freespacemap
+
+Install and enable the extension in a lab database:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_freespacemap;
+```
+
+Inspect a relation's free space:
+
+```sql
+SELECT *
+FROM pg_freespace('public.orders'::regclass);
+```
+
+The result includes block numbers and estimated available bytes.
+
+Summarize free space:
+
+```sql
+SELECT count(*) AS pages,
+       sum(avail) AS estimated_free_bytes,
+       round(avg(avail), 2) AS average_free_bytes
+FROM pg_freespace('public.orders'::regclass);
+```
+
+Use the extension's documentation for exact output and privilege requirements.
+
+## 21.5 FSM and table bloat
+
+Free space in a table is not automatically wasted. PostgreSQL can reuse it for future tuple versions and inserts.
+
+A table can have substantial reusable free space without requiring an immediate rewrite. Evaluate workload patterns and future reuse before choosing a bloat-removal operation.
+
+---
+
+# 22. Visibility Map (VM)
+
+## 22.1 What is the visibility map?
+
+The Visibility Map tracks whether heap pages are all-visible and, where supported, all-frozen.
+
+It helps PostgreSQL avoid visiting the heap for certain index-only scans and supports vacuum optimization.
+
+## 22.2 All-visible
+
+A page is all-visible when every tuple on that page is visible to all current and future transactions under the relevant visibility rules.
+
+An all-visible page can allow an index-only scan to avoid a heap fetch, subject to the index containing all required columns and the query plan.
+
+## 22.3 All-frozen
+
+An all-frozen page has tuple transaction IDs frozen as required by PostgreSQL's visibility and wraparound protection rules.
+
+This helps vacuum avoid repeatedly revisiting pages that no longer require freezing work.
+
+## 22.4 Visibility map and VACUUM
+
+VACUUM updates visibility information as it processes pages. Changes to a page can clear its all-visible status.
+
+Frequent updates can reduce the benefit of index-only scans because pages may not remain all-visible.
+
+## 22.5 Inspect visibility map using pageinspect
+
+In a lab database:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pageinspect;
+```
+
+Inspect the visibility map:
+
+```sql
+SELECT *
+FROM pg_visibility_map('public.orders'::regclass);
+```
+
+The `pg_visibility` extension provides additional functions:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_visibility;
+```
+
+Example:
+
+```sql
+SELECT *
+FROM pg_visibility_map_summary('public.orders'::regclass);
+```
+
+Function names and output should be checked against the installed extension version.
+
+## 22.6 Index-only scan relationship
+
+Run:
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT order_id
+FROM public.orders
+WHERE order_id BETWEEN 1000 AND 2000;
+```
+
+Look for `Index Only Scan` and `Heap Fetches` in the plan. A high heap-fetch count can indicate that visibility-map coverage is incomplete for pages visited by the scan, among other possible factors.
+
+## 22.7 Visibility map is not a replacement for row visibility checks
+
+The VM is an optimization structure. PostgreSQL still applies MVCC visibility rules correctly. If a page is not marked all-visible, the executor can visit the heap to verify tuple visibility.
+
+---
+
+# 23. How a SQL UPDATE Travels Through PostgreSQL
+
+This section connects process, memory, WAL and storage internals.
+
+Consider:
+
+```sql
+UPDATE public.inventory
+SET quantity = quantity - 1
+WHERE item_id = 100;
+```
+
+A simplified execution path:
+
+1. The client sends the statement to its backend.
+2. The parser and planner process the statement.
+3. The executor locates the target row using a scan or index.
+4. The backend obtains required locks.
+5. The heap page is found in shared buffers or read from storage.
+6. MVCC and concurrency rules are checked.
+7. PostgreSQL creates the new tuple version when the update proceeds.
+8. WAL records are generated for the changes.
+9. Dirty shared buffers are marked.
+10. Commit processing flushes WAL according to durability settings.
+11. The client receives the commit result.
+12. Dirty data pages are written later by background writer/checkpointer or other required write paths.
+13. VACUUM later cleans obsolete row versions when they are no longer needed.
+
+This is a simplified conceptual model. Exact behavior depends on the plan, HOT eligibility, indexes, WAL settings, transaction isolation and concurrent activity.
+
+---
+
+# 24. Practical DBA Inspection Queries
+
+## 24.1 Server and process inventory
+
+```sql
+SELECT version();
+SELECT pg_postmaster_start_time();
+
+SELECT pid, backend_type, usename, datname,
+       state, wait_event_type, wait_event
+FROM pg_stat_activity
+ORDER BY backend_type, pid;
+```
+
+## 24.2 Memory configuration
+
+```sql
+SELECT name, setting, unit, context, source
+FROM pg_settings
+WHERE name IN (
+  'shared_buffers',
+  'work_mem',
+  'maintenance_work_mem',
+  'autovacuum_work_mem',
+  'wal_buffers',
+  'max_connections'
+)
+ORDER BY name;
+```
+
+## 24.3 Database sizes
+
+```sql
+SELECT datname,
+       pg_size_pretty(pg_database_size(datname)) AS size
+FROM pg_database
+ORDER BY pg_database_size(datname) DESC;
+```
+
+## 24.4 Largest relations
+
+```sql
+SELECT schemaname,
+       relname,
+       pg_size_pretty(pg_total_relation_size(
+         format('%I.%I', schemaname, relname)::regclass
+       )) AS total_size
+FROM pg_stat_user_tables
+ORDER BY pg_total_relation_size(
+  format('%I.%I', schemaname, relname)::regclass
+) DESC
+LIMIT 20;
+```
+
+## 24.5 Dead tuple estimates
+
+```sql
+SELECT schemaname, relname,
+       n_live_tup, n_dead_tup,
+       last_autovacuum, last_autoanalyze
+FROM pg_stat_user_tables
+ORDER BY n_dead_tup DESC
+LIMIT 20;
+```
+
+## 24.6 Buffer activity
+
+```sql
+SELECT datname, blks_hit, blks_read,
+       round(100.0 * blks_hit /
+         NULLIF(blks_hit + blks_read, 0), 2) AS hit_percent
+FROM pg_stat_database
+ORDER BY datname;
+```
+
+## 24.7 Relation file paths
+
+```sql
+SELECT 'public.orders'::regclass AS relation,
+       pg_relation_filepath('public.orders'::regclass);
+```
+
+## 24.8 Table and index size breakdown
+
+```sql
+SELECT
+  pg_size_pretty(pg_relation_size('public.orders')) AS heap,
+  pg_size_pretty(pg_indexes_size('public.orders')) AS indexes,
+  pg_size_pretty(pg_total_relation_size('public.orders')) AS total;
+```
+
+## 24.9 Long-running transactions
+
+```sql
+SELECT pid, usename, datname,
+       now() - xact_start AS xact_age,
+       state, left(query, 160) AS query
+FROM pg_stat_activity
+WHERE xact_start IS NOT NULL
+ORDER BY xact_start;
+```
+
+---
+
+# 25. Common Internal Architecture Problems
+
+## 25.1 Too many backend processes
+
+**Symptoms**
+
+- High process count.
+- High memory pressure.
+- Context-switching overhead.
+- Connection spikes.
+- Increased latency under concurrency.
+
+**Investigate**
+
+```sql
+SELECT state, count(*)
+FROM pg_stat_activity
+GROUP BY state
+ORDER BY count(*) DESC;
+```
+
+Review application pooling and `max_connections`. Do not terminate sessions indiscriminately.
+
+## 25.2 High temporary-file activity
+
+**Symptoms**
+
+- Slow sorts or hash operations.
+- Temporary file logs.
+- Queries show disk-based sort or hash behavior.
+
+**Investigate**
+
+- `EXPLAIN (ANALYZE, BUFFERS)`.
+- Query plan shape.
+- Concurrency.
+- `work_mem`.
+- Data cardinality and statistics.
+
+Tune the query and plan first. Raise memory only after evaluating concurrent memory risk.
+
+## 25.3 High checkpoint write activity
+
+**Symptoms**
+
+- I/O bursts.
+- Checkpoint frequency higher than expected.
+- Latency spikes during write-heavy workloads.
+
+**Investigate**
+
+- Checkpoint statistics for the installed release.
+- WAL generation.
+- `max_wal_size`.
+- Storage throughput and latency.
+- Checkpoint logs.
+
+Do not disable checkpoints or durability settings.
+
+## 25.4 Dead tuples and table growth
+
+**Symptoms**
+
+- High `n_dead_tup` estimates.
+- Table size growth.
+- Slow scans.
+- Long-running transactions.
+
+**Investigate**
+
+- Autovacuum settings and logs.
+- Old transactions and replication slots.
+- Update/delete patterns.
+- Table-specific vacuum thresholds.
+- Storage and I/O pressure.
+
+## 25.5 Poor index-only scan performance
+
+**Symptoms**
+
+- Index-only scan still performs many heap fetches.
+
+**Investigate**
+
+- Visibility-map coverage.
+- Recent update activity.
+- Vacuum progress.
+- Query plan and selected columns.
+
+Do not force index-only scans without understanding the plan and visibility behavior.
+
+## 25.6 Unexpected storage growth
+
+**Investigate**
+
+- Heap size.
+- Index size.
+- TOAST size.
+- FSM and VM forks.
+- WAL retention.
+- Replication slots.
+- Temporary files.
+- Backups and logs.
+
+Use PostgreSQL size functions and monitoring rather than deleting files from the data directory.
+
+---
+
+# 26. Hands-on Architecture and Internals Labs
+
+Use a disposable lab database. Create test tables in a dedicated schema and remove only objects you created.
+
+## Lab 1 – Map the PostgreSQL process tree
+
+**Objective:** Identify server and background processes.
+
+Tasks:
+
+1. Run `pgrep -a postgres`.
+2. Run `ps -ef | grep '[p]ostgres'`.
+3. Query `pg_stat_activity`.
+4. Group sessions by `backend_type`.
+5. Identify the postmaster and common background processes.
+
+**Deliverable:** Annotated process inventory.
+
+## Lab 2 – Observe backend lifecycle
+
+**Objective:** Understand one client session and its backend.
+
+Tasks:
+
+1. Open two `psql` sessions.
+2. In each, run `SELECT pg_backend_pid();`.
+3. Find both PIDs in `pg_stat_activity`.
+4. Leave one session idle.
+5. Run a query in the other.
+6. Exit one session and observe the row disappear.
+
+**Deliverable:** Backend lifecycle notes.
+
+## Lab 3 – Inspect background writer and checkpoint statistics
+
+**Objective:** Identify write-related statistics.
+
+Tasks:
+
+1. Record `pg_stat_bgwriter`.
+2. Record `pg_stat_checkpointer` if available.
+3. Run a controlled write workload.
+4. Record statistics again.
+5. Compare deltas.
+6. Explain why one sample is insufficient for tuning.
+
+**Deliverable:** Before/after statistics report.
+
+## Lab 4 – Observe autovacuum
+
+**Objective:** Understand dead tuples and automatic maintenance.
+
+Tasks:
+
+1. Create a lab table.
+2. Insert a meaningful volume of rows.
+3. Update and delete a portion of rows.
+4. Inspect `pg_stat_user_tables`.
+5. Observe autovacuum activity.
+6. Run `VACUUM (VERBOSE, ANALYZE)` in the lab.
+7. Compare estimates and maintenance timestamps.
+
+**Deliverable:** Vacuum observation report.
+
+## Lab 5 – Inspect shared buffer settings
+
+**Objective:** Understand shared buffers and database-level buffer counters.
+
+Tasks:
+
+1. Record `shared_buffers`.
+2. Query `pg_stat_database`.
+3. Run repeated read queries against a lab table.
+4. Compare buffer counters over time.
+5. Explain why the hit ratio is not a direct disk-cache measurement.
+
+**Deliverable:** Buffer activity analysis.
+
+## Lab 6 – Observe work_mem and temporary files
+
+**Objective:** Understand sort/hash memory behavior.
+
+Tasks:
+
+1. Create a sufficiently large lab table.
+2. Run a sort or aggregation with `EXPLAIN (ANALYZE, BUFFERS)`.
+3. Observe whether the operation uses memory or disk.
+4. Test a controlled session-level `work_mem` value.
+5. Compare plans and runtime.
+6. Explain concurrency risks of global increases.
+
+**Deliverable:** Query memory comparison.
+
+## Lab 7 – Compare maintenance_work_mem
+
+**Objective:** Observe maintenance operations.
+
+Tasks:
+
+1. Record `maintenance_work_mem`.
+2. Create a lab table with enough rows for a meaningful index build.
+3. Build an index.
+4. Run `VACUUM (VERBOSE, ANALYZE)`.
+5. Review logs and resource usage.
+6. Document why maintenance memory is not a global reserved pool.
+
+**Deliverable:** Maintenance operation notes.
+
+## Lab 8 – Inspect database and relation storage
+
+**Objective:** Map logical objects to physical storage.
+
+Tasks:
+
+1. Create a database table.
+2. Create an index.
+3. Query `pg_relation_filepath`.
+4. Query relation, index and total size.
+5. Inspect the corresponding files read-only at OS level.
+6. Explain relation forks and file segmentation.
+
+**Deliverable:** Logical-to-physical storage map.
+
+## Lab 9 – Explore TOAST
+
+**Objective:** Understand large attribute storage.
+
+Tasks:
+
+1. Create a table with a large `text` column.
+2. Insert short and large values.
+3. Inspect `pg_class.reltoastrelid`.
+4. Compare `pg_relation_size` and `pg_total_relation_size`.
+5. Inspect column storage strategy.
+6. Explain compression and out-of-line storage.
+
+**Deliverable:** TOAST experiment report.
+
+## Lab 10 – Inspect heap pages
+
+**Objective:** Read page-level metadata.
+
+Tasks:
+
+1. Install `pageinspect` in a lab database.
+2. Create a table and insert rows.
+3. Query the table's relation path.
+4. Run `page_header(get_raw_page(...))`.
+5. Run `heap_page_items(...)`.
+6. Identify line pointers and tuple metadata.
+
+**Deliverable:** Annotated heap page inspection.
+
+## Lab 11 – Inspect the free space map
+
+**Objective:** Understand page free-space estimates.
+
+Tasks:
+
+1. Install `pg_freespacemap`.
+2. Create a lab table.
+3. Insert rows and record FSM output.
+4. Update/delete selected rows.
+5. Vacuum the table.
+6. Compare free-space observations.
+7. Explain why FSM values are approximate.
+
+**Deliverable:** FSM analysis.
+
+## Lab 12 – Inspect the visibility map
+
+**Objective:** Understand all-visible and all-frozen page states.
+
+Tasks:
+
+1. Create a lab table and insert rows.
+2. Run `VACUUM`.
+3. Install `pg_visibility`.
+4. Inspect visibility-map summary.
+5. Run an index-only scan experiment.
+6. Update some rows and repeat.
+7. Compare heap fetches and visibility state.
+
+**Deliverable:** Visibility-map and index-only scan report.
+
+## Lab 13 – Observe MVCC tuple versions
+
+**Objective:** Understand physical row versions.
+
+Tasks:
+
+1. Create a lab table.
+2. Insert one row.
+3. Record `ctid`, `xmin` and `xmax`.
+4. Update the row.
+5. Inspect the visible tuple metadata again.
+6. Run vacuum in the lab.
+7. Explain why system columns are not application identifiers.
+
+**Deliverable:** MVCC tuple lifecycle notes.
+
+## Lab 14 – End-to-end UPDATE trace
+
+**Objective:** Connect SQL execution, memory, WAL and storage.
+
+Tasks:
+
+1. Create a table and index.
+2. Record relation sizes and paths.
+3. Run an UPDATE.
+4. Observe WAL statistics before and after.
+5. Inspect tuple metadata and table statistics.
+6. Run vacuum.
+7. Explain which components participated.
+
+**Deliverable:** End-to-end internal execution report.
+
+---
+
+# 27. DBA Architecture Quick Reference
+
+| Component | Primary responsibility | Useful inspection |
+|---|---|---|
+| Postmaster | Supervises server process family | `pg_postmaster_start_time()`, OS process list |
+| Backend | Handles a client session | `pg_stat_activity` |
+| Background writer | Writes dirty shared buffers | `pg_stat_bgwriter` |
+| Checkpointer | Coordinates checkpoints | `pg_stat_checkpointer` on newer releases |
+| WAL writer | Writes WAL buffers | `pg_stat_wal`, process list |
+| Autovacuum launcher/workers | Automatic vacuum and analyze | `pg_stat_activity`, `pg_stat_user_tables` |
+| Shared buffers | Shared cache for relation pages | `SHOW shared_buffers`, buffer statistics |
+| Work memory | Per-operation executor memory budget | `SHOW work_mem`, query plans |
+| Maintenance memory | Memory for maintenance operations | `SHOW maintenance_work_mem` |
+| WAL buffers | Temporary WAL record buffers | `SHOW wal_buffers` |
+| Heap | Main table row storage | `pg_relation_size`, `pageinspect` |
+| TOAST | Large attribute storage | `reltoastrelid`, total relation size |
+| FSM | Approximate free space by page | `pg_freespace()` |
+| VM | All-visible/all-frozen page state | `pg_visibility` functions |
+
+---
+
+# 28. What You Must Master
+
+Prioritize these concepts:
+
+1. PostgreSQL process-per-connection architecture.
+2. Responsibilities of postmaster, backend and background processes.
+3. Checkpoint and WAL relationship.
+4. MVCC and why vacuum is required.
+5. Shared memory versus backend-local memory.
+6. Difference between `shared_buffers`, `work_mem`, `maintenance_work_mem` and `wal_buffers`.
+7. PostgreSQL statistics architecture and version changes.
+8. Cluster, database, schema and tablespace relationships.
+9. Heap pages, tuple headers and `ctid`.
+10. TOAST and large attribute storage.
+11. FSM and visibility map.
+12. How an UPDATE creates a new tuple version and generates WAL.
+
+You should be able to explain what happens internally when an application connects, reads a row, updates a row and commits a transaction. You should also be able to inspect process activity, memory settings, relation sizes and page metadata without touching internal files.
+
+## Suggested study sequence
+
+| Stage | Topics | Suggested effort |
+|---|---|---:|
+| 1 | Process architecture and postmaster | 1 day |
+| 2 | Backend and background processes | 1–2 days |
+| 3 | WAL writer and checkpoint | 1–2 days |
+| 4 | Autovacuum and statistics | 2 days |
+| 5 | Memory architecture and parameters | 2–3 days |
+| 6 | Cluster, database and storage architecture | 2 days |
+| 7 | Heap, tuple and TOAST | 2 days |
+| 8 | Page, FSM and visibility map | 2–3 days |
+| 9 | Integrated labs and review | 2–3 days |
+
+**Suggested total:** Approximately 15–20 focused study days, including hands-on labs.
+
+## Next module
+
+**Module 05 – PostgreSQL SQL Fundamentals for DBAs**
+
+Suggested topics:
+
+1. Connecting with `psql`.
+2. Database and schema navigation.
+3. SQL statement structure.
+4. DDL, DML, DCL and TCL.
+5. Creating and managing databases.
+6. Creating and managing schemas.
+7. Tables, data types and constraints.
+8. INSERT, UPDATE and DELETE.
+9. SELECT, filtering and sorting.
+10. Joins and subqueries.
+11. Aggregate functions and GROUP BY.
+12. Views and materialized views.
+13. Transactions and isolation basics.
+14. SQL troubleshooting and execution basics.
+
+---
+
+# Official Documentation and References
+
+Use the documentation for the exact installed PostgreSQL major release.
+
+- [PostgreSQL Documentation](https://www.postgresql.org/docs/)
+- [PostgreSQL Server Process Architecture](https://www.postgresql.org/docs/current/tutorial-arch.html)
+- [PostgreSQL Server Configuration](https://www.postgresql.org/docs/current/runtime-config.html)
+- [PostgreSQL Monitoring Statistics](https://www.postgresql.org/docs/current/monitoring-stats.html)
+- [PostgreSQL Database Page Layout](https://www.postgresql.org/docs/current/storage-page-layout.html)
+- [PostgreSQL Database File Layout](https://www.postgresql.org/docs/current/storage-file-layout.html)
+- [PostgreSQL TOAST](https://www.postgresql.org/docs/current/storage-toast.html)
+- [PostgreSQL Free Space Map](https://www.postgresql.org/docs/current/storage-fsm.html)
+- [PostgreSQL Visibility Map](https://www.postgresql.org/docs/current/storage-vm.html)
+- [PostgreSQL Routine Vacuuming](https://www.postgresql.org/docs/current/routine-vacuuming.html)
+- [PostgreSQL pg_buffercache](https://www.postgresql.org/docs/current/pgbuffercache.html)
+- [PostgreSQL pageinspect](https://www.postgresql.org/docs/current/pageinspect.html)
+- [PostgreSQL pg_freespacemap](https://www.postgresql.org/docs/current/pgfreespacemap.html)
+- [PostgreSQL pg_visibility](https://www.postgresql.org/docs/current/pgvisibility.html)
+
+**Version note:** The statistics architecture changed in recent releases, notably the removal of the historical standalone statistics collector process and the separation of checkpoint statistics in PostgreSQL 17. Check the matching release documentation and available views before applying monitoring queries or interpreting counters. Internal page formats and source-level details are implementation-specific and must not be treated as a stable application interface.

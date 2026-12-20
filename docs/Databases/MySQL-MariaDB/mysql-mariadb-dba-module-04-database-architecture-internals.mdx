@@ -1,0 +1,2078 @@
+---
+title: Module 04 – Database Architecture and Internals
+description: Detailed MySQL and MariaDB DBA reference covering server and connection architecture, SQL processing, storage engines, InnoDB memory and logs, transactions, MVCC, tablespaces, pages, background threads, checkpoints and crash recovery.
+sidebar_position: 4
+---
+
+# Module 04 – Database Architecture and Internals
+
+## Module objectives
+
+This module explains how MySQL and MariaDB process client requests, execute SQL, manage transactions and persist data. It focuses on the architecture a DBA needs to understand when diagnosing performance, concurrency, storage and recovery issues.
+
+After completing this module, you should be able to:
+
+- Explain the MySQL and MariaDB server architecture.
+- Trace a client request through connection handling and query execution.
+- Understand parsing, optimization and execution at a practical level.
+- Explain the storage-engine architecture and InnoDB's major components.
+- Understand buffer pool, redo, undo, doublewrite and change buffer concepts.
+- Explain transactions, MVCC and isolation.
+- Understand tablespaces, pages, extents and the data dictionary.
+- Identify the responsibilities of background threads.
+- Explain checkpointing and crash recovery.
+- Relate internal architecture to operational monitoring and troubleshooting.
+
+> **Product and version note:** MySQL and MariaDB share many InnoDB concepts, but their server internals, InnoDB/XtraDB history, configuration variables, redo-log implementation, data dictionary, storage formats and recovery details differ across releases. MariaDB has evolved its InnoDB implementation independently; some historical MariaDB releases used XtraDB. Always verify behavior against the exact product and version deployed.
+
+> **Scope note:** This guide focuses on InnoDB, the principal transactional storage engine in common MySQL and MariaDB deployments. Other engines have different architecture and durability characteristics.
+
+# 1. MySQL Server Architecture
+
+## 1.1 High-level architecture
+
+MySQL Server is commonly understood as two major layers:
+
+1. **Server layer** – connection handling, SQL parsing, optimization, execution coordination, privileges, metadata and server-level services.
+2. **Storage-engine layer** – storage, indexes, transactions, locking and physical data access implemented by the selected engine.
+
+A simplified view:
+
+```text
++------------------------------------------------------+
+|                    Client Applications               |
+|       mysql client / application / connector         |
++---------------------------+--------------------------+
+                            |
+                         TCP / Socket
+                            |
++---------------------------v--------------------------+
+|                    MySQL Server                      |
+|                                                      |
+|  Connection Handling and Authentication              |
+|  Privilege Checks                                    |
+|  SQL Parser                                          |
+|  Query Optimizer                                     |
+|  SQL Execution                                       |
+|  Metadata and Server Services                        |
+|                                                      |
++---------------------------+--------------------------+
+                            |
+                     Storage Engine API
+                            |
++---------------------------v--------------------------+
+|                  Storage Engines                     |
+|                  InnoDB / Other                      |
+|                                                      |
+|  Buffer Pool / Redo / Undo / Locking                 |
+|  Tablespaces / Pages / Indexes                       |
++---------------------------+--------------------------+
+                            |
++---------------------------v--------------------------+
+|                  Filesystem / Storage                |
++------------------------------------------------------+
+```
+
+## 1.2 Server-layer responsibilities
+
+The server layer is responsible for:
+- Accepting client connections.
+- Authenticating users.
+- Checking privileges.
+- Parsing SQL.
+- Building and optimizing execution plans.
+- Coordinating query execution.
+- Managing server metadata and selected global services.
+- Calling storage-engine interfaces to read or modify table data.
+
+The storage engine performs engine-specific operations.
+
+## 1.3 Storage engines
+
+MySQL supports a pluggable storage-engine architecture. InnoDB is the common transactional engine and supports transactions, row-level locking, foreign keys and crash recovery.
+
+Other engines may be present depending on release and distribution. Their capabilities are not identical.
+
+Inspect engines:
+
+```sql
+SHOW ENGINES;
+```
+
+Inspect table engines:
+
+```sql
+SELECT TABLE_SCHEMA, TABLE_NAME, ENGINE
+FROM information_schema.TABLES
+WHERE TABLE_TYPE = 'BASE TABLE'
+ORDER BY TABLE_SCHEMA, TABLE_NAME;
+```
+
+## 1.4 MySQL architecture inspection
+
+```sql
+SELECT VERSION();
+SHOW VARIABLES LIKE 'default_storage_engine';
+SHOW VARIABLES LIKE 'innodb_buffer_pool_size';
+SHOW VARIABLES LIKE 'performance_schema';
+```
+
+## 1.5 Why architecture matters to a DBA
+
+A slow query may be caused by:
+- Poor SQL or a poor execution plan.
+- Inefficient indexes.
+- Buffer-pool misses.
+- Lock waits.
+- Disk latency.
+- Excessive concurrency.
+- Storage-engine background activity.
+- Network or connection overhead.
+
+The DBA should not assume every slow query is a storage problem.
+
+# 2. MariaDB Server Architecture
+
+## 2.1 High-level architecture
+
+MariaDB retains a layered server and storage-engine design:
+
+```text
++--------------------------------------+
+| Clients and Connectors               |
++------------------+-------------------+
+                   |
+              TCP / Socket
+                   |
++------------------v-------------------+
+| MariaDB Server                      |
+| Connection / Authentication         |
+| Parser / Optimizer / Execution      |
+| Metadata / Server Services          |
++------------------+-------------------+
+                   |
+             Handler Interface
+                   |
++------------------v-------------------+
+| Storage Engines                     |
+| InnoDB and other supported engines  |
++------------------+-------------------+
+                   |
++------------------v-------------------+
+| Filesystem and Storage              |
++--------------------------------------+
+```
+
+## 2.2 MariaDB server process
+
+Modern MariaDB server packages commonly use the `mariadbd` executable. Older tooling and compatibility interfaces may still use `mysqld` naming.
+
+Check:
+
+```bash
+mariadbd --version
+ps -ef | grep -E '[m]ariadbd|[m]ysqld'
+```
+
+## 2.3 Storage engines
+
+Inspect available engines:
+
+```sql
+SHOW ENGINES;
+```
+
+InnoDB is the normal choice for transactional relational workloads. MariaDB has additional engines and independent implementation choices; do not assume every MySQL engine feature or behavior is available identically.
+
+## 2.4 MariaDB architecture differences
+
+Differences can include:
+- Release-specific optimizer behavior.
+- Storage-engine implementation changes.
+- System-table and data-dictionary design.
+- Redo and undo implementation details.
+- Replication and binary-log behavior.
+- Configuration parameter names and defaults.
+- Supported plugin and engine versions.
+
+## 2.5 DBA practice
+
+Record exact version and engine:
+
+```sql
+SELECT VERSION();
+SHOW VARIABLES LIKE 'default_storage_engine';
+SHOW ENGINES;
+```
+
+Use the version-matched MariaDB documentation for internal settings.
+
+# 3. Client-Server Architecture
+
+## 3.1 Client-server model
+
+The client sends SQL requests to the database server. The server authenticates the client, executes the request and returns a result or error.
+
+Clients include:
+- Command-line clients.
+- Application connectors.
+- Database administration tools.
+- Monitoring agents.
+- Backup utilities.
+
+## 3.2 Communication protocols
+
+Common connection methods:
+- TCP/IP.
+- Unix-domain socket on Linux.
+- Named pipes on supported platforms.
+- Shared memory on supported platforms.
+
+TCP is commonly used for remote connections. Unix sockets are commonly used for local Linux connections.
+
+## 3.3 TCP connection example
+
+```bash
+mysql --protocol=TCP \
+  --host=10.10.10.20 \
+  --port=3306 \
+  --user=app_user \
+  --password
+```
+
+Avoid putting actual passwords directly on command lines.
+
+## 3.4 Local socket example
+
+```bash
+mysql --protocol=SOCKET \
+  --socket=/run/mysqld/mysqld.sock \
+  --user=dba_admin \
+  --password
+```
+
+## 3.5 Request and response flow
+
+1. Client establishes a transport connection.
+2. Server performs protocol handshake.
+3. Client authenticates.
+4. Server establishes session context.
+5. Client submits SQL.
+6. Server processes and executes the request.
+7. Server returns rows, status or an error.
+8. Connection remains available for additional requests or is closed.
+
+## 3.6 Protocol and transport troubleshooting
+
+Check the listener:
+
+```bash
+sudo ss -lntp | grep 3306
+```
+
+Test TCP:
+
+```bash
+nc -vz db01.example.internal 3306
+```
+
+Test a real SQL session after TCP connectivity succeeds.
+
+# 4. Connection Architecture
+
+## 4.1 Connection lifecycle
+
+A typical client connection involves:
+- TCP or socket establishment.
+- Protocol handshake.
+- Authentication.
+- Authorization context.
+- Session initialization.
+- Command processing.
+- Session cleanup.
+
+## 4.2 Thread-per-connection model
+
+Traditional MySQL and MariaDB deployments commonly associate a server thread with a client connection. The exact thread scheduling and optional thread-pool behavior depend on product, version and configuration.
+
+Inspect connection settings:
+
+```sql
+SHOW VARIABLES LIKE 'max_connections';
+SHOW VARIABLES LIKE 'thread_handling';
+SHOW GLOBAL STATUS LIKE 'Threads_connected';
+SHOW GLOBAL STATUS LIKE 'Threads_running';
+SHOW GLOBAL STATUS LIKE 'Max_used_connections';
+```
+
+Some variables or status names can differ by version.
+
+## 4.3 Connection limits
+
+`max_connections` limits the number of simultaneous client connections accepted by the server, subject to reserved administrative connection behavior and release-specific implementation.
+
+A high limit does not automatically improve throughput. Each active connection can contribute memory and scheduling overhead.
+
+## 4.4 Connection monitoring
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Connections';
+SHOW GLOBAL STATUS LIKE 'Aborted_connects';
+SHOW GLOBAL STATUS LIKE 'Threads_connected';
+SHOW GLOBAL STATUS LIKE 'Threads_running';
+SHOW GLOBAL STATUS LIKE 'Max_used_connections';
+```
+
+## 4.5 Connection pooling
+
+Applications often use connection pools to reuse a controlled number of database connections.
+
+Benefits:
+- Reduced connection establishment overhead.
+- Controlled concurrency.
+- Reduced connection churn.
+
+Risks:
+- Pool sizes too large for the server.
+- Long-lived idle sessions.
+- Session state leakage if the pool does not reset connections correctly.
+- Queueing when application concurrency exceeds pool capacity.
+
+## 4.6 Thread pool
+
+Some MySQL and MariaDB editions or releases provide thread-pool functionality. It changes how client work is scheduled and can help specific high-concurrency workloads.
+
+Do not assume thread pool is available, enabled or beneficial in every distribution. Benchmark under representative load.
+
+# 5. Query Processing Architecture
+
+## 5.1 Query lifecycle
+
+A simplified SQL processing path:
+
+```text
+Client SQL
+    |
+    v
+Connection and Session
+    |
+    v
+Lexing and Parsing
+    |
+    v
+Semantic and Privilege Checks
+    |
+    v
+Query Optimization
+    |
+    v
+Execution Plan
+    |
+    v
+Execution and Storage Engine Calls
+    |
+    v
+Result / Status / Error
+```
+
+Actual internal phases can be more complex and vary by statement and server version.
+
+## 5.2 Query processing stages
+
+1. Receive the command.
+2. Parse SQL syntax.
+3. Resolve objects and identifiers.
+4. Check privileges and constraints.
+5. Transform and optimize the query.
+6. Choose access paths and join strategies.
+7. Execute operators.
+8. Read or modify data through the storage engine.
+9. Return results.
+
+## 5.3 Query types
+
+The server handles:
+- DDL statements.
+- DML statements.
+- Transaction statements.
+- Administrative statements.
+- Prepared statements.
+- Stored programs and other supported SQL features.
+
+## 5.4 Query execution and storage engines
+
+The optimizer chooses a plan, but physical row and index operations are performed by the storage engine. Engine statistics and index structures influence access-path choices.
+
+## 5.5 Inspect query plans
+
+```sql
+EXPLAIN
+SELECT customer_id, created_at
+FROM orders
+WHERE customer_id = 1001;
+```
+
+Where supported:
+
+```sql
+EXPLAIN ANALYZE
+SELECT customer_id, created_at
+FROM orders
+WHERE customer_id = 1001;
+```
+
+`EXPLAIN ANALYZE` executes the query in supported releases. Use care with expensive or modifying statements and check product-specific syntax.
+
+# 6. SQL Parser and Optimizer
+
+## 6.1 SQL parser
+
+The parser analyzes the SQL text and builds an internal representation. It checks syntax and helps resolve SQL structure.
+
+A syntactically valid query can still fail later due to:
+- Missing objects.
+- Invalid column references.
+- Insufficient privileges.
+- Type or semantic errors.
+- Runtime storage or constraint errors.
+
+## 6.2 Query optimizer
+
+The optimizer evaluates candidate execution strategies and chooses a plan based on query structure, indexes, statistics, predicates, join conditions and cost estimates.
+
+## 6.3 Cost-based optimization
+
+A cost model estimates work such as:
+- Rows to read.
+- Index access.
+- Table scans.
+- Join operations.
+- Sorting.
+- Temporary-table work.
+
+Estimates can differ from actual execution because statistics are approximate or data distribution is skewed.
+
+## 6.4 Index selection
+
+The optimizer may choose:
+- Table scan.
+- Primary-key lookup.
+- Secondary-index lookup.
+- Range scan.
+- Index merge or other supported strategies.
+- Different join orders and algorithms.
+
+An index is not automatically used just because it exists.
+
+## 6.5 Statistics
+
+Optimizer statistics help estimate cardinality and selectivity.
+
+Inspect table statistics through supported metadata views:
+
+```sql
+SHOW TABLE STATUS LIKE 'orders';
+```
+
+InnoDB persistent statistics and histogram features vary by release. Use the product-specific manual.
+
+## 6.6 EXPLAIN basics
+
+```sql
+EXPLAIN
+SELECT *
+FROM orders
+WHERE order_id = 100;
+```
+
+Important plan details can include:
+- Access type.
+- Possible and chosen keys.
+- Key length.
+- Estimated rows.
+- Filter percentage.
+- Join order.
+- Extra operations.
+
+Column layout and output differ between versions.
+
+## 6.7 DBA tuning workflow
+
+1. Capture the exact SQL and bind values where safe.
+2. Obtain the execution plan.
+3. Compare estimated and actual rows when possible.
+4. Inspect indexes and data distribution.
+5. Check query predicates and join conditions.
+6. Check I/O, locks and concurrency.
+7. Test changes on representative data.
+8. Compare latency and resource consumption.
+
+# 7. Storage Engine Architecture
+
+## 7.1 What is a storage engine?
+
+A storage engine is the component responsible for table storage and engine-level operations such as row access, indexes, locking, transactions and recovery.
+
+## 7.2 Pluggable engine model
+
+The SQL server uses an engine interface to delegate physical data operations to the selected engine.
+
+```text
+SQL Server Layer
+       |
+       v
+Storage Engine Interface
+       |
+       +------ InnoDB
+       |
+       +------ Other available engines
+```
+
+## 7.3 InnoDB capabilities
+
+InnoDB commonly provides:
+- ACID transactions.
+- Row-level locking.
+- MVCC.
+- Foreign-key constraints.
+- Crash recovery.
+- Clustered primary-key storage.
+- Secondary indexes.
+- Buffer-pool caching.
+
+## 7.4 Engine selection
+
+Inspect:
+
+```sql
+SHOW ENGINES;
+```
+
+Inspect table engines:
+
+```sql
+SELECT ENGINE, COUNT(*) AS table_count
+FROM information_schema.TABLES
+WHERE TABLE_TYPE = 'BASE TABLE'
+GROUP BY ENGINE
+ORDER BY table_count DESC;
+```
+
+## 7.5 Engine-specific behavior
+
+SQL syntax can look similar across engines while transaction, locking, durability and recovery semantics differ. Confirm the table engine when diagnosing a behavior.
+
+# 8. InnoDB Architecture
+
+## 8.1 InnoDB overview
+
+InnoDB is a transactional storage engine designed to provide consistent reads, concurrency control, crash recovery and durable data storage.
+
+Major logical components include:
+- Buffer pool.
+- Redo log.
+- Undo information.
+- Tablespaces.
+- Page and extent management.
+- Locking and transaction system.
+- Background threads.
+- Doublewrite protection.
+- Change buffer where supported and applicable.
+
+## 8.2 Simplified InnoDB architecture
+
+```text
++------------------------------------------------------+
+|                   InnoDB Engine                      |
+|                                                      |
+|  +------------------+   +-------------------------+  |
+|  | Buffer Pool      |   | Transaction / Locking   |  |
+|  | Data and Index   |   | MVCC / Undo             |  |
+|  +------------------+   +-------------------------+  |
+|                                                      |
+|  +------------------+   +-------------------------+  |
+|  | Redo Log         |   | Doublewrite / Change    |  |
+|  | Recovery         |   | Buffer (where supported)|  |
+|  +------------------+   +-------------------------+  |
+|                                                      |
+|  +-----------------------------------------------+   |
+|  | Tablespaces / Pages / Indexes                 |   |
+|  +-----------------------------------------------+   |
+|                                                      |
+|  Background threads: flushing, purge, I/O,           |
+|  page cleaning and other maintenance                 |
++----------------------------+-------------------------+
+                             |
+                      Filesystem / Storage
+```
+
+## 8.3 InnoDB and the server layer
+
+The SQL layer parses and optimizes SQL. InnoDB manages engine-level data and transaction operations.
+
+For example, a query may be optimized by the server, then use an InnoDB B-tree index to retrieve records from the buffer pool or storage.
+
+## 8.4 Inspect InnoDB status
+
+```sql
+SHOW ENGINE INNODB STATUS\G
+```
+
+This output can include transaction, semaphore, I/O, buffer-pool and log information. Interpret it in the context of the exact release.
+
+# 9. Buffer Pool Architecture
+
+## 9.1 What is the InnoDB buffer pool?
+
+The buffer pool is a major memory area used to cache data and index pages. It reduces physical storage reads by serving frequently accessed pages from RAM.
+
+## 9.2 Buffer-pool flow
+
+```text
+Query requests page
+        |
+        v
+Check buffer pool
+   /          \
+Found        Not found
+  |             |
+  v             v
+Use RAM     Read from storage
+                |
+                v
+           Place in pool
+```
+
+## 9.3 Buffer-pool page management
+
+The buffer pool contains page frames and metadata used to track cached pages. InnoDB uses replacement and flushing policies to manage the pool.
+
+Concepts include:
+- Free pages.
+- Clean pages.
+- Dirty pages.
+- LRU-related lists.
+- Flush lists.
+- Buffer-pool instances in supported configurations.
+
+Implementation details and list organization vary by version.
+
+## 9.4 Dirty pages
+
+A dirty page has been modified in memory but its latest contents have not yet been written to the corresponding data file. Redo logging protects the changes needed for recovery according to the configured durability rules.
+
+## 9.5 Inspect buffer-pool size
+
+```sql
+SHOW VARIABLES LIKE 'innodb_buffer_pool_size';
+SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool%';
+```
+
+Available status counters vary.
+
+## 9.6 Buffer-pool sizing
+
+Sizing depends on:
+- Total RAM.
+- Database working-set size.
+- Connection memory.
+- Other services.
+- Operating-system needs.
+- Backup and maintenance activity.
+- Workload concurrency.
+
+Do not allocate nearly all system RAM to the buffer pool without a complete memory budget.
+
+## 9.7 Buffer-pool monitoring
+
+Useful signals include:
+- Buffer-pool read requests.
+- Physical reads.
+- Pages read.
+- Pages made young or not young.
+- Dirty-page count.
+- Free pages.
+- Waits for free pages.
+
+Counter names and interpretation vary by release. Use deltas over time, not only lifetime totals.
+
+# 10. Redo Log Architecture
+
+## 10.1 Purpose of redo logging
+
+Redo logging records changes needed to replay modifications after a crash. It supports durability and crash recovery.
+
+Redo records describe changes to database pages rather than serving as a normal SQL statement history.
+
+## 10.2 Write-ahead logging
+
+The write-ahead logging principle requires the relevant redo information to be durable before the corresponding modified data page is considered safely persisted under the engine's durability protocol.
+
+This allows data pages to be flushed later while recovery can replay committed changes.
+
+## 10.3 Simplified redo flow
+
+```text
+Transaction modifies page in memory
+              |
+              v
+       Redo records created
+              |
+              v
+       Redo log write/flush
+              |
+              v
+       Commit acknowledgement
+              |
+              v
+   Dirty data pages flushed later
+```
+
+The exact commit durability depends on configuration, storage guarantees and product/version implementation.
+
+## 10.4 Redo log and commit durability
+
+In MySQL, `innodb_flush_log_at_trx_commit` is a key durability variable. MariaDB has corresponding behavior but confirm the exact version documentation.
+
+Inspect:
+
+```sql
+SHOW VARIABLES LIKE 'innodb_flush_log_at_trx_commit';
+SHOW VARIABLES LIKE 'sync_binlog';
+```
+
+A common high-durability configuration is often evaluated using `innodb_flush_log_at_trx_commit=1` and an appropriate binary-log sync policy, but actual guarantees depend on hardware and storage layers. Do not change these settings without understanding the durability/performance trade-off.
+
+## 10.5 Redo log monitoring
+
+Inspect relevant variables and InnoDB status:
+
+```sql
+SHOW ENGINE INNODB STATUS\G
+SHOW VARIABLES LIKE 'innodb_redo_log_capacity';
+SHOW VARIABLES LIKE 'innodb_log_file_size';
+```
+
+These variables are not interchangeable across product versions. Some releases use different redo sizing mechanisms.
+
+## 10.6 Redo log sizing
+
+Consider:
+- Write workload.
+- Checkpoint age.
+- Recovery-time expectations.
+- Storage throughput.
+- Burst behavior.
+- Release-specific sizing controls.
+
+Do not manually delete or replace redo files.
+
+# 11. Undo Log Architecture
+
+## 11.1 Purpose of undo
+
+Undo information supports:
+- Transaction rollback.
+- Consistent reads.
+- MVCC version reconstruction.
+- Recovery of uncommitted transaction effects.
+
+## 11.2 Simplified update example
+
+Suppose a row has:
+
+```text
+account_id = 10
+balance    = 500
+```
+
+A transaction changes the balance to 400. Undo information preserves the previous version information so an older consistent read can see the appropriate historical value and a rollback can reverse the change.
+
+## 11.3 Undo and row versions
+
+InnoDB uses transaction identifiers and row-version metadata to determine which version is visible to a transaction. Undo records can be used to reconstruct older versions when needed.
+
+## 11.4 Undo tablespaces
+
+Undo information is stored in undo segments and associated storage structures. Exact layout, defaults and configuration differ across MySQL and MariaDB releases.
+
+## 11.5 Purge
+
+After old row versions are no longer needed by active transactions, purge processing can remove obsolete undo information and clean up delete-marked records.
+
+Long-running transactions can delay purge and cause history to accumulate.
+
+## 11.6 Monitor transaction age and history
+
+```sql
+SELECT *
+FROM information_schema.innodb_trx;
+```
+
+On supported releases, inspect InnoDB status for history-list and purge information:
+
+```sql
+SHOW ENGINE INNODB STATUS\G
+```
+
+View names and columns can differ. Use the relevant product manual.
+
+## 11.7 DBA risks
+
+- Long-running transactions.
+- Idle sessions with open transactions.
+- Large updates or deletes.
+- Purge lag.
+- Undo growth.
+- Increased work for consistent reads.
+
+# 12. Doublewrite Buffer
+
+## 12.1 Why doublewrite exists
+
+Database pages are commonly larger than the atomic write unit guaranteed by some storage devices or configurations. A crash during a page write can leave a torn or partially written page.
+
+The doublewrite mechanism provides a recovery copy that can help repair such pages.
+
+## 12.2 Simplified write process
+
+```text
+Dirty page selected for flush
+          |
+          v
+Write page to doublewrite area
+          |
+          v
+Flush doublewrite data as required
+          |
+          v
+Write page to final tablespace location
+```
+
+The actual implementation and location of doublewrite storage differ by release and platform.
+
+## 12.3 Purpose
+
+Doublewrite protection is distinct from redo logging:
+- Redo supports replaying changes.
+- Doublewrite helps protect against torn page writes.
+
+## 12.4 Configuration
+
+MySQL and MariaDB expose version-specific doublewrite settings. Inspect supported variables:
+
+```sql
+SHOW VARIABLES LIKE '%doublewrite%';
+```
+
+Do not disable doublewrite to chase performance without proving the storage system's atomic-write guarantees and understanding the recovery risk.
+
+# 13. Change Buffer
+
+## 13.1 What is the change buffer?
+
+The change buffer is an InnoDB mechanism that can defer certain modifications to secondary-index pages that are not currently in the buffer pool.
+
+This can reduce random I/O in workloads where eligible secondary-index pages are not cached.
+
+## 13.2 Eligible operations
+
+Historically, the change buffer has supported eligible secondary-index insert, delete-mark and purge operations, subject to product/version restrictions. Primary indexes and unique-index validation have different requirements.
+
+Check the exact release documentation for supported operations.
+
+## 13.3 Deferred merge
+
+Changes are merged into the relevant secondary-index pages when those pages are read or during background processing.
+
+## 13.4 Trade-offs
+
+Potential benefit:
+- Less immediate random I/O for eligible secondary-index changes.
+
+Potential costs:
+- Change-buffer storage and merge work.
+- Delayed physical index updates.
+- Background I/O.
+- Less benefit when the working set is already cached or workload characteristics differ.
+
+## 13.5 Inspect configuration
+
+```sql
+SHOW VARIABLES LIKE 'innodb_change_buffering';
+SHOW VARIABLES LIKE 'innodb_change_buffer_max_size';
+```
+
+Variable availability and defaults differ by release.
+
+## 13.6 DBA considerations
+
+Do not assume change buffering improves every insert workload. Benchmark with realistic index count, page residency and read/write mix.
+
+# 14. Adaptive Hash Index
+
+## 14.1 What is the Adaptive Hash Index?
+
+The Adaptive Hash Index (AHI) is an InnoDB optimization that can build hash-based access structures for frequently accessed index pages or patterns, reducing some B-tree search work.
+
+It is adaptive and managed by the engine rather than designed as a user-created SQL index.
+
+## 14.2 Relationship to B-tree indexes
+
+The primary B-tree index remains the underlying persistent index. AHI is an in-memory acceleration structure.
+
+## 14.3 Potential benefits
+
+- Faster repeated lookups for eligible access patterns.
+- Reduced index traversal work in some workloads.
+
+## 14.4 Potential costs
+
+- Memory overhead.
+- Latch or synchronization contention in some workloads.
+- Build and maintenance work.
+
+## 14.5 Inspect AHI setting
+
+```sql
+SHOW VARIABLES LIKE 'innodb_adaptive_hash_index';
+```
+
+Inspect detailed status:
+
+```sql
+SHOW ENGINE INNODB STATUS\G
+```
+
+## 14.6 Tuning
+
+Do not disable or enable AHI based only on generic advice. Compare throughput, latency and contention under representative workload and version.
+
+# 15. Transaction Architecture
+
+## 15.1 What is a transaction?
+
+A transaction is a logical unit of database work. It groups operations that should be committed together or rolled back together.
+
+## 15.2 ACID properties
+
+- **Atomicity:** all-or-nothing behavior.
+- **Consistency:** transactions preserve defined database rules.
+- **Isolation:** concurrent transactions are controlled to provide defined visibility.
+- **Durability:** committed work survives failures according to configured durability guarantees.
+
+## 15.3 Transaction example
+
+```sql
+START TRANSACTION;
+
+UPDATE accounts
+SET balance = balance - 100
+WHERE account_id = 1;
+
+UPDATE accounts
+SET balance = balance + 100
+WHERE account_id = 2;
+
+COMMIT;
+```
+
+If the transaction must be cancelled:
+
+```sql
+ROLLBACK;
+```
+
+## 15.4 Autocommit
+
+Inspect:
+
+```sql
+SELECT @@autocommit;
+```
+
+When autocommit is enabled, each successful statement is normally committed as its own transaction unless an explicit transaction is active.
+
+## 15.5 Transaction states
+
+A transaction can be:
+- Active.
+- Waiting for a lock.
+- Committing.
+- Committed.
+- Rolled back.
+
+Exact internal states are implementation-specific.
+
+## 15.6 Isolation levels
+
+Common SQL isolation levels include:
+- READ UNCOMMITTED.
+- READ COMMITTED.
+- REPEATABLE READ.
+- SERIALIZABLE.
+
+Support, default isolation level and implementation details should be verified for the target product/version.
+
+Inspect:
+
+```sql
+SELECT @@transaction_isolation;
+```
+
+Some MariaDB versions use a different variable name. Check:
+
+```sql
+SHOW VARIABLES LIKE '%isolation%';
+```
+
+## 15.7 Locking
+
+InnoDB uses row and index-record locking for many operations, with additional lock types such as gap and next-key locks depending on isolation and access path.
+
+Poorly indexed updates can lock more records than expected or cause broad contention.
+
+## 15.8 Transaction monitoring
+
+```sql
+SELECT *
+FROM information_schema.innodb_trx;
+```
+
+Inspect lock-wait information through the supported Performance Schema or Information Schema views for the installed release.
+
+# 16. MVCC Fundamentals
+
+## 16.1 What is MVCC?
+
+Multi-Version Concurrency Control (MVCC) allows transactions to read a consistent version of data while other transactions modify rows, reducing the need for readers and writers to block one another in many common cases.
+
+## 16.2 Row-version information
+
+InnoDB maintains transaction-related metadata for rows and uses undo information to reconstruct older versions when required.
+
+Conceptual row metadata includes:
+- Transaction identity associated with the latest change.
+- Rollback pointer to older version information.
+
+Physical representation is internal and version-dependent.
+
+## 16.3 Consistent reads
+
+A consistent read uses a read view to determine which row versions are visible to the transaction.
+
+## 16.4 Example
+
+Session A:
+
+```sql
+START TRANSACTION;
+SELECT balance
+FROM accounts
+WHERE account_id = 10;
+```
+
+Session B:
+
+```sql
+UPDATE accounts
+SET balance = balance + 50
+WHERE account_id = 10;
+
+COMMIT;
+```
+
+Session A's subsequent consistent read behavior depends on its isolation level and read-view rules. Under a repeatable-read snapshot, it generally continues to see the version visible to its established read view.
+
+## 16.5 MVCC does not eliminate all locks
+
+Writes still require locks and can block other writes. Foreign-key checks, uniqueness checks and locking reads can also acquire locks.
+
+## 16.6 MVCC and undo
+
+Old versions are reconstructed using undo information. Purge cannot remove versions still needed by active read views.
+
+## 16.7 Long-running snapshots
+
+Long transactions can:
+- Keep old row versions visible.
+- Delay purge.
+- Increase undo/history retention.
+- Increase storage use.
+- Cause more work for consistent reads.
+
+## 16.8 Read types
+
+A normal consistent `SELECT` is different from a locking read such as:
+
+```sql
+SELECT *
+FROM accounts
+WHERE account_id = 10
+FOR UPDATE;
+```
+
+Locking reads request locks and have different concurrency behavior.
+
+# 17. Tablespace Architecture
+
+## 17.1 What is a tablespace?
+
+A tablespace is a logical storage container used by InnoDB to manage database pages.
+
+## 17.2 Common tablespace concepts
+
+Depending on release and configuration:
+- System tablespace.
+- File-per-table tablespaces.
+- General tablespaces.
+- Undo tablespaces.
+- Temporary tablespace structures.
+
+Not every type is configured or managed identically in MySQL and MariaDB.
+
+## 17.3 File-per-table
+
+With file-per-table enabled, InnoDB commonly stores each table in its own `.ibd` tablespace file.
+
+Inspect:
+
+```sql
+SHOW VARIABLES LIKE 'innodb_file_per_table';
+```
+
+A table's file location and tablespace type can be inspected using supported metadata views.
+
+## 17.4 System tablespace
+
+The system tablespace can hold shared InnoDB structures and, depending on configuration/version, user data or other internal information.
+
+Do not assume every table's data resides in its own `.ibd` file.
+
+## 17.5 General tablespaces
+
+General tablespaces can hold multiple tables and provide a way to control placement and shared storage. Syntax and support should be verified by version.
+
+## 17.6 Tablespace operations
+
+Use supported SQL and documented operational procedures. Never move or delete tablespace files manually while the database is running.
+
+## 17.7 Inspect tablespace metadata
+
+Where supported:
+
+```sql
+SELECT *
+FROM information_schema.INNODB_SYS_TABLESPACES;
+```
+
+MySQL and MariaDB expose different metadata schemas and table names across releases. Query the version-specific dictionary views.
+
+# 18. Page and Extent Structure
+
+## 18.1 Page
+
+InnoDB organizes data in fixed-size pages. A page is a fundamental unit of storage and buffer-pool management.
+
+A common default InnoDB page size is 16 KiB, but it can vary by build and configuration. Page size is generally established when the instance is initialized and is not a casual runtime tuning option.
+
+Inspect:
+
+```sql
+SHOW VARIABLES LIKE 'innodb_page_size';
+```
+
+## 18.2 Page types
+
+InnoDB pages can serve different roles, including:
+- B-tree index pages.
+- Undo-related pages.
+- Inode and extent-management pages.
+- System pages.
+- Other internal structures.
+
+Exact page formats are internal and version-specific.
+
+## 18.3 B-tree pages
+
+InnoDB indexes use B-tree structures. Leaf pages of a clustered index contain row data; secondary-index leaf records contain indexed columns and the primary-key columns needed to locate the clustered record.
+
+## 18.4 Extents
+
+An extent is a group of pages allocated as a unit in InnoDB storage management. Extents help manage space allocation and page organization.
+
+Extent size and allocation details depend on page size and implementation.
+
+## 18.5 Page and extent relationship
+
+```text
+Tablespace
+    |
+    +---- Extent
+    |       |
+    |       +---- Page
+    |       +---- Page
+    |       +---- Page
+    |       +---- ...
+    |
+    +---- Extent
+            |
+            +---- Page
+            +---- Page
+            +---- ...
+```
+
+## 18.6 Page reads and writes
+
+A query may:
+1. Search for the required index page in the buffer pool.
+2. Read it from storage if it is not cached.
+3. Traverse index pages.
+4. Read or modify data pages.
+5. Mark modified pages dirty.
+6. Flush pages later according to engine policy.
+
+## 18.7 Page size considerations
+
+Page size affects:
+- B-tree fan-out.
+- Buffer-pool allocation.
+- I/O granularity.
+- Compression and row storage behavior.
+- Maximum index key constraints in some contexts.
+
+Do not change page-size settings without planning a new instance or supported migration, because page size is not generally changed in-place for an initialized data directory.
+
+# 19. Data Dictionary
+
+## 19.1 What is a data dictionary?
+
+A data dictionary stores metadata about database objects, such as schemas, tables, columns, indexes and other database definitions.
+
+## 19.2 Metadata examples
+
+- Database and table definitions.
+- Column types.
+- Index definitions.
+- Constraints.
+- Tablespace information.
+- Object identifiers.
+- Privilege and account metadata, in product-specific system structures.
+
+## 19.3 MySQL data dictionary
+
+Modern MySQL releases use a transactional data dictionary integrated with InnoDB. Older MySQL versions used different metadata storage arrangements.
+
+This change is important when understanding upgrade paths, metadata operations and internal files.
+
+## 19.4 MariaDB data dictionary
+
+MariaDB has its own metadata architecture and system-table evolution. Do not assume that MySQL's transactional data dictionary implementation or internal table layout applies to MariaDB.
+
+## 19.5 Metadata interfaces
+
+Use SQL metadata interfaces such as:
+- `INFORMATION_SCHEMA`.
+- `SHOW` statements.
+- `performance_schema` where applicable.
+- Product-specific system views.
+
+Example:
+
+```sql
+SELECT TABLE_SCHEMA, TABLE_NAME, ENGINE
+FROM information_schema.TABLES
+WHERE TABLE_TYPE = 'BASE TABLE';
+```
+
+## 19.6 Why DBAs should avoid internal metadata edits
+
+Direct edits to internal dictionary or system-table files can corrupt metadata and make recovery difficult. Use supported SQL and administration tools.
+
+# 20. Background Threads
+
+## 20.1 Why background threads exist
+
+InnoDB performs work asynchronously to reduce foreground query latency and maintain storage consistency.
+
+Background responsibilities can include:
+- Page flushing.
+- I/O completion.
+- Purge.
+- Change-buffer merge.
+- Read-ahead.
+- Log writing and flushing.
+- Page cleaning.
+- Recovery work.
+
+Thread names and counts vary by release and configuration.
+
+## 20.2 Page cleaner threads
+
+Page-cleaner work helps flush dirty pages from the buffer pool to data files.
+
+## 20.3 I/O threads
+
+InnoDB uses internal threads for asynchronous I/O operations in supported implementations. Exact read/write thread settings and architecture differ by version and platform.
+
+## 20.4 Purge threads
+
+Purge removes obsolete row versions and delete-marked records when they are no longer needed by active transactions.
+
+## 20.5 Log-related threads
+
+Redo log writing and flushing are coordinated by internal components and threads. Names and design have changed across versions.
+
+## 20.6 Monitor background activity
+
+```sql
+SHOW ENGINE INNODB STATUS\G
+```
+
+Also inspect:
+- Buffer-pool dirty pages.
+- Pending reads and writes.
+- Purge/history information.
+- Merge activity where exposed.
+- CPU and storage latency.
+
+## 20.7 Do not tune thread counts blindly
+
+More threads do not always improve throughput. Excessive concurrency can increase CPU scheduling, lock contention and storage queueing.
+
+# 21. Checkpoint Processing
+
+## 21.1 What is a checkpoint?
+
+A checkpoint is a recovery-related position indicating that modified data pages up to a certain point have been flushed sufficiently that recovery does not need to replay older redo records beyond that boundary.
+
+InnoDB checkpointing is continuous and coordinated with dirty-page flushing and redo-log management.
+
+## 21.2 Why checkpoints matter
+
+Checkpoints:
+- Limit the amount of redo required during crash recovery.
+- Allow redo-log space to be reused.
+- Coordinate memory flushing and persistent storage.
+- Help manage the relationship between redo generation and data-page writes.
+
+## 21.3 Simplified checkpoint flow
+
+```text
+Transactions generate redo
+          |
+          v
+Dirty pages accumulate
+          |
+          v
+Background flushing writes pages
+          |
+          v
+Checkpoint advances
+          |
+          v
+Older redo space can be reused
+```
+
+## 21.4 Checkpoint age and pressure
+
+If redo is generated faster than dirty pages can be flushed, checkpoint progress can fall behind. This can create pressure on flushing and transaction throughput.
+
+The exact metric names and instrumentation vary by release.
+
+## 21.5 Checkpoint-related performance symptoms
+
+- Increased write latency.
+- Bursts of page flushing.
+- Elevated I/O utilization or queue depth.
+- Transaction latency spikes.
+- Redo-space pressure.
+- Background I/O contention.
+
+## 21.6 DBA investigation
+
+Correlate:
+- Redo generation.
+- Dirty-page count.
+- Flush rates.
+- Storage latency.
+- Transaction commit latency.
+- Workload spikes.
+- InnoDB status output.
+
+Do not respond by arbitrarily increasing redo size without understanding the cause and recovery implications.
+
+# 22. Crash Recovery
+
+## 22.1 What is crash recovery?
+
+Crash recovery is the database engine's process of restoring a consistent state after an unexpected shutdown, such as:
+- Power failure.
+- Operating-system crash.
+- Database process termination.
+- Host reset.
+- Storage interruption.
+
+## 22.2 Recovery principles
+
+InnoDB uses redo information to reapply changes needed for recovery and undo information to roll back incomplete transactions as required.
+
+The exact recovery sequence and implementation details differ across versions.
+
+## 22.3 Simplified recovery sequence
+
+```text
+Database process starts
+        |
+        v
+Read persistent metadata and logs
+        |
+        v
+Determine recovery position
+        |
+        v
+Redo recovery
+        |
+        v
+Resolve incomplete transactions
+        |
+        v
+Complete startup and accept connections
+```
+
+This is a conceptual sequence, not a complete internal algorithm.
+
+## 22.4 Redo recovery
+
+Redo records can be replayed to restore page changes that were logged but not fully reflected in data files at the time of the crash.
+
+## 22.5 Undo and incomplete transactions
+
+Transactions that were not committed must not become visible as committed work. Undo processing and recovery logic resolve incomplete transaction effects.
+
+## 22.6 Startup duration
+
+Recovery time can depend on:
+- Amount of pending redo.
+- Dirty-page state.
+- Storage throughput.
+- Number and size of incomplete transactions.
+- Tablespace and metadata state.
+- Hardware and release implementation.
+
+Do not assume a long startup means the server is hung. Review logs and resource activity before intervening.
+
+## 22.7 Crash recovery troubleshooting
+
+Check:
+
+```bash
+sudo systemctl status mysql --no-pager
+sudo journalctl -u mysql -f
+```
+
+For MariaDB, use its service name.
+
+Inspect the configured error log. Look for recovery progress, I/O errors, missing files, corruption messages and permission failures.
+
+## 22.8 Recovery mode caution
+
+Some releases provide forced-recovery settings for exceptional data salvage. Such settings can restrict normal database operations and may risk data loss if misused.
+
+Do not use forced recovery as a routine startup fix. Follow the exact vendor recovery procedure, preserve a copy of the affected data and prioritize extracting data to a clean instance.
+
+## 22.9 Crash recovery is not backup recovery
+
+Crash recovery restores internal consistency after an unexpected interruption. It does not replace backups and cannot recover arbitrary historical deletion, logical corruption or a lost host.
+
+---
+
+# Architecture Walkthrough: From SQL to Disk
+
+Consider:
+
+```sql
+UPDATE accounts
+SET balance = balance - 100
+WHERE account_id = 10;
+```
+
+A simplified sequence:
+
+1. Client sends the SQL statement.
+2. Server connection layer identifies the session.
+3. Authentication and privilege context are already established for the session.
+4. Parser analyzes the statement.
+5. Server resolves the table and column metadata.
+6. Optimizer selects an access path, such as a primary-key lookup.
+7. InnoDB locates the relevant index page in the buffer pool or reads it from storage.
+8. InnoDB obtains required locks and checks transaction visibility and constraints.
+9. Undo information is generated to support rollback and older versions.
+10. The in-memory data page is modified and becomes dirty.
+11. Redo information is generated.
+12. At commit, durability behavior follows the configured redo and binary-log synchronization rules.
+13. Data pages can be flushed later by background processing.
+14. Checkpoint progress advances as pages are persisted.
+15. The server returns transaction completion to the client.
+
+This is a conceptual flow. Internal ordering and details vary by statement, isolation level, storage engine, replication configuration and release.
+
+# Operational Queries for DBA Investigation
+
+## Version and engine
+
+```sql
+SELECT VERSION();
+SHOW ENGINES;
+SHOW VARIABLES LIKE 'default_storage_engine';
+```
+
+## Buffer pool
+
+```sql
+SHOW VARIABLES LIKE 'innodb_buffer_pool_size';
+SHOW GLOBAL STATUS LIKE 'Innodb_buffer_pool%';
+```
+
+## Transaction activity
+
+```sql
+SELECT *
+FROM information_schema.innodb_trx;
+```
+
+## Connection activity
+
+```sql
+SHOW GLOBAL STATUS LIKE 'Threads_connected';
+SHOW GLOBAL STATUS LIKE 'Threads_running';
+SHOW GLOBAL STATUS LIKE 'Max_used_connections';
+```
+
+## InnoDB internal status
+
+```sql
+SHOW ENGINE INNODB STATUS\G
+```
+
+## Table metadata
+
+```sql
+SELECT TABLE_SCHEMA, TABLE_NAME, ENGINE, TABLE_ROWS
+FROM information_schema.TABLES
+WHERE TABLE_TYPE = 'BASE TABLE'
+ORDER BY TABLE_SCHEMA, TABLE_NAME;
+```
+
+`TABLE_ROWS` may be an estimate for InnoDB and should not be treated as an exact count.
+
+---
+
+# Troubleshooting Scenarios
+
+## Scenario 1 – High physical reads
+
+**Possible causes**
+- Working set exceeds buffer-pool capacity.
+- Poor access patterns.
+- Inefficient indexes.
+- Cold cache after restart.
+- Large scans.
+
+**Investigate**
+- Buffer-pool read requests and physical reads.
+- Query plans and scan volume.
+- Working-set size.
+- Storage latency.
+
+Do not simply enlarge the buffer pool without checking host memory headroom.
+
+## Scenario 2 – High dirty-page count
+
+**Possible causes**
+- High write workload.
+- Slow storage.
+- Flushing cannot keep pace.
+- Checkpoint pressure.
+
+**Investigate**
+- Dirty-page metrics.
+- Redo generation.
+- Storage throughput and latency.
+- InnoDB status.
+- Background flush behavior.
+
+## Scenario 3 – Long history list
+
+**Possible causes**
+- Long-running transactions.
+- Idle sessions with open transactions.
+- Heavy update/delete workload.
+- Purge unable to keep up.
+
+**Investigate**
+- `information_schema.innodb_trx`.
+- Application transaction lifecycle.
+- InnoDB purge status.
+- Undo/history growth.
+
+## Scenario 4 – High lock waits
+
+**Possible causes**
+- Long transactions.
+- Missing indexes on update/delete predicates.
+- Hot rows.
+- Inconsistent lock ordering.
+- Large transactions.
+
+**Investigate**
+- Current transactions.
+- Lock-wait views supported by the release.
+- Query plans.
+- Application transaction duration.
+
+## Scenario 5 – Crash recovery takes a long time
+
+**Possible causes**
+- Large redo recovery workload.
+- Slow storage.
+- Large amount of dirty data.
+- Large incomplete transactions.
+
+**Investigate**
+- Error log progress.
+- Disk activity.
+- CPU activity.
+- Storage errors.
+
+Do not kill the recovery process simply because startup takes longer than expected.
+
+## Scenario 6 – AHI contention
+
+**Possible causes**
+- Workload-specific hash-index synchronization contention.
+- High concurrency on hot access patterns.
+
+**Investigate**
+- InnoDB status.
+- Performance under controlled A/B tests.
+- CPU and latch contention.
+
+Do not change the setting without a reproducible benchmark.
+
+## Scenario 7 – Unexpected database file growth
+
+**Possible causes**
+- Table or index growth.
+- Undo retention.
+- Redo sizing.
+- Temporary tablespace growth.
+- Binary logs.
+- General or system tablespace allocation.
+
+Map filesystem usage to database metadata and logs before deleting anything.
+
+## Scenario 8 – InnoDB reports I/O errors
+
+**Possible causes**
+- Filesystem or device failure.
+- Full filesystem.
+- Permission or security-policy issue.
+- Storage timeout.
+- Missing or inaccessible mount.
+
+Check OS logs, device health, filesystem capacity, mount state and database error log. Preserve evidence and backups.
+
+---
+
+# Practical DBA Labs
+
+Use a disposable VM and non-production database. Several exercises require two SQL sessions.
+
+## Lab 1 – Identify server architecture
+
+Run version, engine and server-variable queries.
+
+**Expected outcome:** Document product version and available storage engines.
+
+## Lab 2 – Compare MySQL and MariaDB process names
+
+Inspect the service process and executable.
+
+**Expected outcome:** Understand product-specific service process naming.
+
+## Lab 3 – Trace a client connection
+
+Connect through TCP and Unix socket, then inspect active sessions.
+
+**Expected outcome:** Distinguish transport and session behavior.
+
+## Lab 4 – Monitor connection counters
+
+Capture `Threads_connected`, `Threads_running`, `Connections` and `Max_used_connections` before and after test connections.
+
+**Expected outcome:** Understand connection metrics.
+
+## Lab 5 – Inspect a query plan
+
+Create a small test table and compare `EXPLAIN` output with and without a suitable index.
+
+**Expected outcome:** Understand access-path selection.
+
+## Lab 6 – Compare estimated and actual query execution
+
+Where supported, use `EXPLAIN ANALYZE` on a safe SELECT query.
+
+**Expected outcome:** Understand optimizer estimates versus execution.
+
+## Lab 7 – Identify storage engines
+
+Query `SHOW ENGINES` and inspect table engine metadata.
+
+**Expected outcome:** Identify which tables use InnoDB.
+
+## Lab 8 – Inspect InnoDB status
+
+Run `SHOW ENGINE INNODB STATUS\G` and identify transaction, buffer-pool, I/O and log sections.
+
+**Expected outcome:** Navigate internal status output.
+
+## Lab 9 – Observe buffer-pool counters
+
+Capture relevant status counters, run a repeatable read workload and compare counter deltas.
+
+**Expected outcome:** Understand logical requests and physical reads.
+
+## Lab 10 – Observe dirty pages
+
+Run a controlled write workload and inspect dirty-page indicators before and after.
+
+**Expected outcome:** Understand page modification and flushing.
+
+## Lab 11 – Observe transaction and undo behavior
+
+Use two sessions to update a row and hold a transaction open while another session reads.
+
+**Expected outcome:** Understand transaction visibility and rollback.
+
+## Lab 12 – Demonstrate MVCC
+
+Create a test row, establish a read view in one session and commit a change from another. Compare results under documented isolation behavior.
+
+**Expected outcome:** Understand consistent reads.
+
+## Lab 13 – Observe lock behavior
+
+Use two sessions to update the same row and inspect lock waits using the views available in the installed release.
+
+**Expected outcome:** Understand write-lock contention.
+
+## Lab 14 – Inspect tablespaces
+
+Query supported Information Schema or product metadata views and map table objects to tablespace information.
+
+**Expected outcome:** Understand logical and physical storage mapping.
+
+## Lab 15 – Inspect page-size configuration
+
+Query `innodb_page_size` and document the instance value.
+
+**Expected outcome:** Understand page size as an instance-level design decision.
+
+## Lab 16 – Inspect background activity
+
+Use InnoDB status and OS tools during a controlled write workload.
+
+**Expected outcome:** Correlate database background work with CPU and disk I/O.
+
+## Lab 17 – Observe checkpoint-related behavior
+
+Capture redo, dirty-page and flush metrics before and during a controlled workload.
+
+**Expected outcome:** Understand checkpoint pressure indicators without changing production settings.
+
+## Lab 18 – Review crash-recovery logs
+
+On a disposable VM, inspect normal startup and recovery-related log messages. Do not deliberately crash a production host.
+
+**Expected outcome:** Recognize recovery log patterns and understand why recovery is not backup restoration.
+
+## Lab 19 – Compare MySQL and MariaDB documentation
+
+Choose a variable or feature from this module and compare its behavior in the exact versions used in the lab.
+
+**Expected outcome:** Identify product/version differences.
+
+## Lab 20 – Build an architecture diagnosis report
+
+Capture connection, query plan, buffer pool, transaction, lock, tablespace and OS storage observations.
+
+**Expected outcome:** Produce an evidence-based DBA diagnosis.
+
+---
+
+# Production DBA Checklist
+
+## Architecture and version
+
+- [ ] Product and exact version recorded.
+- [ ] Storage engines inventoried.
+- [ ] Server and storage-engine responsibilities understood.
+- [ ] Version-specific architecture references available.
+
+## Connections and query processing
+
+- [ ] Connection limits and pool sizes reviewed.
+- [ ] Connection counters monitored.
+- [ ] Query plans reviewed for critical SQL.
+- [ ] Optimizer statistics understood.
+- [ ] Network and database latency distinguished.
+
+## InnoDB memory and storage
+
+- [ ] Buffer-pool sizing based on host memory budget.
+- [ ] Physical reads and buffer-pool activity monitored.
+- [ ] Dirty pages and flushing observed.
+- [ ] Tablespace layout documented.
+- [ ] Filesystem and device capacity monitored.
+
+## Transactions and concurrency
+
+- [ ] Long-running transactions monitored.
+- [ ] Lock waits investigated.
+- [ ] Isolation-level requirements documented.
+- [ ] Undo/history growth monitored.
+- [ ] Application transaction duration controlled.
+
+## Logs and recovery
+
+- [ ] Redo durability settings reviewed.
+- [ ] Binary-log durability policy reviewed where applicable.
+- [ ] Redo storage capacity monitored.
+- [ ] Checkpoint and flushing pressure observed.
+- [ ] Crash-recovery procedures documented.
+- [ ] Backups are independent and restore-tested.
+
+## Operational safety
+
+- [ ] No manual deletion of internal InnoDB files.
+- [ ] No direct edits to internal data dictionary files.
+- [ ] No forced recovery without a documented salvage plan.
+- [ ] Product/version documentation used for changes.
+- [ ] Changes benchmarked and reversible.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What are the major layers of MySQL architecture?
+
+The server layer handles connections, authentication, parsing, optimization and execution coordination. The storage-engine layer manages physical data access, indexes, transactions and recovery.
+
+## 2. What is the role of a storage engine?
+
+It manages how table data and indexes are stored and how operations such as reads, writes, locking, transactions and recovery are implemented.
+
+## 3. What is the main difference between the MySQL server layer and InnoDB?
+
+The server layer processes SQL and coordinates execution; InnoDB manages transactional row and index storage, locking, buffer caching and recovery.
+
+## 4. Is MariaDB architecture identical to MySQL?
+
+No. They share broad architectural concepts but have independent implementation and release differences.
+
+## 5. What happens when a client connects to MySQL?
+
+A transport connection is established, the server performs a protocol handshake, authenticates the client and creates a session context.
+
+## 6. What is the thread-per-connection model?
+
+It is a connection-handling model in which a server thread is associated with a client connection. Optional thread-pool behavior and implementation vary by product and version.
+
+## 7. What does max_connections control?
+
+It limits the number of simultaneous client connections the server accepts, subject to reserved administrative behavior.
+
+## 8. Why can too many connections hurt performance?
+
+They consume memory and scheduling resources and can increase contention, context switching and workload concurrency.
+
+## 9. What are the main query-processing stages?
+
+Parsing, object and privilege resolution, optimization, execution-plan selection, execution and result return.
+
+## 10. What does the SQL parser do?
+
+It analyzes SQL syntax and creates an internal representation that later processing stages can validate and execute.
+
+## 11. What does the optimizer do?
+
+It evaluates candidate execution plans and chooses access paths and join strategies using cost estimates and available statistics.
+
+## 12. Why might the optimizer ignore an index?
+
+A table scan or another access path may be estimated as cheaper, or the index may not support the query predicates effectively.
+
+## 13. What is EXPLAIN used for?
+
+It displays the optimizer's planned access path and related information for a SQL statement.
+
+## 14. What is the difference between EXPLAIN and EXPLAIN ANALYZE?
+
+EXPLAIN generally displays an execution plan without running the full query; EXPLAIN ANALYZE executes the statement in supported versions and reports actual execution measurements.
+
+## 15. What is InnoDB?
+
+InnoDB is a transactional storage engine that provides ACID transactions, MVCC, row-level locking, indexes and crash recovery.
+
+## 16. What is the InnoDB buffer pool?
+
+It is a memory area that caches data and index pages to reduce physical storage reads.
+
+## 17. What is a dirty page?
+
+A page modified in memory whose latest contents have not yet been flushed to its data-file location.
+
+## 18. What is redo logging?
+
+Redo logging records changes needed to replay page modifications during crash recovery and supports transaction durability.
+
+## 19. What is write-ahead logging?
+
+It is the principle that the required log information is persisted before corresponding modified data pages are safely considered persisted.
+
+## 20. What is undo logging?
+
+Undo information supports rollback and reconstruction of older row versions for consistent reads.
+
+## 21. What is the difference between redo and undo?
+
+Redo replays changes needed to restore database pages; undo reverses incomplete transaction effects and supports older row versions.
+
+## 22. What is the doublewrite buffer?
+
+It is a mechanism designed to protect against torn page writes by keeping a recovery copy before pages are written to their final locations.
+
+## 23. What is the change buffer?
+
+It can defer eligible modifications to secondary-index pages that are not currently in the buffer pool, merging changes later.
+
+## 24. What is the Adaptive Hash Index?
+
+It is an adaptive in-memory hash structure that can accelerate certain repeated index lookups.
+
+## 25. Is Adaptive Hash Index a replacement for a B-tree index?
+
+No. It is an in-memory optimization associated with existing index access, not a user-defined replacement for the persistent B-tree.
+
+## 26. What are ACID properties?
+
+Atomicity, Consistency, Isolation and Durability.
+
+## 27. What is MVCC?
+
+Multi-Version Concurrency Control allows transactions to read appropriate row versions while other transactions modify data, reducing read/write blocking in many cases.
+
+## 28. Does MVCC remove all locking?
+
+No. Writes, locking reads, uniqueness checks and other operations still acquire locks.
+
+## 29. What is a read view?
+
+It is a transaction visibility structure used to determine which row versions a consistent read can see.
+
+## 30. Why can long-running transactions cause undo growth?
+
+They may keep old row versions visible, preventing purge from removing undo information that is still needed.
+
+## 31. What is a tablespace?
+
+A logical storage container used by InnoDB to organize pages and database objects.
+
+## 32. What is file-per-table?
+
+A storage arrangement in which an InnoDB table commonly has its own `.ibd` tablespace file.
+
+## 33. What is an InnoDB page?
+
+A fixed-size unit of storage and buffer-pool management used to hold data or internal structures.
+
+## 34. What is an extent?
+
+A group of pages allocated as a unit in InnoDB storage management.
+
+## 35. What is the data dictionary?
+
+Metadata describing database objects such as tables, columns, indexes and tablespaces.
+
+## 36. Why should DBAs avoid editing data dictionary files directly?
+
+Internal metadata is tightly coupled to server implementation. Direct changes can corrupt object definitions and make recovery difficult.
+
+## 37. What do InnoDB background threads do?
+
+They perform asynchronous tasks such as flushing pages, I/O, purge, read-ahead, change-buffer merging and log-related work.
+
+## 38. What is checkpoint processing?
+
+It is the process of advancing the recovery checkpoint as modified data pages are persisted, allowing older redo-log space to be reused.
+
+## 39. What is crash recovery?
+
+It restores a consistent database state after an unexpected shutdown by applying recovery information and resolving incomplete transactions.
+
+## 40. Is crash recovery a substitute for backup?
+
+No. Crash recovery addresses interrupted database operations; backups are required for historical restoration, deletion recovery and broader disaster recovery.
+
+---
+
+# Recommended Learning Sequence
+
+1. Learn the server-layer and storage-engine separation.
+2. Understand MySQL and MariaDB architecture differences.
+3. Trace client connection and authentication.
+4. Understand connection threads and pooling.
+5. Trace SQL parsing, optimization and execution.
+6. Practice reading EXPLAIN plans.
+7. Study InnoDB components and data flow.
+8. Understand buffer-pool behavior.
+9. Learn redo and undo logging.
+10. Understand doublewrite and change buffer.
+11. Study Adaptive Hash Index behavior.
+12. Learn transaction and isolation fundamentals.
+13. Practice MVCC with two sessions.
+14. Understand tablespaces, pages and extents.
+15. Learn data-dictionary concepts.
+16. Observe background threads and flushing.
+17. Understand checkpoint processing.
+18. Review crash-recovery logs and recovery procedures.
+
+# Official Documentation and References
+
+## MySQL
+
+- [MySQL Reference Manual](https://dev.mysql.com/doc/refman/en/)
+- [MySQL Connection Management](https://dev.mysql.com/doc/refman/en/connection-management.html)
+- [MySQL Optimizing Queries](https://dev.mysql.com/doc/refman/en/optimization.html)
+- [InnoDB Introduction](https://dev.mysql.com/doc/refman/en/innodb-introduction.html)
+- [InnoDB Architecture](https://dev.mysql.com/doc/refman/en/innodb-architecture.html)
+- [InnoDB Buffer Pool](https://dev.mysql.com/doc/refman/en/innodb-buffer-pool.html)
+- [InnoDB Redo Log](https://dev.mysql.com/doc/refman/en/innodb-redo-log.html)
+- [InnoDB Undo Logs](https://dev.mysql.com/doc/refman/en/innodb-undo-logs.html)
+- [InnoDB Multi-Versioning](https://dev.mysql.com/doc/refman/en/innodb-multi-versioning.html)
+- [InnoDB Recovery](https://dev.mysql.com/doc/refman/en/innodb-recovery.html)
+
+## MariaDB
+
+- [MariaDB Server Documentation](https://mariadb.com/docs/server/)
+- [MariaDB InnoDB Overview](https://mariadb.com/docs/server/server-usage/storage-engines/innodb/)
+- [MariaDB Server System Variables](https://mariadb.com/docs/server/server-management/variables-and-modes/server-system-variables/)
+- [MariaDB Transactions](https://mariadb.com/docs/server/reference/sql-statements/transactions/)
+- [MariaDB EXPLAIN](https://mariadb.com/docs/server/reference/sql-statements/administrative-sql-statements/analyze-and-explain-statements/explain/)
+
+---
+
+**Module 04 complete – Database Architecture and Internals.**
+
+Next recommended module: **Module 05 – Database and User Administration**, covering database and schema management, users, roles, privileges, grants, authentication, resource limits, connection administration and administrative SQL.

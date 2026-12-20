@@ -1,0 +1,1783 @@
+---
+title: Module 16 – Advanced Database Administration
+description: Practical MySQL and MariaDB DBA reference for partitioning, advanced indexes, JSON, stored programs, triggers, events, views, foreign keys and large database operations.
+sidebar_position: 16
+---
+
+# Module 16 – Advanced Database Administration
+
+## Module objectives
+
+This module covers advanced database capabilities and operational techniques used to manage larger and more complex MySQL and MariaDB environments.
+
+After completing this module, you should be able to:
+
+- Explain partitioning concepts and choose an appropriate partitioning strategy.
+- Configure range, list, hash and key partitioning.
+- Maintain partitions and understand partition pruning.
+- Use generated columns, invisible indexes and functional indexes appropriately.
+- Store, query and validate JSON data.
+- Create and administer stored procedures and functions.
+- Manage triggers and scheduled database events.
+- Design and maintain views.
+- Understand materialized-view alternatives in MySQL and MariaDB.
+- Optimize foreign-key relationships and large-table workloads.
+- Plan operations for large databases with attention to availability, capacity and recoverability.
+
+> **Version and product note:** MySQL and MariaDB differ in partitioning restrictions, index capabilities, JSON behavior, functional-index syntax, stored-program features and operational details. Confirm every feature against the exact server version. Do not copy a MySQL-only example into MariaDB without checking compatibility.
+
+> **Important:** Partitioning is not automatically a performance improvement. It is a data-layout and lifecycle-management feature. A good partition design must align with query predicates, unique-key rules, retention requirements and operational capabilities.
+
+# 1. Database Partitioning
+
+## 1.1 What is partitioning?
+
+Partitioning divides one logical table into multiple physical or storage-level partitions according to a partitioning expression.
+
+Applications generally query the table as one logical object:
+
+```text
+Application
+    |
+    v
+Logical Table: sales
+    |
+    +---- Partition 1
+    +---- Partition 2
+    +---- Partition 3
+    +---- Partition 4
+```
+
+The database manages the mapping between rows and partitions.
+
+## 1.2 Why partition tables?
+
+Partitioning can help with:
+- Managing very large tables.
+- Retention and archival workflows.
+- Dropping or exchanging old data ranges.
+- Limiting the data scanned by eligible queries.
+- Organizing data by date, category or key.
+
+It does not automatically make every query faster.
+
+## 1.3 Partitioning versus sharding
+
+| Partitioning | Sharding |
+|---|---|
+| Divides a table within a database server or supported database deployment | Distributes data across separate database nodes or instances |
+| Usually presents one logical table | Requires application or middleware routing in many designs |
+| Can simplify table-level retention | Can increase horizontal capacity |
+| Does not by itself provide multi-node scale-out | Can distribute storage and workload across nodes |
+
+## 1.4 Partitioning design considerations
+
+Before partitioning, evaluate:
+- Table size and growth.
+- Common WHERE predicates.
+- Retention requirements.
+- Partition key stability.
+- Unique and primary-key constraints.
+- Foreign-key restrictions.
+- Number of partitions.
+- Backup and restore behavior.
+- Replication and DDL impact.
+- Product and version limitations.
+
+## 1.5 Inspect partition metadata
+
+```sql
+SELECT
+    TABLE_SCHEMA,
+    TABLE_NAME,
+    PARTITION_NAME,
+    PARTITION_METHOD,
+    PARTITION_EXPRESSION,
+    TABLE_ROWS
+FROM information_schema.PARTITIONS
+WHERE TABLE_SCHEMA = 'appdb'
+  AND TABLE_NAME = 'sales'
+ORDER BY PARTITION_ORDINAL_POSITION;
+```
+
+`TABLE_ROWS` may be an estimate.
+
+## 1.6 Partition key and unique keys
+
+Partitioning can impose restrictions on unique keys. In MySQL, all columns used in the partitioning expression generally must be included in each unique key, including the primary key. Verify the exact rules for the target product and release.
+
+This can affect application schema design.
+
+## 1.7 Partitioning limitations
+
+Review restrictions on:
+- Foreign keys.
+- Storage engines.
+- Full-text and spatial indexes.
+- Unique keys.
+- Subpartitioning.
+- Partition count.
+- Online DDL.
+- Generated columns in partition expressions.
+
+The supported combinations differ across MySQL and MariaDB releases.
+
+# 2. Range Partitioning
+
+## 2.1 What is range partitioning?
+
+Range partitioning maps rows to partitions based on whether a partitioning expression falls within specified ranges.
+
+Common use cases:
+- Date-based history.
+- Monthly sales.
+- Yearly transactions.
+- Time-series retention.
+
+## 2.2 Example
+
+The following is an illustrative MySQL-style definition. Confirm expression rules and supported syntax for the target release.
+
+```sql
+CREATE TABLE sales (
+    sale_id BIGINT NOT NULL,
+    sale_date DATE NOT NULL,
+    amount DECIMAL(12,2) NOT NULL,
+    PRIMARY KEY (sale_id, sale_date)
+)
+PARTITION BY RANGE (YEAR(sale_date)) (
+    PARTITION p_before_2024 VALUES LESS THAN (2024),
+    PARTITION p2024 VALUES LESS THAN (2025),
+    PARTITION p2025 VALUES LESS THAN (2026),
+    PARTITION p_future VALUES LESS THAN MAXVALUE
+);
+```
+
+The partitioning column is included in the primary key to satisfy the relevant unique-key rule.
+
+## 2.3 Range boundary behavior
+
+`VALUES LESS THAN (2025)` includes values below 2025, not values equal to 2025.
+
+A row with a year value of 2025 belongs in the next partition.
+
+## 2.4 Range partitioning for dates
+
+Date-based partitioning can support retention operations, but date expression syntax and partitioning-expression restrictions vary. In some designs, an integer date key such as `TO_DAYS(date_column)` or a supported range-column form may be used.
+
+Test boundary conditions carefully.
+
+## 2.5 Future partition planning
+
+A `MAXVALUE` partition can prevent inserts from failing when dates exceed the last explicit range. However, before adding a new range partition, rows in the catch-all partition may need to be reorganized.
+
+Plan future partitions before the boundary is reached.
+
+## 2.6 Common mistakes
+
+- Incorrect boundary values.
+- Missing future partitions.
+- Partition key not present in required unique keys.
+- Partitioning by a column not used by important queries.
+- Creating too many partitions.
+- Assuming partitioning replaces indexes.
+
+# 3. List Partitioning
+
+## 3.1 What is list partitioning?
+
+List partitioning assigns rows to partitions based on membership in a specified set of values.
+
+Common use cases:
+- Region codes.
+- Business units.
+- Tenant groups.
+- Product categories.
+
+## 3.2 Example
+
+```sql
+CREATE TABLE regional_orders (
+    order_id BIGINT NOT NULL,
+    region_id INT NOT NULL,
+    order_date DATE NOT NULL,
+    PRIMARY KEY (order_id, region_id)
+)
+PARTITION BY LIST (region_id) (
+    PARTITION p_north VALUES IN (1, 2, 3),
+    PARTITION p_south VALUES IN (4, 5, 6),
+    PARTITION p_east VALUES IN (7, 8),
+    PARTITION p_west VALUES IN (9, 10)
+);
+```
+
+This is an illustrative definition. Confirm exact list partitioning support and restrictions in the installed release.
+
+## 3.3 Operational considerations
+
+- Every inserted partition-key value must map to a partition.
+- New category values require a partition-management plan.
+- Category assignments should be stable.
+- Skewed values can create uneven partition sizes.
+- List partitioning does not itself provide tenant isolation or access control.
+
+## 3.4 When to use list partitioning
+
+Use it when values form a relatively stable and manageable set and queries commonly filter by the partition key.
+
+Avoid it when category values change frequently or the number of distinct values is very large.
+
+# 4. Hash Partitioning
+
+## 4.1 What is hash partitioning?
+
+Hash partitioning applies a hash function to a partitioning expression and distributes rows among a fixed number of partitions.
+
+It can distribute rows more evenly when the key has a suitable distribution.
+
+## 4.2 Example
+
+```sql
+CREATE TABLE customer_activity (
+    activity_id BIGINT NOT NULL,
+    customer_id BIGINT NOT NULL,
+    activity_time DATETIME NOT NULL,
+    PRIMARY KEY (activity_id, customer_id)
+)
+PARTITION BY HASH (customer_id)
+PARTITIONS 8;
+```
+
+## 4.3 Linear hash partitioning
+
+Some releases support linear hash partitioning, which uses a different distribution method intended to simplify partition-count changes.
+
+Check product-specific documentation before using it.
+
+## 4.4 Hash partitioning considerations
+
+- It may distribute rows across partitions.
+- It is not a substitute for a suitable index.
+- Queries filtering on unrelated columns may not benefit.
+- Increasing partition count may require data reorganization.
+- Distribution can still be uneven depending on key characteristics.
+
+## 4.5 Hash partitioning use cases
+
+Potential use cases include:
+- Distributing a large table by customer identifier.
+- Grouping data into a fixed number of partitions.
+- Workloads where range-based retention is not the main requirement.
+
+# 5. Key Partitioning
+
+## 5.1 What is key partitioning?
+
+Key partitioning uses a database-provided hashing algorithm over one or more key columns to assign rows to partitions.
+
+It is related to hash partitioning but the database selects the hashing implementation.
+
+## 5.2 Example
+
+```sql
+CREATE TABLE user_activity (
+    activity_id BIGINT NOT NULL,
+    user_id BIGINT NOT NULL,
+    activity_time DATETIME NOT NULL,
+    PRIMARY KEY (activity_id, user_id)
+)
+PARTITION BY KEY (user_id)
+PARTITIONS 8;
+```
+
+Exact supported key types, algorithm behavior and syntax are version-dependent.
+
+## 5.3 HASH versus KEY
+
+| HASH | KEY |
+|---|---|
+| Uses a specified expression with supported hash behavior | Uses database key-partitioning behavior |
+| Expression is explicitly supplied | One or more columns are supplied |
+| Expression restrictions apply | Key-column restrictions apply |
+
+## 5.4 Selection guidance
+
+Choose HASH or KEY only after considering:
+- Query predicates.
+- Data distribution.
+- Partition-count changes.
+- Unique-key restrictions.
+- Engine and version support.
+- Operational maintenance requirements.
+
+# 6. Partition Maintenance
+
+## 6.1 Why partition maintenance is required
+
+Partitioned tables need lifecycle management:
+- Create future partitions.
+- Drop expired partitions.
+- Reorganize ranges.
+- Add or remove list values.
+- Review partition size distribution.
+- Monitor partition metadata.
+
+## 6.2 Inspect partitions
+
+```sql
+SELECT
+    PARTITION_NAME,
+    PARTITION_DESCRIPTION,
+    TABLE_ROWS,
+    DATA_LENGTH,
+    INDEX_LENGTH
+FROM information_schema.PARTITIONS
+WHERE TABLE_SCHEMA = 'appdb'
+  AND TABLE_NAME = 'sales'
+ORDER BY PARTITION_ORDINAL_POSITION;
+```
+
+## 6.3 Add a range partition
+
+An illustrative operation:
+
+```sql
+ALTER TABLE sales
+ADD PARTITION (
+    PARTITION p2026 VALUES LESS THAN (2027)
+);
+```
+
+This may not be valid when a `MAXVALUE` partition already exists. In that case, a supported `REORGANIZE PARTITION` operation may be required.
+
+## 6.4 Drop an expired partition
+
+```sql
+ALTER TABLE sales
+DROP PARTITION p_before_2024;
+```
+
+<text color="danger" weight="semibold">Warning:</text> Dropping a partition deletes the data in that partition. Confirm retention approval, backup/recovery requirements and exact partition identity before execution.
+
+## 6.5 Reorganize a MAXVALUE partition
+
+Illustrative pattern:
+
+```sql
+ALTER TABLE sales
+REORGANIZE PARTITION p_future INTO (
+    PARTITION p2026 VALUES LESS THAN (2027),
+    PARTITION p_future VALUES LESS THAN MAXVALUE
+);
+```
+
+Test syntax and behavior against the exact table definition and product version.
+
+## 6.6 Partition maintenance checklist
+
+- Confirm table and partition names.
+- Confirm row boundaries.
+- Check partition row and size estimates.
+- Verify backup and recovery requirements.
+- Check free disk space.
+- Review DDL locking and algorithm support.
+- Check replication impact.
+- Run during an approved window where necessary.
+- Validate partition metadata and application queries.
+
+## 6.7 Partition operations and replication
+
+Partition DDL can be replicated and may affect replica workload. Monitor replication lag and ensure the topology supports the operation.
+
+# 7. Partition Pruning
+
+## 7.1 What is partition pruning?
+
+Partition pruning is the optimizer's ability to eliminate partitions that cannot contain rows matching a query predicate.
+
+Instead of scanning every partition, the server can access only relevant partitions when the query and partition definition permit it.
+
+## 7.2 Example
+
+```sql
+SELECT *
+FROM sales
+WHERE sale_date >= '2025-01-01'
+  AND sale_date <  '2025-02-01';
+```
+
+A compatible partitioning expression and predicate may allow the optimizer to access only the matching partition or partitions.
+
+## 7.3 Verify pruning with EXPLAIN
+
+```sql
+EXPLAIN
+SELECT *
+FROM sales
+WHERE sale_date >= '2025-01-01'
+  AND sale_date <  '2025-02-01';
+```
+
+MySQL and MariaDB may expose selected partitions in the `partitions` field of EXPLAIN output.
+
+## 7.4 Conditions that can reduce pruning
+
+- Predicates do not constrain the partition key.
+- Expressions prevent the optimizer from matching the partitioning expression.
+- Implicit type conversions.
+- Non-sargable predicates.
+- Query conditions that cover all partitions.
+- Partitioning expression and query expression mismatch.
+
+## 7.5 Query design
+
+Prefer predicates that align with the partitioning expression and use clear data types and boundary conditions.
+
+Do not assume that a query is pruned; inspect its plan.
+
+# 8. Generated Columns
+
+## 8.1 What are generated columns?
+
+Generated columns derive their values from an expression rather than requiring the application to supply the value directly.
+
+They can be:
+- Virtual: calculated when read, subject to engine behavior.
+- Stored: calculated and stored with the row.
+
+Syntax and support differ by product and release.
+
+## 8.2 Example
+
+```sql
+CREATE TABLE employees (
+    employee_id BIGINT PRIMARY KEY,
+    first_name VARCHAR(100),
+    last_name VARCHAR(100),
+    full_name VARCHAR(201)
+        GENERATED ALWAYS AS (
+            CONCAT(first_name, ' ', last_name)
+        ) STORED
+);
+```
+
+## 8.3 Virtual versus stored
+
+| Virtual | Stored |
+|---|---|
+| Value is generally computed when accessed | Value is stored with row data |
+| May reduce stored data | Uses additional storage |
+| Can add read-time computation | Can add write-time computation |
+| Indexing support is product/version-specific | Indexing support is product/version-specific |
+
+## 8.4 Generated columns for JSON
+
+A generated column can expose a JSON attribute as a typed relational value and may be indexed where supported.
+
+Example:
+
+```sql
+CREATE TABLE orders_json (
+    order_id BIGINT PRIMARY KEY,
+    details JSON,
+    customer_id BIGINT
+        GENERATED ALWAYS AS (
+            CAST(JSON_UNQUOTE(JSON_EXTRACT(details, '$.customer_id')) AS UNSIGNED)
+        ) STORED,
+    INDEX idx_customer_id (customer_id)
+);
+```
+
+This is an illustrative MySQL-oriented pattern. MariaDB's JSON implementation and generated-column behavior must be checked independently.
+
+## 8.5 Restrictions
+
+Review:
+- Deterministic expression requirements.
+- Data type compatibility.
+- Index support.
+- Expression restrictions.
+- Virtual/stored behavior.
+- Replication and DDL implications.
+
+# 9. Invisible Indexes
+
+## 9.1 What is an invisible index?
+
+An invisible index is maintained by the database but normally ignored by the optimizer for plan selection, where the feature is supported.
+
+It can help test the impact of making an index unavailable to the optimizer without immediately dropping it.
+
+## 9.2 Example
+
+MySQL syntax:
+
+```sql
+ALTER TABLE orders
+ALTER INDEX idx_customer_id INVISIBLE;
+```
+
+Restore visibility:
+
+```sql
+ALTER TABLE orders
+ALTER INDEX idx_customer_id VISIBLE;
+```
+
+MariaDB support and syntax are version-specific. Verify before using these statements.
+
+## 9.3 Why use invisible indexes?
+
+- Test whether an index is needed.
+- Evaluate query-plan impact.
+- Reduce risk before dropping an index.
+- Preserve the index definition for quick restoration.
+
+## 9.4 Important limitation
+
+An invisible index is still maintained during data changes and consumes storage. Making it invisible does not remove write overhead or disk usage.
+
+## 9.5 Safe test procedure
+
+1. Identify the candidate index.
+2. Review workload over a representative period.
+3. Capture current query plans and metrics.
+4. Make the index invisible in staging.
+5. Test all important queries.
+6. Observe production workload carefully if approved.
+7. Restore visibility if regressions occur.
+8. Drop only after dependency and impact review.
+
+# 10. Functional Indexes
+
+## 10.1 What is a functional index?
+
+A functional index indexes the result of an expression rather than only a base column.
+
+It can support queries that filter or order by a computed expression.
+
+## 10.2 Example concept
+
+```sql
+SELECT *
+FROM users
+WHERE LOWER(email) = 'user@example.com';
+```
+
+A normal index on `email` may not be used efficiently for every expression form.
+
+## 10.3 MySQL functional index example
+
+MySQL releases that support functional key parts allow expression indexes using syntax such as:
+
+```sql
+CREATE INDEX idx_email_lower
+ON users ((LOWER(email)));
+```
+
+Verify exact release support and expression restrictions.
+
+## 10.4 Alternative using generated column
+
+```sql
+ALTER TABLE users
+ADD COLUMN email_lower VARCHAR(255)
+    GENERATED ALWAYS AS (LOWER(email)) STORED,
+ADD INDEX idx_email_lower (email_lower);
+```
+
+This approach can make the indexed expression explicit and can be useful when cross-version portability matters, but generated-column behavior still requires compatibility review.
+
+## 10.5 MariaDB considerations
+
+MariaDB may use indexed virtual or persistent generated columns for expression-based access paths, depending on version. Do not assume MySQL functional-index syntax is accepted unchanged.
+
+## 10.6 Design considerations
+
+- Expression must match query semantics.
+- Collation and case-sensitivity matter.
+- Expression result type and length matter.
+- Index adds write and storage overhead.
+- Test execution plans and workload impact.
+
+# 11. JSON Data Management
+
+## 11.1 JSON in relational databases
+
+JSON stores structured data in a document-like format while allowing it to coexist with relational columns.
+
+Typical use cases:
+- Optional attributes.
+- Event payloads.
+- External API documents.
+- Flexible metadata.
+- Semi-structured application records.
+
+## 11.2 MySQL and MariaDB distinction
+
+MySQL provides a native JSON data type with validation and optimized internal representation. MariaDB's JSON type is implemented differently and is generally an alias based on text storage with JSON validation behavior. Confirm exact behavior for the installed MariaDB version.
+
+This difference matters for storage, indexing, functions and migration.
+
+## 11.3 Create a JSON table
+
+MySQL example:
+
+```sql
+CREATE TABLE customer_profiles (
+    customer_id BIGINT PRIMARY KEY,
+    profile JSON
+);
+```
+
+For MariaDB, check the release-specific JSON type and validation behavior.
+
+## 11.4 Insert JSON
+
+```sql
+INSERT INTO customer_profiles
+(customer_id, profile)
+VALUES
+(
+    1001,
+    '{"name":"Alex","city":"Hyderabad","preferences":{"language":"en"}}'
+);
+```
+
+## 11.5 JSON validation
+
+Use supported JSON validity functions and constraints where available. Do not assume malformed input will be handled identically across products.
+
+## 11.6 JSON versus relational columns
+
+Prefer ordinary columns for:
+- Frequently filtered attributes.
+- Join keys.
+- Strongly constrained business fields.
+- High-volume reporting dimensions.
+
+Use JSON for flexible or variable attributes when its trade-offs are understood.
+
+## 11.7 JSON indexing
+
+JSON indexing often requires:
+- Generated columns.
+- Functional indexes.
+- Product-specific multi-valued or specialized indexing features.
+
+Feature support and syntax vary.
+
+# 12. JSON Functions
+
+## 12.1 Extract a JSON value
+
+```sql
+SELECT JSON_EXTRACT(
+    '{"customer":{"id":1001,"name":"Alex"}}',
+    '$.customer.name'
+);
+```
+
+## 12.2 Extract an unquoted scalar
+
+```sql
+SELECT JSON_UNQUOTE(
+    JSON_EXTRACT(
+        '{"customer":{"name":"Alex"}}',
+        '$.customer.name'
+    )
+);
+```
+
+## 12.3 Shorthand extraction
+
+MySQL and MariaDB commonly support the `->` operator for JSON extraction in supported releases:
+
+```sql
+SELECT profile->'$.name'
+FROM customer_profiles;
+```
+
+Use `JSON_UNQUOTE` or the supported shorthand operator when a string scalar is required. Verify exact product behavior.
+
+## 12.4 JSON_SET
+
+```sql
+UPDATE customer_profiles
+SET profile = JSON_SET(profile, '$.city', 'Secunderabad')
+WHERE customer_id = 1001;
+```
+
+## 12.5 JSON_INSERT
+
+Adds a value only when the path does not already exist, subject to function semantics:
+
+```sql
+UPDATE customer_profiles
+SET profile = JSON_INSERT(profile, '$.status', 'active')
+WHERE customer_id = 1001;
+```
+
+## 12.6 JSON_REPLACE
+
+Replaces an existing path:
+
+```sql
+UPDATE customer_profiles
+SET profile = JSON_REPLACE(profile, '$.city', 'Hyderabad')
+WHERE customer_id = 1001;
+```
+
+## 12.7 JSON_REMOVE
+
+```sql
+UPDATE customer_profiles
+SET profile = JSON_REMOVE(profile, '$.preferences.language')
+WHERE customer_id = 1001;
+```
+
+## 12.8 JSON_CONTAINS
+
+```sql
+SELECT JSON_CONTAINS(
+    '{"roles":["reader","writer"]}',
+    '"writer"',
+    '$.roles'
+);
+```
+
+Function signatures and behavior should be checked against the target release.
+
+## 12.9 JSON_TABLE
+
+Some MySQL and MariaDB releases support `JSON_TABLE`, with product/version-specific differences.
+
+Conceptual example:
+
+```sql
+SELECT jt.item_id, jt.quantity
+FROM orders_json o,
+JSON_TABLE(
+    o.details,
+    '$.items[*]'
+    COLUMNS (
+        item_id BIGINT PATH '$.id',
+        quantity INT PATH '$.quantity'
+    )
+) AS jt;
+```
+
+Confirm exact syntax and supported version before deployment.
+
+## 12.10 JSON operational practices
+
+- Validate document structure.
+- Keep frequently queried attributes relational or indexed appropriately.
+- Avoid unbounded document growth.
+- Review update cost.
+- Test JSON function compatibility during migration.
+- Do not store secrets in JSON without appropriate access and encryption controls.
+
+# 13. Stored Procedures
+
+## 13.1 What is a stored procedure?
+
+A stored procedure is a named database program that can execute SQL statements and procedural logic.
+
+It can:
+- Accept input parameters.
+- Return output parameters.
+- Perform multiple SQL operations.
+- Encapsulate database-side workflows.
+
+## 13.2 Create a procedure
+
+```sql
+DELIMITER //
+
+CREATE PROCEDURE get_customer_orders(IN p_customer_id BIGINT)
+BEGIN
+    SELECT
+        order_id,
+        order_date,
+        total_amount
+    FROM orders
+    WHERE customer_id = p_customer_id
+    ORDER BY order_date DESC;
+END//
+
+DELIMITER ;
+```
+
+## 13.3 Call a procedure
+
+```sql
+CALL get_customer_orders(1001);
+```
+
+## 13.4 Input, output and input/output parameters
+
+- `IN`: caller supplies a value.
+- `OUT`: procedure returns a value through the parameter.
+- `INOUT`: procedure receives and can modify a value.
+
+Example:
+
+```sql
+DELIMITER //
+
+CREATE PROCEDURE count_customer_orders(
+    IN p_customer_id BIGINT,
+    OUT p_order_count BIGINT
+)
+BEGIN
+    SELECT COUNT(*)
+    INTO p_order_count
+    FROM orders
+    WHERE customer_id = p_customer_id;
+END//
+
+DELIMITER ;
+
+CALL count_customer_orders(1001, @order_count);
+SELECT @order_count;
+```
+
+## 13.5 Stored procedure administration
+
+Inspect routines:
+
+```sql
+SHOW PROCEDURE STATUS
+WHERE Db = 'appdb';
+```
+
+Inspect definition:
+
+```sql
+SHOW CREATE PROCEDURE appdb.get_customer_orders\G
+```
+
+## 13.6 Error handling
+
+Stored programs support handlers for conditions and exceptions, but syntax and supported condition behavior must be checked by release.
+
+A procedure that changes data should have a clear transaction and error-handling strategy.
+
+## 13.7 Stored procedure considerations
+
+- Security context and `SQL SECURITY`.
+- Definer account lifecycle.
+- Transaction boundaries.
+- Error handling.
+- Logging and observability.
+- Version control.
+- Deployment ordering.
+- Replication behavior.
+- Application coupling.
+
+# 14. Stored Functions
+
+## 14.1 What is a stored function?
+
+A stored function is a database routine that returns a value and can be used in SQL expressions, subject to product and context restrictions.
+
+## 14.2 Example
+
+```sql
+DELIMITER //
+
+CREATE FUNCTION calculate_tax(
+    p_amount DECIMAL(12,2),
+    p_rate DECIMAL(6,4)
+)
+RETURNS DECIMAL(12,2)
+DETERMINISTIC
+RETURN p_amount * p_rate//
+
+DELIMITER ;
+```
+
+## 14.3 Use a stored function
+
+```sql
+SELECT calculate_tax(1000.00, 0.18);
+```
+
+## 14.4 Determinism
+
+A deterministic function returns the same result for the same inputs under its declared semantics. Do not declare a function deterministic if it depends on changing state such as current time, random values or mutable table contents.
+
+## 14.5 Function restrictions
+
+Stored functions can have restrictions on statements, transactions, result sets and side effects. Binary logging and replication may impose additional requirements.
+
+Check the relevant server version documentation.
+
+## 14.6 Procedure versus function
+
+| Procedure | Function |
+|---|---|
+| Invoked with `CALL` | Used in SQL expressions or invoked through supported function syntax |
+| Can return result sets and OUT parameters | Returns a value |
+| Can implement multi-step workflows | Best suited to value calculation or reusable expression logic |
+| Has procedure-specific restrictions | Has function-specific restrictions |
+
+# 15. Triggers
+
+## 15.1 What is a trigger?
+
+A trigger is a stored database program automatically executed in response to a supported table event, commonly INSERT, UPDATE or DELETE.
+
+## 15.2 Trigger timing
+
+Common timing options:
+- BEFORE.
+- AFTER.
+
+Supported events and timing combinations are product-specific.
+
+## 15.3 Example audit trigger
+
+```sql
+CREATE TABLE order_audit (
+    audit_id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    order_id BIGINT NOT NULL,
+    action_name VARCHAR(20) NOT NULL,
+    changed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+```sql
+DELIMITER //
+
+CREATE TRIGGER trg_orders_after_update
+AFTER UPDATE ON orders
+FOR EACH ROW
+BEGIN
+    INSERT INTO order_audit (order_id, action_name)
+    VALUES (NEW.order_id, 'UPDATE');
+END//
+
+DELIMITER ;
+```
+
+## 15.4 OLD and NEW
+
+For supported trigger events:
+- `OLD` refers to the previous row values.
+- `NEW` refers to the new row values.
+
+Availability depends on the trigger event.
+
+## 15.5 Trigger limitations and risks
+
+- Hidden side effects can surprise application developers.
+- Trigger execution adds write-path work.
+- Trigger errors can affect the original statement.
+- Cascaded operations and foreign-key actions have product-specific trigger behavior.
+- Trigger ordering and multiple-trigger support vary by version.
+- Replication behavior must be understood.
+
+## 15.6 Trigger administration
+
+```sql
+SHOW TRIGGERS FROM appdb;
+SHOW CREATE TRIGGER appdb.trg_orders_after_update\G
+```
+
+## 15.7 Trigger design guidance
+
+Use triggers only when database-enforced behavior is justified. Keep them small, predictable, documented and tested. Avoid building large application workflows inside triggers.
+
+# 16. Events and Event Scheduler
+
+## 16.1 What is the Event Scheduler?
+
+The Event Scheduler executes scheduled database events according to configured timing. It can automate database-side tasks.
+
+## 16.2 Check scheduler state
+
+```sql
+SHOW VARIABLES LIKE 'event_scheduler';
+```
+
+The scheduler must be enabled for scheduled events to execute.
+
+## 16.3 Enable scheduler
+
+Where supported and permitted:
+
+```sql
+SET GLOBAL event_scheduler = ON;
+```
+
+For persistent configuration, use the supported server configuration method for the product and release.
+
+## 16.4 Create an event
+
+```sql
+CREATE EVENT purge_old_test_rows
+ON SCHEDULE EVERY 1 DAY
+DO
+    DELETE FROM appdb.test_events
+    WHERE created_at < CURRENT_TIMESTAMP - INTERVAL 30 DAY;
+```
+
+This is a simple example. For large tables, prefer a carefully controlled batch or partition-retention approach rather than an unbounded daily delete.
+
+## 16.5 One-time event
+
+```sql
+CREATE EVENT cleanup_once
+ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 1 HOUR
+DO
+    INSERT INTO appdb.maintenance_log(message)
+    VALUES ('Scheduled test event executed');
+```
+
+## 16.6 Event administration
+
+```sql
+SHOW EVENTS FROM appdb;
+SHOW CREATE EVENT appdb.purge_old_test_rows\G
+```
+
+## 16.7 Event security
+
+Review:
+- Definer.
+- Required privileges.
+- Scheduler state.
+- Time zone.
+- Execution frequency.
+- Error visibility.
+- Runtime and lock impact.
+
+## 16.8 Events versus external schedulers
+
+| Database events | External schedulers |
+|---|---|
+| Run inside database server | Run through operating system or orchestration platform |
+| Convenient for database-local tasks | Better integration with broader workflows |
+| Depend on event scheduler and definer | Depend on external service and credentials |
+| Monitoring can be less visible if not designed | Can integrate with centralized job monitoring |
+
+Do not duplicate the same task in multiple schedulers.
+
+# 17. Views
+
+## 17.1 What is a view?
+
+A view is a named query that presents data from one or more underlying tables as a virtual table.
+
+## 17.2 Create a view
+
+```sql
+CREATE VIEW customer_order_summary AS
+SELECT
+    c.customer_id,
+    c.customer_name,
+    COUNT(o.order_id) AS order_count
+FROM customers c
+LEFT JOIN orders o
+    ON o.customer_id = c.customer_id
+GROUP BY c.customer_id, c.customer_name;
+```
+
+## 17.3 Query a view
+
+```sql
+SELECT *
+FROM customer_order_summary
+WHERE customer_id = 1001;
+```
+
+## 17.4 View security
+
+Views can use `SQL SECURITY DEFINER` or `SQL SECURITY INVOKER`, subject to product/version syntax and behavior.
+
+Review the definer account and privileges carefully.
+
+## 17.5 Updatable views
+
+Some views are updatable, but aggregate, grouping, distinct, union and other query constructs can make a view non-updatable.
+
+Check product documentation and test actual behavior.
+
+## 17.6 View administration
+
+```sql
+SHOW FULL TABLES FROM appdb
+WHERE TABLE_TYPE = 'VIEW';
+
+SHOW CREATE VIEW appdb.customer_order_summary\G
+```
+
+## 17.7 View performance
+
+A normal view generally expands into its underlying query; it does not automatically store results. Review the underlying execution plan and indexes.
+
+# 18. Materialized View Alternatives
+
+## 18.1 Materialized view concept
+
+A materialized view stores the result of a query so that reads can use precomputed data rather than recomputing the full query every time.
+
+MySQL and MariaDB do not provide the same general native materialized-view facility as some other database systems. Common alternatives include summary tables and scheduled or trigger-driven refresh workflows.
+
+## 18.2 Summary table
+
+Example:
+
+```sql
+CREATE TABLE daily_sales_summary (
+    sales_date DATE PRIMARY KEY,
+    order_count BIGINT NOT NULL,
+    total_amount DECIMAL(18,2) NOT NULL
+);
+```
+
+Populate or refresh it using a controlled aggregation:
+
+```sql
+REPLACE INTO daily_sales_summary
+    (sales_date, order_count, total_amount)
+SELECT
+    DATE(order_date),
+    COUNT(*),
+    SUM(total_amount)
+FROM orders
+GROUP BY DATE(order_date);
+```
+
+This full refresh example may be expensive for a large table. Production refresh should usually be incremental or limited to a controlled date range.
+
+## 18.3 Incremental aggregation
+
+Incremental designs update only affected summary ranges or process new events. They must handle:
+- Late-arriving data.
+- Updates and deletes.
+- Duplicate processing.
+- Retry safety.
+- Transaction boundaries.
+- Reconciliation.
+
+## 18.4 Scheduled refresh
+
+A database event or external scheduler can refresh summary data on a schedule.
+
+Use a staging table and controlled swap or transactional strategy where appropriate to avoid exposing partially refreshed data.
+
+## 18.5 Trigger-based aggregation
+
+Triggers can update summary rows during source-table changes, but they add write-path complexity and can become a bottleneck.
+
+Use only when consistency requirements and workload justify the design.
+
+## 18.6 Materialized-view alternative comparison
+
+| Approach | Advantages | Risks |
+|---|---|---|
+| Summary table | Explicit and flexible | Refresh logic must be maintained |
+| Scheduled refresh | Simple periodic processing | Data may be stale between refreshes |
+| Incremental job | Efficient for large data | More complex correctness and retry logic |
+| Trigger-based update | Immediate transactional update in suitable designs | Adds work to source writes |
+| Application-managed cache | Can reduce database reads | Invalidation and consistency complexity |
+
+# 19. Foreign Key Optimization
+
+## 19.1 Foreign-key purpose
+
+Foreign keys enforce referential integrity between related tables.
+
+Example:
+
+```sql
+CREATE TABLE customers (
+    customer_id BIGINT PRIMARY KEY,
+    customer_name VARCHAR(150) NOT NULL
+);
+
+CREATE TABLE orders (
+    order_id BIGINT PRIMARY KEY,
+    customer_id BIGINT NOT NULL,
+    order_date DATE NOT NULL,
+    CONSTRAINT fk_orders_customer
+        FOREIGN KEY (customer_id)
+        REFERENCES customers(customer_id)
+);
+```
+
+## 19.2 Index requirements
+
+Foreign-key columns need suitable indexes for constraint checks and joins. InnoDB may create a supporting index automatically when one is not present, subject to its rules.
+
+Explicitly inspect indexes rather than assuming the desired index exists.
+
+## 19.3 Inspect foreign keys
+
+```sql
+SELECT
+    CONSTRAINT_SCHEMA,
+    TABLE_NAME,
+    CONSTRAINT_NAME,
+    REFERENCED_TABLE_NAME
+FROM information_schema.REFERENTIAL_CONSTRAINTS
+WHERE CONSTRAINT_SCHEMA = 'appdb';
+```
+
+Inspect column mappings using `information_schema.KEY_COLUMN_USAGE`.
+
+## 19.4 Child-side indexing
+
+A child table's foreign-key column should generally have an index whose leading columns support the foreign-key relationship and common join patterns.
+
+## 19.5 Data type alignment
+
+Parent and child key definitions must meet the database's foreign-key compatibility requirements. Review:
+- Data type.
+- Size and precision.
+- Signedness.
+- Character set and collation for string keys.
+- Index definitions.
+- Storage engine support.
+
+## 19.6 Cascading actions
+
+Review `ON DELETE` and `ON UPDATE` behavior:
+- RESTRICT / NO ACTION.
+- CASCADE.
+- SET NULL, where supported and valid.
+
+Cascades can affect many rows and should be tested for operational impact.
+
+## 19.7 Foreign keys and partitioning
+
+Partitioned-table foreign-key support and restrictions vary substantially by product and release. Verify the exact combination before designing a partitioned relational schema.
+
+## 19.8 Foreign-key performance practices
+
+- Index child key columns.
+- Keep key types aligned.
+- Avoid unnecessary cascades.
+- Keep transactions bounded.
+- Review parent delete/update workloads.
+- Monitor lock waits.
+- Test bulk loading and maintenance procedures.
+- Do not disable checks casually.
+
+# 20. Large Database Administration
+
+## 20.1 What is a large database?
+
+A large database may have high data volume, high transaction rate, many concurrent sessions, complex schemas, strict availability objectives or demanding recovery requirements.
+
+Size alone does not define operational complexity.
+
+## 20.2 Capacity planning
+
+Track:
+- Data growth.
+- Index growth.
+- Binary log growth.
+- Redo and undo activity.
+- Temporary space.
+- Backup storage.
+- Replication storage.
+- Table and partition count.
+- Connection demand.
+- CPU and memory.
+- Disk IOPS and throughput.
+
+## 20.3 Large table operations
+
+Before large DDL or data changes:
+- Review algorithm and locking support.
+- Estimate runtime.
+- Check temporary disk requirements.
+- Assess replication lag.
+- Review application metadata-lock exposure.
+- Test on a production-like copy.
+- Prepare recovery.
+
+## 20.4 Online schema changes
+
+Depending on the operation and release, MySQL/MariaDB may support online or in-place DDL algorithms. Some changes still require copying or stronger locks.
+
+Inspect supported algorithms and locking options rather than assuming an operation is online.
+
+Third-party online schema-change tools may be appropriate, but they introduce their own triggers, replication and operational considerations.
+
+## 20.5 Metadata locks
+
+Long-running transactions can prevent DDL from acquiring metadata locks. A waiting DDL operation may then cause additional sessions to queue behind it.
+
+Before major DDL:
+- Inspect active transactions.
+- Identify long-running sessions.
+- Review metadata-lock instrumentation where available.
+- Coordinate application traffic.
+- Set a controlled execution window.
+
+## 20.6 Large database backup
+
+Large databases require:
+- Capacity for backup output.
+- Throughput planning.
+- Consistent snapshot strategy.
+- Binary log retention.
+- Restore-time measurement.
+- Parallelism testing.
+- Off-host or object storage strategy.
+- Restore verification.
+
+## 20.7 Large database recovery
+
+Measure actual restore and recovery time. A backup that completes successfully but takes too long to restore may not meet the recovery objective.
+
+## 20.8 Replication and large data
+
+Monitor:
+- Replica apply capacity.
+- Replication lag.
+- Binary log generation.
+- Network throughput.
+- DDL replication.
+- Long transactions.
+- Parallel apply behavior.
+- Replica disk capacity.
+
+## 20.9 Operational automation
+
+Automate repeatable and observable tasks:
+- Health checks.
+- Capacity reports.
+- Backup verification.
+- Partition inventory.
+- Version inventory.
+- Replication checks.
+- Maintenance reminders.
+- Upgrade readiness reports.
+
+Require review and approval for destructive actions.
+
+## 20.10 Large database operational principles
+
+- Avoid unbounded queries and deletes.
+- Use batch processing where appropriate.
+- Measure before tuning.
+- Keep recovery points current.
+- Monitor tail latency.
+- Maintain capacity headroom.
+- Test schema changes.
+- Document dependencies.
+- Automate verification.
+- Rehearse recovery.
+
+---
+
+# Practical DBA Labs
+
+Use a non-production environment. Verify exact product and version support before running partitioning, DDL or stored-program examples. Back up data before destructive operations.
+
+## Lab 1 – Create a partitioned table
+
+Create a test table with a suitable date or integer partition key.
+
+**Expected outcome:** A working partitioned table and documented key constraints.
+
+## Lab 2 – Implement range partitioning
+
+Create yearly or monthly ranges and insert rows around partition boundaries.
+
+**Expected outcome:** Correct row-to-partition mapping.
+
+## Lab 3 – Implement list partitioning
+
+Create a table partitioned by a small stable category set.
+
+**Expected outcome:** Verified category mapping and handling of unknown values.
+
+## Lab 4 – Implement hash partitioning
+
+Create a test table with a fixed partition count and insert representative keys.
+
+**Expected outcome:** Partition distribution report.
+
+## Lab 5 – Implement key partitioning
+
+Create a key-partitioned test table and inspect partition metadata.
+
+**Expected outcome:** Documented behavior for the installed release.
+
+## Lab 6 – Perform partition maintenance
+
+Add a future partition and reorganize a catch-all partition where appropriate.
+
+**Expected outcome:** A tested partition lifecycle procedure.
+
+## Lab 7 – Drop an expired partition
+
+Create disposable historical data and drop the intended test partition.
+
+**Expected outcome:** Verified data removal and metadata state.
+
+## Lab 8 – Verify partition pruning
+
+Run EXPLAIN for queries with and without partition-key predicates.
+
+**Expected outcome:** A comparison of selected partitions.
+
+## Lab 9 – Create generated columns
+
+Create virtual and stored generated columns where supported and compare behavior.
+
+**Expected outcome:** Generated-column test notes.
+
+## Lab 10 – Index a generated column
+
+Create an index on a generated value and verify its use with EXPLAIN.
+
+**Expected outcome:** Execution-plan evidence.
+
+## Lab 11 – Test invisible indexes
+
+Make a supported test index invisible, compare query plans, then restore visibility.
+
+**Expected outcome:** A safe index evaluation report.
+
+## Lab 12 – Test a functional index
+
+Create a functional index or supported generated-column alternative and benchmark a matching expression query.
+
+**Expected outcome:** Index and query-plan comparison.
+
+## Lab 13 – Store and query JSON
+
+Insert test documents and query nested fields with JSON functions.
+
+**Expected outcome:** JSON query examples and validation results.
+
+## Lab 14 – Index a JSON attribute
+
+Expose a JSON field through a generated column and index it where supported.
+
+**Expected outcome:** Indexed JSON attribute query.
+
+## Lab 15 – Create a stored procedure
+
+Create a parameterized procedure and call it from a database client.
+
+**Expected outcome:** Working routine and definition inventory.
+
+## Lab 16 – Create a stored function
+
+Create a deterministic calculation function and test valid and invalid inputs.
+
+**Expected outcome:** Function behavior and restrictions documented.
+
+## Lab 17 – Create and test a trigger
+
+Create an audit trigger and verify its effect on insert or update.
+
+**Expected outcome:** Trigger execution and error behavior documented.
+
+## Lab 18 – Schedule an event
+
+Enable the event scheduler in a lab server and run a harmless scheduled event.
+
+**Expected outcome:** Event execution record and scheduler configuration.
+
+## Lab 19 – Create a view and summary table
+
+Create a reporting view and a separately maintained summary table.
+
+**Expected outcome:** Compare virtual query execution with precomputed results.
+
+## Lab 20 – Optimize a foreign-key relationship
+
+Inspect parent and child indexes and test join and delete behavior.
+
+**Expected outcome:** Foreign-key index review.
+
+## Lab 21 – Test large-table DDL impact
+
+Run a controlled schema change on a large test table while observing metadata locks, disk and replication.
+
+**Expected outcome:** DDL impact report and maintenance runbook.
+
+## Lab 22 – Build a large database health report
+
+Collect table growth, partition inventory, index size, replication, connection and backup metrics.
+
+**Expected outcome:** A reusable DBA capacity and health report.
+
+---
+
+# Production DBA Checklist
+
+## Partitioning
+
+- [ ] Partitioning has a measurable operational or query benefit.
+- [ ] Partition key matches workload and retention needs.
+- [ ] Unique-key restrictions are understood.
+- [ ] Foreign-key and engine restrictions are checked.
+- [ ] Future partitions are planned.
+- [ ] Partition boundaries are tested.
+- [ ] Pruning is verified using execution plans.
+- [ ] Destructive partition operations have approvals and recovery plans.
+
+## Advanced columns and indexes
+
+- [ ] Generated-column expressions are deterministic where required.
+- [ ] Virtual/stored behavior is understood.
+- [ ] Invisible index tests cover representative workloads.
+- [ ] Functional-index support is verified for the product/version.
+- [ ] Index storage and write overhead are measured.
+- [ ] Query plans are reviewed after changes.
+
+## JSON
+
+- [ ] JSON product differences are documented.
+- [ ] Document shape is validated.
+- [ ] Frequently queried fields have suitable access paths.
+- [ ] JSON size and update behavior are monitored.
+- [ ] Migration tests cover JSON functions and semantics.
+
+## Stored programs and views
+
+- [ ] Procedures and functions are version-controlled.
+- [ ] Definer accounts and privileges are reviewed.
+- [ ] Transaction and error behavior is tested.
+- [ ] Triggers have documented side effects.
+- [ ] Event scheduler and event owners are monitored.
+- [ ] Views have appropriate security context.
+- [ ] Summary refresh jobs are retry-safe and observable.
+
+## Foreign keys and large databases
+
+- [ ] Child foreign-key columns are appropriately indexed.
+- [ ] Key types and collations align.
+- [ ] Cascading operations are tested.
+- [ ] DDL locking and temporary space are assessed.
+- [ ] Backup and restore time are measured.
+- [ ] Replication and capacity are monitored.
+- [ ] Large operations have a tested runbook.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What is database partitioning?
+
+It divides a logical table into partitions according to a partitioning expression while allowing applications to access the table as one logical object.
+
+## 2. What is the difference between partitioning and sharding?
+
+Partitioning divides data within a database table or server context. Sharding distributes data across separate database nodes or instances.
+
+## 3. Does partitioning automatically improve query performance?
+
+No. It helps only when the partition layout and query predicates allow benefits such as pruning or more efficient data lifecycle operations.
+
+## 4. What is range partitioning?
+
+It assigns rows to partitions based on value ranges, commonly dates or numeric keys.
+
+## 5. What is list partitioning?
+
+It maps rows to partitions based on membership in explicit value lists.
+
+## 6. What is hash partitioning?
+
+It uses a hash expression to distribute rows across a specified number of partitions.
+
+## 7. What is key partitioning?
+
+It uses the database's key-partitioning algorithm over selected columns to assign rows to partitions.
+
+## 8. What is partition pruning?
+
+It is the optimizer's ability to skip partitions that cannot contain rows matching a query predicate.
+
+## 9. How do you verify partition pruning?
+
+Use EXPLAIN and inspect the partitions selected for the query.
+
+## 10. Why is a MAXVALUE partition used?
+
+It can catch values beyond explicitly defined ranges, but it needs a planned reorganization process when future ranges are added.
+
+## 11. What happens when a partition is dropped?
+
+The rows in that partition are removed. It is a destructive data operation and must be treated accordingly.
+
+## 12. What is a generated column?
+
+A column whose value is calculated from an expression rather than directly supplied as ordinary row input.
+
+## 13. What is the difference between virtual and stored generated columns?
+
+Virtual values are generally computed when read; stored values are persisted with row data. Exact behavior and index support depend on product and version.
+
+## 14. What is an invisible index?
+
+An index maintained by the database but ignored by the optimizer for normal plan selection where the feature is supported.
+
+## 15. Does an invisible index stop consuming storage?
+
+No. It remains physically maintained and continues to consume storage and write resources.
+
+## 16. What is a functional index?
+
+An index on the result of an expression, such as a normalized email value.
+
+## 17. How can an expression be indexed when functional-index syntax is unavailable?
+
+A supported generated column can expose the expression result and have an index created on that column.
+
+## 18. How does MySQL JSON differ from MariaDB JSON?
+
+MySQL has a native JSON type with optimized internal representation. MariaDB's JSON behavior is implemented differently, generally using text storage with validation behavior. Confirm exact release semantics.
+
+## 19. How should frequently queried JSON attributes be indexed?
+
+Use supported generated columns, functional indexes or other product-specific indexing features, and verify with EXPLAIN.
+
+## 20. What is a stored procedure?
+
+A named database program that can accept parameters and execute SQL and procedural statements.
+
+## 21. What is a stored function?
+
+A named routine that returns a value and can be used in supported SQL expressions.
+
+## 22. What is the difference between a procedure and a function?
+
+Procedures are invoked with CALL and can use OUT parameters or return result sets. Functions return a value and have different SQL-context restrictions.
+
+## 23. What is a trigger?
+
+A database program executed automatically in response to a supported table event such as INSERT, UPDATE or DELETE.
+
+## 24. What are OLD and NEW in a trigger?
+
+They refer to the previous and new row values where those references are available for the trigger event.
+
+## 25. What is the Event Scheduler?
+
+A database service that runs scheduled events according to configured timing.
+
+## 26. What is a view?
+
+A named query that presents data from underlying tables as a virtual table.
+
+## 27. Is a normal view a materialized view?
+
+No. A normal view generally represents a query and does not persist its result set as a precomputed table.
+
+## 28. How can materialized-view behavior be implemented?
+
+Use summary tables with scheduled or incremental refresh, or carefully designed trigger-based aggregation where appropriate.
+
+## 29. What is a foreign key?
+
+A constraint that enforces a relationship between child and parent table values.
+
+## 30. Why should child foreign-key columns be indexed?
+
+Indexes support referential checks and common joins, reducing the need for expensive scans.
+
+## 31. What is the risk of cascading deletes?
+
+A parent delete may affect many child rows, increasing lock, logging and transaction costs.
+
+## 32. Why must foreign-key types align?
+
+The database requires compatible definitions for a valid relationship, and mismatches can prevent constraint creation or cause operational problems.
+
+## 33. What are metadata locks?
+
+Locks that protect database object definitions and coordinate DDL with concurrent statements and transactions.
+
+## 34. Why can DDL wait for a long time?
+
+A long-running transaction or statement may hold metadata locks that prevent DDL from proceeding.
+
+## 35. What should be checked before large-table DDL?
+
+Algorithm and lock support, table size, free disk, temporary space, active transactions, replication impact, application behavior and recovery plan.
+
+## 36. What is the difference between online and instant DDL?
+
+Instant DDL changes metadata without rebuilding table data for supported operations. Online DDL permits varying levels of concurrent access but may still perform substantial work. Exact algorithms are operation- and version-specific.
+
+## 37. Why is backup restore time important for large databases?
+
+A backup is operationally useful only if it can be restored within the required recovery objectives.
+
+## 38. How do you manage large data retention?
+
+Use approved retention policies, batch deletes or suitable partition operations, with capacity, replication and recovery impact monitored.
+
+## 39. What is a safe summary-table refresh strategy?
+
+Use controlled, retry-safe refresh logic, account for late updates and deletes, and avoid exposing partially refreshed data.
+
+## 40. What is the key principle of advanced database administration?
+
+Choose features based on workload and product support, preserve data correctness, test operational impact, and maintain a verified recovery path.
+
+---
+
+# Recommended Learning Sequence
+
+1. Learn partitioning fundamentals and key restrictions.
+2. Implement range and list partitioning.
+3. Understand hash and key partitioning.
+4. Practice partition lifecycle and pruning.
+5. Learn generated columns and advanced indexes.
+6. Work with JSON and indexing strategies.
+7. Build and administer stored procedures and functions.
+8. Understand triggers, events and views.
+9. Design summary-table alternatives to materialized views.
+10. Optimize foreign keys and large database operations.
+
+# Official Documentation and References
+
+## MySQL
+
+- [MySQL Reference Manual](https://dev.mysql.com/doc/refman/en/)
+- [Partitioning](https://dev.mysql.com/doc/refman/en/partitioning.html)
+- [Partition Pruning](https://dev.mysql.com/doc/refman/en/partitioning-pruning.html)
+- [Generated Columns](https://dev.mysql.com/doc/refman/en/create-table-generated-columns.html)
+- [Invisible Indexes](https://dev.mysql.com/doc/refman/en/invisible-indexes.html)
+- [Functional Key Parts](https://dev.mysql.com/doc/refman/en/create-index.html)
+- [JSON Functions](https://dev.mysql.com/doc/refman/en/json-functions.html)
+- [Stored Objects](https://dev.mysql.com/doc/refman/en/stored-objects.html)
+- [CREATE PROCEDURE and CREATE FUNCTION](https://dev.mysql.com/doc/refman/en/create-procedure.html)
+- [Triggers](https://dev.mysql.com/doc/refman/en/triggers.html)
+- [Event Scheduler](https://dev.mysql.com/doc/refman/en/event-scheduler.html)
+- [Views](https://dev.mysql.com/doc/refman/en/views.html)
+- [Foreign Key Constraints](https://dev.mysql.com/doc/refman/en/create-table-foreign-keys.html)
+
+## MariaDB
+
+- [MariaDB Server Documentation](https://mariadb.com/docs/server/)
+- [Partitioning](https://mariadb.com/docs/server/server-usage/partitioning-tables/)
+- [Generated Columns](https://mariadb.com/docs/server/reference/sql-statements/data-definition/create/generated-columns/)
+- [Invisible Columns and Indexes / Index Features](https://mariadb.com/docs/server/server-usage/tables/mariadb-indexes-guide/)
+- [JSON Functions](https://mariadb.com/docs/server/reference/sql-functions/special-functions/json-functions/)
+- [Stored Procedures](https://mariadb.com/docs/server/server-usage/stored-routines/stored-procedures/)
+- [Stored Functions](https://mariadb.com/docs/server/server-usage/stored-routines/stored-functions/)
+- [Triggers](https://mariadb.com/docs/server/server-usage/triggers-events/triggers/)
+- [Events](https://mariadb.com/docs/server/server-usage/triggers-events/event-scheduler/)
+- [Views](https://mariadb.com/docs/server/server-usage/views/)
+- [Foreign Keys](https://mariadb.com/docs/server/architecture/server-constraints/foreign-key-constraints/)
+
+---
+
+**Module 16 complete – Advanced Database Administration.**
+
+Next recommended module: **Module 17 – Automation, DevOps and Enterprise DBA Operations**, covering database automation, configuration management, deployment pipelines, monitoring integration and operational runbooks.

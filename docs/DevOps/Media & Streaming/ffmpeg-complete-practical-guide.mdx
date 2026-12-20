@@ -1,0 +1,1398 @@
+---
+title: FFmpeg - Complete Practical Guide
+description: A practical reference for FFmpeg covering installation, media inspection, transcoding, codecs, filters, streaming, HLS, DASH, recording, automation, performance, and troubleshooting.
+sidebar_position: 1
+---
+
+# FFmpeg - Complete Practical Guide
+
+FFmpeg is a collection of command-line tools and libraries for working with audio, video, and multimedia streams. It is used to inspect media files, convert formats, compress video, extract audio, resize and filter media, record streams, create HLS/DASH outputs, and build media-processing pipelines.
+
+This guide focuses on practical Linux administration, media engineering, streaming, and automation use cases.
+
+## 1. What FFmpeg Does
+
+FFmpeg is commonly used for:
+
+- Converting video and audio between formats.
+- Encoding and decoding media using software or hardware codecs.
+- Compressing video while balancing quality, bitrate, and file size.
+- Extracting audio, images, and metadata from media files.
+- Resizing, cropping, rotating, and applying filters.
+- Creating thumbnails and preview clips.
+- Recording cameras, microphones, desktops, and network streams.
+- Packaging video for HLS and MPEG-DASH delivery.
+- Remuxing media without re-encoding.
+- Validating media files and diagnosing playback issues.
+- Automating media processing in scripts and applications.
+
+### Main FFmpeg tools
+
+| Tool | Purpose |
+| --- | --- |
+| `ffmpeg` | Converts, encodes, decodes, filters, and streams media. |
+| `ffprobe` | Inspects media streams, codecs, metadata, and container information. |
+| `ffplay` | Plays media and is useful for quick testing and debugging. |
+
+## 2. Media Fundamentals You Must Understand
+
+### 2.1 Container vs codec
+
+A **container** is the file or stream format that holds audio, video, subtitles, and metadata. A **codec** is the method used to encode or decode an individual media stream.
+
+| Container | Common codecs | Typical use |
+| --- | --- | --- |
+| MP4 | H.264, H.265, AAC | General web and device playback |
+| Matroska (MKV) | H.264, H.265, AV1, AAC, Opus | Flexible media storage |
+| WebM | VP9, AV1, Opus, Vorbis | Web media |
+| MPEG-TS | H.264, H.265, AAC, MPEG audio | Broadcast and transport streams |
+| WAV | PCM | Uncompressed audio |
+| MP3 | MP3 | Compressed audio |
+| Ogg | Vorbis, Opus, FLAC | Open audio formats |
+
+Changing a filename extension does not convert a media file. Use FFmpeg to create a valid output container and streams.
+
+### 2.2 Important video properties
+
+- **Resolution:** Width and height in pixels, such as 1920x1080.
+- **Frame rate:** Number of frames displayed per second, such as 25, 30, or 60 fps.
+- **Bitrate:** Amount of data used per second.
+- **Pixel format:** How pixel colour information is represented, such as `yuv420p`.
+- **Aspect ratio:** Relationship between display width and height.
+- **Profile and level:** Codec capability and compatibility settings.
+- **Keyframe / I-frame:** A frame that can be decoded without depending on earlier frames.
+- **GOP:** Group of pictures between keyframes.
+
+### 2.3 Important audio properties
+
+- **Sample rate:** Samples per second, commonly 44.1 kHz or 48 kHz.
+- **Bit depth:** Precision of each audio sample, such as 16-bit or 24-bit PCM.
+- **Channels:** Mono, stereo, or multichannel audio.
+- **Bitrate:** Data rate for compressed audio.
+- **Codec:** AAC, Opus, MP3, FLAC, PCM, and others.
+
+### 2.4 Encoding, decoding, and remuxing
+
+- **Encoding:** Compressing raw or decoded media into a codec.
+- **Decoding:** Converting compressed media into decoded frames or samples.
+- **Transcoding:** Decoding and encoding, often to change codec, resolution, bitrate, or other properties.
+- **Remuxing:** Copying existing streams into another container without re-encoding.
+
+Remuxing is usually much faster and avoids generation loss, but it cannot make an incompatible codec compatible with the target container or playback device.
+
+## 3. Installation on Linux
+
+Use distribution packages for a straightforward installation. Package versions and enabled codecs vary by distribution and repository.
+
+### 3.1 Ubuntu and Debian
+
+```bash
+sudo apt update
+sudo apt install -y ffmpeg
+```
+
+Verify:
+
+```bash
+ffmpeg -version
+ffprobe -version
+ffplay -version
+```
+
+List available encoders:
+
+```bash
+ffmpeg -encoders
+```
+
+List available decoders:
+
+```bash
+ffmpeg -decoders
+```
+
+List available filters:
+
+```bash
+ffmpeg -filters
+```
+
+### 3.2 RHEL-compatible distributions
+
+On AlmaLinux, Rocky Linux, and other RHEL-compatible systems, enable the appropriate repositories for your distribution and policy, then install the available FFmpeg packages. Repository names and package availability differ by release.
+
+```bash
+sudo dnf search ffmpeg
+sudo dnf install ffmpeg ffmpeg-libs
+```
+
+If packages are not available, review trusted repository or build options for the exact operating-system release. Avoid downloading random prebuilt binaries from untrusted sources.
+
+### 3.3 Check build capabilities
+
+```bash
+ffmpeg -buildconf
+ffmpeg -hide_banner -formats
+ffmpeg -hide_banner -codecs
+ffmpeg -hide_banner -hwaccels
+```
+
+The presence of a hardware acceleration method in the output does not guarantee that the host has a compatible device, driver, permissions, or working encoder.
+
+## 4. Understanding FFmpeg Command Structure
+
+General syntax:
+
+```bash
+ffmpeg [global_options] [input_options] -i INPUT [output_options] OUTPUT
+```
+
+Example:
+
+```bash
+ffmpeg -i input.mp4 -c:v libx264 -c:a aac output.mp4
+```
+
+Important concepts:
+
+- Input options normally appear before the relevant `-i`.
+- Output options apply to the output that follows them.
+- Multiple inputs can be supplied using multiple `-i` options.
+- Stream mapping with `-map` controls which streams are included.
+- FFmpeg may select streams automatically if mapping is omitted.
+- Use `-y` to overwrite an existing output without prompting; use it carefully in scripts.
+- Use `-n` to fail rather than overwrite an existing output.
+
+### 4.1 Useful global options
+
+| Option | Meaning |
+| --- | --- |
+| `-hide_banner` | Hides build banner information. |
+| `-loglevel warning` | Shows warnings and errors. |
+| `-loglevel error` | Shows errors only. |
+| `-stats` | Displays processing progress. |
+| `-nostats` | Disables progress statistics. |
+| `-y` | Overwrites output files. |
+| `-n` | Never overwrites output files. |
+| `-benchmark` | Reports processing time and resource statistics. |
+| `-progress pipe:1` | Emits machine-readable progress information. |
+
+## 5. Inspect Media with FFprobe
+
+Always inspect unfamiliar media before designing a conversion pipeline.
+
+### 5.1 Basic information
+
+```bash
+ffprobe input.mp4
+```
+
+Compact format:
+
+```bash
+ffprobe -hide_banner -i input.mp4
+```
+
+### 5.2 Show container and stream details
+
+```bash
+ffprobe -v error \
+  -show_format \
+  -show_streams \
+  -of json \
+  input.mp4
+```
+
+### 5.3 Show only video streams
+
+```bash
+ffprobe -v error \
+  -select_streams v \
+  -show_entries stream=index,codec_name,profile,width,height,pix_fmt,r_frame_rate,avg_frame_rate,bit_rate \
+  -of json \
+  input.mp4
+```
+
+### 5.4 Show only audio streams
+
+```bash
+ffprobe -v error \
+  -select_streams a \
+  -show_entries stream=index,codec_name,sample_rate,channels,channel_layout,bit_rate \
+  -of json \
+  input.mp4
+```
+
+### 5.5 Check duration
+
+```bash
+ffprobe -v error \
+  -show_entries format=duration \
+  -of default=noprint_wrappers=1:nokey=1 \
+  input.mp4
+```
+
+### 5.6 Find corrupt or problematic media
+
+```bash
+ffmpeg -v error -i input.mp4 -f null -
+```
+
+This decodes the input and reports decoding errors. It is not a guarantee that every playback issue or container problem will be detected.
+
+### 5.7 Extract metadata
+
+```bash
+ffprobe -v error \
+  -show_entries format=filename,format_name,duration,size,bit_rate \
+  -of json \
+  input.mp4
+```
+
+## 6. Basic Conversion and Remuxing
+
+### 6.1 Convert MP4 to MKV
+
+```bash
+ffmpeg -i input.mp4 -c copy output.mkv
+```
+
+This copies streams without re-encoding, provided the codecs are supported by the destination container.
+
+### 6.2 Convert MKV to MP4
+
+```bash
+ffmpeg -i input.mkv -c copy output.mp4
+```
+
+If a stream is not supported in MP4, select or convert the relevant stream instead of assuming stream copy will work.
+
+### 6.3 Convert to H.264 and AAC
+
+```bash
+ffmpeg -i input.mkv \
+  -c:v libx264 -preset medium -crf 23 \
+  -c:a aac -b:a 128k \
+  -movflags +faststart \
+  output.mp4
+```
+
+### 6.4 Convert video to WebM
+
+```bash
+ffmpeg -i input.mp4 \
+  -c:v libvpx-vp9 -crf 32 -b:v 0 \
+  -c:a libopus -b:a 128k \
+  output.webm
+```
+
+VP9 encoding can be CPU-intensive. Tune quality and speed against the target playback environment.
+
+### 6.5 Extract audio
+
+```bash
+ffmpeg -i input.mp4 -vn -c:a libmp3lame -b:a 192k output.mp3
+```
+
+### 6.6 Extract audio without re-encoding
+
+```bash
+ffmpeg -i input.mp4 -vn -c:a copy output.aac
+```
+
+This works only when the source audio codec is compatible with the chosen output container.
+
+## 7. Video Encoding and Compression
+
+### 7.1 H.264 with CRF
+
+CRF is a quality-targeting mode for x264. Lower CRF generally means higher quality and larger files.
+
+```bash
+ffmpeg -i input.mov \
+  -c:v libx264 \
+  -preset medium \
+  -crf 23 \
+  -pix_fmt yuv420p \
+  -c:a aac -b:a 128k \
+  output.mp4
+```
+
+Typical starting points (not universal quality guarantees):
+
+| CRF | General direction |
+| ---: | --- |
+| 18 | Higher quality, larger output |
+| 20-23 | Common general-purpose range |
+| 24-28 | Smaller output, more visible compression |
+
+The best setting depends on content, resolution, motion, encoder version, and viewing conditions.
+
+### 7.2 x264 presets
+
+```bash
+-preset ultrafast
+-preset superfast
+-preset veryfast
+-preset faster
+-preset fast
+-preset medium
+-preset slow
+-preset slower
+-preset veryslow
+```
+
+Slower presets generally spend more CPU time to improve compression efficiency at a given quality target. They do not automatically improve visual quality when using CRF.
+
+### 7.3 H.265 / HEVC
+
+```bash
+ffmpeg -i input.mp4 \
+  -c:v libx265 \
+  -preset medium \
+  -crf 28 \
+  -pix_fmt yuv420p \
+  -c:a aac -b:a 128k \
+  output-hevc.mp4
+```
+
+HEVC can reduce bitrate for comparable visual quality, but encoding cost and device/browser compatibility must be considered.
+
+### 7.4 AV1
+
+Example using the SVT-AV1 encoder when available:
+
+```bash
+ffmpeg -i input.mp4 \
+  -c:v libsvtav1 \
+  -preset 8 \
+  -crf 30 \
+  -c:a libopus -b:a 128k \
+  output-av1.mkv
+```
+
+Replace the illustrative CRF value with a numeric value supported by the installed encoder. AV1 encoding settings and ranges vary by encoder implementation and version. Check:
+
+```bash
+ffmpeg -h encoder=libsvtav1
+```
+
+### 7.5 Target bitrate
+
+```bash
+ffmpeg -i input.mp4 \
+  -c:v libx264 -b:v 2500k -maxrate 3000k -bufsize 5000k \
+  -c:a aac -b:a 128k \
+  output.mp4
+```
+
+Bitrate targeting is useful when a delivery platform or network budget requires a predictable approximate data rate.
+
+### 7.6 Two-pass encoding
+
+For a target average video bitrate:
+
+```bash
+ffmpeg -y -i input.mp4 \
+  -c:v libx264 -b:v 2500k -pass 1 \
+  -an -f mp4 /dev/null
+
+ffmpeg -i input.mp4 \
+  -c:v libx264 -b:v 2500k -pass 2 \
+  -c:a aac -b:a 128k \
+  output.mp4
+```
+
+Keep the two passes consistent in relevant encoding settings. Use a writable location for pass-log files and clean them up after successful completion.
+
+## 8. Resolution, Frame Rate, and Aspect Ratio
+
+### 8.1 Resize to 1280x720
+
+```bash
+ffmpeg -i input.mp4 \
+  -vf "scale=1280:720" \
+  -c:v libx264 -crf 23 \
+  -c:a copy \
+  output-720p.mp4
+```
+
+This forces the requested dimensions and may distort content if the source aspect ratio differs.
+
+### 8.2 Preserve aspect ratio within 1280x720
+
+```bash
+ffmpeg -i input.mp4 \
+  -vf "scale=1280:720:force_original_aspect_ratio=decrease" \
+  -c:v libx264 -crf 23 \
+  -c:a copy \
+  output.mp4
+```
+
+### 8.3 Scale and pad to exact dimensions
+
+```bash
+ffmpeg -i input.mp4 \
+  -vf "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2" \
+  -c:v libx264 -crf 23 \
+  -c:a copy \
+  output-720p-padded.mp4
+```
+
+### 8.4 Change frame rate
+
+```bash
+ffmpeg -i input.mp4 -vf "fps=30" -c:v libx264 -crf 23 -c:a copy output-30fps.mp4
+```
+
+Changing frame rate may duplicate or drop frames. Frame-rate conversion does not create genuine motion detail that was absent in the source.
+
+### 8.5 Rotate video
+
+```bash
+ffmpeg -i input.mp4 -vf "transpose=1" -c:v libx264 -crf 23 -c:a copy rotated.mp4
+```
+
+Use the correct transpose direction for the desired rotation. Inspect source rotation metadata first.
+
+### 8.6 Crop video
+
+```bash
+ffmpeg -i input.mp4 -vf "crop=1280:720:100:50" -c:v libx264 -crf 23 -c:a copy cropped.mp4
+```
+
+Crop syntax is `crop=width:height:x:y`.
+
+## 9. Audio Processing
+
+### 9.1 Convert to AAC
+
+```bash
+ffmpeg -i input.wav -c:a aac -b:a 192k output.m4a
+```
+
+### 9.2 Convert to Opus
+
+```bash
+ffmpeg -i input.wav -c:a libopus -b:a 128k output.opus
+```
+
+### 9.3 Convert to FLAC
+
+```bash
+ffmpeg -i input.wav -c:a flac output.flac
+```
+
+FLAC is lossless; converting an already lossy source to FLAC does not restore lost information.
+
+### 9.4 Normalize loudness
+
+```bash
+ffmpeg -i input.mp4 \
+  -af "loudnorm=I=-16:TP=-1.5:LRA=11" \
+  -c:v copy -c:a aac \
+  normalized.mp4
+```
+
+For consistent broadcast or catalogue loudness, use a measured two-pass loudness workflow and the delivery specification required by the platform.
+
+### 9.5 Remove audio
+
+```bash
+ffmpeg -i input.mp4 -c:v copy -an silent.mp4
+```
+
+### 9.6 Replace audio track
+
+```bash
+ffmpeg -i video.mp4 -i audio.wav \
+  -map 0:v:0 -map 1:a:0 \
+  -c:v copy -c:a aac -shortest \
+  output.mp4
+```
+
+## 10. Stream Selection and Mapping
+
+Media files may contain multiple video, audio, subtitle, and data streams.
+
+### 10.1 List all streams
+
+```bash
+ffprobe -v error -show_streams -of table input.mkv
+```
+
+### 10.2 Select first video and first audio
+
+```bash
+ffmpeg -i input.mkv \
+  -map 0:v:0 -map 0:a:0 \
+  -c copy output.mkv
+```
+
+### 10.3 Include all audio streams
+
+```bash
+ffmpeg -i input.mkv -map 0:v? -map 0:a? -c copy output.mkv
+```
+
+The `?` makes a mapping optional if that stream type is absent.
+
+### 10.4 Select subtitle stream
+
+```bash
+ffmpeg -i input.mkv -map 0:v:0 -map 0:a:0 -map 0:s:0 -c copy output.mkv
+```
+
+Subtitle codec and container compatibility vary. Text subtitles may need conversion or extraction.
+
+### 10.5 Set language metadata
+
+```bash
+ffmpeg -i input.mkv \
+  -map 0 \
+  -metadata:s:a:0 language=eng \
+  -metadata:s:a:1 language=hin \
+  -c copy output.mkv
+```
+
+## 11. Filters and Common Media Operations
+
+FFmpeg filters are connected into filterchains using commas and filtergraphs using semicolons.
+
+### 11.1 Add text overlay
+
+```bash
+ffmpeg -i input.mp4 \
+  -vf "drawtext=text='Sample Video':fontcolor=white:fontsize=36:x=40:y=40:box=1:boxcolor=black@0.5" \
+  -c:v libx264 -crf 23 -c:a copy \
+  output.mp4
+```
+
+Font availability and font path differ by operating system. For production, specify a known font file with `fontfile=`.
+
+### 11.2 Add watermark
+
+```bash
+ffmpeg -i input.mp4 -i logo.png \
+  -filter_complex "overlay=W-w-30:H-h-30" \
+  -c:v libx264 -crf 23 -c:a copy \
+  watermarked.mp4
+```
+
+### 11.3 Create thumbnail
+
+```bash
+ffmpeg -ss 00:00:10 -i input.mp4 \
+  -frames:v 1 -q:v 2 thumbnail.jpg
+```
+
+### 11.4 Create thumbnails at intervals
+
+```bash
+ffmpeg -i input.mp4 \
+  -vf "fps=1/30,scale=320:-1" \
+  thumbnails/thumb-%04d.jpg
+```
+
+Create the destination directory first:
+
+```bash
+mkdir -p thumbnails
+```
+
+### 11.5 Create a contact sheet
+
+```bash
+ffmpeg -i input.mp4 \
+  -vf "fps=1/60,scale=320:-1,tile=4x4" \
+  -frames:v 1 contact-sheet.jpg
+```
+
+### 11.6 Trim a clip
+
+Fast seek before input (may seek to a nearby keyframe):
+
+```bash
+ffmpeg -ss 00:01:00 -i input.mp4 -t 00:00:30 -c copy clip.mp4
+```
+
+More accurate re-encoding trim:
+
+```bash
+ffmpeg -i input.mp4 -ss 00:01:00 -t 00:00:30 \
+  -c:v libx264 -crf 20 -c:a aac \
+  clip-accurate.mp4
+```
+
+### 11.7 Join compatible clips using the concat demuxer
+
+Create `files.txt`:
+
+```text
+file 'part1.mp4'
+file 'part2.mp4'
+file 'part3.mp4'
+```
+
+Then:
+
+```bash
+ffmpeg -f concat -safe 0 -i files.txt -c copy joined.mp4
+```
+
+For stream copy, the inputs should have compatible stream layouts, codecs, time bases, and parameters. Otherwise, normalize them first or use a filter-based concat workflow.
+
+## 12. Image and GIF Operations
+
+### 12.1 Extract one frame
+
+```bash
+ffmpeg -i input.mp4 -ss 00:00:05 -frames:v 1 frame.png
+```
+
+### 12.2 Convert image sequence to video
+
+```bash
+ffmpeg -framerate 25 -i frame-%04d.png \
+  -c:v libx264 -pix_fmt yuv420p \
+  sequence.mp4
+```
+
+### 12.3 Create GIF with palette generation
+
+```bash
+ffmpeg -i input.mp4 \
+  -vf "fps=12,scale=480:-1:flags=lanczos,palettegen" \
+  palette.png
+
+ffmpeg -i input.mp4 -i palette.png \
+  -filter_complex "fps=12,scale=480:-1:flags=lanczos[x];[x][1:v]paletteuse" \
+  output.gif
+```
+
+### 12.4 Convert GIF to MP4
+
+```bash
+ffmpeg -i input.gif \
+  -movflags +faststart \
+  -pix_fmt yuv420p \
+  output.mp4
+```
+
+## 13. Network Streams and Protocols
+
+FFmpeg can read and write media using supported protocols such as HTTP, HTTPS, RTMP, RTSP, UDP, and SRT. Availability depends on the build and protocol implementation.
+
+### 13.1 Inspect an HLS playlist
+
+```bash
+ffprobe -v warning -i "https://example.invalid/live/index.m3u8"
+```
+
+Use a real stream URL that you are authorized to access.
+
+### 13.2 Read an RTSP stream
+
+```bash
+ffmpeg -rtsp_transport tcp \
+  -i "rtsp://USER:PASSWORD@CAMERA_HOST:554/STREAM_PATH" \
+  -t 60 -c copy recording.mkv
+```
+
+Avoid placing credentials directly in shell history or process arguments in production. Use a protected configuration or secret-management mechanism.
+
+### 13.3 Record an HTTP stream
+
+```bash
+ffmpeg -i "https://example.invalid/stream" -c copy recording.ts
+```
+
+The URL must point to a supported media resource and access must be authorized.
+
+### 13.4 Stream to an RTMP endpoint
+
+```bash
+ffmpeg -re -i input.mp4 \
+  -c:v libx264 -preset veryfast -tune zerolatency \
+  -c:a aac -b:a 128k \
+  -f flv "rtmp://SERVER/app/STREAM_KEY"
+```
+
+Protect stream keys and use TLS-capable ingest protocols where supported by the platform.
+
+### 13.5 UDP MPEG-TS output
+
+```bash
+ffmpeg -re -i input.mp4 \
+  -c:v libx264 -preset veryfast \
+  -c:a aac \
+  -f mpegts "udp://DESTINATION_IP:PORT?pkt_size=1316"
+```
+
+UDP has no built-in retransmission. Network loss, multicast routing, firewall rules, and receiver buffering must be considered.
+
+## 14. HLS Streaming
+
+HLS packages media into a playlist and media segments. It is widely supported by browsers, mobile devices, smart TVs, and streaming platforms.
+
+### 14.1 Basic HLS VOD output
+
+```bash
+mkdir -p hls
+
+ffmpeg -i input.mp4 \
+  -c:v libx264 -preset medium -crf 21 \
+  -c:a aac -b:a 128k \
+  -f hls \
+  -hls_time 6 \
+  -hls_playlist_type vod \
+  -hls_segment_filename "hls/segment_%05d.ts" \
+  hls/index.m3u8
+```
+
+### 14.2 HLS with fMP4 segments
+
+```bash
+mkdir -p hls-fmp4
+
+ffmpeg -i input.mp4 \
+  -c:v libx264 -crf 21 \
+  -c:a aac -b:a 128k \
+  -f hls \
+  -hls_time 6 \
+  -hls_segment_type fmp4 \
+  -hls_playlist_type vod \
+  -hls_segment_filename "hls-fmp4/segment_%05d.m4s" \
+  hls-fmp4/index.m3u8
+```
+
+### 14.3 Live HLS
+
+```bash
+mkdir -p live
+
+ffmpeg -i INPUT_SOURCE \
+  -c:v libx264 -preset veryfast -g 50 -sc_threshold 0 \
+  -c:a aac -b:a 128k \
+  -f hls \
+  -hls_time 2 \
+  -hls_list_size 6 \
+  -hls_flags delete_segments+append_list \
+  -hls_segment_filename "live/segment_%05d.ts" \
+  live/index.m3u8
+```
+
+Replace `INPUT_SOURCE` with a valid input such as a camera or authorized network stream. GOP and segment duration should be aligned for predictable segment boundaries.
+
+### 14.4 HLS adaptive bitrate overview
+
+An adaptive bitrate (ABR) service provides multiple renditions at different resolutions and bitrates, plus a master playlist. Clients switch renditions based on network and device conditions.
+
+Example rendition targets (illustrative only):
+
+| Rendition | Resolution | Approximate video bitrate |
+| --- | ---: | ---: |
+| 1080p | 1920x1080 | 4500 kb/s |
+| 720p | 1280x720 | 2500 kb/s |
+| 480p | 854x480 | 1200 kb/s |
+| 360p | 640x360 | 700 kb/s |
+
+For production ABR, encode aligned renditions, use consistent segment boundaries, validate audio/video timing, and generate a correct master playlist. A single-output HLS command does not create a complete ABR ladder.
+
+## 15. MPEG-DASH
+
+MPEG-DASH uses an MPD manifest and media segments.
+
+### 15.1 Basic DASH output
+
+```bash
+mkdir -p dash
+
+ffmpeg -i input.mp4 \
+  -map 0:v:0 -map 0:a:0 \
+  -c:v libx264 -crf 21 \
+  -c:a aac -b:a 128k \
+  -f dash \
+  -seg_duration 4 \
+  dash/manifest.mpd
+```
+
+DASH packaging options depend on FFmpeg version and target player requirements. Test the MPD and segments with the actual player and delivery stack.
+
+### 15.2 HLS vs DASH
+
+| Area | HLS | MPEG-DASH |
+| --- | --- | --- |
+| Manifest | M3U8 | MPD |
+| Common use | Apple ecosystem and broad device support | Broad standards-based streaming deployments |
+| Segment formats | MPEG-TS or fMP4 | Commonly fMP4 |
+| Adaptive bitrate | Yes | Yes |
+| Typical delivery | HTTP/CDN | HTTP/CDN |
+
+Choose based on target devices, DRM requirements, player support, packaging system, and operational needs.
+
+## 16. Hardware Acceleration
+
+Hardware acceleration can reduce CPU usage and increase throughput, but it introduces device, driver, codec, quality, and operational constraints.
+
+Common technologies:
+
+- NVIDIA NVENC / NVDEC
+- Intel Quick Sync Video (QSV)
+- VAAPI on supported Linux graphics devices
+- VideoToolbox on supported Apple systems
+- AMD hardware acceleration paths where supported by the build and driver
+
+### 16.1 Check hardware acceleration support
+
+```bash
+ffmpeg -hwaccels
+ffmpeg -encoders | grep -E 'nvenc|qsv|vaapi|amf'
+```
+
+### 16.2 NVIDIA NVENC example
+
+```bash
+ffmpeg -i input.mp4 \
+  -c:v h264_nvenc -preset p5 -cq 23 \
+  -c:a aac -b:a 128k \
+  output-nvenc.mp4
+```
+
+NVENC options vary by FFmpeg and NVIDIA driver versions. Inspect the installed encoder:
+
+```bash
+ffmpeg -h encoder=h264_nvenc
+```
+
+### 16.3 NVIDIA decode and encode
+
+```bash
+ffmpeg -hwaccel cuda -i input.mp4 \
+  -c:v h264_nvenc -preset p5 \
+  -c:a copy \
+  output.mp4
+```
+
+Hardware decoding and encoding do not guarantee that all filters run on the GPU. Frames may be transferred between GPU and CPU memory, affecting performance.
+
+### 16.4 VAAPI example
+
+```bash
+ffmpeg -vaapi_device /dev/dri/renderD128 \
+  -i input.mp4 \
+  -vf "format=nv12,hwupload" \
+  -c:v h264_vaapi -b:v 4M \
+  -c:a copy \
+  output-vaapi.mp4
+```
+
+Device paths, permissions, supported profiles, and driver setup vary.
+
+### 16.5 Hardware acceleration troubleshooting
+
+Check:
+
+```bash
+ls -l /dev/dri/
+ls -l /dev/nvidia*
+nvidia-smi
+ffmpeg -hwaccels
+```
+
+Confirm that the service account has access to the required device. Check driver compatibility, encoder support, GPU memory, and FFmpeg build configuration.
+
+## 17. Recording Cameras, Microphones, and Desktops
+
+Input device syntax is platform-specific.
+
+### 17.1 Linux V4L2 camera
+
+```bash
+ffmpeg -f v4l2 -framerate 25 -video_size 1280x720 \
+  -i /dev/video0 \
+  -c:v libx264 -preset veryfast \
+  camera-recording.mkv
+```
+
+List camera formats:
+
+```bash
+v4l2-ctl --list-devices
+v4l2-ctl -d /dev/video0 --list-formats-ext
+```
+
+### 17.2 Linux audio capture with ALSA
+
+```bash
+arecord -l
+ffmpeg -f alsa -i default -c:a pcm_s16le recording.wav
+```
+
+The correct ALSA device depends on the system.
+
+### 17.3 Screen recording
+
+Screen capture is platform-dependent. On Linux, common approaches include X11 `x11grab` and PipeWire capture. The input device and permissions depend on the desktop session.
+
+Example for an X11 session:
+
+```bash
+ffmpeg -f x11grab -framerate 30 -video_size 1920x1080 \
+  -i :0.0 \
+  -c:v libx264 -preset veryfast \
+  screen-recording.mkv
+```
+
+Do not assume this works in a Wayland session without an appropriate capture source.
+
+## 18. FFmpeg Automation with Bash
+
+### 18.1 Batch convert MP4 files
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+INPUT_DIR="${1:-input}"
+OUTPUT_DIR="${2:-output}"
+
+mkdir -p "$OUTPUT_DIR"
+
+shopt -s nullglob
+for input in "$INPUT_DIR"/*.mp4; do
+    filename="$(basename "$input" .mp4)"
+    output="$OUTPUT_DIR/${filename}-compressed.mp4"
+
+    echo "Processing: $input"
+
+    ffmpeg -hide_banner -y -i "$input" \
+        -c:v libx264 -preset medium -crf 23 \
+        -c:a aac -b:a 128k \
+        -movflags +faststart \
+        "$output"
+
+    echo "Created: $output"
+done
+```
+
+Run:
+
+```bash
+chmod +x batch-convert.sh
+./batch-convert.sh input output
+```
+
+### 18.2 Generate thumbnails for a directory
+
+```bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+mkdir -p thumbnails
+
+find videos -type f \( -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.mov' \) -print0 |
+while IFS= read -r -d '' file; do
+    name="$(basename "${file%.*}")"
+    ffmpeg -hide_banner -loglevel error -y \
+        -ss 00:00:05 -i "$file" \
+        -frames:v 1 -q:v 2 "thumbnails/${name}.jpg"
+done
+```
+
+### 18.3 Capture progress for an application
+
+```bash
+ffmpeg -i input.mp4 \
+  -c:v libx264 -crf 23 \
+  -progress pipe:1 \
+  -nostats \
+  output.mp4
+```
+
+Applications can parse key-value progress records such as `out_time`, `speed`, and `progress`. Treat output as structured status data rather than assuming a fixed line order.
+
+### 18.4 Use a temporary output and validate
+
+A safer batch-processing pattern is:
+
+1. Write to a temporary file in the destination filesystem.
+2. Check FFmpeg's exit status.
+3. Run FFprobe against the temporary output.
+4. Rename the temporary file to its final name only after validation.
+5. Keep the original input until the output is verified.
+
+## 19. FFmpeg in Applications and Services
+
+FFmpeg is commonly integrated into:
+
+- Upload and media-processing backends.
+- Video-on-demand platforms.
+- IPTV and live-streaming systems.
+- Camera recording and surveillance systems.
+- Thumbnail and preview generation services.
+- Audio extraction and transcription pipelines.
+- Social-media publishing systems.
+- Batch transcoding workers.
+
+### 19.1 Suggested media-processing pipeline
+
+```text
+Upload / Stream Input
+        |
+        v
+Input Validation (ffprobe)
+        |
+        v
+Job Queue
+        |
+        v
+FFmpeg Worker
+        |
+        +------> Thumbnail Generation
+        |
+        +------> Transcoding
+        |
+        +------> HLS / DASH Packaging
+        |
+        v
+Output Validation
+        |
+        v
+Object Storage / Origin
+        |
+        v
+CDN / Player
+```
+
+### 19.2 Worker design
+
+- Keep web/API request handlers separate from long-running transcoding processes.
+- Use a queue for jobs and bounded worker concurrency.
+- Set CPU, memory, disk, and process limits.
+- Use unique working directories per job.
+- Track job ID, input, output, FFmpeg version, settings, duration, and exit status.
+- Capture stderr and structured progress.
+- Validate outputs before publishing them.
+- Make jobs retry-safe and avoid overwriting completed outputs.
+- Clean temporary files with a controlled retention policy.
+
+### 19.3 Security considerations
+
+- Do not pass untrusted user input directly into a shell command.
+- Use argument arrays with process APIs instead of building shell command strings.
+- Restrict input protocols where users can submit media URLs; otherwise, an upload feature may become an SSRF or internal-network access path.
+- Restrict filesystem access and run workers with least privilege.
+- Apply CPU, memory, disk, process, and execution-time limits.
+- Keep FFmpeg updated and monitor security advisories.
+- Avoid exposing credentials in command-line arguments or logs.
+- Validate file size, duration, stream count, and expected media types.
+- Consider sandboxing untrusted media processing.
+
+## 20. Performance and Capacity Planning
+
+### 20.1 Main factors affecting performance
+
+- Codec and encoder implementation.
+- Resolution, frame rate, bit depth, and chroma format.
+- Encoder preset and quality target.
+- Number of simultaneous jobs.
+- CPU core count and clock speed.
+- Hardware encoder capacity and session limits.
+- Memory bandwidth and GPU memory.
+- Storage read/write throughput.
+- Network throughput for remote inputs and outputs.
+- Filter complexity and frame transfers.
+
+### 20.2 Measure a job
+
+```bash
+/usr/bin/time -v ffmpeg -i input.mp4 \
+  -c:v libx264 -preset medium -crf 23 \
+  -c:a aac output.mp4
+```
+
+Use FFmpeg's `-benchmark` option for additional processing statistics.
+
+### 20.3 Monitor Linux resources
+
+```bash
+top
+htop
+pidstat -p ALL 1
+iostat -xz 1
+free -h
+df -h
+```
+
+For GPU workloads, use the vendor's monitoring tools, such as `nvidia-smi` for NVIDIA devices.
+
+### 20.4 Concurrency
+
+Do not set worker concurrency equal to CPU core count without measurement. Different codecs and presets have different resource profiles. Benchmark representative files and leave capacity for the operating system, storage, network, and other services.
+
+## 21. Troubleshooting
+
+### 21.1 Unknown encoder
+
+Error example:
+
+```text
+Unknown encoder 'libx264'
+```
+
+Check:
+
+```bash
+ffmpeg -encoders | grep libx264
+ffmpeg -buildconf
+```
+
+The installed build may not include the encoder. Install a build that includes the required feature and is appropriate for your licensing and distribution requirements.
+
+### 21.2 Unsupported pixel format
+
+Inspect source:
+
+```bash
+ffprobe -v error -select_streams v:0 \
+  -show_entries stream=pix_fmt \
+  -of default=nw=1 input.mp4
+```
+
+Try a widely supported output format when appropriate:
+
+```bash
+-pix_fmt yuv420p
+```
+
+This may reduce bit depth or chroma detail, so do not apply it blindly to high-bit-depth workflows.
+
+### 21.3 Audio and video out of sync
+
+Inspect stream start times and durations:
+
+```bash
+ffprobe -v error -show_streams -show_format -of json input.mp4
+```
+
+Check timestamps, variable frame rate, source capture issues, and stream offsets before applying timestamp correction.
+
+### 21.4 Output file is too large
+
+Possible actions:
+
+- Increase CRF modestly.
+- Use a slower preset if encoding time permits.
+- Reduce resolution or frame rate when acceptable.
+- Reduce audio bitrate or channel count where appropriate.
+- Use a more efficient codec only if target devices support it.
+
+### 21.5 Encoding is too slow
+
+- Use a faster preset.
+- Reduce resolution or filter complexity.
+- Benchmark a hardware encoder.
+- Check whether the workload is CPU-, GPU-, storage-, or network-bound.
+- Reduce excessive concurrent jobs.
+- Check for unnecessary decode/encode cycles.
+
+### 21.6 HLS playback fails
+
+Check:
+
+- Master and media playlist URLs.
+- Segment files exist and return successful HTTP responses.
+- MIME types are appropriate.
+- CORS headers are correct for cross-origin playback.
+- Playlist paths resolve correctly from the player.
+- Segment timestamps and codec compatibility.
+- CDN caching behavior and live playlist freshness.
+- Keyframe alignment across ABR renditions.
+
+### 21.7 Permission denied
+
+Check destination directory ownership, mount permissions, service account permissions, and access to hardware devices.
+
+### 21.8 Inspect verbose logs
+
+```bash
+ffmpeg -loglevel verbose -i input.mp4 output.mp4
+```
+
+Use `-loglevel debug` only when needed; debug logs can be very large and may contain sensitive paths or URLs.
+
+## 22. Production Operations Checklist
+
+### Media correctness
+
+- [ ] Inspect every new input with FFprobe.
+- [ ] Confirm expected video, audio, and subtitle streams.
+- [ ] Select codecs and containers based on target players.
+- [ ] Define resolution, frame rate, bitrate or quality targets.
+- [ ] Validate output duration and stream metadata.
+- [ ] Test representative outputs on real target devices.
+
+### Reliability
+
+- [ ] Use a queue and bounded worker concurrency.
+- [ ] Use unique job directories and temporary outputs.
+- [ ] Record exit codes and processing logs.
+- [ ] Retry only jobs that are safe to retry.
+- [ ] Verify outputs before publication.
+- [ ] Monitor disk capacity and clean temporary data.
+
+### Security
+
+- [ ] Run workers with least privilege.
+- [ ] Restrict protocols and remote URL access.
+- [ ] Avoid shell interpolation of untrusted input.
+- [ ] Apply resource and time limits.
+- [ ] Protect credentials and stream keys.
+- [ ] Keep FFmpeg and system libraries patched.
+
+### Streaming
+
+- [ ] Align keyframes and segment boundaries.
+- [ ] Validate playlists and segments.
+- [ ] Configure correct HTTP MIME types and CORS.
+- [ ] Test origin and CDN behavior.
+- [ ] Monitor ingest, segment generation, and playback errors.
+- [ ] Test failover and restart behavior.
+
+## 23. Practical Labs and Projects
+
+Complete these in order. Use media files that you own or are authorized to process.
+
+### Lab 1 - Install and inspect
+
+- Install FFmpeg and FFprobe.
+- Record version and build configuration.
+- Inspect one MP4 and one MKV file.
+- Save stream details as JSON.
+
+### Lab 2 - Convert and remux
+
+- Remux MP4 to MKV.
+- Convert a source to H.264/AAC MP4.
+- Compare processing time and output size.
+- Explain when stream copy is possible.
+
+### Lab 3 - Compression benchmark
+
+- Encode one sample using CRF 18, 23, and 28.
+- Compare size, quality, and encoding time.
+- Repeat with two x264 presets.
+- Document a suitable profile for your use case.
+
+### Lab 4 - Resolution ladder
+
+- Generate 1080p, 720p, 480p, and 360p outputs.
+- Preserve aspect ratio.
+- Inspect output resolution and bitrate.
+- Test playback on different devices.
+
+### Lab 5 - Audio processing
+
+- Extract audio from video.
+- Convert WAV to AAC and Opus.
+- Normalize loudness.
+- Compare file size and playback.
+
+### Lab 6 - Thumbnail service
+
+- Build a Bash script that scans a directory.
+- Generate a thumbnail at a configurable timestamp.
+- Log failed inputs.
+- Avoid overwriting existing thumbnails unintentionally.
+
+### Lab 7 - HLS VOD
+
+- Package a video into HLS.
+- Serve it using Nginx or another HTTP server.
+- Verify playlist and segment responses.
+- Test with a compatible HLS player.
+
+### Lab 8 - Live stream recording
+
+- Read an authorized RTSP or test stream.
+- Record to MKV or MPEG-TS.
+- Test reconnect and restart behavior.
+- Monitor disk usage and output integrity.
+
+### Lab 9 - Hardware acceleration
+
+- Check available hardware acceleration.
+- Compare software and hardware encoding.
+- Measure CPU use, throughput, and output quality.
+- Record driver and FFmpeg versions.
+
+### Lab 10 - Production worker
+
+- Create a small job queue or directory-based worker.
+- Probe inputs before processing.
+- Transcode to a defined output profile.
+- Validate outputs and publish only successful results.
+- Add logs, resource limits, and cleanup.
+
+### Lab 11 - Adaptive bitrate packaging
+
+- Generate at least three aligned video renditions.
+- Create a master playlist.
+- Validate rendition switching in a compatible player.
+- Check segment boundaries and audio synchronization.
+
+### Lab 12 - Monitoring and operations
+
+- Track job duration, success/failure count, queue depth, and output size.
+- Monitor CPU, memory, GPU, disk, and network usage.
+- Alert on failed jobs and low disk space.
+- Document a recovery procedure for interrupted jobs.
+
+## 24. Recommended Learning Sequence
+
+1. Understand containers, codecs, streams, bitrate, frame rate, and resolution.
+2. Learn FFmpeg command syntax and FFprobe inspection.
+3. Practise remuxing, conversion, and stream mapping.
+4. Learn H.264, H.265, AV1, AAC, Opus, and quality/bitrate controls.
+5. Learn scaling, cropping, trimming, overlays, and audio filters.
+6. Learn network inputs, RTSP, RTMP, UDP, and stream recording.
+7. Learn HLS and MPEG-DASH packaging.
+8. Learn hardware acceleration and performance benchmarking.
+9. Automate jobs using Bash or an application language.
+10. Build a monitored, secure media-processing pipeline.
+
+## 25. Official Documentation and References
+
+- [FFmpeg official website](https://ffmpeg.org/)
+- [FFmpeg documentation](https://ffmpeg.org/documentation.html)
+- [FFmpeg command-line documentation](https://ffmpeg.org/ffmpeg.html)
+- [FFprobe documentation](https://ffmpeg.org/ffprobe.html)
+- [FFplay documentation](https://ffmpeg.org/ffplay.html)
+- [FFmpeg filters documentation](https://ffmpeg.org/ffmpeg-filters.html)
+- [FFmpeg formats documentation](https://ffmpeg.org/ffmpeg-formats.html)
+- [FFmpeg protocols documentation](https://ffmpeg.org/ffmpeg-protocols.html)
+- [FFmpeg codecs documentation](https://ffmpeg.org/ffmpeg-codecs.html)
+- [FFmpeg hardware acceleration documentation](https://ffmpeg.org/ffmpeg.html#Hardware-acceleration)
+- [HLS specification - RFC 8216](https://www.rfc-editor.org/rfc/rfc8216)
+- [MPEG-DASH information - DASH-IF](https://dashif.org/)
+
+---
+
+## Final Mastery Checklist
+
+- [ ] I can inspect media files using FFprobe.
+- [ ] I understand containers, codecs, streams, and timestamps.
+- [ ] I can remux without re-encoding when compatible.
+- [ ] I can encode H.264, H.265, and at least one modern alternative.
+- [ ] I can tune CRF, bitrate, and presets.
+- [ ] I can resize, crop, trim, rotate, and add overlays.
+- [ ] I can extract, convert, and normalize audio.
+- [ ] I can select and map multiple streams.
+- [ ] I can generate thumbnails and contact sheets.
+- [ ] I can record authorized RTSP and network streams.
+- [ ] I can package HLS and understand DASH.
+- [ ] I can test hardware acceleration.
+- [ ] I can automate batch processing safely.
+- [ ] I can monitor performance and troubleshoot failed jobs.
+- [ ] I can design a secure, reliable media-processing worker.

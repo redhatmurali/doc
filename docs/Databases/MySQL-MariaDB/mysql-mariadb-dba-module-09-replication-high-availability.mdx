@@ -1,0 +1,2060 @@
+---
+title: Module 09 – Replication and High Availability
+description: Practical MySQL and MariaDB DBA guide to source-replica replication, GTID, replication filters, multi-source and delayed replication, parallel apply, Group Replication, InnoDB Cluster, Galera, quorum, failover and HA architecture.
+sidebar_position: 9
+---
+
+# Module 09 – Replication and High Availability
+
+## Module objectives
+
+This module explains how MySQL and MariaDB replicate database changes and how high-availability architectures reduce service interruption.
+
+After completing this module, you should be able to:
+
+- Explain replication fundamentals and source/replica architecture.
+- Configure and monitor asynchronous and semisynchronous replication.
+- Understand GTID-based replication.
+- Explain binary-log and relay-log processing.
+- Apply replication filters safely.
+- Understand multi-source, delayed and parallel replication.
+- Monitor replication lag and diagnose replica failures.
+- Resynchronize replicas using supported methods.
+- Understand MySQL Group Replication and InnoDB Cluster.
+- Understand InnoDB ReplicaSet and MySQL Router.
+- Explain MariaDB Galera Cluster architecture.
+- Understand primary and non-primary components, quorum and split-brain prevention.
+- Plan controlled failover and recovery.
+- Design a high-availability architecture for production workloads.
+
+> **Important product distinction:** MySQL Group Replication, MySQL InnoDB Cluster and MariaDB Galera Cluster are different technologies. Their configuration, membership, quorum, recovery and administration procedures are not interchangeable.
+
+> **Replication is not a backup.** Accidental deletion, incorrect updates and application bugs can be replicated. Maintain independent, protected and tested backups.
+
+> **Version note:** MySQL and MariaDB differ in GTID implementation, replication terminology, defaults, commands, parallel apply, semi-synchronous behavior and cluster tooling. Validate every command against the exact server release.
+
+# 1. Replication Fundamentals
+
+## 1.1 What is database replication?
+
+Replication copies database changes from one database server to another. It is commonly used for:
+- Read scaling.
+- High availability.
+- Disaster recovery.
+- Reporting and analytics.
+- Geographic distribution.
+- Maintenance and migration.
+- Backup offloading.
+
+In traditional replication, one server acts as the source and another as a replica.
+
+## 1.2 Basic replication flow
+
+```text
++-----------------------+
+| Source Database       |
+| Application Writes    |
+| Binary Log            |
++-----------+-----------+
+            |
+       Log Events
+            |
++-----------v-----------+
+| Replica Receiver      |
+| I/O / Receiver Thread |
++-----------+-----------+
+            |
+       Relay Logs
+            |
++-----------v-----------+
+| Replica Applier       |
+| SQL / Worker Threads  |
++-----------+-----------+
+            |
++-----------v-----------+
+| Replica Database      |
++-----------------------+
+```
+
+The exact internal thread names differ between MySQL and MariaDB versions.
+
+## 1.3 Replication does not mean identical servers automatically
+
+A healthy replication design must account for:
+- Matching schema and compatible data types.
+- Compatible server versions.
+- Consistent replication configuration.
+- Unique server identifiers.
+- Correct GTID or file/position metadata.
+- Application write routing.
+- Replication filters.
+- DDL and operational changes.
+- Replication lag.
+- Failure and resynchronization procedures.
+
+## 1.4 Common replication topologies
+
+### Primary-source with one replica
+
+```text
+Source
+  |
+  +---- Replica 1
+```
+
+### One source with multiple replicas
+
+```text
+             +---- Replica 1
+Source ------+---- Replica 2
+             +---- Replica 3
+```
+
+### Cascading replication
+
+```text
+Source
+  |
+  +---- Replica A
+          |
+          +---- Replica B
+```
+
+Cascading topologies require careful configuration and can increase recovery complexity.
+
+### Multi-source replication
+
+```text
+Source A ----+
+             |
+Source B ----+---- Consolidation Replica
+             |
+Source C ----+
+```
+
+Multi-source replication requires careful schema and conflict planning.
+
+## 1.5 Replication terminology
+
+| Term | Meaning |
+|---|---|
+| Source | Server that provides changes |
+| Replica | Server that receives and applies changes |
+| Binary log | Source event stream |
+| Relay log | Replica's received event stream |
+| Receiver thread | Retrieves events from source |
+| Applier thread | Applies events on replica |
+| GTID | Identifier for a replicated transaction |
+| Replication lag | Delay between source commit and replica apply |
+
+# 2. Source and Replica Architecture
+
+## 2.1 Source server requirements
+
+A source commonly requires:
+- Binary logging enabled.
+- Unique `server_id`.
+- Appropriate binary-log format.
+- Replication account.
+- Network access from replicas.
+- Sufficient binary-log retention.
+- Monitoring and backup coverage.
+
+Example MySQL/MariaDB configuration pattern:
+
+```ini
+[mysqld]
+server-id = 101
+log_bin = mysql-bin
+binlog_format = ROW
+```
+
+Check exact defaults and supported values for the release.
+
+## 2.2 Replica server requirements
+
+A replica commonly requires:
+- Unique `server_id`.
+- Network access to source.
+- Replication credentials.
+- Relay-log storage.
+- Source connection configuration.
+- Correct GTID or file/position starting point.
+- Compatible schema and data baseline.
+
+Example:
+
+```ini
+[mysqld]
+server-id = 102
+relay_log = replica-relay-bin
+read_only = ON
+```
+
+`read_only` is not a complete write-protection mechanism. Privileged users and internal operations may still write. Where supported, evaluate `super_read_only` and application access controls.
+
+## 2.3 Replication account
+
+Create a dedicated account on the source:
+
+```sql
+CREATE USER 'repl_user'@'10.0.0.%'
+IDENTIFIED BY 'REPLACE_WITH_STRONG_SECRET';
+
+GRANT REPLICATION SLAVE ON *.*
+TO 'repl_user'@'10.0.0.%';
+```
+
+The privilege name and syntax are retained in some MySQL/MariaDB releases for compatibility even where the server uses source/replica terminology. Check the exact release.
+
+Use the narrowest host scope possible, TLS where appropriate, and a protected secret-management method. Do not use the example password.
+
+## 2.4 Network connectivity
+
+Check:
+- Source host and port.
+- Firewall rules.
+- Routing.
+- DNS resolution.
+- TLS certificates.
+- Authentication.
+- Network stability.
+
+Example:
+
+```bash
+nc -vz source-db.example.internal 3306
+```
+
+Do not expose database ports publicly without a deliberate security architecture.
+
+## 2.5 Verify server identity
+
+```sql
+SHOW VARIABLES LIKE 'server_id';
+SHOW VARIABLES LIKE 'log_bin';
+SHOW VARIABLES LIKE 'read_only';
+```
+
+Every server in a traditional replication topology needs an appropriate unique identity.
+
+# 3. Asynchronous Replication
+
+## 3.1 Overview
+
+Asynchronous replication allows the source to commit transactions without waiting for a replica to confirm receipt or application.
+
+The replica receives and applies events independently.
+
+## 3.2 Advantages
+
+- Low source commit latency.
+- Straightforward architecture.
+- Supports read replicas.
+- Suitable for many reporting and recovery designs.
+
+## 3.3 Risks
+
+- A source failure can occur before a replica receives recent transactions.
+- Replica lag can expose stale reads.
+- Promotion can lose transactions that were not replicated.
+- A replica may have received events but not yet applied them.
+
+## 3.4 Data flow
+
+```text
+Client COMMIT
+     |
+Source commits
+     |
+Source sends events
+     |
+Replica receives events
+     |
+Replica applies events
+```
+
+## 3.5 Monitor replication state
+
+MySQL and supported MariaDB versions:
+
+```sql
+SHOW REPLICA STATUS\G
+```
+
+Older releases may use:
+
+```sql
+SHOW SLAVE STATUS\G
+```
+
+Review receiver and applier health, errors, positions and GTID state. Do not rely on one lag field.
+
+## 3.6 When asynchronous replication is appropriate
+
+- Read scaling where stale reads are acceptable.
+- Reporting workloads.
+- Geographic replicas.
+- Recovery copies where some data-loss exposure is accepted.
+- Architectures with independent backups and tested promotion procedures.
+
+# 4. Semisynchronous Replication
+
+## 4.1 Overview
+
+Semisynchronous replication adds an acknowledgement step to source commit processing. The source waits for an acknowledgement from at least the configured number of replicas, subject to the implementation and timeout behavior.
+
+The acknowledgement generally confirms receipt and logging of the transaction by the replica, not necessarily that it has been applied to the replica's data tables.
+
+## 4.2 Benefits
+
+- Can reduce the window in which a committed transaction exists only on the source.
+- Provides stronger receipt acknowledgement than asynchronous replication.
+- Can improve failover data safety when correctly configured.
+
+## 4.3 Limitations
+
+- Adds commit latency.
+- Does not guarantee zero data loss in every failure scenario.
+- Acknowledgement and timeout behavior are version-specific.
+- Replica application can still lag.
+- Network and replica availability affect source behavior.
+
+## 4.4 MySQL semisynchronous replication
+
+MySQL commonly implements semisynchronous replication through plugins/components, depending on version.
+
+Inspect installed plugins:
+
+```sql
+SHOW PLUGINS;
+```
+
+Inspect variables:
+
+```sql
+SHOW VARIABLES LIKE 'rpl_semi_sync%';
+```
+
+Variable names and plugin/component installation differ across releases.
+
+## 4.5 MariaDB semisynchronous replication
+
+MariaDB has its own semisynchronous replication plugin and configuration behavior. Do not copy MySQL plugin installation instructions directly into MariaDB.
+
+Check:
+
+```sql
+SHOW PLUGINS;
+SHOW VARIABLES LIKE 'rpl_semi_sync%';
+```
+
+Use the MariaDB documentation for the exact release.
+
+## 4.6 Operational considerations
+
+- Confirm how many acknowledgements are required.
+- Understand timeout behavior.
+- Monitor status and wait counters.
+- Test replica outage behavior.
+- Test source failure and promotion.
+- Do not describe semisynchronous replication as a backup or absolute zero-loss guarantee.
+
+# 5. GTID-Based Replication
+
+## 5.1 What is GTID?
+
+A Global Transaction Identifier (GTID) identifies a transaction in a replication topology. GTID-based replication can simplify positioning and replica provisioning compared with manual file/position management.
+
+## 5.2 Benefits
+
+- Transaction identity independent of a single log filename/position.
+- Simplified replica positioning in supported workflows.
+- Easier tracking of executed transactions.
+- Useful for failover and replica provisioning.
+
+## 5.3 MySQL GTID
+
+MySQL GTIDs commonly use a source UUID and transaction sequence number.
+
+Example shape:
+
+```text
+aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee:12345
+```
+
+Inspect:
+
+```sql
+SHOW VARIABLES LIKE 'gtid_mode';
+SHOW VARIABLES LIKE 'enforce_gtid_consistency';
+SELECT @@GLOBAL.gtid_executed;
+```
+
+MySQL GTID configuration and transitions must follow version-specific procedures.
+
+## 5.4 MariaDB GTID
+
+MariaDB uses a different GTID model, commonly represented with domain ID, server ID and sequence number.
+
+Example shape:
+
+```text
+0-101-12345
+```
+
+Inspect:
+
+```sql
+SHOW VARIABLES LIKE 'gtid_strict_mode';
+SHOW VARIABLES LIKE 'gtid_domain_id';
+SELECT @@GLOBAL.gtid_current_pos;
+```
+
+Variable availability and meaning depend on MariaDB release.
+
+## 5.5 MySQL and MariaDB GTID are not interchangeable
+
+Do not assume:
+- The syntax is the same.
+- GTID state can be copied between products.
+- Replication can be switched between MySQL and MariaDB without migration planning.
+- The same failover commands apply.
+
+## 5.6 GTID operational practices
+
+- Enable GTID before building a new topology when appropriate.
+- Follow documented transition steps for existing deployments.
+- Record executed and retrieved transaction state.
+- Avoid manually editing GTID metadata.
+- Test failover and re-provisioning.
+- Keep source and replica configuration consistent.
+
+# 6. Binary Log Replication
+
+## 6.1 How binary-log replication works
+
+The source writes events to its binary log. A replica connects to the source, requests events and stores them in relay logs before applying them.
+
+## 6.2 Source binary-log configuration
+
+Example:
+
+```ini
+[mysqld]
+server-id = 101
+log_bin = mysql-bin
+binlog_format = ROW
+```
+
+The format should be selected according to workload, compatibility and product/version guidance.
+
+## 6.3 Inspect source logs
+
+```sql
+SHOW BINARY LOGS;
+SHOW VARIABLES LIKE 'log_bin_basename';
+SHOW VARIABLES LIKE 'binlog_format';
+```
+
+## 6.4 File and position replication
+
+Traditional replication can use a source binary-log filename and position.
+
+Capture the source status using the supported command for the release. Do not run an arbitrary position from an unrelated backup.
+
+## 6.5 Configure a replica
+
+A simplified MySQL-style example:
+
+```sql
+CHANGE REPLICATION SOURCE TO
+  SOURCE_HOST = 'source-db.example.internal',
+  SOURCE_PORT = 3306,
+  SOURCE_USER = 'repl_user',
+  SOURCE_PASSWORD = 'REPLACE_WITH_SECRET',
+  SOURCE_LOG_FILE = 'mysql-bin.000010',
+  SOURCE_LOG_POS = 12345;
+```
+
+Then start replication:
+
+```sql
+START REPLICA;
+```
+
+This example is illustrative. Use a protected credential method and the exact syntax for the installed version. MariaDB and older MySQL versions may use different command names and options.
+
+## 6.6 Verify
+
+```sql
+SHOW REPLICA STATUS\G
+```
+
+Check connection state, applier state, errors and coordinates.
+
+## 6.7 GTID auto-position
+
+MySQL GTID-based configuration commonly uses auto-positioning, while MariaDB uses its own GTID options and state. Follow the matching product manual rather than combining command examples.
+
+# 7. Relay Log Processing
+
+## 7.1 Relay-log purpose
+
+Relay logs store events fetched from the source before the replica applies them.
+
+## 7.2 Receiver and applier
+
+```text
+Source Binary Log
+       |
+       v
+Receiver / I/O Thread
+       |
+       v
+Replica Relay Log
+       |
+       v
+Applier / SQL Worker(s)
+       |
+       v
+Replica Tables
+```
+
+## 7.3 Inspect relay-log configuration
+
+```sql
+SHOW VARIABLES LIKE 'relay_log%';
+SHOW VARIABLES LIKE 'relay_log_index';
+SHOW VARIABLES LIKE 'relay_log_purge';
+```
+
+## 7.4 Inspect status
+
+```sql
+SHOW REPLICA STATUS\G
+```
+
+Look for:
+- Receiver/I/O thread status.
+- Applier/SQL thread status.
+- Retrieved source coordinates.
+- Executed source coordinates.
+- Last I/O error.
+- Last SQL error.
+- Relay-log file and position.
+- GTID state.
+
+## 7.5 Relay-log growth
+
+If the receiver continues downloading events while the applier cannot keep up, relay logs can grow.
+
+Potential causes:
+- Slow replica storage.
+- Long-running transactions.
+- SQL errors.
+- DDL blocking.
+- Insufficient worker capacity.
+- Network recovery bursts.
+
+## 7.6 Relay-log recovery
+
+Relay-log recovery behavior is controlled by server settings and replication metadata. Understand the exact release semantics before changing recovery options or restarting a replica.
+
+Never remove relay-log files manually as a routine fix.
+
+# 8. Replication Filters
+
+## 8.1 What are replication filters?
+
+Replication filters control which databases, tables or events are replicated or applied, depending on product and configuration.
+
+## 8.2 Common filter concepts
+
+Examples include:
+- Replicate selected databases.
+- Ignore selected databases.
+- Replicate selected tables.
+- Ignore selected tables.
+- Filter by database or table rules.
+
+## 8.3 MySQL filter variables
+
+Examples of MySQL filter variables include:
+
+```ini
+replicate_do_db = reporting
+replicate_ignore_db = scratch
+replicate_do_table = reporting.daily_summary
+replicate_ignore_table = reporting.debug_events
+```
+
+Exact support and behavior depend on release and replication mode.
+
+## 8.4 MariaDB filter variables
+
+MariaDB supports replication filter variables, but names, evaluation behavior and configuration details must be verified for the exact release.
+
+Inspect:
+
+```sql
+SHOW VARIABLES LIKE 'replicate%';
+```
+
+## 8.5 Statement-based versus row-based filter behavior
+
+Database-level filters can behave differently depending on the binary-log format. For example, statement-based database filtering can depend on the default database selected by the statement, while row-based filtering evaluates affected table events.
+
+Test filters with the actual application statements and server release.
+
+## 8.6 Risks
+
+- Required tables may be excluded.
+- Foreign-key relationships may become incomplete.
+- DDL and DML may be filtered differently.
+- Database-level rules can surprise administrators.
+- Replication filters can make a replica unsuitable for promotion.
+
+## 8.7 DBA best practices
+
+- Document every filter.
+- Test DDL and DML.
+- Verify row-based and statement-based behavior.
+- Avoid filters on replicas intended as full failover candidates unless the design explicitly permits it.
+- Keep application and schema ownership clear.
+
+# 9. Multi-Source Replication
+
+## 9.1 Overview
+
+Multi-source replication allows one replica to receive changes from multiple sources using separate replication channels or equivalent product-specific mechanisms.
+
+## 9.2 Architecture
+
+```text
+Source A ---- Channel A ----+
+                            |
+Source B ---- Channel B ----+---- Consolidation Replica
+                            |
+Source C ---- Channel C ----+
+```
+
+## 9.3 Use cases
+
+- Consolidated reporting.
+- Data aggregation.
+- Migration staging.
+- Combining independent datasets.
+- Centralized analytics.
+
+## 9.4 Risks
+
+- Key collisions.
+- Schema conflicts.
+- Conflicting writes.
+- Channel-specific failures.
+- Complex GTID and recovery management.
+- Increased operational overhead.
+
+## 9.5 MySQL and MariaDB differences
+
+Both products have multi-source capabilities in supported versions, but channel syntax, GTID behavior and management differ.
+
+Inspect replication status and channel details using the release-specific commands.
+
+## 9.6 Design practices
+
+- Keep source schemas isolated or deliberately namespaced.
+- Avoid overlapping write ownership.
+- Define conflict prevention.
+- Monitor every channel independently.
+- Document channel-specific recovery positions.
+- Test source outage and channel restart.
+
+# 10. Delayed Replication
+
+## 10.1 Overview
+
+A delayed replica intentionally waits before applying received transactions. It can provide a recovery window for some accidental changes.
+
+## 10.2 Example
+
+If a replica is configured with a delay of one hour, it attempts to apply transactions after the configured delay interval.
+
+## 10.3 MySQL configuration concept
+
+MySQL supports a replica delay option in supported versions, commonly configured through replication source settings.
+
+Illustrative syntax:
+
+```sql
+CHANGE REPLICATION SOURCE TO
+  SOURCE_DELAY = 3600;
+```
+
+Use the complete command and exact syntax from the installed release.
+
+## 10.4 MariaDB configuration concept
+
+MariaDB has its own delayed replication option and syntax. Verify the version-specific command and status output.
+
+## 10.5 Benefits
+
+- Provides time to detect some accidental changes.
+- Can help recover from a mistaken DDL or DML operation.
+- Offers an additional recovery layer.
+
+## 10.6 Limitations
+
+- Does not replace backups.
+- Does not protect against every corruption or security incident.
+- Recovery may require stopping the applier at the correct event.
+- The delay must be long enough to detect the incident.
+- Delayed replica storage and replication health still need monitoring.
+
+# 11. Parallel Replication
+
+## 11.1 Overview
+
+Parallel replication applies independent transactions using multiple workers to improve replica throughput.
+
+## 11.2 Why parallel apply matters
+
+A replica can receive transactions quickly but apply them slowly. Parallel workers can reduce apply lag when transactions can be safely scheduled concurrently.
+
+## 11.3 MySQL parallel replication
+
+MySQL supports parallel applier workers and scheduling modes whose configuration and behavior depend on version.
+
+Inspect:
+
+```sql
+SHOW VARIABLES LIKE 'replica_parallel%';
+SHOW VARIABLES LIKE 'slave_parallel%';
+```
+
+Variable names have changed across releases.
+
+## 11.4 MariaDB parallel replication
+
+MariaDB has its own parallel replication implementation and settings, including domain and scheduling behavior.
+
+Inspect:
+
+```sql
+SHOW VARIABLES LIKE 'slave_parallel%';
+SHOW VARIABLES LIKE 'replica_parallel%';
+```
+
+Not all variables will exist in every release.
+
+## 11.5 Factors affecting parallelism
+
+- Transaction dependency.
+- Commit order.
+- Source workload patterns.
+- Replication metadata.
+- Worker count.
+- CPU and storage throughput.
+- Large transactions.
+- DDL and metadata locks.
+
+## 11.6 Tuning approach
+
+1. Measure current apply throughput.
+2. Identify whether the bottleneck is CPU, I/O, lock contention or dependencies.
+3. Review worker utilization.
+4. Change one setting at a time.
+5. Monitor lag and errors.
+6. Test consistency and failover.
+7. Document the chosen configuration.
+
+More workers do not always improve throughput.
+
+# 12. Replication Lag Monitoring
+
+## 12.1 What is replication lag?
+
+Replication lag is the delay between a transaction being committed on the source and being applied on the replica.
+
+## 12.2 Causes
+
+- Network delay.
+- Replica CPU saturation.
+- Slow disk I/O.
+- Large transactions.
+- Long-running queries or locks.
+- DDL operations.
+- Insufficient parallelism.
+- Replica SQL errors.
+- Source event bursts.
+
+## 12.3 Inspect status
+
+```sql
+SHOW REPLICA STATUS\G
+```
+
+Review:
+- Receiver status.
+- Applier status.
+- Retrieved and executed coordinates.
+- Last error.
+- Lag field where meaningful.
+- GTID state.
+
+## 12.4 Why a lag field can be misleading
+
+A lag field may be zero or unavailable while:
+- The receiver is disconnected.
+- The replica has not received new events.
+- The source is idle.
+- The replica has an error.
+- Clock differences affect time-based reporting.
+
+Use multiple indicators.
+
+## 12.5 Monitor coordinates and GTID
+
+Compare source and replica coordinates or GTID states using product-specific tools. Do not compare raw GTID strings between MySQL and MariaDB.
+
+## 12.6 Monitoring metrics
+
+Track:
+- Receiver connected/disconnected.
+- Applier running/stopped.
+- Seconds or time delay where reliable.
+- Retrieved versus executed positions.
+- Relay-log size.
+- Error counts.
+- Apply throughput.
+- Source and replica disk latency.
+- Worker utilization.
+
+## 12.7 Alerting
+
+Create alerts for:
+- Receiver or applier stopped.
+- Replication errors.
+- Lag above service objective.
+- Relay-log filesystem growth.
+- Missing source log.
+- GTID inconsistency.
+- Sustained apply throughput below source write rate.
+
+# 13. Replica Failure Troubleshooting
+
+## 13.1 Start with status
+
+```sql
+SHOW REPLICA STATUS\G
+```
+
+Capture complete output before changing replication state.
+
+## 13.2 Receiver/I/O connection failure
+
+Possible causes:
+- Network failure.
+- DNS issue.
+- Firewall block.
+- Wrong source address or port.
+- Invalid credentials.
+- TLS mismatch.
+- Source unavailable.
+- Required source log no longer available.
+
+Checks:
+
+```bash
+nc -vz source-db.example.internal 3306
+```
+
+Review source and replica error logs.
+
+## 13.3 Applier/SQL thread failure
+
+Possible causes:
+- Duplicate key.
+- Missing table.
+- Schema mismatch.
+- Data inconsistency.
+- Unsupported statement.
+- DDL conflict.
+- Constraint violation.
+
+Inspect the last SQL error and identify the exact failed event before acting.
+
+## 13.4 Duplicate-key errors
+
+Do not immediately skip the event. Determine:
+- Whether local writes occurred on the replica.
+- Whether the row already exists.
+- Whether the source and replica diverged.
+- Whether the table was restored inconsistently.
+
+Repair data using a controlled, documented method.
+
+## 13.5 Missing source binary log
+
+If the source has purged a log still required by the replica:
+- Check archived binary logs.
+- Check backup and GTID metadata.
+- Determine whether the missing events can be restored.
+- If not, rebuild the replica from a current consistent backup.
+
+Do not invent a new starting position.
+
+## 13.6 Replication stopped after DDL
+
+Investigate:
+- DDL compatibility.
+- Table definitions.
+- Metadata locks.
+- Filter rules.
+- Server-version differences.
+- Unsupported syntax.
+
+## 13.7 Replica has high lag
+
+Check:
+- CPU.
+- Disk I/O.
+- Network.
+- Large transactions.
+- Worker status.
+- Long-running queries.
+- Lock contention.
+- Relay-log backlog.
+
+## 13.8 Safe troubleshooting workflow
+
+1. Capture status and logs.
+2. Identify receiver or applier failure.
+3. Record coordinates and GTID state.
+4. Check source log availability.
+5. Check network and resources.
+6. Identify the failed transaction or event.
+7. Correct the root cause.
+8. Restart replication using supported commands.
+9. Verify progress and consistency.
+10. Document the incident.
+
+# 14. Replica Resynchronization
+
+## 14.1 What is resynchronization?
+
+Resynchronization brings a replica back to a known consistent state with its source after divergence, data loss or unrecoverable replication failure.
+
+## 14.2 Common methods
+
+- Restore from a fresh physical backup.
+- Restore from a logical backup.
+- Clone using a supported server feature.
+- Rebuild from a replica or backup image.
+- Reconfigure GTID or file/position metadata as part of a documented process.
+
+## 14.3 When a replica should be rebuilt
+
+Consider rebuilding when:
+- Required source binary logs are unavailable.
+- Data divergence is extensive.
+- Replica storage is corrupted.
+- The replication state is unreliable.
+- Manual repair is riskier than a fresh provision.
+
+## 14.4 General resynchronization workflow
+
+```text
+1. Stop or isolate replica
+2. Capture current status and logs
+3. Select a consistent backup
+4. Restore backup to replica
+5. Apply required logs or GTID state
+6. Configure source connection
+7. Start replication
+8. Verify receiver and applier
+9. Validate data consistency
+10. Return replica to service
+```
+
+## 14.5 MySQL clone and provisioning
+
+MySQL versions provide different provisioning options, including cloning capabilities in supported editions/releases. Check source/target compatibility and exact clone prerequisites.
+
+## 14.6 MariaDB provisioning
+
+Use MariaDB-compatible backup or provisioning procedures. Do not assume MySQL Clone Plugin or MySQL Group Replication workflows apply to MariaDB.
+
+## 14.7 Avoid unsafe shortcuts
+
+Do not:
+- Skip unknown transactions without investigation.
+- Delete relay logs manually.
+- Edit GTID state blindly.
+- Copy live data files without a supported method.
+- Promote a divergent replica without data assessment.
+
+# 15. MySQL Group Replication
+
+## 15.1 Overview
+
+MySQL Group Replication is a MySQL technology for building fault-tolerant groups of database servers. It uses group communication and distributed coordination to manage membership and transaction certification.
+
+It is available in supported MySQL releases and is distinct from traditional asynchronous replication.
+
+## 15.2 Operating modes
+
+Group Replication supports:
+- Single-primary mode.
+- Multi-primary mode.
+
+Single-primary mode has one writable primary at a time. Multi-primary mode allows multiple members to accept writes, subject to conflict detection and certification.
+
+## 15.3 Architecture
+
+```text
+              +------------------+
+              | Group Membership |
+              | and Coordination |
+              +--------+---------+
+                       |
+        +--------------+--------------+
+        |              |              |
+   +----v----+    +----v----+    +----v----+
+   | Member A|    | Member B|    | Member C|
+   | Primary |    | Secondary|   | Secondary|
+   +---------+    +---------+    +---------+
+```
+
+## 15.4 Key concepts
+
+- Group membership.
+- Failure detection.
+- Transaction certification.
+- Consistency and ordering.
+- Distributed recovery.
+- Member state.
+- Quorum.
+
+## 15.5 Single-primary mode
+
+One member accepts writes while other members are read-only or secondary. If the primary fails, the group can elect another primary when the remaining group has the required membership and quorum.
+
+## 15.6 Multi-primary mode
+
+Multiple members can accept writes. Conflicting transactions may be rejected during certification. Applications must handle retries and conflict errors.
+
+## 15.7 Requirements and considerations
+
+- Compatible MySQL versions.
+- Correct group communication configuration.
+- Unique server identities.
+- Network reachability among members.
+- Consistent configuration.
+- Appropriate storage and CPU capacity.
+- Monitoring of member state and flow control.
+- Tested recovery and rejoin procedures.
+
+## 15.8 Inspect group status
+
+MySQL commonly exposes Group Replication status through Performance Schema tables, such as:
+
+```sql
+SELECT *
+FROM performance_schema.replication_group_members;
+```
+
+Table columns and availability depend on version.
+
+## 15.9 Group Replication is not a backup
+
+A logical error can propagate to all members. Maintain independent backups and binary-log recovery.
+
+# 16. MySQL InnoDB Cluster
+
+## 16.1 Overview
+
+MySQL InnoDB Cluster is an integrated high-availability solution built around:
+- MySQL Group Replication.
+- MySQL Shell.
+- MySQL Router.
+
+It simplifies cluster provisioning, management and application connectivity.
+
+## 16.2 Components
+
+```text
++---------------------------+
+| Application               |
++-------------+-------------+
+              |
++-------------v-------------+
+| MySQL Router              |
++-------------+-------------+
+              |
++-------------v-------------+
+| InnoDB Cluster            |
+|                           |
+| Member A                  |
+| Member B                  |
+| Member C                  |
+|                           |
+| Group Replication         |
++---------------------------+
+```
+
+## 16.3 MySQL Shell
+
+MySQL Shell provides administrative APIs for creating and managing InnoDB Cluster deployments.
+
+A typical workflow includes:
+1. Configure and validate instances.
+2. Create a cluster.
+3. Add members.
+4. Check cluster status.
+5. Configure Router.
+6. Test failover and application routing.
+
+## 16.4 Example administrative workflow
+
+Illustrative MySQL Shell JavaScript mode:
+
+```javascript
+var cluster = dba.createCluster('prodCluster');
+cluster.addInstance('clusteradmin@db2.example.internal:3306');
+cluster.addInstance('clusteradmin@db3.example.internal:3306');
+cluster.status();
+```
+
+This is a conceptual example. Actual authentication, instance configuration, compatibility checks and options must follow the matching MySQL Shell release documentation.
+
+## 16.5 Cluster status
+
+Use MySQL Shell's cluster status methods and inspect member state, primary role, quorum and recovery status.
+
+## 16.6 Operational considerations
+
+- Maintain an odd number of voting members where practical.
+- Understand quorum behavior.
+- Monitor member availability and recovery.
+- Ensure Router endpoints are configured correctly.
+- Test application reconnection.
+- Keep backups independent.
+- Test upgrades and rolling maintenance.
+
+# 17. MySQL InnoDB ReplicaSet
+
+## 17.1 Overview
+
+MySQL InnoDB ReplicaSet is a MySQL Shell-managed replication topology using asynchronous GTID-based replication. It is designed for simpler source/replica management rather than the automatic group membership and consensus behavior of InnoDB Cluster.
+
+## 17.2 Components
+
+- One primary source.
+- One or more replicas.
+- MySQL Shell administration.
+- Optional MySQL Router for application connectivity.
+
+## 17.3 ReplicaSet versus InnoDB Cluster
+
+| Feature | InnoDB ReplicaSet | InnoDB Cluster |
+|---|---|---|
+| Core replication | Asynchronous GTID replication | Group Replication |
+| Automatic group membership | No equivalent group consensus | Yes |
+| Automatic failover | Not equivalent to Group Replication automatic primary election | Supported in cluster architecture |
+| Typical use | Managed source/replica topology | Integrated HA cluster |
+| Router integration | Supported | Supported |
+
+Exact behavior and management features depend on MySQL Shell release.
+
+## 17.4 Operational workflow
+
+Use MySQL Shell to:
+- Configure instances.
+- Create a ReplicaSet.
+- Add replicas.
+- Monitor status.
+- Perform controlled switchover or failover operations supported by the release.
+
+Do not assume a ReplicaSet has the same failure semantics as InnoDB Cluster.
+
+# 18. MySQL Router
+
+## 18.1 Overview
+
+MySQL Router is a lightweight middleware component that routes application connections to MySQL backends.
+
+In InnoDB Cluster deployments, Router can use cluster metadata to direct connections to appropriate members.
+
+## 18.2 Why use Router?
+
+- Application connection abstraction.
+- Read/write endpoint routing.
+- Primary discovery in supported cluster setups.
+- Reduced need for applications to track individual database members.
+- Support for failover-aware routing.
+
+## 18.3 Architecture
+
+```text
+Application
+    |
+    v
+MySQL Router
+    |
+    +---- Read/Write Endpoint ---- Primary
+    |
+    +---- Read Endpoint ---------- Secondary members
+```
+
+Exact routing modes depend on configuration and cluster metadata.
+
+## 18.4 Router configuration
+
+Router can be bootstrapped using MySQL Shell and configured with routing sections. Use the official version-matched documentation for commands and configuration.
+
+## 18.5 Operational considerations
+
+- Deploy Router redundantly.
+- Monitor Router health.
+- Protect bootstrap credentials.
+- Configure application connection retry behavior.
+- Understand read/write endpoint semantics.
+- Test routing after failover.
+- Do not assume Router itself provides database replication or quorum.
+
+# 19. MariaDB Galera Cluster
+
+## 19.1 Overview
+
+MariaDB Galera Cluster is a synchronous multi-primary cluster solution based on Galera replication technology and the wsrep interface.
+
+It allows multiple nodes to participate in a cluster and coordinate transaction writesets.
+
+## 19.2 Key characteristics
+
+- Synchronous or virtually synchronous replication model.
+- Multi-primary architecture.
+- Certification-based conflict handling.
+- Group communication.
+- Quorum-based primary component.
+- State transfer for joining or recovering nodes.
+
+Exact feature support and behavior depend on MariaDB and Galera versions.
+
+## 19.3 Architecture
+
+```text
+          +----------------------+
+          | Galera Group         |
+          | Membership / Quorum  |
+          +----------+-----------+
+                     |
+       +-------------+-------------+
+       |             |             |
+  +----v----+   +----v----+   +----v----+
+  | Node 1  |   | Node 2  |   | Node 3  |
+  | MariaDB |   | MariaDB |   | MariaDB |
+  +---------+   +---------+   +---------+
+       |             |             |
+       +------ Writesets / Certification
+```
+
+## 19.4 Important terms
+
+- wsrep: Write-set replication interface.
+- Writeset: Transaction changes propagated through the cluster.
+- Certification: Conflict checking before a transaction is committed across the cluster.
+- Primary component: The quorum-backed active cluster component.
+- SST: State Snapshot Transfer.
+- IST: Incremental State Transfer.
+
+## 19.5 Node configuration concepts
+
+A MariaDB Galera configuration commonly includes settings for:
+- `wsrep_on`
+- `wsrep_provider`
+- `wsrep_cluster_name`
+- `wsrep_cluster_address`
+- `wsrep_node_name`
+- `wsrep_node_address`
+- `binlog_format`
+- `default_storage_engine`
+
+The exact required configuration depends on release and provider.
+
+## 19.6 Galera network requirements
+
+Nodes need reliable connectivity for cluster communication and state transfer. Configure the ports and firewall rules required by the specific Galera/MariaDB version and deployment.
+
+Do not open cluster ports to untrusted networks.
+
+## 19.7 Galera limitations and workload design
+
+- Network latency affects transaction performance.
+- Large transactions can increase certification and replication pressure.
+- Conflicting concurrent writes can cause transaction aborts.
+- DDL operations need careful planning.
+- Cluster nodes still require independent backups.
+- Multi-primary does not mean conflict-free writes.
+
+# 20. Galera Cluster Architecture
+
+## 20.1 Write-set replication
+
+A transaction executes locally and its write-set is replicated to the group for certification and ordering.
+
+## 20.2 Certification
+
+The cluster checks whether concurrent transactions conflict. A transaction that fails certification may be rolled back and need application retry.
+
+## 20.3 Virtually synchronous behavior
+
+Galera is commonly described as virtually synchronous: writeset delivery and certification are coordinated across the group, while local application and commit details depend on implementation and configuration.
+
+Do not describe every node as having identical disk state at the exact same instant under every condition.
+
+## 20.4 State Snapshot Transfer (SST)
+
+SST transfers a full state snapshot from a donor to a joining node.
+
+The method and operational impact depend on the configured SST method and version.
+
+## 20.5 Incremental State Transfer (IST)
+
+IST transfers missing writesets when the required history is still available from a donor.
+
+## 20.6 Flow control
+
+Galera can apply flow control when nodes fall behind, slowing writeset delivery to allow lagging nodes to catch up.
+
+Monitor flow-control activity and identify slow nodes.
+
+## 20.7 Galera status variables
+
+Common status variables include:
+
+```sql
+SHOW GLOBAL STATUS LIKE 'wsrep_%';
+```
+
+Useful values may include:
+- `wsrep_cluster_size`
+- `wsrep_cluster_status`
+- `wsrep_connected`
+- `wsrep_ready`
+- `wsrep_local_state_comment`
+- `wsrep_flow_control_paused`
+- `wsrep_local_recv_queue`
+- `wsrep_local_send_queue`
+
+Availability and exact interpretation vary by version.
+
+# 21. Primary and Secondary Components
+
+## 21.1 What is a Galera Primary Component?
+
+The Primary Component is the set of nodes that has quorum and is authorized to operate as the active cluster component.
+
+A non-primary component lacks quorum and should not continue normal cluster writes.
+
+## 21.2 Why quorum matters
+
+Quorum helps prevent two isolated partitions from independently accepting conflicting writes as valid cluster components.
+
+## 21.3 Check component status
+
+```sql
+SHOW GLOBAL STATUS LIKE 'wsrep_cluster_status';
+SHOW GLOBAL STATUS LIKE 'wsrep_cluster_size';
+SHOW GLOBAL STATUS LIKE 'wsrep_ready';
+```
+
+A healthy state commonly reports a primary component, connected node and ready status, but interpret all relevant variables together.
+
+## 21.4 Primary versus non-primary
+
+| State | Meaning |
+|---|---|
+| Primary | Node belongs to the quorum-backed active component |
+| Non-Primary | Node does not belong to a valid primary component |
+| Disconnected | Node has lost cluster connectivity |
+| Donor/Desynced | Node may be transferring state or temporarily operating with altered flow-control participation |
+
+Exact state names depend on provider/version.
+
+## 21.5 Recovery after loss of quorum
+
+Do not independently bootstrap multiple nodes. Identify the most advanced safe node using documented recovery metadata and Galera procedures, then bootstrap one primary component.
+
+Incorrect bootstrap can cause data loss or split-brain.
+
+# 22. Quorum and Split-Brain Prevention
+
+## 22.1 What is quorum?
+
+Quorum is the minimum voting membership required to make a valid cluster decision.
+
+For a simple majority-based group of N voting members, quorum is generally more than half of the votes.
+
+Example with three equal voters:
+- 3 available: quorum.
+- 2 available: quorum.
+- 1 available: no majority quorum.
+
+Actual voting behavior depends on the cluster technology and configuration.
+
+## 22.2 What is split-brain?
+
+Split-brain occurs when isolated groups operate as independent writable authorities for the same logical database, creating conflicting histories.
+
+## 22.3 Prevention techniques
+
+- Use quorum-based membership.
+- Maintain reliable inter-node connectivity.
+- Use an appropriate number and placement of voters.
+- Avoid unsafe forced bootstrap.
+- Fence isolated or failed nodes.
+- Control application write endpoints.
+- Monitor membership changes.
+- Document disaster recovery procedures.
+
+## 22.4 MySQL Group Replication quorum
+
+Group Replication uses group membership and majority decisions. A minority partition cannot continue normal group operations as a valid majority component.
+
+Understand member expulsion, failure detection and rejoin behavior for the configured release.
+
+## 22.5 Galera quorum
+
+Galera maintains a Primary Component. Nodes outside the Primary Component cannot safely act as normal writable cluster members.
+
+Do not force a node into a new primary component without following the documented recovery procedure.
+
+## 22.6 Network partition planning
+
+Test:
+- One-node failure.
+- Network isolation of one member.
+- Loss of multiple members.
+- Data-center partition.
+- Recovery of isolated nodes.
+- Application endpoint behavior.
+
+# 23. Automatic Failover
+
+## 23.1 What is failover?
+
+Failover moves application writes from a failed or unavailable primary to a healthy candidate.
+
+Failover can be:
+- Automatic.
+- Operator-controlled.
+- Orchestrated through cluster tooling.
+- Performed through a documented manual runbook.
+
+## 23.2 Failover requirements
+
+- Healthy candidate.
+- Correct replication state.
+- Required quorum where applicable.
+- Reliable failure detection.
+- Application endpoint redirection.
+- Fencing of the old primary.
+- Data-loss assessment.
+- Tested rollback or recovery plan.
+
+## 23.3 Traditional asynchronous replication failover
+
+Traditional asynchronous replication does not automatically guarantee safe failover. A promotion process must assess:
+- Last source transaction received.
+- Last transaction applied.
+- GTID or coordinate state.
+- Potential missing transactions.
+- Old primary fencing.
+- Replica write readiness.
+
+## 23.4 Group Replication failover
+
+In MySQL Group Replication single-primary mode, the group can elect a new primary when membership and quorum permit.
+
+Applications still need working connection routing and retry behavior. Router or an appropriate proxy can help direct new connections.
+
+## 23.5 Galera failover
+
+Galera can continue operating with the remaining Primary Component when quorum remains. Application routing must stop sending traffic to failed or non-primary nodes.
+
+## 23.6 Failover versus switchover
+
+- Failover: unplanned transition due to failure.
+- Switchover: planned transition with coordinated preparation.
+
+A planned switchover should verify synchronization before changing write ownership.
+
+## 23.7 Fencing
+
+Fencing prevents an old or isolated primary from accepting writes after a new primary is promoted. This is critical in traditional replication and external HA orchestration.
+
+## 23.8 Failback
+
+Returning to the preferred topology after an incident requires:
+- Rebuilding or rejoining the former primary.
+- Validating consistency.
+- Confirming replication health.
+- Planning a controlled switchover.
+- Avoiding simultaneous independent writers.
+
+# 24. High Availability Architecture
+
+## 24.1 What is high availability?
+
+High availability (HA) is a system design that reduces service interruption through redundancy, health detection, recovery and controlled traffic routing.
+
+HA is not achieved by adding a replica alone.
+
+## 24.2 HA design layers
+
+```text
++------------------------------------+
+| Application Retry / Connection Pool|
++------------------+-----------------+
+                   |
++------------------v-----------------+
+| Router / Proxy / Load Balancer     |
++------------------+-----------------+
+                   |
++------------------v-----------------+
+| Database HA Layer                  |
+| Replication / Group / Galera       |
++------------------+-----------------+
+                   |
++------------------v-----------------+
+| Storage / Network / Compute        |
++------------------+-----------------+
+                   |
++------------------v-----------------+
+| Backup / PITR / DR                 |
++------------------------------------+
+```
+
+## 24.3 Common HA patterns
+
+### Pattern A – Traditional source and replicas
+
+```text
+Application
+    |
+Database Endpoint
+    |
+Source
+  |   \
+  |    +---- Replica 2
+  +--------- Replica 1
+```
+
+Advantages:
+- Simple read scaling.
+- Familiar operational model.
+
+Considerations:
+- Failover needs orchestration.
+- Asynchronous replication can lose recent transactions.
+- Fencing and promotion are essential.
+
+### Pattern B – MySQL InnoDB Cluster
+
+```text
+Application
+    |
+MySQL Router
+    |
+InnoDB Cluster
+  |     |     |
+ DB1   DB2   DB3
+```
+
+Advantages:
+- Integrated MySQL HA management.
+- Group membership and primary election.
+
+Considerations:
+- MySQL-specific solution.
+- Quorum and network requirements.
+- Operational and version compatibility.
+
+### Pattern C – MariaDB Galera Cluster
+
+```text
+Application
+    |
+Proxy / Router
+    |
+Galera Cluster
+  |     |     |
+ DB1   DB2   DB3
+```
+
+Advantages:
+- Multi-primary cluster architecture.
+- Quorum-backed Primary Component.
+
+Considerations:
+- Network latency and certification conflicts.
+- State transfer and flow control.
+- Application routing and write-conflict handling.
+
+## 24.4 HA architecture decision factors
+
+Evaluate:
+- Required RPO and RTO.
+- Read and write workload.
+- Geographic distance.
+- Network latency.
+- Failure domains.
+- Quorum placement.
+- Data-loss tolerance.
+- Application retry behavior.
+- Operational skills.
+- Backup and restore design.
+- Licensing and support.
+- Upgrade and maintenance strategy.
+
+## 24.5 Avoid single points of failure
+
+Consider redundancy for:
+- Database nodes.
+- Router/proxy.
+- Network paths.
+- Power and rack.
+- Storage.
+- DNS and service discovery.
+- Monitoring.
+- Backup storage.
+- Secrets and key management.
+
+## 24.6 HA and disaster recovery are different
+
+HA handles component failures and service continuity. DR handles larger incidents such as site loss, corruption, ransomware or regional outage.
+
+A highly available cluster can replicate bad data. Independent backups and recovery environments remain essential.
+
+---
+
+# Practical DBA Labs
+
+Use isolated virtual machines or lab instances. Cluster and replication tests must not share production identities or credentials.
+
+## Lab 1 – Build a source/replica inventory
+
+Record server versions, IDs, binary-log settings, network addresses and storage engines.
+
+**Expected outcome:** A replication readiness checklist.
+
+## Lab 2 – Configure asynchronous replication
+
+Create a test source and replica, configure a dedicated replication account and establish replication using a supported method.
+
+**Expected outcome:** A working source/replica topology.
+
+## Lab 3 – Validate replication
+
+Create a test database and insert rows on the source. Confirm the replica receives and applies them.
+
+**Expected outcome:** Verified replication flow.
+
+## Lab 4 – Test replica read-only controls
+
+Enable supported read-only protections and test application and administrative access.
+
+**Expected outcome:** Document which accounts can still write.
+
+## Lab 5 – Review semisynchronous support
+
+Check plugin/component availability, release documentation and configuration on a disposable environment.
+
+**Expected outcome:** A semisynchronous compatibility and configuration note.
+
+## Lab 6 – Configure GTID replication
+
+On a fresh compatible lab, configure MySQL GTID or MariaDB GTID using the matching product procedure.
+
+**Expected outcome:** Verified GTID state and replica connection.
+
+## Lab 7 – Inspect binary and relay logs
+
+Generate test writes and inspect source binary logs and replica relay-log status.
+
+**Expected outcome:** Understand event receive and apply flow.
+
+## Lab 8 – Test replication filters
+
+Configure a test filter and verify selected DDL and DML under the chosen log format.
+
+**Expected outcome:** A filter behavior matrix.
+
+## Lab 9 – Configure multi-source replication
+
+Where supported, connect a consolidation replica to two isolated test sources with non-conflicting schemas.
+
+**Expected outcome:** Two independently monitored channels.
+
+## Lab 10 – Test delayed replication
+
+Configure a delay on a test replica and observe the difference between received and applied transactions.
+
+**Expected outcome:** Understand delayed apply and recovery use.
+
+## Lab 11 – Test parallel replication
+
+Configure supported parallel apply settings and measure behavior under a controlled workload.
+
+**Expected outcome:** Compare worker configuration and apply throughput.
+
+## Lab 12 – Monitor replication lag
+
+Collect receiver/applier state, positions, GTID state, relay-log size and resource metrics.
+
+**Expected outcome:** A replication monitoring dashboard or report.
+
+## Lab 13 – Troubleshoot a stopped applier
+
+Cause a controlled test replication error and inspect the exact failed event and status.
+
+**Expected outcome:** A root-cause-based recovery procedure.
+
+## Lab 14 – Resynchronize a replica
+
+Rebuild a disposable replica from a fresh backup and re-establish replication.
+
+**Expected outcome:** A repeatable resynchronization runbook.
+
+## Lab 15 – Explore MySQL Group Replication
+
+On supported MySQL lab instances, inspect group membership and member states.
+
+**Expected outcome:** Understand group membership and primary mode.
+
+## Lab 16 – Create an InnoDB Cluster
+
+Use a compatible MySQL Shell lab to create a small cluster, add members and inspect status.
+
+**Expected outcome:** A working lab cluster with documented requirements.
+
+## Lab 17 – Explore InnoDB ReplicaSet
+
+Create a lab ReplicaSet using MySQL Shell and compare it with InnoDB Cluster.
+
+**Expected outcome:** Understand asynchronous ReplicaSet management.
+
+## Lab 18 – Configure MySQL Router
+
+Bootstrap Router against a lab deployment and test read/write endpoint behavior.
+
+**Expected outcome:** Verified application routing.
+
+## Lab 19 – Build a Galera lab
+
+Create a supported MariaDB Galera lab cluster and inspect `wsrep_%` status.
+
+**Expected outcome:** A healthy Primary Component.
+
+## Lab 20 – Test Galera state transfer
+
+Rejoin a controlled test node and observe whether SST or IST is used.
+
+**Expected outcome:** Understand node provisioning and catch-up.
+
+## Lab 21 – Observe quorum behavior
+
+In a disposable cluster, isolate a node or network segment and observe membership and Primary Component behavior.
+
+**Expected outcome:** Understand quorum and non-primary states. Never perform this test on production.
+
+## Lab 22 – Practice failover
+
+Perform a controlled switchover or failover in a lab, including application endpoint verification.
+
+**Expected outcome:** A tested failover procedure.
+
+## Lab 23 – Test fencing and failback
+
+Simulate the old primary returning after a promotion and verify that it cannot become an independent writer.
+
+**Expected outcome:** A safe rejoin and failback process.
+
+## Lab 24 – Design an HA architecture
+
+Produce an architecture with database nodes, routing, monitoring, backup, quorum, failure domains, RPO and RTO.
+
+**Expected outcome:** A documented production HA design.
+
+---
+
+# Production DBA Checklist
+
+## Traditional replication
+
+- [ ] Binary logging enabled where required.
+- [ ] Unique server IDs configured.
+- [ ] Dedicated replication accounts created.
+- [ ] TLS and network access secured.
+- [ ] GTID or file/position method documented.
+- [ ] Replication filters documented and tested.
+- [ ] Source binary-log retention covers replica recovery.
+- [ ] Receiver and applier monitored.
+- [ ] Replica resynchronization procedure tested.
+
+## Semisynchronous and parallel replication
+
+- [ ] Plugin/component support verified.
+- [ ] Acknowledgement semantics understood.
+- [ ] Timeout behavior tested.
+- [ ] Parallel worker settings documented.
+- [ ] Apply throughput measured.
+- [ ] Replica lag alerts configured.
+
+## MySQL cluster technologies
+
+- [ ] Group Replication compatibility checked.
+- [ ] Member identities and network configured.
+- [ ] Quorum and primary mode understood.
+- [ ] InnoDB Cluster status monitored.
+- [ ] ReplicaSet distinguished from InnoDB Cluster.
+- [ ] MySQL Router deployed redundantly.
+- [ ] Application retries and endpoint behavior tested.
+
+## MariaDB Galera
+
+- [ ] Galera and MariaDB versions compatible.
+- [ ] Cluster communication secured.
+- [ ] Primary Component monitored.
+- [ ] Quorum and bootstrap procedure documented.
+- [ ] SST and IST procedures tested.
+- [ ] Flow control and queues monitored.
+- [ ] Conflicting writes and application retries understood.
+
+## Failover and recovery
+
+- [ ] Old primary fencing procedure available.
+- [ ] Data-loss assessment documented.
+- [ ] Failover authorization defined.
+- [ ] Promotion and endpoint change tested.
+- [ ] Former primary rejoin procedure tested.
+- [ ] Independent backups available.
+- [ ] DR site and recovery process documented.
+- [ ] RPO and RTO measured.
+
+---
+
+# Interview Questions and Answers
+
+## 1. What is database replication?
+
+Replication copies database changes from a source to one or more replicas for read scaling, availability, reporting or recovery.
+
+## 2. What is the difference between a source and a replica?
+
+The source provides changes through its replication log stream. A replica receives and applies those changes.
+
+## 3. What is asynchronous replication?
+
+The source commits without waiting for a replica to acknowledge receipt or application.
+
+## 4. What is semisynchronous replication?
+
+The source waits for acknowledgement from a required replica count, subject to timeout and implementation behavior. The acknowledgement does not necessarily mean the transaction has been applied.
+
+## 5. Does semisynchronous replication guarantee zero data loss?
+
+No. Its protection depends on acknowledgement semantics, configuration, timeout and failure conditions.
+
+## 6. What is GTID?
+
+A unique transaction identifier used to track transactions in a replication topology.
+
+## 7. Are MySQL and MariaDB GTIDs the same?
+
+No. Their implementations and syntax differ.
+
+## 8. What is a relay log?
+
+A replica-side log that stores events received from a source before application.
+
+## 9. What are replication receiver and applier threads?
+
+The receiver obtains source events; the applier executes them on the replica. Exact terminology differs by version.
+
+## 10. What is replication lag?
+
+The delay between a transaction being committed on the source and being applied on the replica.
+
+## 11. What causes replication lag?
+
+Network latency, slow storage, CPU saturation, large transactions, locks, DDL, errors and insufficient apply throughput.
+
+## 12. What is multi-source replication?
+
+A topology in which one replica receives changes from multiple sources through separate channels or equivalent mechanisms.
+
+## 13. What is delayed replication?
+
+A replica intentionally waits before applying received transactions, providing a potential recovery window for accidental changes.
+
+## 14. What is parallel replication?
+
+Applying independent transactions with multiple workers to increase replica throughput.
+
+## 15. What is a replication filter?
+
+A rule that limits which database or table events are replicated or applied.
+
+## 16. Why can replication filters be dangerous?
+
+They can omit required data or schema changes and make a replica unsuitable for promotion.
+
+## 17. What should be checked when the replica I/O thread stops?
+
+Network, source availability, credentials, TLS, firewall, source log availability and the last I/O error.
+
+## 18. What should be checked when the SQL/applier thread stops?
+
+The last SQL error, schema compatibility, duplicate keys, missing objects, constraints and data divergence.
+
+## 19. What is replica resynchronization?
+
+Rebuilding or correcting a replica so it returns to a known consistent state with its source.
+
+## 20. When should a replica be rebuilt?
+
+When required logs are unavailable, data divergence is extensive or the existing replication state cannot be trusted.
+
+## 21. What is MySQL Group Replication?
+
+A MySQL group-based replication technology using membership management and transaction certification for fault-tolerant database groups.
+
+## 22. What is the difference between single-primary and multi-primary mode?
+
+Single-primary mode has one writable primary at a time. Multi-primary mode allows multiple members to accept writes, with certification handling conflicts.
+
+## 23. What is MySQL InnoDB Cluster?
+
+An integrated MySQL HA solution using Group Replication, MySQL Shell and MySQL Router.
+
+## 24. What is MySQL InnoDB ReplicaSet?
+
+A MySQL Shell-managed asynchronous GTID-based source/replica topology.
+
+## 25. What is the difference between InnoDB Cluster and ReplicaSet?
+
+InnoDB Cluster uses Group Replication and group membership. ReplicaSet manages asynchronous replication and does not provide the same group consensus behavior.
+
+## 26. What is MySQL Router?
+
+A lightweight middleware that routes application connections to MySQL backends, including cluster-aware routing in supported deployments.
+
+## 27. What is MariaDB Galera Cluster?
+
+A MariaDB cluster solution using Galera writeset replication and quorum-based Primary Component behavior.
+
+## 28. What is a Galera writeset?
+
+A representation of transaction changes propagated to the cluster for ordering and certification.
+
+## 29. What is certification in Galera?
+
+A process that checks whether a transaction conflicts with other concurrent transactions in the cluster.
+
+## 30. What is SST?
+
+State Snapshot Transfer, which sends a full state snapshot to a joining or recovering Galera node.
+
+## 31. What is IST?
+
+Incremental State Transfer, which sends missing writesets when the required history remains available.
+
+## 32. What is flow control?
+
+A mechanism that can slow cluster writeset delivery when a node falls behind, allowing it to catch up.
+
+## 33. What is a Primary Component?
+
+The quorum-backed active Galera cluster component that can operate as the valid cluster group.
+
+## 34. What is quorum?
+
+The minimum voting membership required for a cluster to make valid membership decisions.
+
+## 35. What is split-brain?
+
+A condition in which isolated groups independently act as writable authorities for the same database history.
+
+## 36. How does quorum help prevent split-brain?
+
+It prevents a minority partition from independently continuing as a valid cluster component.
+
+## 37. What is automatic failover?
+
+A system-managed transition to a healthy database member when the current primary fails and the required conditions are met.
+
+## 38. Is traditional asynchronous replication automatically safe for failover?
+
+No. The candidate's received and applied transactions must be assessed, and the old primary must be fenced.
+
+## 39. What is fencing?
+
+Preventing a failed or isolated former primary from accepting writes after a new primary is promoted.
+
+## 40. Is a high-availability cluster a replacement for backups?
+
+No. Replication can propagate logical errors and corruption. Independent, tested backups are essential.
+
+---
+
+# Recommended Learning Sequence
+
+1. Understand traditional source/replica replication.
+2. Configure asynchronous replication.
+3. Study semisynchronous acknowledgement behavior.
+4. Learn MySQL and MariaDB GTID differences.
+5. Understand binary-log and relay-log processing.
+6. Practice replication filters.
+7. Explore multi-source and delayed replication.
+8. Tune and monitor parallel apply.
+9. Troubleshoot and resynchronize replicas.
+10. Study MySQL Group Replication.
+11. Build and manage MySQL InnoDB Cluster.
+12. Compare InnoDB ReplicaSet and Router.
+13. Study MariaDB Galera architecture and state transfer.
+14. Understand quorum, split-brain and fencing.
+15. Practice failover, failback and HA design.
+
+# Official Documentation and References
+
+## MySQL
+
+- [MySQL Reference Manual](https://dev.mysql.com/doc/refman/en/)
+- [Replication](https://dev.mysql.com/doc/refman/en/replication.html)
+- [GTID Replication](https://dev.mysql.com/doc/refman/en/replication-gtids.html)
+- [Semisynchronous Replication](https://dev.mysql.com/doc/refman/en/replication-semisync.html)
+- [Replication Filters](https://dev.mysql.com/doc/refman/en/replication-rules.html)
+- [Group Replication](https://dev.mysql.com/doc/refman/en/group-replication.html)
+- [InnoDB Cluster](https://dev.mysql.com/doc/mysql-shell/8.0/en/mysql-innodb-cluster.html)
+- [InnoDB ReplicaSet](https://dev.mysql.com/doc/mysql-shell/8.0/en/mysql-innodb-replicaset.html)
+- [MySQL Router](https://dev.mysql.com/doc/mysql-router/8.0/en/)
+
+## MariaDB
+
+- [MariaDB Server Documentation](https://mariadb.com/docs/server/)
+- [Standard Replication](https://mariadb.com/docs/server/ha-and-performance/standard-replication/)
+- [GTID](https://mariadb.com/docs/server/ha-and-performance/standard-replication/gtid/)
+- [Semisynchronous Replication](https://mariadb.com/docs/server/ha-and-performance/standard-replication/semisynchronous-replication/)
+- [Replication Filters](https://mariadb.com/docs/server/ha-and-performance/standard-replication/replication-filters/)
+- [Galera Cluster](https://mariadb.com/docs/server/ha-and-performance/galera-cluster/)
+- [Galera Cluster Status Variables](https://mariadb.com/docs/server/ha-and-performance/galera-cluster/galera-management/monitoring-mariadb-galera-cluster/)
+
+---
+
+**Module 09 complete – Replication and High Availability.**
+
+Next recommended module: **Module 10 – Performance Monitoring and Query Optimization**, covering query execution plans, EXPLAIN, slow query logs, Performance Schema, indexes, optimizer behavior, workload analysis and SQL tuning.

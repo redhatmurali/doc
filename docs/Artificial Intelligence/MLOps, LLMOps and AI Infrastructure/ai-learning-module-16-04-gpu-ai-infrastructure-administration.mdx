@@ -1,0 +1,446 @@
+---
+title: Module 16.4 – GPU and AI Infrastructure Administration
+description: Learn GPU architecture, CUDA, VRAM planning, NVIDIA monitoring, multi-GPU systems, storage, Kubernetes and AI workload scheduling.
+sidebar_position: 4
+---
+
+# GPU and AI Infrastructure Administration
+
+## 1. Learning objectives
+
+- Understand GPU architecture for AI workloads.
+- Learn CUDA fundamentals.
+- Plan VRAM and GPU capacity.
+- Monitor NVIDIA GPUs.
+- Understand multi-GPU and distributed training infrastructure.
+- Design model and object storage.
+- Understand Kubernetes and GPU scheduling.
+- Optimise AI infrastructure cost.
+
+## 2. GPU architecture
+
+A GPU contains many parallel compute resources designed to execute large numbers of operations.
+
+Important concepts:
+
+- Streaming Multiprocessors (SMs).
+- CUDA cores.
+- Tensor Cores on supported NVIDIA GPUs.
+- Registers.
+- Shared memory.
+- Device global memory.
+- Memory bandwidth.
+- PCIe and high-speed GPU interconnects.
+
+AI performance depends on more than the number of compute cores. Memory capacity, bandwidth, precision support, kernels and communication also matter.
+
+## 3. GPU versus CPU
+
+CPUs are designed for flexible, lower-latency general-purpose processing. GPUs are designed for high-throughput parallel workloads.
+
+A typical AI system uses both:
+
+- CPU for API handling, preprocessing and orchestration.
+- GPU for supported model computation.
+- System RAM for application and staging data.
+- Storage for datasets and model artifacts.
+- Network for distributed communication.
+
+## 4. CUDA fundamentals
+
+CUDA is NVIDIA's parallel computing platform and programming model.
+
+Study:
+
+- CUDA toolkit.
+- Driver and runtime.
+- Kernels.
+- Threads and blocks.
+- Grids.
+- Device memory.
+- Host-to-device transfer.
+- Streams.
+- Synchronisation.
+- Error handling.
+
+Many Python AI frameworks use CUDA libraries without requiring developers to write CUDA kernels. Infrastructure administrators still need to understand the driver, runtime and compatibility model.
+
+## 5. Driver, toolkit and runtime
+
+These are related but distinct components:
+
+- NVIDIA driver: enables the operating system to communicate with the GPU.
+- CUDA toolkit: developer tools, compiler and libraries.
+- CUDA runtime: APIs used by applications.
+- Framework build: compiled against supported CUDA libraries and versions.
+
+A working driver does not guarantee every framework build or CUDA toolkit is compatible.
+
+## 6. Verify GPU environment
+
+Useful commands:
+
+```bash
+nvidia-smi
+nvidia-smi -L
+nvidia-smi -q
+```
+
+Check:
+
+- GPU model.
+- Driver version.
+- Reported memory.
+- Utilisation.
+- Temperature.
+- Power.
+- Active processes.
+- ECC information where supported.
+
+For toolkit compiler availability:
+
+```bash
+nvcc --version
+```
+
+`nvidia-smi` and `nvcc --version` report different components. Do not assume the CUDA version displayed by the driver is the exact toolkit installed.
+
+## 7. GPU memory and VRAM
+
+VRAM stores model weights and working data used by the GPU.
+
+Memory consumers include:
+
+- Model weights.
+- Activations.
+- KV cache.
+- Temporary workspaces.
+- CUDA context.
+- Communication buffers.
+- Framework allocations.
+
+Memory use varies by model, batch size, sequence length, precision and runtime.
+
+## 8. VRAM capacity planning
+
+A first-order weight estimate is:
+
+```text
+Weight memory ≈ parameter count × bytes per parameter
+```
+
+This is only a rough estimate. It excludes runtime overhead, KV cache, activations, fragmentation and other allocations.
+
+Illustrative weight-only estimates:
+
+| Parameter count | FP16/BF16 at 2 bytes | INT8 at 1 byte | INT4 at 0.5 byte |
+|---|---:|---:|---:|
+| 7 billion | ~14 GB | ~7 GB | ~3.5 GB |
+| 13 billion | ~26 GB | ~13 GB | ~6.5 GB |
+| 70 billion | ~140 GB | ~70 GB | ~35 GB |
+
+Actual quantized storage and runtime memory can be higher. Do not use these figures as a deployment guarantee.
+
+## 9. KV cache capacity
+
+For transformer inference, KV cache depends on context length, active sequences, model layers, attention configuration and data type.
+
+Capacity planning should test realistic concurrency and prompt lengths. A model that loads successfully may still run out of memory when many long requests arrive.
+
+## 10. NVIDIA GPU monitoring
+
+Useful commands:
+
+```bash
+nvidia-smi
+nvidia-smi dmon
+nvidia-smi pmon
+watch -n 2 nvidia-smi
+```
+
+Monitor:
+
+- Utilisation.
+- Memory utilisation and usage.
+- Temperature.
+- Power draw.
+- Clock behaviour.
+- Process usage.
+- ECC events where available.
+- Throttling indicators.
+
+Some metrics and commands vary by GPU generation, driver and permissions.
+
+## 11. Monitoring stack
+
+For longer-term observability, use a metrics exporter compatible with your GPU and monitoring environment.
+
+A common pattern:
+
+```text
+GPU nodes
+   |
+   v
+GPU metrics exporter
+   |
+   v
+Prometheus
+   |
+   v
+Grafana dashboards and alerts
+```
+
+Monitor per GPU and per node. Include workload labels where possible without exposing sensitive user information.
+
+## 12. GPU operational alerts
+
+Potential alert conditions:
+
+- GPU temperature exceeds a hardware-appropriate threshold.
+- Persistent memory pressure.
+- ECC errors where relevant.
+- GPU unavailable.
+- Repeated CUDA OOM.
+- Low utilisation while queue depth is high.
+- Power or thermal throttling.
+- Inference latency degradation.
+
+Set thresholds according to the hardware vendor guidance and your own baseline.
+
+## 13. Multi-GPU infrastructure
+
+A multi-GPU server needs more than multiple cards.
+
+Consider:
+
+- PCIe lane availability.
+- GPU-to-GPU topology.
+- NVLink or other supported interconnect.
+- CPU and NUMA topology.
+- System RAM.
+- Power supply.
+- Cooling and airflow.
+- Chassis space.
+- Driver and firmware compatibility.
+
+Use topology tools to inspect the actual system.
+
+```bash
+nvidia-smi topo -m
+lspci
+numactl --hardware
+```
+
+## 14. Distributed training infrastructure
+
+Distributed training spreads training work across GPUs or nodes.
+
+Important components:
+
+- Training framework.
+- Communication backend.
+- Network fabric.
+- Collective operations.
+- Checkpoint storage.
+- Job scheduler.
+- Dataset access.
+- Failure recovery.
+
+A slow network or storage layer can prevent GPUs from being used efficiently.
+
+## 15. Model storage
+
+Model artifacts can be large and may include weights, tokenizer files, configs and adapter files.
+
+Storage requirements:
+
+- High-capacity storage.
+- Good sequential throughput.
+- Reliable checksums.
+- Versioned paths.
+- Access control.
+- Retention policy.
+- Replication or backup.
+- Fast local staging where necessary.
+
+Separate immutable model artifacts from temporary caches.
+
+## 16. Object storage
+
+Object storage is useful for:
+
+- Training datasets.
+- Model artifacts.
+- Checkpoints.
+- Evaluation datasets.
+- Logs and reports.
+- Document collections.
+
+Examples include S3-compatible systems and managed cloud object storage.
+
+Use lifecycle rules, encryption, access policies and versioning where appropriate.
+
+## 17. Kubernetes for AI
+
+Kubernetes can orchestrate AI APIs, workers, model servers and supporting services.
+
+Study:
+
+- Pods.
+- Deployments.
+- StatefulSets.
+- Services.
+- Ingress or Gateway API.
+- ConfigMaps and Secrets.
+- Persistent volumes.
+- Resource requests and limits.
+- Probes.
+- Jobs and CronJobs.
+- Node labels and taints.
+
+Kubernetes is not mandatory for every AI deployment. It adds operational complexity and should solve a real scheduling or lifecycle need.
+
+## 18. GPU containers
+
+GPU workloads in containers require compatible host drivers and a GPU container runtime integration.
+
+Typical considerations:
+
+- Host driver.
+- NVIDIA Container Toolkit or platform equivalent.
+- Container image CUDA compatibility.
+- GPU device exposure.
+- Runtime permissions.
+- Resource allocation.
+- Monitoring.
+
+Do not install arbitrary host drivers inside an application container as a substitute for correct host configuration.
+
+## 19. AI workload scheduling
+
+Workloads may include:
+
+- Interactive inference.
+- Batch inference.
+- Fine-tuning.
+- Distributed training.
+- Embedding generation.
+- Evaluation jobs.
+
+They have different latency and resource needs.
+
+Scheduling policies may consider:
+
+- GPU type.
+- VRAM capacity.
+- GPU count.
+- Priority.
+- Tenant quota.
+- Deadline.
+- Memory request.
+- Interconnect requirements.
+
+Separate latency-sensitive inference from long-running training where resource contention would harm service objectives.
+
+## 20. GPU scheduling in Kubernetes
+
+Common concepts:
+
+- Device plugins.
+- Extended resources.
+- Node labels.
+- Taints and tolerations.
+- Affinity and anti-affinity.
+- Resource requests and limits.
+- GPU sharing or partitioning where supported.
+
+GPU allocation behaviour depends on the device plugin and hardware configuration. Verify how the platform handles exclusivity, sharing and isolation.
+
+## 21. Cost optimisation
+
+GPU cost is influenced by:
+
+- GPU type and count.
+- Utilisation.
+- Idle capacity.
+- Model size.
+- Precision.
+- Workload duration.
+- Storage and network.
+- Cooling and power.
+- Cloud billing model.
+
+Optimisation options:
+
+- Right-size GPU type.
+- Batch compatible requests.
+- Quantize where quality permits.
+- Schedule batch jobs efficiently.
+- Shut down idle development capacity.
+- Use model replicas based on demand.
+- Track cost per request or training run.
+- Reserve capacity only when utilisation supports it.
+
+## 22. Practical lab
+
+Create an AI infrastructure inventory and monitoring plan:
+
+1. Record GPU model and count.
+2. Capture driver and CUDA toolkit versions.
+3. Run `nvidia-smi`.
+4. Inspect GPU topology.
+5. Record VRAM and system RAM.
+6. Estimate model weight memory.
+7. Identify remaining runtime memory needs.
+8. Deploy a small GPU workload.
+9. Observe utilisation and memory.
+10. Export metrics to Prometheus.
+11. Create a Grafana dashboard.
+12. Document alert thresholds and maintenance steps.
+
+## 23. Troubleshooting
+
+| Problem | Possible cause | Action |
+|---|---|---|
+| GPU not detected | Driver or hardware issue | Inspect driver logs and PCIe visibility |
+| CUDA version mismatch | Framework/runtime incompatibility | Check framework compatibility matrix |
+| Container sees no GPU | Runtime configuration | Verify host runtime and device allocation |
+| GPU OOM | Weights, cache or batch too large | Inspect allocation and reduce workload |
+| Low GPU utilisation | CPU, storage or network bottleneck | Profile full pipeline |
+| Distributed job slow | Network or topology bottleneck | Inspect communication and GPU topology |
+| Temperature high | Cooling or airflow issue | Inspect hardware and vendor limits |
+
+## 24. Knowledge check
+
+1. What are the main components of GPU architecture?
+2. How does CUDA relate to the NVIDIA driver?
+3. What is the difference between VRAM and system RAM?
+4. Why is weight memory only part of the capacity estimate?
+5. What is KV cache?
+6. Which command displays GPU status?
+7. Why inspect GPU topology?
+8. What can bottleneck distributed training?
+9. What does a Kubernetes device plugin provide?
+10. How can idle GPU cost be reduced?
+
+## 25. Lesson checklist
+
+- [ ] Explain GPU architecture.
+- [ ] Understand CUDA components.
+- [ ] Check driver and runtime compatibility.
+- [ ] Estimate VRAM requirements.
+- [ ] Monitor NVIDIA GPUs.
+- [ ] Inspect multi-GPU topology.
+- [ ] Understand distributed training infrastructure.
+- [ ] Design model and object storage.
+- [ ] Understand Kubernetes GPU scheduling.
+- [ ] Track infrastructure cost.
+
+## 26. References
+
+- [NVIDIA CUDA documentation](https://docs.nvidia.com/cuda/)
+- [NVIDIA System Management Interface](https://docs.nvidia.com/deploy/nvidia-smi/)
+- [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/)
+- [Kubernetes documentation](https://kubernetes.io/docs/)
+- [Prometheus documentation](https://prometheus.io/docs/)
+- [MinIO documentation](https://docs.min.io/)

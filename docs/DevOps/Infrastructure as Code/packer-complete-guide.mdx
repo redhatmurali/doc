@@ -1,0 +1,829 @@
+---
+title: Packer
+description: Practical guide to HashiCorp Packer for building, validating, and managing reusable machine images.
+sidebar_position: 1
+---
+
+# Packer
+
+HashiCorp Packer is an infrastructure automation tool used to create machine images from a single configuration. It helps teams build consistent images for virtual machines, cloud platforms, and other supported targets.
+
+This guide focuses on the Packer knowledge needed in real infrastructure and DevOps environments: image-building workflows, HCL2 templates, builders, provisioners, variables, plugins, validation, security, CI/CD integration, and operational troubleshooting.
+
+## 1. What Packer Does
+
+Packer automates the creation of machine images. A machine image is a reusable template containing an operating system and, often, a prepared software baseline.
+
+Common uses include:
+
+- Creating standardized Linux and Windows images.
+- Building cloud images for AWS, Azure, and Google Cloud.
+- Producing VMware, VirtualBox, and other virtualization images.
+- Preparing images with approved packages, agents, configuration, and security updates.
+- Rebuilding images regularly to include current patches.
+- Promoting tested images through development, staging, and production.
+
+### Packer in an infrastructure workflow
+
+```text
+Source image / ISO
+       |
+       v
+Packer configuration (HCL)
+       |
+       v
+Builder creates temporary machine
+       |
+       v
+Provisioners install and configure software
+       |
+       v
+Validation and cleanup
+       |
+       v
+Image artifact
+       |
+       v
+Test -> Publish -> Deploy
+```
+
+Packer creates images; it does not normally manage the lifecycle of running instances. Tools such as Terraform, cloud-native services, or configuration-management systems are used to deploy and manage infrastructure created from those images.
+
+## 2. Packer Architecture and Key Terms
+
+Understand these terms before writing templates.
+
+| Term | Purpose |
+| --- | --- |
+| Template | Packer configuration describing the image build |
+| Source block | Defines how a build machine or image is created |
+| Builder | Plugin component that creates the temporary machine and resulting artifact |
+| Build block | Selects sources and orchestrates the build |
+| Provisioner | Installs or configures software on the temporary machine |
+| Post-processor | Processes build output after a builder finishes |
+| Plugin | Extends Packer with builders, provisioners, or post-processors |
+| Artifact | Output produced by a build, such as a cloud image ID or virtual machine file |
+| Manifest | Optional record of artifacts produced by a build |
+
+### Core workflow commands
+
+```bash
+packer init .
+packer fmt .
+packer validate .
+packer build .
+```
+
+- `init` installs the plugins required by the configuration.
+- `fmt` formats HCL files.
+- `validate` checks configuration structure and required inputs.
+- `build` runs the image-building process.
+
+## 3. Install and Verify Packer
+
+Install Packer using the official installation instructions for your operating system. On Linux, use the official HashiCorp package repository or the supported release package for your distribution.
+
+Verify the installation:
+
+```bash
+packer version
+packer -help
+packer plugins
+```
+
+Keep Packer and its plugins under version control or manage them through a documented upgrade process.
+
+### Basic working directory
+
+```text
+linux-image/
+├── packer/
+│   ├── main.pkr.hcl
+│   ├── variables.pkr.hcl
+│   ├── outputs.pkr.hcl
+│   └── scripts/
+│       ├── install-baseline.sh
+│       └── cleanup.sh
+└── README.md
+```
+
+Packer recognizes `.pkr.hcl` files as HCL2 templates. Keep source, variables, and build configuration readable rather than placing every setting in one large file.
+
+## 4. HCL2 Template Fundamentals
+
+Packer templates use HashiCorp Configuration Language (HCL).
+
+### Required blocks and common structure
+
+```hcl
+packer {
+  required_plugins {
+    # Declare the plugins used by this template.
+  }
+}
+
+variable "image_name" {
+  type        = string
+  description = "Name for the resulting image."
+  default     = "linux-base"
+}
+
+source "example-builder" "linux" {
+  # Builder-specific configuration goes here.
+}
+
+build {
+  name    = "linux-base"
+  sources = ["source.example-builder.linux"]
+
+  provisioner "shell" {
+    inline = [
+      "echo 'Preparing image'",
+      "sudo true"
+    ]
+  }
+}
+```
+
+The example illustrates the block layout only. Replace the example builder with a real builder plugin and its required settings before running a build.
+
+### HCL elements to learn
+
+- Blocks and labels.
+- Arguments and expressions.
+- Strings, numbers, booleans, lists, and maps.
+- Variable declarations and defaults.
+- Local values.
+- Built-in functions.
+- Interpolation and references.
+- Dynamic blocks where supported and genuinely useful.
+- File organization across multiple `.pkr.hcl` files.
+
+### Formatting and validation
+
+```bash
+packer fmt .
+packer init .
+packer validate .
+```
+
+Run formatting and validation before committing a template.
+
+## 5. Builders and Sources
+
+A builder defines the platform-specific process used to create an image. Builder configuration differs by plugin and target platform.
+
+Learn the builders relevant to the infrastructure you operate:
+
+- Amazon EC2 / AMI builder.
+- Microsoft Azure image builder.
+- Google Compute Engine image builder.
+- VMware builders.
+- VirtualBox builder.
+- QEMU builder.
+- Other platform builders required by your organization.
+
+Do not assume that all builders expose identical settings. Read the documentation for the exact plugin and version.
+
+### Typical builder responsibilities
+
+- Select a base image, ISO, or source machine.
+- Configure compute, storage, and network settings.
+- Authenticate to the target platform.
+- Launch a temporary build machine.
+- Connect to the machine for provisioning.
+- Stop and capture the final image.
+- Clean up temporary resources where supported.
+
+### Choosing a builder
+
+| Requirement | Builder family to investigate |
+| --- | --- |
+| AWS machine images | Amazon plugin |
+| Azure managed images | Azure plugin |
+| Google Cloud images | Google Compute plugin |
+| Local virtualization testing | QEMU or VirtualBox |
+| VMware templates | VMware plugin |
+
+Choose a target based on where the image will run, the required output format, and the plugin's current support.
+
+## 6. Variables, Locals, and Inputs
+
+Use variables for values that change between environments or builds.
+
+```hcl
+variable "region" {
+  type        = string
+  description = "Target cloud region."
+}
+
+variable "instance_type" {
+  type        = string
+  description = "Temporary build machine size."
+  default     = "t3.medium"
+}
+
+variable "environment" {
+  type        = string
+  description = "Build environment."
+  default     = "development"
+}
+
+locals {
+  image_name = "linux-${var.environment}"
+}
+```
+
+Supply values through a variable file:
+
+```hcl
+# development.pkrvars.hcl
+region        = "ap-south-1"
+instance_type = "t3.medium"
+environment   = "development"
+```
+
+Run:
+
+```bash
+packer build -var-file=development.pkrvars.hcl .
+```
+
+### Variable practices
+
+- Declare types and descriptions.
+- Use defaults only for safe, non-secret values.
+- Separate environment-specific inputs from template logic.
+- Avoid embedding credentials in HCL or variable files committed to Git.
+- Use validation rules for inputs where appropriate.
+- Keep variable names clear and consistent.
+
+## 7. Provisioners
+
+Provisioners configure the temporary machine during the image build. They are commonly used to install packages, copy files, and execute configuration scripts.
+
+### Shell provisioner
+
+```hcl
+build {
+  sources = ["source.example-builder.linux"]
+
+  provisioner "shell" {
+    script = "scripts/install-baseline.sh"
+  }
+
+  provisioner "shell" {
+    script = "scripts/cleanup.sh"
+  }
+}
+```
+
+Example Linux provisioning script:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+if command -v apt-get >/dev/null 2>&1; then
+  sudo apt-get update
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+    curl \
+    ca-certificates \
+    jq \
+    vim
+elif command -v dnf >/dev/null 2>&1; then
+  sudo dnf install -y curl ca-certificates jq vim
+else
+  echo "Unsupported package manager" >&2
+  exit 1
+fi
+```
+
+Make scripts executable when required by your execution method:
+
+```bash
+chmod +x scripts/*.sh
+```
+
+### File provisioner
+
+Copy files into the temporary machine:
+
+```hcl
+provisioner "file" {
+  source      = "files/motd"
+  destination = "/tmp/motd"
+}
+```
+
+A following provisioner can place the file in its final location with the required permissions.
+
+### Ansible provisioner
+
+Packer can use Ansible to configure the temporary machine. This is useful when the organization already maintains reusable Ansible roles and playbooks.
+
+Conceptual example:
+
+```hcl
+provisioner "ansible" {
+  playbook_file = "ansible/image.yml"
+}
+```
+
+The exact connection and execution settings depend on the Ansible provisioner plugin and target environment. Confirm them in the plugin documentation.
+
+### Provisioner design rules
+
+- Prefer repeatable, idempotent configuration.
+- Keep complex configuration in scripts or configuration-management code.
+- Fail the build when a required command fails.
+- Avoid interactive commands.
+- Do not leave temporary credentials or build files in the image.
+- Keep provisioning stages small enough to troubleshoot.
+
+Provisioners are useful, but a large number of fragile inline commands can make image builds difficult to maintain. Use configuration-management tools for complex system configuration.
+
+## 8. Post-Processors and Build Outputs
+
+Post-processors act on artifacts after a builder completes. Their availability and behavior depend on the installed plugin.
+
+Typical use cases include:
+
+- Exporting or converting an image.
+- Compressing an artifact.
+- Producing a manifest.
+- Uploading or publishing an artifact.
+- Sharing an image with another account or project, where supported.
+
+Do not add a post-processor unless the target plugin documents support for it. Verify the final artifact independently after processing.
+
+## 9. Plugin Management
+
+Packer functionality is extended through plugins. A template should declare the plugins it requires.
+
+Example structure:
+
+```hcl
+packer {
+  required_plugins {
+    amazon = {
+      source  = "github.com/hashicorp/amazon"
+      version = ">= 1.0.0"
+    }
+  }
+}
+```
+
+The version above is illustrative, not a recommendation for production. Select and pin a version that is supported by your environment and tested in CI.
+
+Useful commands:
+
+```bash
+packer init .
+packer plugins
+packer plugins installed
+```
+
+### Plugin management practices
+
+- Declare required plugins in the template.
+- Pin tested versions rather than relying on uncontrolled upgrades.
+- Review plugin release notes before upgrading.
+- Test plugin upgrades in a non-production pipeline.
+- Use trusted plugin sources.
+- Keep a record of the Packer and plugin versions used for each image release.
+
+## 10. Authentication and Secrets
+
+Image builds often need cloud credentials, SSH credentials, or repository access. Treat these as sensitive build inputs.
+
+Recommended practices:
+
+- Use short-lived credentials or workload identity where supported.
+- Use CI/CD secret stores.
+- Prefer instance roles or managed identities over static access keys.
+- Limit permissions to the resources needed for the build.
+- Never commit secrets to HCL, `.pkrvars.hcl`, scripts, or Git.
+- Avoid printing secret values in build logs.
+- Rotate credentials and remove temporary access after the build.
+
+Example of passing a non-secret input through an environment variable:
+
+```bash
+export PACKER_LOG=1
+packer build -var-file=development.pkrvars.hcl .
+```
+
+Do not enable verbose logging in a way that exposes credentials. Review logs before sharing them.
+
+## 11. Building a Reusable Linux Base Image
+
+A common enterprise use case is a standardized Linux image with an approved baseline.
+
+### Suggested baseline
+
+- Supported operating system release.
+- Current security updates.
+- Required CA certificates and system utilities.
+- Time synchronization configuration.
+- Monitoring and logging agents, if appropriate.
+- Organization-approved SSH and access configuration.
+- Security baseline and audit settings.
+- No personal user data or temporary build credentials.
+
+### Example provisioning sequence
+
+```text
+1. Select approved base image
+2. Apply operating-system updates
+3. Install approved base packages
+4. Configure time and logging
+5. Install monitoring/security agents
+6. Apply baseline hardening
+7. Validate services and configuration
+8. Remove caches and temporary files
+9. Shut down and capture image
+10. Boot-test the resulting image
+```
+
+Keep environment-specific settings out of the base image when they can be applied safely at deployment or first boot.
+
+### Image hygiene
+
+A reusable image should not contain:
+
+- Private SSH keys.
+- Cloud API credentials.
+- Temporary provisioning accounts.
+- Shell history containing secrets.
+- Build logs with sensitive data.
+- Machine-specific identifiers that should be regenerated.
+- Unnecessary caches or temporary files.
+
+Be careful when cleaning machine identity, SSH host keys, cloud-init state, or logs. The correct cleanup method depends on the operating system and image platform. Test the first-boot behavior after cleanup.
+
+## 12. Image Testing and Validation
+
+A successful Packer build does not prove that the resulting image is safe or operationally correct.
+
+Build a validation process that checks:
+
+- The image exists in the expected account, project, or datastore.
+- The image has the expected name, owner, and metadata.
+- A machine can boot from it.
+- Network and SSH access work as intended.
+- Required services start successfully.
+- Security agents are active.
+- OS updates and required packages are present.
+- No temporary credentials or build artifacts remain.
+- The image can be used by the intended deployment workflow.
+
+Use a temporary test instance or VM and destroy it after validation.
+
+## 13. CI/CD Integration
+
+Packer is commonly run from a CI/CD pipeline to create repeatable images whenever the base image, provisioning code, or security baseline changes.
+
+### Typical pipeline
+
+```text
+Commit / scheduled trigger
+          |
+          v
+Lint and format
+          |
+          v
+Packer init and validate
+          |
+          v
+Build image
+          |
+          v
+Boot and integration tests
+          |
+          v
+Security and compliance checks
+          |
+          v
+Publish / promote image
+          |
+          v
+Deploy through Terraform or another platform
+```
+
+### Pipeline requirements
+
+- Use a dedicated build identity with least privilege.
+- Store credentials in the CI/CD secret manager.
+- Pin Packer and plugin versions.
+- Run `packer fmt -check` and `packer validate`.
+- Capture build logs and artifact metadata.
+- Fail the pipeline when validation fails.
+- Clean up temporary cloud resources after failed builds.
+- Require approval before production image promotion where appropriate.
+
+### Example CI commands
+
+```bash
+packer fmt -check .
+packer init .
+packer validate -var-file=ci.pkrvars.hcl .
+packer build -var-file=ci.pkrvars.hcl .
+```
+
+The CI runner must have access to the required plugins, credentials, network endpoints, and build platform.
+
+## 14. Versioning and Image Promotion
+
+Use a predictable naming and promotion strategy. Include enough metadata to identify the image's origin and contents.
+
+Example naming pattern:
+
+```text
+linux-base-2026-12-19
+linux-web-2026-12-19
+linux-db-2026-12-19
+```
+
+Track metadata such as:
+
+- Image name and unique image ID.
+- Build timestamp.
+- Source image ID or version.
+- Git commit or release tag.
+- Packer version.
+- Plugin versions.
+- Provisioning repository revision.
+- Test results.
+- Security scan results.
+
+### Promotion model
+
+```text
+Build -> Development test -> Staging approval -> Production publish
+```
+
+Prefer promoting the same tested artifact between environments rather than rebuilding it separately with different, untracked inputs.
+
+Maintain a rollback path to a previously approved image. Do not delete an older image until dependent instances and recovery requirements have been considered.
+
+## 15. Packer and Terraform Together
+
+Packer and Terraform solve different problems and work well together.
+
+| Tool | Main responsibility |
+| --- | --- |
+| Packer | Builds machine images |
+| Terraform | Creates and manages infrastructure using those images |
+| Ansible | Configures systems and applications |
+| CI/CD platform | Runs and controls the build and deployment workflow |
+
+### Example workflow
+
+1. Packer builds a Linux image.
+2. The image is tested and published.
+3. The image ID is recorded as a release output.
+4. Terraform uses that image ID when creating instances.
+5. Ansible or another configuration tool handles configuration that should remain separate from the immutable image.
+
+Avoid making Terraform responsible for installing every operating-system package at instance creation if a reusable image is a better fit.
+
+## 16. Logging and Troubleshooting
+
+Enable Packer logging when diagnosing a failed build:
+
+```bash
+PACKER_LOG=1 packer build .
+```
+
+To write logs to a file:
+
+```bash
+PACKER_LOG=1 PACKER_LOG_PATH=packer.log packer build .
+```
+
+Treat logs as potentially sensitive.
+
+### Common problems
+
+| Problem | Likely areas to investigate |
+| --- | --- |
+| Plugin not found | Run `packer init`; verify plugin source and version |
+| Template validation fails | Check block names, types, required fields, and plugin schema |
+| Authentication failure | Check credential source, identity, permissions, and expiry |
+| Builder cannot launch machine | Check quota, region, subnet, security rules, and image permissions |
+| SSH or WinRM timeout | Check communicator settings, firewall rules, routing, and boot readiness |
+| Provisioner command fails | Inspect command exit status, package manager, permissions, and logs |
+| Image capture fails | Check platform permissions, disk state, quotas, and builder logs |
+| Temporary resources remain | Inspect failed build cleanup and platform-side resources |
+| Image boots but service is unavailable | Test service state, firewall, network configuration, and first-boot behavior |
+
+### Troubleshooting sequence
+
+1. Read the first meaningful error, not only the final failure line.
+2. Confirm Packer and plugin versions.
+3. Run `packer fmt` and `packer validate`.
+4. Verify credentials and permissions.
+5. Check temporary machine state and console output.
+6. Check network connectivity and communicator access.
+7. Run provisioning scripts independently where possible.
+8. Inspect platform-side resources and quotas.
+9. Rebuild after correcting the root cause.
+10. Confirm temporary resources have been cleaned up.
+
+## 17. Security and Governance
+
+Treat image pipelines as part of the software supply chain.
+
+### Essential controls
+
+- Build from approved and traceable source images.
+- Apply operating-system security updates.
+- Scan the resulting image or a test instance.
+- Keep Packer and plugin versions controlled.
+- Restrict who can modify production image templates.
+- Use code review and protected branches.
+- Use least-privilege build identities.
+- Keep secrets outside source control.
+- Generate and retain build metadata.
+- Sign or attest artifacts when supported by the platform and organizational process.
+- Retire vulnerable images and define an image replacement process.
+
+### Immutable infrastructure
+
+A useful operational pattern is to replace instances with new instances created from a newly built image, rather than making uncontrolled changes to the existing machine. This improves consistency and makes rollback easier when paired with good deployment and data-management practices.
+
+## 18. Production Operating Practices
+
+For a reliable image factory:
+
+- Maintain separate templates or clearly separated configurations for distinct image families.
+- Rebuild on a defined schedule and when critical security updates require it.
+- Track source-image changes.
+- Test images before publishing.
+- Keep image naming and metadata consistent.
+- Set retention rules for old images.
+- Monitor failed builds and stale images.
+- Document ownership and approval responsibilities.
+- Keep a known-good image available for rollback.
+- Review whether software belongs in the image or should be configured at deployment time.
+
+## 19. Hands-On Projects
+
+Complete these projects in sequence. Use a non-production account or isolated lab.
+
+### Project 1 — Install and validate Packer
+
+- Install Packer on a Linux administration machine.
+- Verify the version.
+- Create a working directory.
+- Write a minimal HCL2 template using a supported local or cloud builder.
+- Run `packer fmt`, `packer init`, and `packer validate`.
+
+**Outcome:** Understand the Packer CLI and HCL2 workflow.
+
+### Project 2 — Build a local test image
+
+- Select QEMU or VirtualBox if available in your lab.
+- Configure a supported source installation method.
+- Build a basic Linux image.
+- Boot the output and verify login and networking.
+
+**Outcome:** Complete an end-to-end local image build.
+
+### Project 3 — Create a Linux baseline
+
+- Install standard administration packages.
+- Configure time synchronization.
+- Add approved system configuration.
+- Validate services.
+- Clean temporary files.
+
+**Outcome:** Produce a reusable Linux base image.
+
+### Project 4 — Separate variables by environment
+
+- Create development and staging variable files.
+- Keep common logic in the template.
+- Validate both configurations.
+- Confirm that environment-specific values are not hard-coded.
+
+**Outcome:** Use variables to manage repeatable builds.
+
+### Project 5 — Use Ansible for provisioning
+
+- Create an Ansible playbook for baseline configuration.
+- Run it through the Packer Ansible provisioner.
+- Keep roles and tasks in source control.
+- Test that a second build produces the expected configuration.
+
+**Outcome:** Combine Packer image creation with Ansible configuration management.
+
+### Project 6 — Build a cloud image
+
+- Select one cloud platform.
+- Configure the relevant builder plugin.
+- Use a least-privilege build identity.
+- Build an image in a non-production project or account.
+- Verify image metadata and access.
+
+**Outcome:** Understand cloud image creation and permissions.
+
+### Project 7 — Add image validation
+
+- Boot a temporary instance from the image.
+- Check required packages and services.
+- Verify SSH and network access.
+- Confirm temporary credentials are absent.
+- Destroy the test instance.
+
+**Outcome:** Validate the image beyond build success.
+
+### Project 8 — Run Packer in CI/CD
+
+- Store the template in Git.
+- Add formatting and validation stages.
+- Configure protected CI secrets.
+- Run an image build from a controlled branch or manual pipeline.
+- Preserve logs and artifact metadata.
+
+**Outcome:** Automate image creation safely.
+
+### Project 9 — Integrate Packer with Terraform
+
+- Build an image with Packer.
+- Record its image ID.
+- Pass the image ID to Terraform.
+- Deploy a test instance.
+- Confirm the instance uses the intended image.
+
+**Outcome:** Connect image creation to infrastructure provisioning.
+
+### Project 10 — Create an image release process
+
+- Define image versioning.
+- Add tests and security checks.
+- Promote an approved image.
+- Keep a previous image for rollback.
+- Document retirement and retention rules.
+
+**Outcome:** Establish a repeatable image lifecycle.
+
+## 20. Recommended Learning Order
+
+Focus on these skills in order:
+
+1. Understand machine images and immutable infrastructure.
+2. Learn Packer CLI commands and HCL2 syntax.
+3. Understand builders, sources, and communicators.
+4. Learn variables, locals, and variable files.
+5. Use shell and file provisioners.
+6. Integrate Ansible for repeatable configuration.
+7. Learn the builder for your primary platform.
+8. Understand plugins and version pinning.
+9. Add image testing, cleanup, and security checks.
+10. Run Packer from CI/CD.
+11. Integrate image outputs with Terraform.
+12. Operate image versioning, promotion, and rollback.
+
+## 21. Essential Knowledge Checklist
+
+Use this checklist to confirm practical readiness.
+
+- [ ] Install and verify Packer.
+- [ ] Understand HCL2 template structure.
+- [ ] Run `packer init`, `fmt`, `validate`, and `build`.
+- [ ] Configure a builder for the target platform.
+- [ ] Use variables and `.pkrvars.hcl` files.
+- [ ] Configure shell and file provisioners.
+- [ ] Use Ansible for more complex provisioning.
+- [ ] Manage plugins and pin tested versions.
+- [ ] Authenticate securely without committing secrets.
+- [ ] Build a reusable Linux image.
+- [ ] Clean temporary files and credentials.
+- [ ] Boot-test and validate the resulting image.
+- [ ] Capture build metadata and logs.
+- [ ] Run Packer in a CI/CD pipeline.
+- [ ] Use the image with Terraform.
+- [ ] Define image promotion, retention, and rollback.
+
+## 22. Official Documentation
+
+Use the official documentation for current installation steps, builder options, plugin compatibility, and platform-specific behavior.
+
+- [Packer documentation](https://developer.hashicorp.com/packer/docs)
+- [Packer installation](https://developer.hashicorp.com/packer/install)
+- [Packer HCL templates](https://developer.hashicorp.com/packer/docs/templates)
+- [Packer commands](https://developer.hashicorp.com/packer/docs/commands)
+- [Packer plugins](https://developer.hashicorp.com/packer/docs/plugins)
+- [Packer provisioners](https://developer.hashicorp.com/packer/docs/provisioners)
+- [Packer post-processors](https://developer.hashicorp.com/packer/docs/post-processors)
+- [Packer tutorials](https://developer.hashicorp.com/packer/tutorials)
+
+---
+
+## Final Recommendation
+
+For a DevOps and infrastructure engineering learning path, learn Packer after Linux, Git, Bash, Ansible, and Terraform fundamentals. Start with a local Linux image build, then move to one cloud builder, add Ansible provisioning, and finally automate the build and validation process through CI/CD.
+
+You do not need to master every Packer builder. Become proficient with the builder for the platform you actually operate, and understand the common HCL2, provisioning, testing, security, and image lifecycle concepts.

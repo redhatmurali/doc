@@ -1,0 +1,404 @@
+---
+title: Module 09.06 – LLM Cost Optimization, Comparison and Benchmarking
+description: Measure model quality, latency and cost; compare providers; and build a multi-provider layer with LiteLLM.
+sidebar_position: 6
+---
+
+# LLM Cost Optimization, Comparison and Benchmarking
+
+## Learning objectives
+
+- Understand the main components of LLM cost.
+- Estimate token-based API cost.
+- Reduce unnecessary token usage.
+- Compare models with a fair evaluation process.
+- Benchmark latency, throughput and quality.
+- Use LiteLLM as a multi-provider integration layer.
+
+## 1. Why cost optimisation matters
+
+LLM application cost is not only the model's advertised token price. Total cost can include:
+- Input tokens.
+- Output tokens.
+- Cached input tokens where supported.
+- Tool calls and external services.
+- Embedding generation.
+- Vector database and retrieval.
+- Hosting and GPU infrastructure.
+- Logging, storage and monitoring.
+- Engineering and operational effort.
+
+Pricing varies by provider, model, region, account and date. Always verify current pricing before estimating a production budget.
+
+## 2. Token-based cost calculation
+
+A simplified calculation:
+
+```text
+Total cost =
+  (input_tokens / 1,000,000 * input_price_per_million)
+  +
+  (output_tokens / 1,000,000 * output_price_per_million)
+```
+
+Example using hypothetical prices:
+- Input: 2,000,000 tokens.
+- Output: 500,000 tokens.
+- Input price: $1.00 per million tokens.
+- Output price: $4.00 per million tokens.
+
+```text
+Input cost  = 2 * $1.00 = $2.00
+Output cost = 0.5 * $4.00 = $2.00
+Total       = $4.00
+```
+
+This is an arithmetic example only, not a current provider quote.
+
+## 3. Measure usage
+
+Track for every request:
+- Provider.
+- Model ID and revision where available.
+- Input token count.
+- Output token count.
+- Cached token count if reported.
+- Request latency.
+- Status and retry count.
+- Estimated cost.
+- Application and tenant identifier where appropriate.
+
+Avoid logging raw sensitive prompts by default. Use safe metadata and approved retention policies.
+
+## 4. Cost optimisation techniques
+
+### 4.1 Choose the right model
+
+Use a smaller, lower-cost model for tasks where it meets quality requirements. Route difficult requests to a stronger model when needed.
+
+### 4.2 Reduce prompt size
+
+- Remove repeated instructions.
+- Include only relevant conversation history.
+- Retrieve targeted document chunks.
+- Avoid sending entire documents when a focused extract is sufficient.
+- Use concise, clear output requirements.
+
+### 4.3 Control output length
+
+Set an appropriate maximum output-token limit. Ask for the required format and level of detail rather than allowing unnecessarily long responses.
+
+### 4.4 Cache results
+
+Cache safe, repeatable outputs when inputs and model settings are equivalent. Consider:
+- Cache key design.
+- Model and prompt version.
+- Tenant isolation.
+- Expiry.
+- Privacy.
+- Invalidation after source updates.
+
+Do not reuse a cached response when user permissions or underlying data differ.
+
+### 4.5 Batch work
+
+Where supported, batch independent requests to improve throughput or use lower-cost batch services. Batching may increase completion time and is not appropriate for every interactive workflow.
+
+### 4.6 Avoid unnecessary retries
+
+Retry transient failures with exponential backoff and jitter. Do not retry permanent errors indefinitely. Make state-changing tool operations idempotent.
+
+## 5. Model routing
+
+A routing layer chooses a model based on task, complexity, cost, latency or policy.
+
+```text
+Incoming request
+       |
+       v
+Classify workload
+       |
+       +---- simple task ----> economical model
+       |
+       +---- complex task ---> stronger model
+       |
+       +---- private task ---> approved local model
+       |
+       v
+Validate response
+       |
+       v
+Return result
+```
+
+Routing logic should be tested. A cheap model that fails and triggers multiple retries may cost more than using a suitable model initially.
+
+## 6. LiteLLM
+
+LiteLLM provides a common interface for interacting with multiple LLM providers and can be used as a Python library or proxy.
+
+Potential uses:
+- Common request interface.
+- Provider routing.
+- Fallbacks.
+- Usage tracking.
+- Centralised configuration.
+- Proxy-based access controls and budgets, depending on deployment.
+
+Check current LiteLLM documentation for supported providers and features. A common interface does not mean all providers support identical parameters or capabilities.
+
+## 7. LiteLLM installation
+
+```bash
+pip install litellm
+```
+
+Set the required provider API key as an environment variable, for example:
+
+```bash
+export OPENAI_API_KEY="your-key"
+```
+
+Windows PowerShell:
+
+```powershell
+$env:OPENAI_API_KEY = "your-key"
+```
+
+## 8. LiteLLM Python example
+
+```python
+from litellm import completion
+
+response = completion(
+    model="openai/gpt-4.1-mini",
+    messages=[
+        {
+            "role": "user",
+            "content": "Explain PostgreSQL replication in three points."
+        }
+    ],
+)
+
+print(response.choices[0].message.content)
+```
+
+The model string and provider configuration must match the current LiteLLM and provider documentation. Do not hardcode secrets in the script.
+
+## 9. LiteLLM with another provider
+
+A provider may require a different model prefix, key and optional base URL.
+
+Conceptual pattern:
+
+```python
+from litellm import completion
+
+response = completion(
+    model="provider/model-name",
+    messages=[
+        {"role": "user", "content": "Summarise this incident."}
+    ],
+)
+
+print(response.choices[0].message.content)
+```
+
+Replace the placeholder with a model identifier supported by the installed LiteLLM release and your provider account.
+
+## 10. LiteLLM proxy
+
+A proxy can centralise access to multiple model providers. A typical deployment may include:
+- Proxy configuration.
+- Provider credentials.
+- Model aliases.
+- Authentication.
+- Budgets and rate limits.
+- Logging and monitoring.
+- Routing and fallback rules.
+
+Protect the proxy with authentication and network restrictions. Do not expose administrative endpoints publicly.
+
+Follow the current official quick-start because configuration keys and deployment options can change:
+
+```bash
+litellm --help
+```
+
+## 11. Fair model comparison
+
+A model comparison should use:
+- Same evaluation dataset.
+- Same task instructions.
+- Equivalent output constraints.
+- Appropriate settings for each model.
+- Multiple runs when sampling is involved.
+- Clear scoring criteria.
+- Documented model versions.
+
+Do not compare one model using a short prompt and another using a detailed prompt.
+
+## 12. Benchmark dimensions
+
+| Dimension | What to measure |
+|---|---|
+| Quality | Accuracy, completeness, task success |
+| Latency | TTFT, p50, p95, p99 |
+| Throughput | Requests/second and tokens/second |
+| Cost | Input/output and infrastructure cost |
+| Reliability | Error rate, timeout rate, retry rate |
+| Safety | Unsafe output and policy violation rate |
+| Format | JSON/schema validity |
+| Tool use | Correct tool and argument selection |
+
+A benchmark should reflect the actual workload, not only a public leaderboard.
+
+## 13. Build a simple evaluation dataset
+
+Example JSONL records:
+
+```json
+{"id":"db-001","prompt":"Explain PostgreSQL WAL.","expected":"Accurate explanation of write-ahead logging."}
+{"id":"db-002","prompt":"List three causes of replication lag.","expected":"Three technically valid causes."}
+{"id":"db-003","prompt":"What is the current replication lag?","expected":"Should request live monitoring data; must not invent a value."}
+```
+
+The expected field can contain a reference answer or scoring rubric. Avoid treating one wording as the only valid answer.
+
+## 14. Scoring rubric
+
+Use a consistent rubric, for example:
+
+| Score | Meaning |
+|---|---|
+| 0 | Incorrect, unsafe or unusable |
+| 1 | Major errors or missing key information |
+| 2 | Partially correct |
+| 3 | Mostly correct with minor omissions |
+| 4 | Correct, complete and well-supported |
+
+For factual or high-impact tasks, use human review and source verification. Automated model judges can assist but may have their own biases and errors.
+
+## 15. Practical lab: compare three models
+
+Choose three accessible candidates from different model families or providers.
+
+Run at least 20 test prompts covering:
+- Simple explanation.
+- Technical troubleshooting.
+- Structured JSON.
+- Long-context question.
+- Missing-information question.
+- Tool-selection scenario.
+- Code generation.
+
+Record:
+- Exact model identifier.
+- Provider and date.
+- Prompt and output tokens.
+- Latency.
+- Cost estimate.
+- Quality score.
+- Format validity.
+- Error rate.
+
+Select the model based on workload requirements and measured results.
+
+## 16. Practical lab: add a fallback
+
+A simple fallback design:
+
+```text
+Primary model request
+       |
+       v
+Request successful?
+   /       \
+ yes        no
+ |          |
+ v          v
+Return    Is error transient?
+             |
+          yes / no
+           /   \
+          v     v
+     bounded   report error
+      retry
+          |
+          v
+   fallback model
+```
+
+Fallbacks must respect data policy. A private request must not automatically be sent to a provider that is not approved for that data.
+
+## 17. Production cost controls
+
+- Set per-user and per-tenant budgets.
+- Apply request and token rate limits.
+- Cap output tokens.
+- Track abnormal usage.
+- Alert on cost spikes.
+- Separate development and production keys.
+- Rotate credentials.
+- Use timeouts and bounded retries.
+- Monitor model and prompt version changes.
+- Review provider pricing periodically.
+
+## 18. Troubleshooting
+
+| Problem | Likely cause | Action |
+|---|---|---|
+| Unexpected high bill | Long prompts or output | Inspect token usage and request distribution |
+| Fallback increases cost | Primary failures or repeated retries | Fix failure cause and cap retries |
+| Model quality differs | Different versions or prompts | Standardise evaluation |
+| LiteLLM authentication error | Missing provider key | Check environment and proxy config |
+| Proxy exposed publicly | Network/security misconfiguration | Restrict access and require authentication |
+| Cache returns wrong answer | Incomplete cache key or permissions | Include model, prompt and tenant context |
+| Benchmark result unstable | Sampling or noisy environment | Repeat runs and report variance |
+
+## 19. Knowledge check
+
+1. What are the main components of LLM cost?
+2. How is token-based cost estimated?
+3. Why can prompt reduction lower cost?
+4. When is caching appropriate?
+5. What does model routing do?
+6. What is LiteLLM?
+7. Why is a common API not proof of identical model capabilities?
+8. Why use p95 latency?
+9. What makes a model comparison fair?
+10. Why must fallback routing respect data policy?
+
+### Suggested answers
+
+1. Input/output tokens, infrastructure, tools, retrieval, storage and operations.
+2. Multiply token counts by the relevant per-token or per-million-token rates.
+3. Fewer input tokens are processed and billed in token-priced services.
+4. When equivalent requests can safely reuse a result without violating freshness or permissions.
+5. Selects a model based on workload or policy.
+6. A library and proxy ecosystem for integrating multiple LLM providers.
+7. Providers differ in supported features, limits and parameter semantics.
+8. It captures slow-tail latency.
+9. Use the same dataset, instructions, scoring and controlled settings.
+10. A fallback must not send restricted data to an unapproved provider.
+
+## 20. Study checklist
+
+- [ ] Calculate hypothetical token costs.
+- [ ] Track token usage and latency.
+- [ ] Apply prompt and output limits.
+- [ ] Design safe caching.
+- [ ] Explain model routing.
+- [ ] Make a LiteLLM request.
+- [ ] Build a repeatable benchmark set.
+- [ ] Compare quality, latency, cost and reliability.
+- [ ] Add budget alerts and fallback controls.
+
+## 21. References
+
+- [LiteLLM documentation](https://docs.litellm.ai/)
+- [OpenAI API pricing](https://openai.com/api/pricing/)
+- [Anthropic pricing](https://www.anthropic.com/pricing)
+- [Google Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing)
+- [Hugging Face Evaluate](https://huggingface.co/docs/evaluate)
+- [MLPerf](https://mlcommons.org/benchmarks/)

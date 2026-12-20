@@ -1,0 +1,345 @@
+---
+title: Module 10.05 – Prompt Versioning, Testing and Evaluation
+description: Version prompts, build evaluation datasets, test prompt changes and use Promptfoo, DSPy and MLflow.
+sidebar_position: 5
+---
+
+# Prompt Versioning, Testing and Evaluation
+
+## Learning objectives
+
+- Understand why prompts need version control.
+- Design prompt test datasets.
+- Evaluate prompt quality and regressions.
+- Use Promptfoo for prompt testing.
+- Understand DSPy optimisation.
+- Track prompt and model experiments with MLflow.
+
+## 1. Why prompt versioning matters
+
+A prompt is part of application behaviour. Changing a sentence can alter:
+- Output format.
+- Classification decisions.
+- Tool selection.
+- Safety behaviour.
+- Cost and latency.
+- Response quality.
+
+Without versioning, teams cannot reliably reproduce or explain behaviour changes.
+
+Treat prompts like source code:
+- Store them in version control.
+- Review changes.
+- Assign version identifiers.
+- Test before deployment.
+- Keep rollback options.
+
+## 2. Prompt repository structure
+
+Example:
+
+```text
+llm-app/
+├── prompts/
+│   ├── incident-summary/
+│   │   ├── v1.txt
+│   │   ├── v2.txt
+│   │   └── README.md
+│   └── ticket-classifier/
+│       ├── v1.txt
+│       └── v2.txt
+├── evals/
+│   ├── incident-summary.jsonl
+│   └── classifier.jsonl
+├── src/
+└── tests/
+```
+
+Store metadata such as:
+- Prompt name and version.
+- Owner.
+- Purpose.
+- Model compatibility.
+- Input/output schema.
+- Change history.
+- Known limitations.
+
+## 3. Prompt testing
+
+Prompt testing checks whether a prompt produces acceptable results across representative inputs.
+
+Test cases should include:
+- Normal inputs.
+- Edge cases.
+- Empty input.
+- Ambiguous input.
+- Missing information.
+- Long input.
+- Malicious input.
+- Different languages or formats where relevant.
+
+A prompt that works for one example is not necessarily robust.
+
+## 4. Evaluation datasets
+
+An evaluation record may contain:
+
+```json
+{
+  "id": "ticket-001",
+  "input": "The standby is behind the primary.",
+  "expected_category": "database",
+  "notes": "Replication lag incident"
+}
+```
+
+Keep evaluation data separate from examples embedded in few-shot prompts. Otherwise, evaluation may overstate performance.
+
+## 5. Evaluation metrics
+
+Possible metrics:
+- Exact-match accuracy.
+- Precision, recall and F1.
+- JSON/schema validity.
+- Tool-call accuracy.
+- Factual correctness.
+- Source faithfulness.
+- Human preference.
+- Latency.
+- Token usage and cost.
+- Safety failure rate.
+
+Select metrics that match the task. For summarisation, exact string match is usually not a good quality metric.
+
+## 6. Regression testing
+
+A prompt regression occurs when a change improves one case but damages another.
+
+Compare prompt versions on the same dataset:
+- Baseline prompt.
+- Candidate prompt.
+- Same model revision.
+- Same generation settings.
+- Same scoring method.
+
+For stochastic generation, run repeated trials or use controlled decoding and report variation.
+
+## 7. Promptfoo
+
+Promptfoo is an open-source tool for evaluating and testing LLM prompts and model outputs.
+
+Install:
+
+```bash
+npm install -g promptfoo
+```
+
+Initialise a project:
+
+```bash
+promptfoo init
+```
+
+A simplified configuration example:
+
+```yaml
+prompts:
+  - "Classify this ticket: {{ticket}}. Return one label."
+
+providers:
+  - openai:gpt-4.1-mini
+
+tests:
+  - vars:
+      ticket: "PostgreSQL replication lag is increasing."
+    assert:
+      - type: contains
+        value: database
+
+  - vars:
+      ticket: "DNS resolution fails."
+    assert:
+      - type: contains
+        value: network
+```
+
+Provider names and configuration syntax can change. Check the installed Promptfoo version and current documentation. Store API keys in environment variables.
+
+Run:
+
+```bash
+promptfoo eval
+promptfoo view
+```
+
+The test above is a basic demonstration. Production evaluations should validate exact labels and reject extra or malformed output, not merely check whether a word appears somewhere.
+
+## 8. DSPy
+
+DSPy is a framework for programming and optimising language-model pipelines using signatures, modules and optimisers.
+
+Instead of manually writing every prompt detail, developers define:
+- Task signature.
+- Input and output fields.
+- Modules and composition.
+- Evaluation metric.
+- Training or demonstration examples.
+
+An optimiser can search for useful instructions or demonstrations against a metric. It does not guarantee a correct result and must be evaluated on held-out data.
+
+### 8.1 Conceptual DSPy signature
+
+```python
+import dspy
+
+class TicketClassifier(dspy.Signature):
+    """Classify an infrastructure support ticket."""
+    ticket: str = dspy.InputField()
+    category: str = dspy.OutputField(
+        desc="database, network, security, application, or other"
+    )
+
+classifier = dspy.Predict(TicketClassifier)
+```
+
+A language model must be configured with DSPy before invocation. Exact configuration APIs can vary by version.
+
+## 9. MLflow for prompt and model experiments
+
+MLflow can track experiments, parameters, metrics and artifacts. It can help record:
+- Prompt version.
+- Model identifier.
+- Model parameters.
+- Dataset version.
+- Evaluation scores.
+- Latency.
+- Token usage.
+- Output samples or approved artifacts.
+
+Install:
+
+```bash
+pip install mlflow
+```
+
+Basic experiment logging:
+
+```python
+import mlflow
+
+mlflow.set_experiment("prompt-evaluation")
+
+with mlflow.start_run():
+    mlflow.log_param("prompt_version", "v2")
+    mlflow.log_param("model", "example-model")
+    mlflow.log_metric("accuracy", 0.91)
+    mlflow.log_metric("p95_latency_ms", 820)
+```
+
+The numbers are illustrative. Do not log confidential prompt content or personal data unless policy explicitly permits it.
+
+## 10. Human evaluation
+
+Some tasks need human reviewers.
+
+A useful review rubric:
+- Correctness.
+- Completeness.
+- Clarity.
+- Evidence support.
+- Instruction compliance.
+- Safety.
+- Appropriate uncertainty.
+
+Use blinded comparisons when practical so reviewers do not know which prompt version produced an answer.
+
+## 11. Evaluation pitfalls
+
+- Data leakage between examples and test set.
+- Overfitting to a small test set.
+- Using only one model response.
+- Changing prompt and model at the same time.
+- Scoring only output length or keyword presence.
+- Using an LLM judge without human calibration.
+- Ignoring latency and cost.
+- Failing to test malicious inputs.
+
+## 12. Practical lab: prompt regression suite
+
+Build a ticket classifier.
+
+1. Create 50 labelled tickets.
+2. Save prompt v1.
+3. Run the evaluation and record accuracy.
+4. Modify the prompt to v2.
+5. Run the same dataset.
+6. Inspect cases that changed.
+7. Add edge cases.
+8. Compare cost and latency.
+9. Keep or revert the change based on evidence.
+
+## 13. Practical lab: DSPy experiment
+
+1. Define a classification signature.
+2. Prepare training examples.
+3. Prepare a separate validation set.
+4. Define an accuracy metric.
+5. Run a baseline predictor.
+6. Configure an optimiser supported by your installed DSPy version.
+7. Compare optimised and baseline results on held-out examples.
+8. Record model, prompt/program version and metrics.
+
+## 14. Troubleshooting
+
+| Problem | Likely cause | Action |
+|---|---|---|
+| Evaluation results vary | Sampling or provider changes | Fix settings and record model versions |
+| Promptfoo provider error | Missing key or invalid provider ID | Check current provider documentation |
+| High test score but poor production | Test set not representative | Add realistic and adversarial cases |
+| DSPy optimisation overfits | Small or leaked dataset | Use held-out evaluation data |
+| MLflow run missing | Tracking configuration | Check tracking URI and permissions |
+| Prompt regression unnoticed | Weak assertions | Add semantic and safety checks |
+
+## 15. Knowledge check
+
+1. Why version prompts?
+2. What should prompt metadata contain?
+3. What is a prompt regression?
+4. Why use a separate test set?
+5. When is exact-match accuracy useful?
+6. What is Promptfoo used for?
+7. What is DSPy?
+8. What does MLflow track?
+9. Why calibrate LLM-as-judge evaluations?
+10. Why test edge cases and malicious inputs?
+
+### Suggested answers
+
+1. To reproduce, review and roll back behaviour changes.
+2. Version, owner, purpose, model compatibility and schema.
+3. A change that causes previously acceptable behaviour to degrade.
+4. To avoid measuring performance on examples used to tune the prompt.
+5. When outputs have a precise expected label or value.
+6. Prompt and model evaluation/testing.
+7. A framework for programming and optimising LM pipelines.
+8. Parameters, metrics, artifacts and experiment runs.
+9. Automated judges can be biased or inconsistent.
+10. To expose failures that ordinary examples do not reveal.
+
+## 16. Study checklist
+
+- [ ] Store prompts in Git.
+- [ ] Define prompt metadata.
+- [ ] Build an evaluation dataset.
+- [ ] Run Promptfoo.
+- [ ] Understand DSPy signatures and metrics.
+- [ ] Log experiments with MLflow.
+- [ ] Compare prompt versions.
+- [ ] Test edge cases and security cases.
+
+## 17. References
+
+- [Promptfoo documentation](https://www.promptfoo.dev/docs/intro/)
+- [DSPy documentation](https://dspy.ai/)
+- [MLflow documentation](https://mlflow.org/docs/latest/)
+- [OpenAI evaluation guide](https://platform.openai.com/docs/guides/evals)
