@@ -23,7 +23,7 @@ export default function SocialFooter() {
 
         {/* Telegram */}
         <a
-          href="https://t.me/YOUR_CHANNEL"
+          href="https://t.me/muralipgsql"
           target="_blank"
           rel="noopener noreferrer"
           className={`${styles.socialIcon} ${styles.telegram}`}
