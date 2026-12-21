@@ -178,7 +178,7 @@ const config = {
             },
             {
               label: 'YouTube',
-              href: 'https://www.youtube.com/@YOUR_CHANNEL',
+              href: 'https://www.youtube.com/@ModernEngineeringHQ',
             },
           ],
         },
