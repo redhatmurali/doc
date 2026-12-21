@@ -120,7 +120,7 @@ const config = {
 
         // YouTube icon
         {
-          href: 'https://www.youtube.com/@YOUR_CHANNEL',
+          href: 'https://www.youtube.com/@ModernEngineeringHQ',
           position: 'right',
           className: 'header-youtube-link',
           'aria-label': 'YouTube',
