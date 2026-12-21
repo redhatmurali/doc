@@ -13,6 +13,11 @@ const config = {
     v4: true,
   },
 
+  // Mermaid diagrams
+  markdown: {
+    mermaid: true,
+  },
+
   // Website URL
   url: 'https://redhatmurali.github.io',
   baseUrl: '/doc/',
@@ -61,8 +66,9 @@ const config = {
     ],
   ],
 
-  // Local Search Plugin
+  // Themes and plugins
   themes: [
+    '@docusaurus/theme-mermaid',
     [
       require.resolve('@easyops-cn/docusaurus-search-local'),
       {
@@ -77,17 +83,19 @@ const config = {
     image: 'img/docusaurus-social-card.jpg',
 
     colorMode: {
-      respectPrefersColorScheme: true,
+      defaultMode: 'light',
+      disableSwitch: false,
+      respectPrefersColorScheme: false,
     },
 
     // Navigation Bar
     navbar: {
       title: 'About Me',
 
-    //  logo: {
-    //    alt: 'My Site Logo',
-    //    src: 'img/logo.svg',
-    //  },
+      // logo: {
+      //   alt: 'My Site Logo',
+      //   src: 'img/logo.svg',
+      // },
 
       items: [
         {
@@ -187,11 +195,6 @@ const config = {
       copyright: `Copyright © ${new Date().getFullYear()} My Project, Inc. Built with Docusaurus.`,
     },
 
-    colorMode: {
-  defaultMode: 'light',
-  disableSwitch: false,
-  respectPrefersColorScheme: false,
-},
     // Code Highlighting
     prism: {
       theme: prismThemes.github,
