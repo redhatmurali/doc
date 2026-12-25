@@ -1,1020 +1,600 @@
 ---
-title: Kubernetes Administration
-description: Practical Kubernetes cluster administration, operations, security, networking, storage, upgrades, backup and troubleshooting.
-sidebar_position: 4
+title: "Kubernetes Administration: Complete Guide"
+description: "Build, secure, upgrade, back up and repair Kubernetes clusters with kubeadm."
 ---
 
-# Kubernetes Administration
+# Kubernetes Administration: Complete Guide
 
-This guide focuses on the operational skills required to administer Kubernetes clusters in development, staging and production environments. It assumes basic familiarity with containers, Linux, networking, YAML and the Kubernetes resource model.
+> For **Kubernetes 1.37** on Linux. This is the administrator's companion to the general Kubernetes handbook. Practise on disposable machines, and read the official notes before touching production.
 
-## 1. Administration scope and learning priorities
+## Contents
 
-A Kubernetes administrator is responsible for keeping the cluster available, secure, observable and recoverable.
-
-Core responsibilities:
-
-- Install and configure Kubernetes clusters.
-- Operate control-plane and worker nodes.
-- Manage cluster access, authentication and RBAC.
-- Maintain networking, DNS, ingress and network policies.
-- Manage persistent storage and volume lifecycle.
-- Deploy, scale and troubleshoot workloads.
-- Monitor cluster health, capacity and performance.
-- Perform upgrades, certificate maintenance and node replacement.
-- Back up and restore cluster state and application data.
-- Apply security controls and operational standards.
-
-### Recommended learning order
-
-1. Cluster architecture and `kubectl`.
-2. Nodes, namespaces and workload administration.
-3. Services, DNS, ingress and network policies.
-4. Storage and persistent volumes.
-5. RBAC, service accounts and security contexts.
-6. Scheduling, resource management and autoscaling.
-7. Monitoring, logging and troubleshooting.
-8. Cluster installation, upgrades and node maintenance.
-9. Backup, restore and disaster recovery.
-10. Production operations and automation.
-
-## 2. Kubernetes architecture
-
-### 2.1 Control plane
-
-| Component | Responsibility |
+| Part | Topics |
 | --- | --- |
-| kube-apiserver | Exposes the Kubernetes API and validates requests. |
-| etcd | Stores Kubernetes cluster state. |
-| kube-scheduler | Assigns unscheduled Pods to suitable nodes. |
-| kube-controller-manager | Runs controllers that reconcile desired and actual state. |
-| cloud-controller-manager | Integrates supported cloud-provider functions. |
+| [1. Planning](#part-1-planning) | Role, architecture, sizing, ports |
+| [2. Installation](#part-2-install-with-kubeadm) | Node preparation, init, join |
+| [3. High availability](#part-3-high-availability) | Control plane and etcd |
+| [4. Access](#part-4-users-and-access) | kubeconfig, certificates, RBAC |
+| [5. Nodes and resources](#part-5-nodes-and-resources) | Maintenance, quotas |
+| [6. Networking and storage](#part-6-networking-and-storage) | CNI, DNS, CSI |
+| [7. Backup and recovery](#part-7-backup-and-recovery) | etcd snapshot and restore |
+| [8. Upgrades](#part-8-upgrades-and-certificates) | Versions and certificates |
+| [9. Security](#part-9-security-hardening) | Encryption, audit |
+| [10. Troubleshooting](#part-10-troubleshooting) | Nodes, control plane, network |
+| [11. Handbook](#part-11-handbook) | Routines, cheat sheet, exam practice |
 
-### 2.2 Worker-node components
+---
 
-| Component | Responsibility |
-| --- | --- |
-| kubelet | Ensures assigned Pods and containers are running. |
-| Container runtime | Runs containers, commonly containerd or another CRI-compatible runtime. |
-| kube-proxy | Implements Service networking where the selected network implementation uses it. |
-| CNI plugin | Provides Pod networking and may provide policy enforcement. |
+# Part 1: Planning
 
-### 2.3 Desired state and reconciliation
+## 1.1 What an administrator does
 
-Kubernetes is declarative. You describe the desired state in API objects; controllers continually work to make the actual state match it.
-
-Important concepts:
-
-- API objects and their specifications.
-- Controllers and reconciliation loops.
-- Labels and selectors.
-- Namespaces and scope.
-- Owner references and garbage collection.
-- Desired replicas versus available replicas.
-- Events and status conditions.
-
-## 3. Cluster access and kubectl
-
-### 3.1 Install and verify kubectl
-
-Install a `kubectl` version compatible with the cluster version. Follow the official Kubernetes installation instructions for your operating system.
-
-```bash
-kubectl version --client
-kubectl cluster-info
-kubectl get nodes
-kubectl get namespaces
+```mermaid
+flowchart LR
+    P[Plan] --> B[Build] --> S[Secure] --> O[Operate and monitor] --> U[Upgrade] --> R[Recover] --> P
 ```
 
-### 3.2 Kubeconfig and contexts
+## 1.2 Managed or self-managed?
 
-A kubeconfig defines clusters, users and contexts. A context combines a cluster, a user and an optional namespace.
+| | Managed (EKS, AKS, GKE) | Self-managed (kubeadm) |
+| --- | --- | --- |
+| Control plane | Provider runs it | You run it |
+| etcd backup | Provider's responsibility | Yours |
+| Flexibility | Some limits | Full |
+| Effort | Lower | Higher |
 
-```bash
-kubectl config get-contexts
-kubectl config current-context
-kubectl config use-context staging
-kubectl config set-context --current --namespace=production
+Workloads, access and application data remain your responsibility either way.
+
+## 1.3 Requirements
+
+- At least 2 CPUs and 2 GB RAM for a control plane node; more for real work.
+- Unique hostname, MAC address and `product_uuid` on every node.
+- **cgroup v2** and a CRI runtime; use **containerd 2.x**.
+- Pod, Service and node address ranges that do not overlap.
+
+| Port (TCP) | Used by |
+| --- | --- |
+| 6443 | API server |
+| 2379-2380 | etcd |
+| 10250 | kubelet |
+| 10257 | Controller manager |
+| 10259 | Scheduler |
+| 30000-32767 | NodePort Services (default) |
+
+Your network plugin needs additional ports.
+
+---
+
+# Part 2: Install with kubeadm
+
+```mermaid
+flowchart TD
+    A[Prepare every node] --> B[Install runtime and tools] --> C[kubeadm init] --> D[Install CNI] --> E[Join workers] --> F[Verify]
 ```
 
-Security practices:
-
-- Treat kubeconfig files as credentials.
-- Do not commit production kubeconfigs to Git.
-- Use separate identities for separate environments.
-- Prefer short-lived credentials where supported.
-- Verify the current context before destructive operations.
-
-### 3.3 Essential kubectl commands
+## 2.1 Prepare every node
 
 ```bash
-kubectl get pods -A
-kubectl get deployments -A
-kubectl get services -A
+# Swap: disable it for this simple setup
+sudo swapoff -a
+sudo sed -i '/\sswap\s/s/^/#/' /etc/fstab
+
+# Packet forwarding
+echo 'net.ipv4.ip_forward = 1' | sudo tee /etc/sysctl.d/k8s.conf
+sudo sysctl --system
+
+# Must print cgroup2fs
+stat -fc %T /sys/fs/cgroup
+```
+
+Check what you are editing in `/etc/fstab`. Kubernetes can use swap with extra configuration, but that is an advanced choice.
+
+## 2.2 Container runtime
+
+Install `containerd` 2.x from your distribution or Docker's package repository (`containerd.io`), then:
+
+```bash
+containerd --version
+sudo mkdir -p /etc/containerd
+containerd config default | sudo tee /etc/containerd/config.toml
+sudo sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+grep SystemdCgroup /etc/containerd/config.toml
+sudo systemctl restart containerd
+sudo systemctl enable containerd
+```
+
+## 2.3 Kubernetes packages (Debian and Ubuntu)
+
+```bash
+sudo apt-get update
+sudo apt-get install -y apt-transport-https ca-certificates curl gpg
+sudo mkdir -p -m 755 /etc/apt/keyrings
+curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.37/deb/Release.key |
+  sudo gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+echo 'deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.37/deb/ /' |
+  sudo tee /etc/apt/sources.list.d/kubernetes.list
+sudo apt-get update
+sudo apt-get install -y kubelet kubeadm kubectl
+sudo apt-mark hold kubelet kubeadm kubectl
+```
+
+## 2.4 Initialise the control plane
+
+`kubeadm-config.yaml`:
+
+```yaml
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: ClusterConfiguration
+kubernetesVersion: stable-1.37
+controlPlaneEndpoint: "k8s-api.example.com:6443"
+networking:
+  podSubnet: "10.244.0.0/16"
+  serviceSubnet: "10.96.0.0/12"
+```
+
+The DNS name must resolve to the control plane or its load balancer.
+
+```bash
+sudo kubeadm init --config kubeadm-config.yaml --upload-certs
+
+mkdir -p $HOME/.kube
+sudo cp /etc/kubernetes/admin.conf $HOME/.kube/config
+sudo chown $(id -u):$(id -g) $HOME/.kube/config
+```
+
+`admin.conf` is highly privileged. Do not share it.
+
+## 2.5 Install networking
+
+Nodes stay `NotReady` until a CNI plugin is installed. Choose Cilium, Calico or another maintained plugin and follow its instructions, making sure its Pod range matches yours. For example, with the Cilium CLI installed:
+
+```bash
+cilium install --set ipam.operator.clusterPoolIPv4PodCIDRList=10.244.0.0/16
+cilium status --wait
+```
+
+## 2.6 Join workers and verify
+
+```bash
+kubeadm token create --print-join-command    # on a control plane node
+# run the printed command with sudo on each worker
+
 kubectl get nodes -o wide
-kubectl describe pod POD_NAME -n NAMESPACE
-kubectl logs POD_NAME -n NAMESPACE
-kubectl logs POD_NAME -n NAMESPACE --previous
-kubectl exec -it POD_NAME -n NAMESPACE -- sh
-kubectl apply -f manifest.yaml
-kubectl diff -f manifest.yaml
-kubectl delete -f manifest.yaml
+kubectl get pods -n kube-system
+kubectl create deployment smoke --image=nginx:1.29-alpine
+kubectl expose deployment smoke --port=80
+kubectl run probe --rm -it --restart=Never --image=busybox:1.37 -- wget -qO- http://smoke
+kubectl delete deployment,service smoke
 ```
 
-Useful output and filtering:
+## 2.7 Remove a node
 
 ```bash
-kubectl get pods -o wide
-kubectl get pods -o yaml
-kubectl get pods --show-labels
-kubectl get pods -l app=web
-kubectl get events -A --sort-by=.metadata.creationTimestamp
-kubectl explain deployment.spec
-kubectl api-resources
-kubectl auth can-i get pods -n production
+kubectl drain NODE --ignore-daemonsets --delete-emptydir-data
+kubectl delete node NODE
+sudo kubeadm reset          # run on that node; destructive
 ```
 
-Use `kubectl diff` and review the target context before applying changes.
+`--delete-emptydir-data` permanently removes that temporary data.
 
-## 4. Cluster and node administration
+---
 
-### 4.1 Inspect cluster health
+# Part 3: High availability
+
+```mermaid
+flowchart TD
+    C[Clients] --> LB[Load balancer :6443]
+    LB --> CP1[Control plane 1 + etcd]
+    LB --> CP2[Control plane 2 + etcd]
+    LB --> CP3[Control plane 3 + etcd]
+    CP1 <--> CP2
+    CP2 <--> CP3
+    CP1 <--> CP3
+```
+
+| etcd members | Quorum | Failures tolerated |
+| --- | --- | --- |
+| 1 | 1 | 0 |
+| 3 | 2 | 1 |
+| 5 | 3 | 2 |
+
+Use an odd number. **Stacked** etcd shares control plane nodes; **external** etcd isolates it at greater cost.
+
+To add a control plane node, run the join command from `kubeadm init` that includes `--control-plane` and the certificate key. The uploaded certificates expire after a short time; create them again with:
 
 ```bash
-kubectl get nodes
-kubectl describe nodes
-kubectl get componentstatuses
-kubectl get events -A
+sudo kubeadm init phase upload-certs --upload-certs
 ```
 
-`ComponentStatus` is deprecated in modern Kubernetes releases and should not be used as the primary health-check method. Inspect API server health endpoints, control-plane workload status, node conditions and monitoring data appropriate to the distribution.
+Also make the load balancer itself redundant.
 
-### 4.2 Node conditions
+---
 
-Understand these node conditions:
+# Part 4: Users and access
 
-- Ready
-- MemoryPressure
-- DiskPressure
-- PIDPressure
-- NetworkUnavailable
+## 4.1 Identities
 
-Check node resource allocation and conditions:
+Kubernetes has ServiceAccount objects for workloads but **no user objects**. People are identified by certificates or, preferably, an external **OIDC** provider.
+
+## 4.2 A certificate user
 
 ```bash
-kubectl describe node NODE_NAME
-kubectl top nodes
-kubectl top pods -A
-```
+openssl genrsa -out asha.key 2048
+openssl req -new -key asha.key -subj "/CN=asha/O=developers" -out asha.csr
 
-`kubectl top` requires a working resource metrics pipeline, commonly Metrics Server.
-
-### 4.3 Cordon, drain and uncordon
-
-Use these commands before planned node maintenance.
-
-```bash
-kubectl cordon NODE_NAME
-kubectl drain NODE_NAME --ignore-daemonsets
-# Perform maintenance after confirming workloads are safely relocated.
-kubectl uncordon NODE_NAME
-```
-
-Important considerations:
-
-- Check PodDisruptionBudgets before draining.
-- DaemonSet Pods are not removed by a normal drain.
-- Local ephemeral data may be lost.
-- Pods using local storage need special attention.
-- A drain can be blocked by disruption budgets or unmanaged Pods.
-- Do not force deletion without understanding the impact.
-
-### 4.4 Node troubleshooting
-
-On the node, inspect:
-
-```bash
-systemctl status kubelet
-journalctl -u kubelet -n 200 --no-pager
-df -h
-df -i
-free -h
-uptime
-ip address
-ip route
-ss -lntup
-```
-
-Also inspect runtime health and logs, such as containerd, using the service name and commands appropriate to the operating system.
-
-## 5. Namespaces and resource organization
-
-Namespaces separate namespaced resources and provide useful boundaries for administration.
-
-```bash
-kubectl create namespace development
-kubectl create namespace staging
-kubectl create namespace production
-kubectl get resourcequotas -A
-kubectl get limitranges -A
-```
-
-Recommended practices:
-
-- Separate environments or teams where appropriate.
-- Apply quotas and default resource limits.
-- Use consistent labels such as `app`, `team`, `environment` and `owner`.
-- Avoid treating namespaces as a complete security boundary.
-- Define ownership and lifecycle policies.
-
-Example labels:
-
-```yaml
+kubectl apply -f - <<EOF
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
 metadata:
-  labels:
-    app: payments
-    team: platform
-    environment: production
-```
-
-## 6. Workload administration
-
-### 6.1 Pods
-
-A Pod is the smallest deployable Kubernetes unit. It can contain one or more tightly coupled containers sharing network and storage namespaces.
-
-```bash
-kubectl get pods -n production -o wide
-kubectl describe pod POD_NAME -n production
-kubectl logs POD_NAME -n production
-kubectl delete pod POD_NAME -n production
-```
-
-Understand Pod phases and common states:
-
-- Pending
-- Running
-- Succeeded
-- Failed
-- Unknown
-- ContainerCreating
-- ImagePullBackOff
-- CrashLoopBackOff
-- CreateContainerConfigError
-
-### 6.2 Deployments
-
-Deployments manage stateless application replicas through ReplicaSets.
-
-```bash
-kubectl create deployment web --image=nginx
-kubectl scale deployment web --replicas=3
-kubectl rollout status deployment/web
-kubectl rollout history deployment/web
-kubectl rollout undo deployment/web
-kubectl set image deployment/web nginx=nginx:stable
-```
-
-Example manifest:
-
-```yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: web
-  namespace: production
+  name: asha
 spec:
-  replicas: 3
-  selector:
-    matchLabels:
-      app: web
-  template:
-    metadata:
-      labels:
-        app: web
-    spec:
-      containers:
-        - name: nginx
-          image: nginx:stable
-          ports:
-            - containerPort: 80
-          resources:
-            requests:
-              cpu: 100m
-              memory: 128Mi
-            limits:
-              cpu: "500m"
-              memory: 256Mi
+  request: $(base64 -w0 asha.csr)
+  signerName: kubernetes.io/kube-apiserver-client
+  expirationSeconds: 86400
+  usages: ["client auth"]
+EOF
+
+kubectl certificate approve asha
+kubectl get csr asha -o jsonpath='{.status.certificate}' | base64 -d > asha.crt
+kubectl config set-credentials asha --client-certificate=asha.crt \
+  --client-key=asha.key --embed-certs=true
+kubectl config set-context asha@cluster --cluster=kubernetes --user=asha
 ```
 
-Production checklist:
+Check your cluster name with `kubectl config get-clusters`. Client certificates cannot easily be revoked, so keep them short-lived.
 
-- Use a controlled image tag or digest.
-- Set resource requests and appropriate limits.
-- Configure startup, readiness and liveness probes.
-- Define rollout strategy and replica count.
-- Use PodDisruptionBudgets where availability requires them.
-
-### 6.3 StatefulSets
-
-Use StatefulSets when Pods need stable identities and/or stable persistent storage.
-
-Understand:
-
-- Stable Pod names and network identities.
-- `volumeClaimTemplates`.
-- Ordered or parallel Pod management.
-- Rolling updates and partitioned updates.
-- Storage retention and recovery considerations.
-
-### 6.4 DaemonSets
-
-DaemonSets run a Pod on selected nodes, commonly for:
-
-- Node-level log collection.
-- Monitoring agents.
-- Networking components.
-- Security and endpoint agents.
-
-### 6.5 Jobs and CronJobs
-
-Jobs run work to completion. CronJobs create Jobs on a schedule.
+## 4.3 Grant permissions
 
 ```bash
-kubectl get jobs -A
-kubectl get cronjobs -A
-kubectl describe job JOB_NAME -n NAMESPACE
+kubectl create namespace dev
+kubectl create rolebinding developers-edit --clusterrole=edit \
+  --group=developers -n dev
+kubectl auth can-i create deployments -n dev --as=asha --as-group=developers
+kubectl auth can-i --list -n dev --as=asha --as-group=developers
+kubectl auth whoami
 ```
 
-Configure retry limits, deadlines, concurrency policy, history limits and time zones carefully. Verify supported fields for the cluster version.
+Avoid granting `system:masters`, which bypasses RBAC.
 
-## 7. Services, DNS and application networking
+---
 
-### 7.1 Service types
+# Part 5: Nodes and resources
 
-| Type | Purpose |
-| --- | --- |
-| ClusterIP | Internal virtual IP, the default Service type. |
-| NodePort | Exposes a port on eligible nodes. |
-| LoadBalancer | Requests an external load balancer from an integration that supports it. |
-| ExternalName | Maps a Service name to a DNS name. |
+## 5.1 Maintenance
 
-Example Service:
+```bash
+kubectl cordon NODE        # no new Pods
+kubectl drain NODE --ignore-daemonsets
+# patch or reboot
+kubectl uncordon NODE
+kubectl describe node NODE
+```
+
+PodDisruptionBudgets can block a drain. Fix capacity or replicas instead of forcing it.
+
+```bash
+kubectl label node NODE disktype=ssd
+kubectl taint node NODE dedicated=db:NoSchedule
+kubectl taint node NODE dedicated=db:NoSchedule-     # remove
+```
+
+## 5.2 Namespace limits
 
 ```yaml
 apiVersion: v1
-kind: Service
+kind: ResourceQuota
 metadata:
-  name: web
-  namespace: production
+  name: dev-quota
+  namespace: dev
 spec:
-  selector:
-    app: web
-  ports:
-    - name: http
-      port: 80
-      targetPort: 80
-  type: ClusterIP
-```
-
-### 7.2 Service discovery and CoreDNS
-
-Understand:
-
-- Service DNS names.
-- Namespace-qualified names.
-- Headless Services.
-- EndpointSlices.
-- CoreDNS deployment and configuration.
-- DNS search paths and resolver behavior.
-
-Troubleshoot:
-
-```bash
-kubectl get svc -A
-kubectl get endpointslices -A
-kubectl get pods -n kube-system
-kubectl logs -n kube-system deployment/coredns
-```
-
-Run DNS tests from a temporary diagnostic Pod using approved images.
-
-### 7.3 Ingress and Gateway API
-
-Ingress provides HTTP/HTTPS routing through an Ingress controller. An Ingress object alone does not implement a data plane.
-
-Learn:
-
-- Ingress controller installation and lifecycle.
-- Host and path routing.
-- TLS certificates and secrets.
-- Controller-specific annotations and configuration.
-- Timeouts, body-size limits and upstream behavior.
-- Gateway API concepts: GatewayClass, Gateway, HTTPRoute and policy resources.
-
-Choose the API and controller supported by your platform. Do not assume all controllers implement every feature identically.
-
-### 7.4 CNI and Pod networking
-
-Understand:
-
-- Pod IP allocation.
-- Pod-to-Pod communication.
-- Node-to-Pod routing.
-- Encapsulation versus routed networking.
-- CNI plugin configuration.
-- MTU and fragmentation.
-- Network policy enforcement.
-- kube-proxy replacement options where supported.
-
-Common CNI implementations include Cilium, Calico and Flannel. Their capabilities and operational models differ.
-
-### 7.5 NetworkPolicy
-
-NetworkPolicy controls selected Pod traffic only when the installed network plugin enforces it.
-
-Learn:
-
-- Default-deny ingress and egress.
-- Namespace and Pod selectors.
-- `ipBlock`.
-- DNS egress requirements.
-- Policy testing and troubleshooting.
-
-Example default-deny ingress policy:
-
-```yaml
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
+  hard:
+    requests.cpu: "4"
+    requests.memory: 8Gi
+    limits.memory: 16Gi
+    pods: "30"
+---
+apiVersion: v1
+kind: LimitRange
 metadata:
-  name: default-deny-ingress
-  namespace: production
+  name: dev-defaults
+  namespace: dev
 spec:
-  podSelector: {}
-  policyTypes:
-    - Ingress
+  limits:
+    - type: Container
+      defaultRequest:
+        cpu: 100m
+        memory: 128Mi
+      default:
+        memory: 256Mi
 ```
 
-## 8. Storage administration
+## 5.3 Static Pods and add-ons
 
-### 8.1 Storage concepts
-
-Understand:
-
-- Volumes and volume mounts.
-- PersistentVolume (PV).
-- PersistentVolumeClaim (PVC).
-- StorageClass.
-- Dynamic provisioning.
-- CSI drivers.
-- Access modes and volume modes.
-- Reclaim policies.
-- Volume snapshots where supported.
-
-### 8.2 Inspect storage
-
-```bash
-kubectl get pv
-kubectl get pvc -A
-kubectl get storageclass
-kubectl describe pvc PVC_NAME -n NAMESPACE
-```
-
-### 8.3 Stateful workload storage
-
-For databases and other stateful applications:
-
-- Select storage with suitable latency, IOPS and durability.
-- Understand access-mode limitations of the storage backend.
-- Validate expansion and snapshot support.
-- Test restore procedures.
-- Monitor capacity and filesystem health.
-- Understand topology and zone constraints.
-- Do not assume a PVC snapshot is an application-consistent backup.
-
-## 9. Configuration and secrets
-
-### 9.1 ConfigMaps
-
-Use ConfigMaps for non-confidential configuration.
-
-```bash
-kubectl create configmap app-config \
-  --from-literal=APP_ENV=production \
-  -n production
-kubectl get configmaps -n production
-```
-
-### 9.2 Secrets
-
-Kubernetes Secret data is base64-encoded, not automatically encrypted merely because it is stored as a Secret.
-
-Production requirements:
-
-- Enable encryption at rest for API data in etcd.
-- Restrict Secret access through RBAC.
-- Avoid putting secret values in Git or shell history.
-- Consider an external secret manager and supported integration.
-- Rotate credentials and certificates.
-- Limit Secret exposure to only the containers that need it.
-
-```bash
-kubectl get secrets -n production
-kubectl describe secret SECRET_NAME -n production
-```
-
-Do not print secret values in logs or shared terminal output.
-
-## 10. Identity, authentication and RBAC
-
-### 10.1 RBAC objects
-
-| Object | Scope | Purpose |
-| --- | --- | --- |
-| Role | Namespace | Defines permissions in one namespace. |
-| ClusterRole | Cluster or reusable namespace binding | Defines permissions across resources. |
-| RoleBinding | Namespace | Grants a Role or ClusterRole to subjects in a namespace. |
-| ClusterRoleBinding | Cluster | Grants a ClusterRole across the cluster. |
-
-### 10.2 Example read-only Role
-
-```yaml
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: pod-reader
-  namespace: production
-rules:
-  - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["get", "list", "watch"]
-```
-
-Bind it to a user or group using a RoleBinding appropriate to your authentication provider.
-
-### 10.3 Audit permissions
-
-```bash
-kubectl auth can-i get pods -n production
-kubectl auth can-i create deployments -n production
-kubectl auth can-i --list -n production
-kubectl get roles,rolebindings -n production
-kubectl get clusterroles,clusterrolebindings
-```
-
-Follow least privilege. Avoid routine use of `cluster-admin`.
-
-### 10.4 Service accounts
-
-Learn:
-
-- Workload identity and service account association.
-- Token projection and rotation.
-- Bound service account tokens.
-- Disabling automatic token mounting when unnecessary.
-- External cloud identity integration where available.
-
-## 11. Pod security and workload hardening
-
-Understand and apply:
-
-- Pod Security Standards: privileged, baseline and restricted.
-- Pod Security Admission labels.
-- `runAsNonRoot`.
-- `allowPrivilegeEscalation: false`.
-- Dropping Linux capabilities.
-- Read-only root filesystems where practical.
-- Seccomp profiles.
-- AppArmor or SELinux integration where supported.
-- Image provenance and vulnerability scanning.
-- Admission policies and policy engines.
-
-Example security context:
-
-```yaml
-securityContext:
-  runAsNonRoot: true
-  seccompProfile:
-    type: RuntimeDefault
-containers:
-  - name: app
-    image: example/app:1.0
-    securityContext:
-      allowPrivilegeEscalation: false
-      readOnlyRootFilesystem: true
-      capabilities:
-        drop:
-          - ALL
-```
-
-Validate that the application works with the selected restrictions before enforcing them broadly.
-
-## 12. Scheduling and resource management
-
-### 12.1 Resource requests and limits
-
-- Requests influence scheduling.
-- Limits constrain resource use according to Kubernetes and runtime behavior.
-- CPU limits can cause throttling.
-- Memory limit breaches can cause OOM termination.
-- Incorrect requests lead to poor bin-packing and capacity planning.
-
-### 12.2 Scheduling controls
-
-Learn:
-
-- `nodeSelector`.
-- Node affinity and anti-affinity.
-- Pod affinity and anti-affinity.
-- Taints and tolerations.
-- Topology spread constraints.
-- PriorityClasses and preemption.
-- PodDisruptionBudgets.
-
-### 12.3 Autoscaling
-
-Understand:
-
-- Horizontal Pod Autoscaler (HPA).
-- Vertical Pod Autoscaler (VPA), including its operating modes and ecosystem-specific support.
-- Cluster Autoscaler or provider-native node autoscaling.
-- Metrics Server and custom/external metrics.
-- Scaling behavior, stabilization and resource requests.
-
-Do not configure autoscaling without understanding metric quality, workload startup time and capacity limits.
-
-## 13. Monitoring, logging and observability
-
-### 13.1 What to monitor
-
-**Control plane**
-- API server availability, latency and request errors.
-- etcd health, latency, capacity and database size.
-- Scheduler and controller-manager health.
-- Certificate expiry.
-
-**Nodes**
-- CPU, memory, disk space and inode usage.
-- Disk and network throughput.
-- Kubelet and runtime health.
-- Node pressure and readiness.
-
-**Workloads**
-- Desired, ready and available replicas.
-- Restarts and failed scheduling.
-- CPU and memory usage.
-- Request rate, latency and error rate.
-- Persistent volume capacity.
-
-### 13.2 Common tools
-
-- Prometheus for metrics collection.
-- Grafana for dashboards.
-- Alertmanager for alert routing.
-- kube-state-metrics for Kubernetes object-state metrics.
-- Metrics Server for resource metrics used by common autoscaling and `kubectl top` workflows.
-- Fluent Bit or another log agent.
-- Loki or an appropriate centralized log platform.
-- OpenTelemetry for traces and telemetry pipelines.
-
-### 13.3 Operational alert examples
-
-Create actionable alerts for:
-
-- Node not ready.
-- Pod crash loops or repeated restarts.
-- Deployment unavailable replicas.
-- Persistent volume nearing capacity.
-- High API server error rate or latency.
-- etcd health or capacity issues.
-- Certificate expiry.
-- Workload saturation and sustained resource pressure.
-
-Every alert should have an owner, severity, runbook and clear action.
-
-## 14. Troubleshooting methodology
-
-Use a consistent sequence:
-
-1. Confirm context, namespace and affected resource.
-2. Check status and events.
-3. Inspect Pod, controller and node descriptions.
-4. Read current and previous container logs.
-5. Verify configuration, secrets and image references.
-6. Check service selectors, EndpointSlices and DNS.
-7. Check network policy, routing and ingress.
-8. Check PVC, StorageClass and CSI events.
-9. Check resource pressure and scheduling constraints.
-10. Apply a controlled fix and verify recovery.
-
-### 14.1 Pod stuck in Pending
-
-```bash
-kubectl describe pod POD_NAME -n NAMESPACE
-kubectl get events -n NAMESPACE --sort-by=.metadata.creationTimestamp
-kubectl describe nodes
-```
-
-Investigate insufficient resources, taints, affinity rules, unbound PVCs, quota and admission failures.
-
-### 14.2 ImagePullBackOff
-
-Check image name and tag, registry connectivity, credentials, image pull secrets, rate limits and node DNS.
-
-```bash
-kubectl describe pod POD_NAME -n NAMESPACE
-```
-
-### 14.3 CrashLoopBackOff
-
-```bash
-kubectl logs POD_NAME -n NAMESPACE
-kubectl logs POD_NAME -n NAMESPACE --previous
-kubectl describe pod POD_NAME -n NAMESPACE
-```
-
-Check application exit status, startup dependencies, probes, configuration, permissions and resource limits.
-
-### 14.4 Service not reachable
-
-```bash
-kubectl get svc -n NAMESPACE
-kubectl get endpointslices -n NAMESPACE
-kubectl get pods -n NAMESPACE --show-labels
-kubectl describe svc SERVICE_NAME -n NAMESPACE
-```
-
-Verify selectors, target ports, readiness, NetworkPolicy, CNI and routing.
-
-### 14.5 PVC stuck in Pending
-
-```bash
-kubectl describe pvc PVC_NAME -n NAMESPACE
-kubectl get storageclass
-kubectl get pv
-```
-
-Check provisioner health, access modes, capacity, topology, quotas and storage backend status.
-
-## 15. Cluster installation and lifecycle
-
-### 15.1 Installation approaches
-
-Know the operational differences between:
-
-- kubeadm-based clusters.
-- Managed Kubernetes services.
-- Lightweight distributions for labs and edge environments.
-- Platform distributions with their own lifecycle tooling.
-
-For self-managed clusters, learn the requirements for:
-
-- Linux host preparation.
-- Container runtime and CRI.
-- Kubernetes packages and version pinning.
-- Control-plane initialization.
-- CNI installation.
-- Worker joining.
-- API endpoint and load balancing for HA.
-- Certificate and kubeconfig management.
-
-### 15.2 kubeadm administration
-
-Typical administrative commands include:
-
-```bash
-kubeadm version
-kubeadm token list
-kubeadm certs check-expiration
-```
-
-Initialization and join commands depend on the intended topology and version. Use the official kubeadm guide for the exact release rather than copying old commands.
-
-### 15.3 Upgrade planning
-
-A safe upgrade process includes:
-
-1. Read release notes and version-skew policy.
-2. Check add-on and CNI compatibility.
-3. Review deprecated and removed APIs.
-4. Confirm etcd and application backups.
-5. Validate the upgrade in a non-production environment.
-6. Upgrade control-plane components in the supported sequence.
-7. Upgrade worker nodes gradually.
-8. Verify workloads, networking, storage and monitoring.
-9. Keep a tested recovery plan.
-
-Do not skip minor versions unless the distribution's supported upgrade procedure explicitly permits it.
-
-### 15.4 Certificate management
-
-- Understand the certificate authority and component certificates.
-- Monitor expiry dates.
-- Rotate certificates using the supported distribution procedure.
-- Protect private keys and CA material.
-- Verify kubelet and API connectivity after rotation.
-
-## 16. etcd backup and cluster recovery
-
-etcd contains critical Kubernetes cluster state in clusters that use etcd as the backing store.
-
-Learn:
-
-- etcd topology and quorum.
-- Snapshot creation and verification.
-- Secure access to etcd endpoints.
-- Snapshot storage and retention.
-- Restore procedure and cluster identity implications.
-- Recovery testing and documented RTO/RPO.
-
-For kubeadm-managed etcd, use the version-matched etcd tooling and official recovery procedure. Protect snapshot files because they may contain sensitive cluster data.
-
-A backup is not proven until a restore has been tested.
-
-## 17. High availability and capacity planning
-
-Understand:
-
-- Multiple control-plane nodes.
-- Stacked versus external etcd topology.
-- API server load balancing and stable endpoint.
-- etcd quorum and failure domains.
-- Worker-node pools and zone distribution.
-- PodDisruptionBudgets and topology spread.
-- Spare capacity for node failure and rolling maintenance.
-- Cluster and application-level recovery objectives.
-
-Capacity planning should include CPU, memory, storage IOPS, network throughput, Pod density, IP address capacity and control-plane load.
-
-## 18. Policy, governance and multi-tenancy
-
-Learn to implement:
-
-- Namespace ownership and naming standards.
-- ResourceQuota and LimitRange.
-- RBAC role templates.
-- Pod Security Admission.
-- NetworkPolicy defaults.
-- Admission control and policy-as-code.
-- Image registry and signing requirements.
-- Audit logging and retention.
-- Cost allocation and resource reporting.
-
-Potential policy tools include Kyverno and OPA Gatekeeper. Understand policy scope, failure behavior, exceptions and rollout strategy before enforcing policies.
-
-## 19. Helm and GitOps operations
-
-### 19.1 Helm administration
-
-```bash
-helm list -A
-helm status RELEASE_NAME -n NAMESPACE
-helm history RELEASE_NAME -n NAMESPACE
-helm get values RELEASE_NAME -n NAMESPACE
-helm upgrade --install RELEASE_NAME ./chart -n NAMESPACE
-helm rollback RELEASE_NAME REVISION -n NAMESPACE
-```
-
-Review rendered manifests and chart changes before production upgrades. Manage chart versions and values as controlled artifacts.
-
-### 19.2 GitOps
-
-Understand the reconciliation model and responsibilities of tools such as Argo CD and Flux.
-
-Operational topics:
-
-- Repository structure and environment overlays.
-- Sync and drift detection.
-- Health and readiness assessment.
-- Secret management integration.
-- Promotion between environments.
-- Rollback through Git history.
-- Avoiding conflicts between imperative changes and GitOps reconciliation.
-
-## 20. Security and audit operations
-
-A production administrator should understand:
-
-- API server authentication and authorization.
-- RBAC and least privilege.
-- TLS and certificate lifecycle.
-- etcd encryption at rest.
-- Audit policy and log protection.
-- Secure node configuration.
-- Image scanning, signing and provenance.
-- Admission controls.
-- Network segmentation.
-- Secret rotation.
-- Kubernetes and add-on patch management.
-- Incident response and evidence preservation.
-
-Use CIS Kubernetes Benchmark guidance as a review framework, adapting recommendations to the distribution and operational requirements.
-
-## 21. Practical administration runbooks
-
-### 21.1 Daily checks
-
-- Check node readiness and pressure conditions.
-- Review failed Pods and recent events.
-- Check unavailable Deployments and StatefulSets.
-- Review critical alerts.
-- Check storage capacity and failed mounts.
-- Check backup job status.
-- Review recent changes and security alerts.
-
-### 21.2 Weekly checks
-
-- Review resource usage and capacity trends.
-- Review pending certificate expirations.
-- Check cluster add-on health.
-- Review RBAC and privileged workloads.
-- Review image and node patch status.
-- Verify backup retention and storage.
-- Investigate recurring alerts and incidents.
-
-### 21.3 Monthly or scheduled maintenance
-
-- Review Kubernetes and add-on release notes.
-- Test upgrades in staging.
-- Perform a restore exercise.
-- Review access and remove unused credentials.
-- Validate disaster recovery documentation.
-- Review capacity forecasts and cost allocation.
-
-## 22. Hands-on labs and projects
-
-Complete these projects in a local lab or non-production cluster before attempting production changes.
-
-1. **Cluster setup:** Build a multi-node lab with kubeadm or a suitable local distribution; document the architecture.
-2. **Namespace administration:** Create development, staging and production namespaces with quotas and labels.
-3. **Workload operations:** Deploy an application with probes, resource settings, scaling and rolling rollback.
-4. **Service discovery:** Expose the application internally and validate DNS and EndpointSlices.
-5. **Ingress and TLS:** Configure an ingress controller or Gateway API implementation and test HTTPS.
-6. **Storage:** Deploy a StatefulSet with a PVC; test persistence after Pod recreation.
-7. **RBAC:** Create a namespace-scoped read-only identity and verify allowed and denied actions.
-8. **Network security:** Apply default-deny NetworkPolicies and allow only required application flows.
-9. **Observability:** Deploy metrics and dashboards; create alerts for node and workload failures.
-10. **Node maintenance:** Cordon, drain, maintain and uncordon a worker node.
-11. **Upgrade exercise:** Upgrade a lab cluster following the official version-skew and distribution procedure.
-12. **Recovery exercise:** Back up etcd and restore into an isolated recovery environment using the documented procedure.
-
-## 23. Essential commands quick reference
-
-| Task | Command |
-| --- | --- |
-| Cluster nodes | `kubectl get nodes -o wide` |
-| All Pods | `kubectl get pods -A` |
-| Recent events | `kubectl get events -A --sort-by=.metadata.creationTimestamp` |
-| Workload details | `kubectl describe deployment NAME -n NAMESPACE` |
-| Container logs | `kubectl logs POD -n NAMESPACE` |
-| Previous container logs | `kubectl logs POD -n NAMESPACE --previous` |
-| Resource metrics | `kubectl top nodes` |
-| PVCs | `kubectl get pvc -A` |
-| Services | `kubectl get svc -A` |
-| EndpointSlices | `kubectl get endpointslices -A` |
-| RBAC check | `kubectl auth can-i VERB RESOURCE -n NAMESPACE` |
-| Current context | `kubectl config current-context` |
-| API resources | `kubectl api-resources` |
-| API field help | `kubectl explain RESOURCE.spec` |
-
-## 24. What to master first
-
-For practical Kubernetes administration, prioritize these skills:
-
-**Must master**
-- Kubernetes architecture and API objects.
-- `kubectl`, kubeconfig and contexts.
-- Pods, Deployments, StatefulSets and DaemonSets.
-- Services, DNS, ingress and CNI fundamentals.
-- PV, PVC, StorageClass and CSI basics.
-- RBAC, service accounts, Secrets and Pod security.
-- Requests, limits, scheduling and autoscaling.
-- Logs, events, probes and systematic troubleshooting.
-- Monitoring and alerting.
-- Node maintenance and safe workload rollouts.
-
-**Production administration**
-- Cluster installation and HA design.
-- Kubernetes and add-on upgrades.
-- Certificate lifecycle.
-- etcd backup and recovery.
-- Network and storage failure diagnosis.
-- Capacity planning, policy and audit.
-- Incident response and operational runbooks.
-
-## 25. Official documentation
-
-- [Kubernetes Documentation](https://kubernetes.io/docs/)
-- [kubectl Reference](https://kubernetes.io/docs/reference/kubectl/)
-- [Kubernetes Concepts](https://kubernetes.io/docs/concepts/)
-- [Cluster Administration](https://kubernetes.io/docs/tasks/administer-cluster/)
-- [kubeadm](https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/)
-- [Kubernetes Security](https://kubernetes.io/docs/concepts/security/)
-- [Kubernetes Networking](https://kubernetes.io/docs/concepts/cluster-administration/networking/)
-- [Kubernetes Storage](https://kubernetes.io/docs/concepts/storage/)
-- [Kubernetes Troubleshooting](https://kubernetes.io/docs/tasks/debug/)
-- [Kubernetes Releases](https://kubernetes.io/releases/)
+On kubeadm clusters, control plane components are **static Pods** defined in `/etc/kubernetes/manifests/`. The kubelet restarts them when files change. Keep backup copies **outside** that directory.
 
 ---
 
-**Administration principle:** make changes declaratively where possible, verify the impact before applying them, monitor the result, and maintain a tested recovery path for every critical component.
+# Part 6: Networking and storage
+
+## 6.1 Checks
+
+```bash
+kubectl get pods -n kube-system -l k8s-app=kube-dns
+kubectl get endpointslices -A
+kubectl get networkpolicy -A
+kubectl -n kube-system get configmap coredns -o yaml
+kubectl run dns --rm -it --restart=Never --image=busybox:1.37 -- nslookup kubernetes.default
+```
+
+```mermaid
+flowchart LR
+    P[Pod] --> D[CoreDNS] --> S[Service IP] --> X[Proxy rules] --> B[Backend Pod]
+```
+
+For external HTTP traffic, prefer **Gateway API** with a maintained controller. The community ingress-nginx controller is retired.
+
+## 6.2 Storage
+
+Install a **CSI driver** for your platform and define a StorageClass.
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: fast
+provisioner: example.com/csi-driver   # replace with your driver
+reclaimPolicy: Retain
+allowVolumeExpansion: true
+volumeBindingMode: WaitForFirstConsumer
+```
+
+`Retain` keeps the volume after its claim is deleted; you then clean it up manually.
+
+---
+
+# Part 7: Backup and recovery
+
+| Back up | Why |
+| --- | --- |
+| etcd snapshot | Cluster objects |
+| `/etc/kubernetes/pki` | Cluster identity |
+| Manifests in Git | Rebuild workloads |
+| Volume and database data | Not in etcd |
+| Encryption configuration and keys | Needed to read Secrets |
+
+## 7.1 Snapshot
+
+With `etcdctl` installed on a control plane node, matching your etcd version:
+
+```bash
+sudo ETCDCTL_API=3 etcdctl \
+  --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  snapshot save /var/backups/etcd.db
+
+sudo etcdutl snapshot status /var/backups/etcd.db -w table
+```
+
+A snapshot contains Secrets. Encrypt it and copy it off the node.
+
+## 7.2 Restore (single control plane lab)
+
+```bash
+# 1. Stop the control plane by moving its static Pod files
+sudo mkdir -p /root/manifests-backup
+sudo mv /etc/kubernetes/manifests/*.yaml /root/manifests-backup/
+sudo crictl ps               # wait until API server and etcd stop
+
+# 2. Restore into a NEW directory
+sudo etcdutl snapshot restore /var/backups/etcd.db \
+  --data-dir=/var/lib/etcd-restored
+
+# 3. Point the etcd-data hostPath at the new directory
+sudo sed -i 's#path: /var/lib/etcd$#path: /var/lib/etcd-restored#' \
+  /root/manifests-backup/etcd.yaml
+grep -n 'etcd-restored' /root/manifests-backup/etcd.yaml
+
+# 4. Start again
+sudo mv /root/manifests-backup/*.yaml /etc/kubernetes/manifests/
+kubectl get nodes
+```
+
+Multi-member clusters need a different, coordinated restore. Follow the official etcd recovery guide, and **rehearse** it.
+
+---
+
+# Part 8: Upgrades and certificates
+
+## 8.1 Rules
+
+- Move **one minor version at a time**.
+- Order: first control plane, other control planes, then workers.
+- kubelet must never be newer than the API server.
+- Check removed APIs, add-on compatibility and backups first. In 1.37, kubeadm no longer accepts the old `v1beta3` configuration.
+
+```mermaid
+flowchart LR
+    B[Backup] --> C1[First control plane] --> CN[Other control planes] --> W[Workers one by one] --> V[Verify]
+```
+
+## 8.2 Upgrade steps
+
+First change the package repository to the target minor version. These examples show a 1.37 target; substitute the exact patch version.
+
+First control plane node:
+
+```bash
+sudo apt-mark unhold kubeadm
+sudo apt-get update
+sudo apt-get install -y kubeadm='1.37.x-*'
+sudo apt-mark hold kubeadm
+sudo kubeadm upgrade plan
+sudo kubeadm upgrade apply v1.37.x
+```
+
+Other control plane nodes and workers use `sudo kubeadm upgrade node` instead of `plan` and `apply`.
+
+Then, for each node in turn:
+
+```bash
+kubectl drain NODE --ignore-daemonsets
+# on the node:
+sudo apt-mark unhold kubelet kubectl
+sudo apt-get install -y kubelet='1.37.x-*' kubectl='1.37.x-*'
+sudo apt-mark hold kubelet kubectl
+sudo systemctl daemon-reload
+sudo systemctl restart kubelet
+# back on your workstation:
+kubectl uncordon NODE
+```
+
+Replace `x` with a real patch number.
+
+## 8.3 Certificates
+
+```bash
+sudo kubeadm certs check-expiration
+sudo kubeadm certs renew all
+```
+
+After renewal, restart the control plane static Pods and copy the new `admin.conf` where needed. Upgrades normally renew kubeadm-managed certificates.
+
+---
+
+# Part 9: Security hardening
+
+## 9.1 Encrypt Secrets at rest
+
+`encryption.yaml`:
+
+```yaml
+apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
+resources:
+  - resources: ["secrets"]
+    providers:
+      - secretbox:
+          keys:
+            - name: key1
+              secret: REPLACE_WITH_BASE64_32_BYTE_KEY
+      - identity: {}
+```
+
+Generate a key with `head -c 32 /dev/urandom | base64`. Protect the file, mount it into the API server, set `--encryption-provider-config`, then rewrite existing Secrets:
+
+```bash
+kubectl get secrets -A -o json | kubectl replace -f -
+```
+
+For production, a KMS provider is preferable.
+
+## 9.2 Audit logging
+
+`audit-policy.yaml`:
+
+```yaml
+apiVersion: audit.k8s.io/v1
+kind: Policy
+rules:
+  - level: Metadata
+    resources:
+      - group: ""
+        resources: ["secrets", "configmaps"]
+  - level: RequestResponse
+    resources:
+      - group: rbac.authorization.k8s.io
+  - level: Metadata
+```
+
+Enable it with `--audit-policy-file` and `--audit-log-path`, with the files mounted into the API server, and set log rotation.
+
+## 9.3 Checklist
+
+- Restrict API and node network access.
+- OIDC sign-in, least-privilege RBAC, regular reviews.
+- Pod Security Standards and NetworkPolicies.
+- Patch the OS, runtime and Kubernetes.
+- Scan against the CIS benchmark, for example with kube-bench.
+
+---
+
+# Part 10: Troubleshooting
+
+```mermaid
+flowchart TD
+    A{Does kubectl respond?} -- No --> B[Check kubelet, static Pods, certificates, disk, load balancer]
+    A -- Yes --> C{Nodes Ready?}
+    C -- No --> D[kubelet, runtime, CNI, pressure]
+    C -- Yes --> E[Pods, events, Services, DNS, policies]
+```
+
+## 10.1 On a node
+
+```bash
+systemctl status kubelet containerd
+sudo journalctl -u kubelet --since "15 min ago"
+sudo crictl ps -a
+sudo crictl logs CONTAINER_ID
+df -h
+free -h
+```
+
+## 10.2 From the API
+
+```bash
+kubectl get --raw='/readyz?verbose'
+kubectl get events -A --sort-by=.lastTimestamp
+kubectl -n kube-system logs POD_NAME
+kubectl top nodes            # needs metrics-server
+```
+
+| Symptom | Likely areas |
+| --- | --- |
+| `NotReady` | kubelet, containerd, CNI, network |
+| All new Pods `Pending` | Scheduler, taints, capacity |
+| Replicas not created | Controller manager, quota, admission |
+| DNS failures | CoreDNS, CNI, egress policy |
+| `x509` errors | Expiry, clock, wrong endpoint name |
+| API slow | etcd disk latency, load, webhooks |
+| Disk pressure | Images, logs, ephemeral data |
+
+---
+
+# Part 11: Handbook
+
+## 11.1 Routine
+
+| When | Task |
+| --- | --- |
+| Daily | Alerts, node health, failed workloads, backups |
+| Weekly | Capacity, events, security advisories |
+| Monthly | Patching, access review, certificate expiry |
+| Quarterly | Restore rehearsal, upgrade planning |
+
+## 11.2 Cheat sheet
+
+| Goal | Command |
+| --- | --- |
+| Create cluster | `kubeadm init` |
+| Join command | `kubeadm token create --print-join-command` |
+| Upgrade | `kubeadm upgrade` |
+| Certificates | `kubeadm certs` |
+| Maintenance | `kubectl cordon`, `drain`, `uncordon` |
+| Permissions | `kubectl auth can-i` |
+| Runtime | `crictl` |
+| etcd | `etcdctl`, `etcdutl` |
+
+## 11.3 CKA-style practice
+
+1. Build a cluster with one control plane and two workers.
+2. Create a certificate user limited to one namespace.
+3. Drain and return a node without breaking a Deployment.
+4. Snapshot etcd, delete an object and restore it.
+5. Upgrade from 1.36 to 1.37.
+6. Break the kubelet or a static Pod manifest, then repair it.
+
+Check the current exam curriculum on the official certification site.
+
+**References:** kubernetes.io/docs and etcd.io/docs.

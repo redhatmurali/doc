@@ -1,3 +1,4 @@
+
 import useBaseUrl from '@docusaurus/useBaseUrl';
 import Layout from '@theme/Layout';
 import HomepageFeatures from '@site/src/components/HomepageFeatures';
@@ -20,19 +21,21 @@ function HomepageHeader() {
           <div className={styles.profileContent}>
             <h1>Murali Krishna K</h1>
 
-            <h2>Database &amp; DevOps Engineer</h2>
+            <h2><h2>Database Administrator (DBA) | PostgreSQL | MySQL | ClickHouse</h2></h2>
 
             <p>
-              Database and DevOps Engineer with 20+ years of IT
-              experience in PostgreSQL, MySQL, ClickHouse,
-              Linux administration and database performance engineering.
-            </p>
+  Database Administrator (DBA) with 8 years of database
+  administration experience and 20+ years of overall IT experience.
+  Specialising in PostgreSQL, MySQL and ClickHouse, with expertise
+  in database architecture, performance tuning, replication,
+  high availability, backup and recovery.
+</p>
 
-            <p>
-              Experienced in infrastructure automation, Ansible,
-              Terraform, Docker, Kubernetes, CI/CD, cloud infrastructure,
-              networking, cybersecurity and monitoring.
-            </p>
+<p>
+  Additional experience in Linux system administration,
+  DevOps, infrastructure automation, monitoring and
+  enterprise technology operations.
+</p>
           </div>
 
         </div>
@@ -41,12 +44,12 @@ function HomepageHeader() {
   );
 }
 
-
 export default function Home() {
   return (
     <Layout
       title="Home"
-      description="Database and DevOps Engineering">
+      description="Murali Krishna K - Database Engineer specialising in PostgreSQL, MySQL and ClickHouse, with 20+ years of IT experience."
+    >
 
       <HomepageHeader />
 
@@ -54,10 +57,8 @@ export default function Home() {
         <HomepageFeatures />
       </main>
 
-      {/* WhatsApp, YouTube and Telegram */}
       <SocialFooter />
 
     </Layout>
   );
 }
-

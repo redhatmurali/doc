@@ -1,955 +1,1568 @@
 ---
-title: Software SBOM and Signing
-description: Practical guide to Software Bills of Materials, artifact signing, provenance, verification, CI/CD integration and software supply-chain security.
-sidebar_position: 6
+title: "Software SBOM and Signing: Complete Guide, Beginner to Expert"
+description: "Know what is inside your software and prove who built it: SBOMs, signatures, attestations, SLSA, Sigstore, pipelines, verification, labs and answers"
 ---
 
-# Software SBOM and Signing
+# Software SBOM and Signing: Complete Guide
 
-Software supply-chain security requires knowing what is inside software, where it came from, how it was built and whether the artifact has been altered.
+## Contents
 
-Two important controls are:
+**Level 1: Beginner** - 1. Why SBOMs and signing, 2. Key words, 3. Hashes and signatures
 
-- **Software Bill of Materials (SBOM):** a structured inventory of components and dependencies included in a software artifact.
-- **Artifact signing:** a cryptographic mechanism used to verify an artifact's integrity and associate it with a trusted signer or build identity.
+**Level 2: Foundation** - 4. SBOM formats and contents, 5. Generating SBOMs, 6. Using and checking SBOMs, 7. Sign and verify a file by hand
 
-SBOMs and signatures are complementary. An SBOM describes components; a signature helps establish integrity and origin. Neither, by itself, proves that software is vulnerability-free or safe.
+**Level 3: Intermediate** - 8. Sigstore and cosign, 9. Attestations and in-toto, 10. SLSA and provenance, 11. Signing in package ecosystems
 
-This guide covers practical SBOM generation, formats, signing, verification, provenance, CI/CD integration, container images, governance and operational workflows.
+**Level 4: Advanced** - 12. Build the pipeline, 13. Verify before you run, 14. Keys, identity and trust, 15. Storing and sharing SBOMs
 
-## 1. Software supply-chain fundamentals
+**Level 5: Expert** - 16. VEX and vulnerability data, 17. SBOM quality, 18. Compliance and running a programme, 19. Threats and incident playbooks, 20. Build your own SBOM signer and verifier, 21. Labs and projects
 
-A software artifact may include:
+**Extras** - Common mistakes, Test yourself, Quick reference (cheat sheet), Glossary, Next steps
 
-- Application source code.
-- Direct and transitive dependencies.
-- Operating-system packages.
-- Base container images.
-- Compiled binaries and libraries.
-- Build tools and plugins.
-- Configuration and deployment manifests.
-- Generated packages and release archives.
-
-Risks include:
-
-- Vulnerable or malicious dependencies.
-- Dependency confusion and typosquatting.
-- Compromised source repositories.
-- Compromised build systems and CI runners.
-- Tampered artifacts or registries.
-- Untrusted build inputs.
-- Missing or inaccurate component inventories.
-- Stolen signing keys or abused build identities.
-
-A secure workflow should make artifacts traceable from source commit through build, publication and deployment.
-
-## 2. What is an SBOM?
-
-An SBOM is a machine-readable inventory of software components in a product or artifact.
-
-It can describe:
-
-- Component name and version.
-- Supplier or publisher.
-- Package identifier and package URL (PURL).
-- Component relationships.
-- Licences.
-- Checksums.
-- External references.
-- Known vulnerability identifiers, where included by a tool or process.
-
-### 2.1 Why SBOMs matter
-
-- Identify affected products when a vulnerability is disclosed.
-- Understand direct and transitive dependencies.
-- Support vulnerability and licence analysis.
-- Improve supplier and product transparency.
-- Provide component evidence for customers and auditors.
-- Track changes in software composition between releases.
-
-An SBOM is only as complete as its generation method and input coverage. A source-level SBOM may not fully describe the operating-system packages in a final container image, for example.
-
-## 3. SBOM formats
-
-The two major formats to understand are SPDX and CycloneDX.
-
-| Format | Maintainer | Common use |
-| --- | --- | --- |
-| SPDX | Linux Foundation | Software component, licence and supply-chain information |
-| CycloneDX | OWASP | Software and hardware component inventory, dependencies and related security use cases |
-
-### 3.1 SPDX
-
-SPDX is an open standard for communicating information about software packages, components, licences and relationships.
-
-Learn:
-
-- SPDX document metadata.
-- Package and file information.
-- SPDX identifiers.
-- Licence expressions.
-- Checksums.
-- Relationships.
-- JSON, YAML, tag-value and other supported serialisations.
-
-Official documentation: [SPDX](https://spdx.dev/).
-
-### 3.2 CycloneDX
-
-CycloneDX is an SBOM standard with support for software components, dependency relationships and additional supply-chain information.
-
-Learn:
-
-- BOM metadata.
-- Components and services.
-- Package URLs.
-- Dependency relationships.
-- Hashes and external references.
-- Vulnerability and formulation information where applicable.
-- JSON and XML serialisations.
-
-Official documentation: [CycloneDX](https://cyclonedx.org/).
-
-### 3.3 Choosing a format
-
-Choose the format based on customer requirements, tooling, ecosystem and downstream systems. Avoid generating multiple formats unless there is a real interoperability or contractual need.
-
-## 4. SBOM generation tools
-
-| Tool | Main use |
-| --- | --- |
-| Syft | Generate SBOMs from images, filesystems and directories |
-| Trivy | Scan vulnerabilities and generate SBOM output |
-| CycloneDX CLI | Validate, transform and work with CycloneDX BOMs |
-| cdxgen | Generate CycloneDX SBOMs for many project ecosystems |
-| SPDX tools | Validate and process SPDX documents |
-| Microsoft SBOM Tool | Generate and validate SBOMs for supported build workflows |
-| ORT | Open source compliance and dependency analysis workflows |
-
-Tool support changes over time. Check current project documentation for supported ecosystems and output formats.
-
-## 5. Generate an SBOM with Syft
-
-Syft can inspect container images, directories and filesystems.
-
-### 5.1 Install and verify
-
-Install Syft using the official instructions for your operating system.
-
-```bash
-syft version
-syft help
+```text
+ Beginner ---> Foundation ---> Intermediate ---> Advanced ---> Expert
+ why, key      SBOM formats,   Sigstore,         CI pipeline,    VEX, quality,
+ words,        generate,       attestations,     verify at       compliance,
+ hashes        sign by hand    SLSA, packages    deploy, keys    threats, own tool
 ```
 
-### 5.2 Generate an SBOM from a container image
+> **Use this guide on software you build or are allowed to analyse.** Command options change between tool versions, especially for `cosign`, `syft` and `trivy`, so run `--help` on your installed version and check the official documentation. Names such as `registry.example.com` and `my-org/my-repo` are placeholders. I tested the hash, OpenSSL signing and Python examples here. I could not run Sigstore, `syft` or the other online tools, so test those in a practice project first.
 
-```bash
-syft nginx:stable -o cyclonedx-json=nginx-sbom.cdx.json
+---
+
+# Level 1: Beginner
+
+## 1. Why SBOMs and signing
+
+When you receive software (a download, a package, a container image, an update), you should be able to answer **two questions**.
+
+```text
+  Question 1:  WHAT IS INSIDE?                    ---> answered by an SBOM
+               which libraries, which versions
+
+  Question 2:  WHO MADE IT, AND IS IT UNCHANGED?  ---> answered by SIGNATURES and PROVENANCE
+               was it built by the real team, from the real source, and not tampered with on the way
 ```
 
-Generate SPDX JSON:
+### What goes wrong without them
 
-```bash
-syft nginx:stable -o spdx-json=nginx-sbom.spdx.json
+| Year | Event | Lesson |
+|---|---|---|
+| 2020 | **SolarWinds**: attackers got into the build system and added a backdoor to a **legitimately signed** update | a valid signature does not mean the build was safe. You also need to trust and prove **how** it was built |
+| 2021 | **Log4Shell** in the Log4j library | most organisations could not quickly tell **where** they used it. An SBOM answers this |
+| 2021 | **Codecov**: a script that many pipelines downloaded was modified at the source | downloads need checksums and signatures verified |
+| 2023 | **3CX**: a desktop app update was compromised through an upstream supply chain attack | the supply chain of your supplier is your risk too |
+| 2024 | **xz** backdoor (CVE-2024-3094) | the code itself can be sabotaged by a trusted contributor, so provenance and review matter, and an SBOM tells you if you ship it |
+
+### What each tool gives you
+
+| Tool | Answers | Does not answer |
+|---|---|---|
+| **SBOM** | what components are inside | whether they are safe, or who built it |
+| **Hash (checksum)** | is this file identical to the one that was published | who published it |
+| **Digital signature** | who vouches for this file, and has it changed since | whether the software is safe |
+| **Provenance / attestation** | where, when and how it was built, from which source | whether the source was good |
+| **VEX** | whether a known vulnerability affects this product | |
+
+```text
+  SBOM + signature + provenance + VEX
+  = "Here is what is inside, here is who built it and how, here is proof it was not changed,
+     and here is what we know about its vulnerabilities."
 ```
 
-For reproducible release workflows, use the exact image digest rather than a mutable tag.
+Think of food: the **ingredients label** (SBOM), the **tamper-proof seal** (signature), the **factory record** (provenance), and the **recall notice status** (VEX).
 
-```bash
-syft registry.example.com/team/app@sha256:<digest> \
-  -o cyclonedx-json=app-sbom.cdx.json
+## 2. Key words
+
+| Word | Meaning |
+|---|---|
+| **SBOM** | software bill of materials: a list of the components in software |
+| **Component** | a library, package, file or other part. Has a name, version and identifier |
+| **PURL** | package URL, a standard identifier such as `pkg:npm/lodash@4.17.21` |
+| **CycloneDX, SPDX** | the two main SBOM formats |
+| **VEX** | a statement of whether a product is affected by a given vulnerability |
+| **Hash / digest** | a fixed-size fingerprint of data, such as SHA-256 |
+| **Digital signature** | proof, made with a private key, that someone approved exact data |
+| **Public key / private key** | a pair. The private key signs. The public key verifies |
+| **Certificate** | a document that ties a public key to an identity, vouched for by a CA |
+| **CA** | certificate authority: signs certificates |
+| **Transparency log** | a public, append-only record that makes secret or backdated signing detectable (for example Rekor) |
+| **Provenance** | a record of how an artifact was built |
+| **Attestation** | a signed statement about an artifact (provenance, SBOM, test results and more) |
+| **in-toto** | a framework and format for supply chain attestations |
+| **SLSA** | "Supply-chain Levels for Software Artifacts": levels of build security |
+| **Sigstore** | open-source project for signing and verifying software (cosign, Fulcio, Rekor) |
+| **cosign** | the Sigstore tool for signing containers and files |
+| **Fulcio** | Sigstore's certificate authority, issuing short-lived certificates for an identity |
+| **Rekor** | Sigstore's transparency log |
+| **OIDC** | a sign-in standard. Pipelines and people prove their identity with it |
+| **Keyless signing** | signing with a short-lived certificate tied to an identity, with no long-term key to protect |
+| **TUF** | The Update Framework: secure distribution of trusted root keys and metadata |
+| **Reproducible build** | building the same source gives bit-for-bit identical output |
+| **Digest pinning** | referring to an image by its content hash (`@sha256:...`) rather than a tag |
+
+## 3. Hashes and signatures
+
+### Hashes (fingerprints)
+
+A **hash function** turns any data into a short fixed fingerprint. Change one bit and the fingerprint changes completely.
+
+```text
+  "release 1.0"  --SHA-256-->  a3f1...9c   (64 hex characters)
+  "release 1.1"  --SHA-256-->  7e02...b4   (totally different)
 ```
 
-### 5.3 Generate an SBOM from a project directory
-
 ```bash
-syft dir:./ -o cyclonedx-json=project-sbom.cdx.json
+echo "release 1.0" > app.tar.gz
+sha256sum app.tar.gz
+sha256sum app.tar.gz > app.tar.gz.sha256
+sha256sum -c app.tar.gz.sha256            # prints "app.tar.gz: OK" if unchanged
 ```
 
-Review the output to understand which ecosystems and files were detected. A directory scan and a final-artifact scan may produce different inventories.
+A hash proves **integrity** (it did not change) only if you got the hash from a trustworthy place. If an attacker can replace the file **and** the hash next to it, the hash proves nothing. That is why we sign.
 
-## 6. Generate an SBOM with Trivy
+### Signatures
 
-Trivy can scan container images and filesystems, and can produce SBOM output.
-
-### 6.1 Scan an image
-
-```bash
-trivy image nginx:stable
+```text
+  SIGNING (by the publisher)                      VERIFYING (by you)
+  ┌─────────┐   hash   ┌────────┐                 ┌─────────┐   hash   ┌────────┐
+  │  file   │ -------> │ digest │                 │  file   │ -------> │ digest │ ──┐
+  └─────────┘          └────────┘                 └─────────┘          └────────┘   │ same?
+                           |                                                        v
+                  encrypt with PRIVATE key                          decrypt signature with
+                           |                                        PUBLIC key  ---> digest
+                           v                                                          |
+                      [ signature ] ---------------- sent with file ---------------->  +
 ```
 
-### 6.2 Generate CycloneDX output
+| A valid signature shows | It does **not** show |
+|---|---|
+| the data is **exactly** what the key holder signed (integrity) | that the software is **safe** or bug-free |
+| the signer **held the private key** (authenticity) | that the key holder was honest or that the build machine was clean |
+| (with a log or timestamp) roughly **when** it was signed | that you trust that signer. **You** decide whom to trust |
 
-```bash
-trivy image --format cyclonedx \
-  --output image-sbom.cdx.json \
-  nginx:stable
+The most important sentence in this guide: **a signature proves who and what, never "good".**
+
+### Trust is the hard part
+
+Verifying needs the **right public key or identity**. Where does it come from?
+
+| Model | How trust is set |
+|---|---|
+| Pinned public key | you obtain the key once from a trusted channel and keep it |
+| Certificates and CAs | a CA vouches that a key belongs to an identity |
+| Keyless (Sigstore) | the **identity** (such as "this GitHub workflow") is recorded in a short-lived certificate and in a public log, and **you** state which identity you expect |
+| Web of trust (GPG) | people sign each other's keys. Rarely used well |
+
+### Level 1 practice
+
+1. What two questions do an SBOM and a signature answer?
+2. Why is a checksum file next to a download not enough protection on its own?
+3. What does a valid signature not tell you?
+4. What was the lesson of SolarWinds for signing?
+
+<details>
+<summary>Show answers</summary>
+
+1. SBOM: what is inside. Signature: who vouches for it and whether it has changed.
+2. An attacker who can replace the file can replace the checksum as well. A signature ties it to a key you trust.
+3. Whether the software is safe, or whether the signer's build system was clean.
+4. A signature can be valid on malicious software if the build system was compromised, so you also need provenance, build hardening and checks on how the software was built.
+
+</details>
+
+---
+
+# Level 2: Foundation
+
+## 4. SBOM formats and contents
+
+### The two main formats
+
+| | **CycloneDX** | **SPDX** |
+|---|---|---|
+| Origin | OWASP, built for security use | Linux Foundation, started with licence compliance |
+| Standard | ECMA-424 | ISO/IEC 5962 |
+| Formats | JSON, XML, protobuf | JSON, YAML, tag-value, RDF and others |
+| Strong at | vulnerabilities, VEX, services, dependency graph, many BOM types | licences, file-level detail, relationships, provenance |
+| Typical use | application security teams | legal, compliance, regulators, Linux distributions |
+
+Both are widely supported. Many organisations produce **either** one (or both) and let tools convert. Pick what your customers and tools need.
+
+### What an SBOM should contain (NTIA minimum elements)
+
+The US NTIA's 2021 minimum elements for an SBOM are:
+
+| Data field | Example |
+|---|---|
+| Supplier name | `Example Corp` |
+| Component name | `lodash` |
+| Component version | `4.17.21` |
+| Other unique identifiers | PURL `pkg:npm/lodash@4.17.21`, CPE |
+| **Dependency relationship** | "my-app depends on express, which depends on qs" |
+| Author of the SBOM data | the tool or team that made it |
+| Timestamp | when it was made |
+
+Newer government guidance (for example CISA's update to the minimum elements) asks for more, such as **component hashes, licences, the tool used, and how the SBOM was generated**. Check the latest text. In practice, also include hashes and licences, because they help with verification and compliance.
+
+### SBOM types (when in the life cycle it is made)
+
+| Type | Made from | Notes |
+|---|---|---|
+| **Source** | source code and lockfiles | easy, shows intended dependencies |
+| **Build** | during the build | most accurate for what actually went in |
+| **Analysed** | scanning a finished artifact (image, binary) | finds what is really there, may miss build-time details |
+| **Deployed** | the software as installed | |
+| **Runtime** | what actually loaded while running | |
+
+**Best practice:** generate the SBOM **during the build** from the real build inputs, and optionally also scan the final artifact to cross-check.
+
+### A minimal CycloneDX SBOM
+
+```json
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "serialNumber": "urn:uuid:3e671687-395b-41f5-a30f-a58921a69b79",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-12-23T00:00:00Z",
+    "tools": { "components": [{ "type": "application", "name": "syft", "version": "1.0.0" }] },
+    "component": {
+      "type": "application",
+      "name": "my-app",
+      "version": "1.0.0",
+      "bom-ref": "my-app@1.0.0"
+    }
+  },
+  "components": [
+    {
+      "type": "library",
+      "bom-ref": "pkg:npm/express@4.19.2",
+      "name": "express",
+      "version": "4.19.2",
+      "purl": "pkg:npm/express@4.19.2",
+      "hashes": [{ "alg": "SHA-256", "content": "0000000000000000000000000000000000000000000000000000000000000000" }],
+      "licenses": [{ "license": { "id": "MIT" } }]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:npm/qs@6.11.0",
+      "name": "qs",
+      "version": "6.11.0",
+      "purl": "pkg:npm/qs@6.11.0",
+      "licenses": [{ "license": { "id": "BSD-3-Clause" } }]
+    }
+  ],
+  "dependencies": [
+    { "ref": "my-app@1.0.0", "dependsOn": ["pkg:npm/express@4.19.2"] },
+    { "ref": "pkg:npm/express@4.19.2", "dependsOn": ["pkg:npm/qs@6.11.0"] }
+  ]
+}
 ```
 
-### 6.3 Generate an SBOM from a filesystem
+### A minimal SPDX SBOM (JSON)
 
-```bash
-trivy fs --format cyclonedx \
-  --output source-sbom.cdx.json \
-  .
+```json
+{
+  "spdxVersion": "SPDX-2.3",
+  "dataLicense": "CC0-1.0",
+  "SPDXID": "SPDXRef-DOCUMENT",
+  "name": "my-app-1.0.0",
+  "documentNamespace": "https://example.com/spdx/my-app-1.0.0-3e671687",
+  "creationInfo": {
+    "created": "2026-12-23T00:00:00Z",
+    "creators": ["Tool: syft-1.0.0", "Organization: Example Corp"]
+  },
+  "packages": [
+    {
+      "SPDXID": "SPDXRef-Package-express",
+      "name": "express",
+      "versionInfo": "4.19.2",
+      "downloadLocation": "NOASSERTION",
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "NOASSERTION",
+      "externalRefs": [
+        { "referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl", "referenceLocator": "pkg:npm/express@4.19.2" }
+      ]
+    }
+  ],
+  "relationships": [
+    { "spdxElementId": "SPDXRef-DOCUMENT", "relationshipType": "DESCRIBES", "relatedSpdxElementId": "SPDXRef-Package-express" }
+  ]
+}
 ```
 
-Check the Trivy version and current command reference before embedding commands in production pipelines.
+`NOASSERTION` means "not stated". It is honest but reduces quality, so aim to fill fields.
 
-## 7. SBOM generation for application projects
+### Identifiers: why PURL matters
 
-Different languages use different dependency metadata.
-
-### 7.1 Node.js
-
-Relevant files:
-
-- `package.json`
-- `package-lock.json`
-- `npm-shrinkwrap.json`
-- `pnpm-lock.yaml`
-- `yarn.lock`
-
-Generate an SBOM with a tool that supports the package manager and lockfile in use. Ensure the lockfile is included and reflects the exact release dependency graph.
-
-### 7.2 Python
-
-Relevant files:
-
-- `requirements.txt`
-- `requirements.lock` or other lock files.
-- `pyproject.toml`
-- Poetry or uv lock files.
-- Installed environment metadata.
-
-A source manifest may not reflect the final installed environment if dependency resolution or optional extras change during build.
-
-### 7.3 Java
-
-Relevant files:
-
-- `pom.xml`
-- Maven dependency tree.
-- Gradle build files and lockfiles.
-- Packaged JAR or WAR.
-
-Include transitive dependencies and inspect the packaged artifact where possible.
-
-### 7.4 Go
-
-Relevant files:
-
-- `go.mod`
-- `go.sum`
-- Built binary metadata.
-
-Use the module graph and final binary scan as complementary evidence where supported.
-
-### 7.5 .NET
-
-Relevant files:
-
-- Project files.
-- `packages.lock.json` where enabled.
-- NuGet package metadata.
-- Published output.
-
-### 7.6 Best practice
-
-Generate SBOMs from both the dependency-resolution inputs and the final release artifact where practical. Compare results and document known coverage limitations.
-
-## 8. SBOM quality and validation
-
-An SBOM should be complete enough for its intended use, accurate, machine-readable and linked to the artifact it describes.
-
-### 8.1 Quality checks
-
-- Required metadata is present.
-- Component names and versions are populated.
-- Package identifiers are valid where supported.
-- Dependency relationships are represented.
-- Checksums are present where available.
-- Supplier information is meaningful.
-- Format and schema validation pass.
-- The SBOM is associated with the correct artifact digest.
-- The SBOM is retained with the release.
-
-### 8.2 Validate an SBOM
-
-Use the relevant format validator, such as CycloneDX CLI for CycloneDX documents or SPDX validation tooling for SPDX documents.
-
-Example command pattern:
-
-```bash
-cyclonedx validate --input-file app-sbom.cdx.json
+```text
+  pkg:  type  /  namespace  /  name  @  version  ?qualifiers
+  pkg:maven/org.apache.logging.log4j/log4j-core@2.17.1
+  pkg:pypi/requests@2.32.3
+  pkg:oci/nginx@sha256:...?repository_url=docker.io/library
 ```
 
-CLI syntax can vary by CycloneDX CLI release. Check the installed version's help output.
+Matching by PURL is far more precise than guessing by name or by CPE (an older product naming scheme), so it gives fewer false alarms.
 
-### 8.3 SBOM limitations
+## 5. Generating SBOMs
 
-An SBOM does not automatically:
-
-- Prove that all components were discovered.
-- Prove that a component is safe.
-- Prove that a build process was trustworthy.
-- Prove that the artifact was not modified.
-- Replace vulnerability scanning.
-- Replace licence review.
-- Establish whether a vulnerable component is reachable or exploitable.
-
-Use SBOMs with vulnerability intelligence, build provenance, signing and deployment controls.
-
-## 9. Vulnerability management using SBOMs
-
-An SBOM supports vulnerability impact analysis by showing which products contain a component and version.
-
-### 9.1 Workflow
-
-1. Generate SBOM for a release artifact.
-2. Store it with artifact identity and digest.
-3. Scan components against vulnerability data.
-4. Enrich findings with severity and exploitability context.
-5. Identify affected applications and deployed versions.
-6. Assign remediation to component owners.
-7. Rebuild and generate a new SBOM.
-8. Rescan and retain remediation evidence.
-
-### 9.2 Risk context
-
-Consider more than CVSS:
-
-- Whether the vulnerable component is present.
-- Whether the vulnerable code path is reachable.
-- Whether the component is exposed.
-- Whether a known exploit exists.
-- Asset and application criticality.
-- Available mitigations.
-- Fixed version availability.
-
-Avoid assuming that every vulnerability in an SBOM is exploitable in the deployed application.
-
-## 10. What is artifact signing?
-
-Artifact signing uses cryptographic keys or identities to create a signature associated with an artifact or statement.
-
-A verifier can check whether:
-
-- The artifact matches the signed content or digest.
-- The signature is valid.
-- The signer or signing identity is trusted.
-- The signature satisfies the verification policy.
-
-Signing helps detect tampering and establish a verifiable relationship with a signer. It does not prove that the signed artifact is free of malware or vulnerabilities.
-
-### 10.1 What can be signed?
-
-- Container images.
-- SBOM documents.
-- Binary releases.
-- Package archives.
-- Source archives.
-- Build provenance attestations.
-- Deployment artifacts.
-- Software update metadata.
-
-### 10.2 Important signing concepts
-
-- Private key: creates the signature; protect it carefully.
-- Public key: verifies signatures in key-based workflows.
-- Certificate: binds a public key to an identity under a trust model.
-- Digest: identifies artifact content.
-- Signature: cryptographic result over the relevant content or statement.
-- Attestation: structured claim about an artifact or process.
-- Trust root: key or identity configuration used to establish trust.
-- Verification policy: rules defining acceptable signers and claims.
-
-## 11. Sigstore and Cosign
-
-Sigstore provides tools and services for signing and verifying software artifacts. Cosign is commonly used for container image signing and verification.
-
-### 11.1 Install and inspect Cosign
-
-Follow the official installation instructions.
-
-```bash
-cosign version
-cosign help
+```text
+  Source repo / build ───> [generator] ───> SBOM file ───> sign it ───> store it with the release
 ```
 
-### 11.2 Key-pair signing
-
-Generate a test key pair:
+### General tools
 
 ```bash
-cosign generate-key-pair
+# Syft: folders, images, archives
+syft dir:. -o cyclonedx-json=sbom.cdx.json
+syft registry.example.com/myapp:1.0 -o spdx-json=sbom.spdx.json
+syft registry.example.com/myapp:1.0 -o table                      # quick look
+
+# Trivy
+trivy fs --format cyclonedx --output sbom.cdx.json .
+trivy image --format spdx-json --output sbom.spdx.json registry.example.com/myapp:1.0
+
+# cdxgen: many languages, aims for deep results
+npx @cyclonedx/cdxgen -o sbom.cdx.json .
 ```
 
-Protect the private key. Do not commit it to Git or store it in an unprotected CI variable.
+### Language-native generators (usually the most accurate for that ecosystem)
 
-Sign an image digest:
+| Ecosystem | Tool and command |
+|---|---|
+| npm | `npm sbom --sbom-format cyclonedx` (npm 9 and newer), or `@cyclonedx/cyclonedx-npm` |
+| Python | `cyclonedx-py environment`, `cyclonedx-py requirements requirements.txt` (package `cyclonedx-bom`) |
+| Java Maven | `mvn org.cyclonedx:cyclonedx-maven-plugin:makeAggregateBom` |
+| Gradle | CycloneDX Gradle plugin |
+| Go | `cyclonedx-gomod app -json -output sbom.cdx.json` |
+| Rust | `cargo cyclonedx` |
+| .NET | `dotnet CycloneDX` (CycloneDX .NET tool) |
+
+### Docker and BuildKit can attach SBOMs while building
 
 ```bash
-cosign sign --key cosign.key \
-  registry.example.com/team/app@sha256:<digest>
+docker buildx build --sbom=true --provenance=mode=max \
+  -t registry.example.com/myapp:1.0 --push .
 ```
 
-Verify the image:
+This stores the SBOM and a provenance attestation next to the image in the registry.
+
+### Which method?
+
+| Method | Pros | Cons |
+|---|---|---|
+| From lockfiles or the build tool | accurate for the language, knows the dependency graph | misses OS packages, vendored code, copied binaries |
+| **Scan the final image** | sees OS packages and everything present | may lack build-only and relationship details |
+| Both, merged | best coverage | needs a merge step and de-duplication |
+
+Rule of thumb: **language-native SBOM for the app, image scan for the OS layer, merge or attach both.**
+
+## 6. Using and checking SBOMs
+
+### Scan an SBOM for known vulnerabilities
 
 ```bash
-cosign verify --key cosign.pub \
-  registry.example.com/team/app@sha256:<digest>
+grype sbom:sbom.cdx.json
+trivy sbom sbom.cdx.json
+osv-scanner scan source --sbom sbom.cdx.json
 ```
 
-The registry and artifact must be accessible, and the verifier must use the expected trusted public key.
-
-### 11.3 Keyless signing
-
-Keyless Sigstore workflows use an authenticated identity and short-lived signing certificates, with transparency and trust services depending on the workflow.
-
-Keyless signing can reduce the burden of managing long-lived private keys, but verification must still constrain the expected signer identity and issuer.
-
-Conceptual example:
+### Query it
 
 ```bash
-cosign sign \
-  registry.example.com/team/app@sha256:<digest>
+# list components with versions
+jq -r '.components[] | "\(.name) \(.version)"' sbom.cdx.json | sort
+
+# is a specific component present?
+jq -r '.components[] | select(.name=="log4j-core") | .purl' sbom.cdx.json
+
+# count components and licences
+jq '.components | length' sbom.cdx.json
+jq -r '.components[].licenses[]?.license.id' sbom.cdx.json | sort | uniq -c | sort -rn
+
+# components with no licence or no hash (quality gaps)
+jq -r '.components[] | select((.licenses // []) | length == 0) | .name' sbom.cdx.json
+jq -r '.components[] | select((.hashes // []) | length == 0) | .name' sbom.cdx.json
 ```
 
-In a CI environment, the workflow must provide an appropriate supported identity token. Do not assume that any keyless signature is trusted merely because verification succeeds without a carefully defined identity policy.
-
-### 11.4 Verify keyless signatures
-
-A verification command can constrain the certificate identity and OIDC issuer:
+### Validate and score
 
 ```bash
-cosign verify \
-  --certificate-identity "<expected-workload-identity>" \
-  --certificate-oidc-issuer "<expected-issuer>" \
-  registry.example.com/team/app@sha256:<digest>
+cyclonedx validate --input-file sbom.cdx.json       # cyclonedx-cli: checks the schema
+sbomqs score sbom.cdx.json                          # quality score (sbomqs tool)
 ```
 
-Use the exact identity and issuer expected from the trusted build system. Broad or incomplete identity matching can accept signatures from unintended workflows.
-
-## 12. Sign an SBOM and attach it to an artifact
-
-An SBOM can be stored as an artifact alongside the release or attached as an attestation.
-
-### 12.1 Sign an SBOM file
-
-For a file-based signing workflow:
+### Compare two releases
 
 ```bash
-cosign sign-blob \
-  --key cosign.key \
-  --output-signature app-sbom.sig \
-  app-sbom.cdx.json
+jq -S '[.components[] | {name, version}]' old.cdx.json > old.txt
+jq -S '[.components[] | {name, version}]' new.cdx.json > new.txt
+diff old.txt new.txt
 ```
 
-Verify:
+### Level 2 practice (so far)
+
+1. What does PURL give you that a plain name does not?
+2. When is the best time to generate an SBOM, and why?
+3. Why use both a lockfile-based SBOM and an image scan?
+4. Which command finds every component named `log4j-core` in a CycloneDX file?
+
+<details>
+<summary>Show answers</summary>
+
+1. An exact, standard identifier (ecosystem, name, version), so matching to vulnerabilities and licences has far fewer false results.
+2. During the build, from the real build inputs, because that is the most accurate picture of what went in.
+3. The lockfile SBOM knows the application dependency graph. The image scan sees OS packages and anything copied into the image.
+4. For example `jq -r '.components[] | select(.name=="log4j-core") | .purl' sbom.cdx.json`.
+
+</details>
+
+## 7. Sign and verify a file by hand
+
+Before using big tools, do it manually so you understand what they automate. These commands use **OpenSSL 3**, which is on most systems.
+
+### Step by step
 
 ```bash
-cosign verify-blob \
-  --key cosign.pub \
-  --signature app-sbom.sig \
-  app-sbom.cdx.json
+# 1. Make a pair of keys (Ed25519): private key stays secret
+openssl genpkey -algorithm ed25519 -out signing-key.pem
+openssl pkey -in signing-key.pem -pubout -out signing-key.pub.pem
+
+# 2. The thing to protect
+echo "release 1.0" > app.tar.gz
+sha256sum app.tar.gz > app.tar.gz.sha256
+
+# 3. Sign the file with the private key
+openssl pkeyutl -sign -rawin -inkey signing-key.pem -in app.tar.gz -out app.tar.gz.sig
+
+# 4. Anyone with the PUBLIC key can verify
+openssl pkeyutl -verify -rawin -pubin -inkey signing-key.pub.pem \
+  -in app.tar.gz -sigfile app.tar.gz.sig
+# prints: Signature Verified Successfully
+
+# 5. Tamper with the file and verify again: it fails
+echo "extra" >> app.tar.gz
+openssl pkeyutl -verify -rawin -pubin -inkey signing-key.pub.pem \
+  -in app.tar.gz -sigfile app.tar.gz.sig
+# prints: Signature Verification Failure
 ```
 
-Keep the signed file and signature together, and protect the public-key trust configuration.
+What this showed: the **private key** never leaves the signer. The **public key** and the **signature** are shared. Any change to the file breaks verification.
 
-### 12.2 Attach an SBOM attestation
+### The same with GPG (very common for downloads and distribution packages)
 
-Cosign supports attaching attestations to container images. A typical workflow uses a predicate file containing the SBOM and an appropriate predicate type.
+```bash
+gpg --quick-generate-key "Release Team <release@example.com>" ed25519 sign 1y
+gpg --armor --detach-sign app.tar.gz                  # creates app.tar.gz.asc
+gpg --armor --export release@example.com > release-public.asc
+gpg --verify app.tar.gz.asc app.tar.gz               # verifies with keys in your keyring
+gpg --show-keys release-public.asc                    # check the fingerprint
+```
 
-Command patterns and supported predicate handling can change across Cosign versions. Follow the current Cosign documentation for the SBOM attestation workflow and ensure the predicate type accurately describes the document.
+Always check the **fingerprint** of a public key through a trusted second channel (a website over HTTPS, a signed announcement, in person). A key you downloaded from the same place as the file is not proof.
 
-### 12.3 Verify attestations
+### Problems you now understand
 
-Verification should check:
+| Problem | Why it matters |
+|---|---|
+| Where is the private key stored? | a stolen private key means attackers can sign anything as you |
+| How do users get the right public key? | otherwise attackers swap it |
+| What if the key must be revoked or rotated? | you need a plan, and a way to tell users |
+| Who is allowed to sign? | you need access control and logging around signing |
+| How do you know **when** it was signed? | a timestamp or log helps against old or backdated signatures |
 
-- The attestation is associated with the expected artifact digest.
-- The signer identity is trusted.
-- The issuer is expected.
-- The predicate type is allowed.
-- Required claims and policy conditions are satisfied.
-- The attestation has not been substituted from another build.
+Sigstore, certificates, transparency logs and attestation formats exist to solve these problems at scale, which is Level 3.
 
-## 13. Build provenance and SLSA
+---
 
-Provenance describes how an artifact was built, including information about the build process and inputs.
+# Level 3: Intermediate
 
-### 13.1 Provenance information
+## 8. Sigstore and cosign
 
-Depending on the format and build system, provenance can include:
+Managing your own long-term signing keys is hard (chapter 7 showed why). **Sigstore** is an open-source system that removes most of that pain.
 
-- Artifact subject and digest.
-- Source repository and revision.
-- Build definition.
-- Builder identity.
-- Build invocation details.
-- Dependencies and materials.
-- Build timestamps.
-- Parameters and environment information.
+```text
+  KEYLESS SIGNING with Sigstore
 
-### 13.2 SLSA
+  1. Your pipeline proves who it is        --> OIDC token ("I am workflow release.yml in my-org/my-repo")
+  2. Fulcio (certificate authority)        --> issues a SHORT-LIVED certificate (about 10 minutes) for that identity
+  3. cosign signs the artifact's digest    --> using a throw-away key that is then discarded
+  4. Rekor (transparency log)              --> records the signature, certificate and time publicly
+  5. Verifier checks:  signature valid?  certificate chains to Fulcio?  log entry exists?
+                       identity and issuer = what I expect?
+```
 
-Supply-chain Levels for Software Artifacts (SLSA) provides a framework for improving build and provenance security.
+| Part | Job |
+|---|---|
+| **cosign** | the command-line tool to sign, verify, attest |
+| **Fulcio** | certificate authority for short-lived, identity-bound certificates |
+| **Rekor** | public transparency log, so signing cannot be done secretly or backdated |
+| **TUF root of trust** | how clients securely get Sigstore's public keys |
+| OIDC identity provider | GitHub Actions, GitLab, Google, Microsoft and others |
 
-Learn:
+**Why this is better:** there is **no private key to steal or lose**. The trust is in the **identity** ("only the `release.yml` workflow of `my-org/my-repo` on a version tag"), and you can check it later because it is in a public log.
 
-- Build platform security.
-- Source integrity.
-- Provenance generation.
-- Provenance authenticity.
-- Verification and policy enforcement.
-- Threat models and assurance levels.
+### Sign and verify a container image
 
-SLSA requirements and terminology evolve. Use the current specification rather than relying on old level descriptions.
+```bash
+# Always sign the DIGEST, not a tag (tags can move)
+cosign sign --yes registry.example.com/myapp@sha256:EXAMPLEDIGEST
 
-Official reference: [SLSA](https://slsa.dev/).
+# Verify: state exactly which identity you trust
+cosign verify registry.example.com/myapp@sha256:EXAMPLEDIGEST \
+  --certificate-identity "https://github.com/my-org/my-repo/.github/workflows/release.yml@refs/tags/v1.0.0" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
 
-### 13.3 Provenance verification
+# Or match a pattern of identities (tighten it as much as you can)
+cosign verify registry.example.com/myapp@sha256:EXAMPLEDIGEST \
+  --certificate-identity-regexp '^https://github\.com/my-org/my-repo/\.github/workflows/release\.yml@refs/tags/v.*$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
 
-Do not merely check that a provenance file exists. Verify its signature, subject digest, builder identity, source repository, revision and required build parameters.
+cosign tree registry.example.com/myapp@sha256:EXAMPLEDIGEST    # show signatures and attestations attached
+```
 
-## 14. CI/CD integration
+### Sign and verify any file (a release archive, a binary, an SBOM)
 
-SBOM generation and signing should be part of the controlled release pipeline.
+```bash
+cosign sign-blob --yes --bundle release.tar.gz.sigstore.json release.tar.gz
 
-A recommended release sequence:
+cosign verify-blob release.tar.gz \
+  --bundle release.tar.gz.sigstore.json \
+  --certificate-identity "https://github.com/my-org/my-repo/.github/workflows/release.yml@refs/tags/v1.0.0" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
 
-1. Checkout an approved source revision.
-2. Run tests and security scans.
-3. Build the artifact.
-4. Generate SBOM for the final artifact.
-5. Validate the SBOM.
-6. Scan the artifact and dependencies.
-7. Push the artifact to an approved registry.
-8. Sign the immutable artifact digest.
-9. Publish or attach SBOM and provenance.
-10. Verify signatures and attestations before deployment.
-11. Retain evidence and release metadata.
+The **bundle** file packs the signature, certificate and log proof, so verification can work even offline. Cosign's flags and bundle format changed between major versions (v2 and v3), so check `cosign --version` and the documentation for your version.
 
-### 14.1 GitHub Actions example
+### Other key options
 
-The following is a simplified workflow outline. Pin actions to reviewed immutable commit SHAs and pin tool versions in production.
+| Option | Example | Use when |
+|---|---|---|
+| Keyless (OIDC) | `cosign sign IMAGE@DIGEST` | default for CI and open source |
+| Key pair | `cosign generate-key-pair`, `cosign sign --key cosign.key IMAGE@DIGEST` | air-gapped, simple private setups. You must protect the key |
+| **KMS or HSM key** | `cosign sign --key awskms:///alias/release-signing IMAGE@DIGEST` (also `azurekms://`, `gcpkms://`, `hashivault://`) | company-controlled keys that never leave the key service |
+| Private Sigstore | run your own Fulcio, Rekor and TUF | regulated or private environments |
+
+**Privacy note:** in the public Sigstore setup, entries in Rekor are **public**. They show the identity (for example a repository path or an email) and the artifact digest. For private projects, use key-based or private-instance options, or accept that this metadata is public.
+
+## 9. Attestations and in-toto
+
+A **signature** says "I vouch for this artifact". An **attestation** says "I vouch for this **statement about** the artifact". Statements can describe how it was built, what is inside, what tests ran, or what vulnerabilities apply.
+
+```text
+  Artifact (image digest)  <---subject---  Statement:  "predicateType: SBOM, predicate: { ...the SBOM... }"
+                                               |
+                                    signed and wrapped (DSSE envelope)
+                                               |
+                                      stored next to the artifact
+```
+
+### The in-toto statement
+
+```json
+{
+  "_type": "https://in-toto.io/Statement/v1",
+  "subject": [
+    {
+      "name": "registry.example.com/myapp",
+      "digest": { "sha256": "0000000000000000000000000000000000000000000000000000000000000000" }
+    }
+  ],
+  "predicateType": "https://cyclonedx.org/bom",
+  "predicate": {
+    "bomFormat": "CycloneDX",
+    "specVersion": "1.5",
+    "version": 1,
+    "components": []
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `subject` | **which** artifacts (by digest) the statement is about |
+| `predicateType` | **what kind** of statement it is |
+| `predicate` | the **content** |
+
+The statement is signed inside a **DSSE envelope**, which carries the payload type, the payload and the signature(s).
+
+### Common predicate types
+
+| Type | URI (examples) | Says |
+|---|---|---|
+| SLSA provenance | `https://slsa.dev/provenance/v1` | how the artifact was built |
+| CycloneDX SBOM | `https://cyclonedx.org/bom` | what is inside |
+| SPDX SBOM | `https://spdx.dev/Document` | what is inside |
+| OpenVEX | `https://openvex.dev/ns/v0.2.0` | vulnerability applicability |
+| Vulnerability scan | `https://cosign.sigstore.dev/attestation/vuln/v1` | scan results at a point in time |
+| Test results, review, custom | your own URI | anything your policy needs |
+
+### Create and verify attestations
+
+```bash
+# Attach a signed SBOM statement to an image
+cosign attest --yes --type cyclonedx --predicate sbom.cdx.json \
+  registry.example.com/myapp@sha256:EXAMPLEDIGEST
+
+# Verify it, and view the payload
+cosign verify-attestation --type cyclonedx \
+  --certificate-identity-regexp '^https://github\.com/my-org/my-repo/\.github/workflows/release\.yml@.*$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  registry.example.com/myapp@sha256:EXAMPLEDIGEST \
+  | jq -r '.payload' | base64 -d | jq '.predicateType'
+```
+
+### GitHub's built-in attestations
+
+GitHub Actions can create signed build provenance and SBOM attestations with no extra servers, and the `gh` tool verifies them.
+
+```bash
+gh attestation verify oci://ghcr.io/my-org/my-app@sha256:EXAMPLEDIGEST --owner my-org
+gh attestation verify release.tar.gz --repo my-org/my-repo
+```
+
+## 10. SLSA and provenance
+
+**Provenance** is a signed record of **how** an artifact was built: which source, which build platform, which steps, which inputs.
+
+```text
+  Source repo @ commit abc123 ---> BUILD PLATFORM ---> artifact + signed provenance
+                                   (hosted, isolated)   "built from my-org/my-repo @ abc123,
+                                                         by builder X, at time T, with these inputs"
+```
+
+**SLSA** (pronounced "salsa") defines levels for build security. The Build track in SLSA v1.0 is:
+
+| Level | Meaning |
+|---|---|
+| **Build L0** | no guarantees |
+| **Build L1** | **provenance exists**: a record says how it was built (can be made by hand or tool) |
+| **Build L2** | built on a **hosted build platform** that **signs the provenance**, so it is hard to forge afterwards |
+| **Build L3** | **hardened platform**: builds are isolated from each other, and the signing secrets are not available to the build steps that users control, so provenance cannot be forged even by a malicious build script |
+
+```text
+  What provenance helps stop:                              What it does NOT stop:
+  - a binary built on a developer's laptop                  - a malicious change that was merged into the source
+  - an artifact not built from the claimed repo or commit   - a compromised dependency you chose
+  - tampering with the artifact after the build             - a vulnerability in the code
+```
+
+### What a verifier checks in provenance
+
+| Check | Why |
+|---|---|
+| The **subject digest** equals the artifact you have | it is about this exact artifact |
+| The **builder identity** is one you trust | a hosted, hardened platform |
+| The **source repository and ref** are the official ones | not a fork or a random branch |
+| The build was triggered by an expected event (for example a version tag on `main`) | not an ad-hoc run |
+| The **inputs and dependencies** are pinned (resolved dependencies listed) | repeatability |
+
+A trimmed SLSA provenance predicate:
+
+```json
+{
+  "buildDefinition": {
+    "buildType": "https://actions.github.io/buildtypes/workflow/v1",
+    "externalParameters": {
+      "workflow": {
+        "ref": "refs/tags/v1.0.0",
+        "repository": "https://github.com/my-org/my-repo",
+        "path": ".github/workflows/release.yml"
+      }
+    },
+    "resolvedDependencies": [
+      {
+        "uri": "git+https://github.com/my-org/my-repo@refs/tags/v1.0.0",
+        "digest": { "gitCommit": "4b825dc642cb6eb9a060e54bf8d69288fbee4904" }
+      }
+    ]
+  },
+  "runDetails": {
+    "builder": { "id": "https://github.com/actions/runner/github-hosted" },
+    "metadata": {
+      "invocationId": "https://github.com/my-org/my-repo/actions/runs/1234567890",
+      "startedOn": "2026-12-23T00:00:00Z",
+      "finishedOn": "2026-12-23T00:03:00Z"
+    }
+  }
+}
+```
+
+### Making builds more trustworthy
+
+- Build on a **hosted, ephemeral** runner. Do not build releases on personal machines.
+- **Pin** all inputs: base images by digest, actions by commit SHA, dependencies by lockfile with hashes.
+- Make builds **hermetic** (no free network access during the build) where possible.
+- Aim for **reproducible builds**: two independent builds give identical bits. Then anyone can check that the published binary matches the source.
+- Require **code review and branch protection** on the source. SLSA also has a source track for this.
+
+## 11. Signing in package ecosystems
+
+Each ecosystem has its own way to prove "this package came from the project".
+
+| Ecosystem | What exists |
+|---|---|
+| **npm** | `npm publish --provenance` from a CI system creates a signed provenance. `npm audit signatures` checks registry signatures and provenance of installed packages |
+| **PyPI** | **Trusted Publishing** (OIDC, no long-lived API token) and **attestations** (PEP 740). The common publish action can produce them |
+| **Maven Central** | requires **PGP signatures** (`.asc`) and checksums for published artifacts |
+| **Go modules** | a public **checksum database** (`sum.golang.org`) and a transparency log protect against modified modules. `go mod verify` checks local copies |
+| **Rust (crates.io), RubyGems** | trusted publishing options and checksums, and lockfiles with hashes |
+| **Linux distributions** | package repositories are GPG-signed (`apt`, `dnf` and `rpm` check them) |
+| **Containers** | cosign, **Notation** (CNCF Notary Project) and registry-native features. Docker Content Trust (Notary v1) is older and being phased out |
+| **GitHub releases** | attestations for release files, verified with `gh attestation verify` |
+
+```bash
+# JavaScript
+npm ci
+npm audit signatures
+
+# Python: pin with hashes so a changed file is rejected
+pip install pip-tools
+pip-compile --generate-hashes requirements.in -o requirements.txt
+pip install --require-hashes -r requirements.txt
+
+# Go
+go mod verify
+
+# Linux package files
+rpm --checksig package.rpm
+gpg --verify Release.gpg Release
+```
+
+**Publishing:** prefer **trusted publishing** (the registry trusts your CI identity through OIDC) over long-lived API tokens, turn on MFA for maintainers, and publish provenance. Registries differ in what they support today, so check each one's current documentation.
+
+**Consuming:** most install tools still **do not verify provenance automatically**. Use hashes and lockfiles, run signature or provenance checks in CI where tools exist, and prefer packages that publish provenance.
+
+### Notation (for teams that use X.509 certificates)
+
+```bash
+notation cert add --type ca --store myorg ca.crt
+notation sign registry.example.com/myapp@sha256:EXAMPLEDIGEST --key release-signing
+notation verify registry.example.com/myapp@sha256:EXAMPLEDIGEST
+```
+
+```json
+{
+  "version": "1.0",
+  "trustPolicies": [
+    {
+      "name": "myorg-images",
+      "registryScopes": ["registry.example.com/myapp"],
+      "signatureVerification": { "level": "strict" },
+      "trustStores": ["ca:myorg"],
+      "trustedIdentities": ["x509.subject: CN=Release Signing,O=Example Corp,C=IN"]
+    }
+  ]
+}
+```
+
+Notation fits organisations that already run a private PKI (certificate authority), including air-gapped networks.
+
+### Level 3 practice
+
+1. Why sign an image **digest** and not a tag?
+2. What are the two things you must state when verifying a keyless signature?
+3. What is the difference between a signature and an attestation?
+4. What does SLSA Build L2 add compared with L1?
+
+<details>
+<summary>Show answers</summary>
+
+1. A tag can be moved to different content, but a digest identifies exactly one image.
+2. The expected **identity** (certificate identity) and the expected **OIDC issuer**.
+3. A signature vouches for an artifact. An attestation is a signed statement **about** an artifact, such as how it was built or what it contains.
+4. A hosted build platform that signs the provenance, so it is much harder to forge.
+
+</details>
+
+---
+
+# Level 4: Advanced
+
+## 12. Build the pipeline
+
+A good release pipeline does these things **in this order**, all on a trusted, hosted runner.
+
+```text
+  Checkout (pinned) --> Build --> Push by digest --> Generate SBOM --> Scan --> SIGN --> ATTEST (SBOM + provenance) --> Publish
+```
+
+### GitHub Actions example (container image)
 
 ```yaml
-name: Build SBOM and Sign Image
-
+name: release
 on:
   push:
-    branches: [main]
+    tags: ["v*"]
 
 permissions:
   contents: read
-  packages: write
-  id-token: write
 
 jobs:
-  build:
+  build-sign-attest:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write          # push the image
+      id-token: write          # request the OIDC token (keyless signing)
+      attestations: write      # store GitHub attestations
+    env:
+      IMAGE: ghcr.io/my-org/my-app
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Build image
-        run: |
-          docker build -t ghcr.io/example/app:${{ github.sha }} .
+      - uses: docker/setup-buildx-action@v3
 
-      - name: Generate SBOM
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ env.IMAGE }}:${{ github.ref_name }}
+
+      - uses: sigstore/cosign-installer@v3
+
+      - name: Generate SBOM from the pushed image
         uses: anchore/sbom-action@v0
         with:
-          image: ghcr.io/example/app:${{ github.sha }}
+          image: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
           format: cyclonedx-json
           output-file: sbom.cdx.json
 
-      - name: Scan image
-        uses: aquasecurity/trivy-action@master
-        with:
-          image-ref: ghcr.io/example/app:${{ github.sha }}
-          severity: HIGH,CRITICAL
-          exit-code: '1'
-
-      - name: Login to registry
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-
-      - name: Push image
-        run: docker push ghcr.io/example/app:${{ github.sha }}
-
-      - name: Resolve image digest
-        run: |
-          echo "Resolve the pushed immutable digest using the registry or build tooling."
-          echo "IMAGE_DIGEST=sha256:<replace-with-real-digest>" >> "$GITHUB_ENV"
-
-      - name: Sign image
+      - name: Sign the image (keyless)
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
         env:
-          COSIGN_EXPERIMENTAL: "1"
-        run: |
-          cosign sign ghcr.io/example/app@${IMAGE_DIGEST}
+          DIGEST: ${{ steps.build.outputs.digest }}
+
+      - name: Attest the SBOM
+        run: cosign attest --yes --type cyclonedx --predicate sbom.cdx.json "${IMAGE}@${DIGEST}"
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+
+      - name: Build provenance attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
 ```
 
-This is a teaching outline, not a copy-paste production pipeline: the digest-resolution step is intentionally a placeholder and must be replaced with a trusted method that obtains the actual pushed digest. Also pin all actions and tools, configure registry permissions, and verify the signature in a separate deployment gate.
-
-### 14.2 GitLab CI/CD integration
-
-A pipeline can include stages for:
-
-- Build.
-- SBOM generation.
-- Vulnerability and licence scanning.
-- SBOM validation.
-- Image publication.
-- Signing and provenance.
-- Deployment verification.
-
-Use GitLab OIDC or another supported short-lived identity mechanism where appropriate. Protect runners and restrict protected variables.
-
-### 14.3 Jenkins integration
-
-For Jenkins:
-
-- Use dedicated, hardened agents.
-- Retrieve signing credentials from a secrets manager or managed identity.
-- Restrict job permissions.
-- Generate SBOM after the final artifact is built.
-- Sign the immutable digest.
-- Archive SBOM, provenance and verification output.
-- Require verification before deployment.
-
-Avoid exposing private keys in console output, workspace files or untrusted build steps.
-
-## 15. Registry and artifact repository security
-
-Protect the place where signed artifacts and SBOMs are stored.
-
-- Use private repositories for internal artifacts.
-- Require authenticated access.
-- Apply least-privilege push and pull permissions.
-- Separate development and production namespaces.
-- Restrict deletion and tag mutation.
-- Use immutable digests for deployment references.
-- Enable audit logging.
-- Scan artifacts on upload or continuously.
-- Retain signed metadata with the artifact.
-- Back up registry metadata and critical artifacts.
-
-A signature does not protect an artifact if an attacker can replace the trusted key, alter verification policy or compromise the build identity.
-
-## 16. Kubernetes admission verification
-
-Kubernetes deployment controls can verify that images come from approved sources and satisfy policy.
-
-### 16.1 Admission policy objectives
-
-- Allow only approved registries.
-- Require immutable image digests.
-- Require trusted signatures.
-- Verify expected signer identities.
-- Require approved attestations.
-- Reject unverified production images.
-- Record policy decisions.
-
-### 16.2 Implementation options
-
-- Kyverno image verification.
-- Sigstore policy-controller.
-- Admission integrations using supported verification services.
-- Custom admission webhooks, where justified.
-
-### 16.3 Deployment workflow
-
-1. CI builds the image.
-2. CI generates SBOM and provenance.
-3. CI signs the image and required attestations.
-4. Artifact is pushed to the registry.
-5. Kubernetes admission policy evaluates the image.
-6. Only images meeting policy are admitted.
-7. Deployment and verification evidence is retained.
-
-Test admission policies in audit or non-enforcing mode before enforcing them in production. Ensure the cluster can reach required registries and verification services.
-
-## 17. Signing key management
-
-Signing keys are high-value assets.
-
-### 17.1 Key protection
-
-- Store private keys in a managed secrets manager or HSM-backed service where appropriate.
-- Restrict signing access to trusted build identities.
-- Separate signing permissions from general build permissions.
-- Rotate keys according to policy.
-- Maintain a revocation and compromise response process.
-- Audit signing operations.
-- Back up keys securely where recovery is required.
-- Never commit private keys to source control.
-- Avoid long-lived keys in ordinary CI variables.
-
-### 17.2 Key compromise response
-
-If a signing key is compromised:
-
-1. Stop or restrict signing operations.
-2. Identify the affected key and time window.
-3. Revoke or remove trust in the compromised key according to the trust model.
-4. Identify artifacts signed by the key.
-5. Assess whether artifacts were tampered with or misused.
-6. Generate a replacement key or identity.
-7. Re-sign approved artifacts.
-8. Update verifier trust policy.
-9. Notify relevant teams and customers where required.
-10. Preserve incident evidence.
-
-Key rotation and trust removal must be coordinated with deployed verification policies. Simply creating a new key does not invalidate old trust.
-
-## 18. SBOM and signing governance
-
-Define an organisation-wide process.
-
-### 18.1 Minimum release requirements
-
-For each production release, define whether it must include:
-
-- SBOM in an approved format.
-- Artifact digest.
-- Vulnerability scan result.
-- Licence review result where applicable.
-- Signature.
-- Build provenance.
-- Verification result.
-- Source revision and build identity.
-- Release owner and approval.
-
-### 18.2 SBOM policy
-
-Document:
-
-- Required format and version.
-- Required metadata fields.
-- Generation point in the build.
-- Supported package ecosystems.
-- Treatment of operating-system packages.
-- Storage and distribution location.
-- Update frequency.
-- Retention period.
-- Customer delivery requirements.
-
-### 18.3 Signing policy
-
-Document:
-
-- Which artifacts must be signed.
-- Approved signing identities and issuers.
-- Key custody and access controls.
-- Accepted signature formats.
-- Verification requirements.
-- Revocation and rotation process.
-- Exception and incident procedures.
-
-## 19. Troubleshooting
-
-### 19.1 SBOM is missing components
-
-- Check whether the relevant lockfiles are present.
-- Confirm the scanner supports the package ecosystem.
-- Scan the final artifact as well as source.
-- Check multi-stage build behaviour.
-- Review scanner configuration and output warnings.
-- Compare results with package-manager metadata.
-
-### 19.2 SBOM validation fails
-
-- Confirm the selected format.
-- Check the document schema and format version.
-- Validate required metadata.
-- Check malformed package identifiers or relationships.
-- Regenerate with a supported tool version.
-- Retain the failed output for troubleshooting where safe.
-
-### 19.3 Signature verification fails
-
-- Confirm the artifact digest is correct.
-- Confirm the signature is available.
-- Check public key or signer identity.
-- Check OIDC issuer and certificate identity.
-- Confirm registry access and transparency data availability where applicable.
-- Review verifier and signing tool versions.
-
-### 19.4 Signature passes but deployment is still blocked
-
-- Inspect admission policy logs.
-- Check registry and image reference.
-- Confirm the expected digest.
-- Verify required attestations and predicate types.
-- Check policy identity matching.
-- Confirm the policy applies to the namespace and workload kind.
-
-### 19.5 Build identity does not match
-
-- Inspect the actual OIDC claims from the CI provider.
-- Confirm repository, branch, workflow and issuer.
-- Narrowly configure expected identity.
-- Avoid wildcard identity patterns that trust unrelated pipelines.
-
-## 20. Practical labs and projects
-
-Use test images, repositories and signing identities. Never use production signing keys in learning exercises.
-
-### Lab 1: Generate an SBOM
-
-1. Select a small application project.
-2. Generate CycloneDX output using Syft.
-3. Generate an SBOM from the final container image.
-4. Inspect component names, versions and relationships.
-5. Compare source and image inventories.
-
-### Lab 2: Generate SPDX output
-
-1. Scan a test project.
-2. Generate SPDX JSON.
-3. Inspect package and licence information.
-4. Validate the document.
-5. Record any missing component metadata.
-
-### Lab 3: Vulnerability analysis
-
-1. Generate an SBOM.
-2. Scan the artifact with Trivy.
-3. Identify vulnerable components.
-4. Check available fixed versions.
-5. Rebuild and rescan.
-
-### Lab 4: Sign a file
-
-1. Generate a test signing key pair.
-2. Sign an SBOM file with Cosign.
-3. Verify the signature.
-4. Modify a copy of the SBOM.
-5. Confirm that verification fails for the modified file.
-
-### Lab 5: Sign a container image
-
-1. Build and push a test image.
-2. Resolve its immutable digest.
-3. Sign the digest.
-4. Verify with the trusted public key.
-5. Attempt verification against a different digest.
-
-### Lab 6: Keyless signing
-
-1. Use a supported CI provider and test repository.
-2. Configure OIDC permissions.
-3. Sign a test artifact using the keyless workflow.
-4. Verify using the expected issuer and identity.
-5. Test that an unrelated identity is rejected.
-
-### Lab 7: CI/CD SBOM pipeline
-
-1. Add SBOM generation to a pipeline.
-2. Validate the SBOM.
-3. Scan the image.
-4. Publish the artifact and SBOM.
-5. Retain logs and release metadata.
-
-### Lab 8: Provenance verification
-
-1. Generate provenance using a supported build system.
-2. Inspect source revision and builder identity.
-3. Verify the attestation signature.
-4. Confirm that the subject digest matches the artifact.
-5. Test rejection of unexpected provenance.
-
-### Lab 9: Kubernetes admission verification
-
-1. Deploy an image verification policy in a test cluster.
-2. Configure a trusted signer.
-3. Deploy a correctly signed image.
-4. Attempt an unsigned image.
-5. Review admission decisions and logs.
-
-### Lab 10: End-to-end release project
-
-1. Build an application from a reviewed source revision.
-2. Generate an SBOM.
-3. Scan dependencies and image layers.
-4. Generate provenance.
-5. Sign the artifact and required attestations.
-6. Verify everything in a deployment gate.
-7. Deploy to a test Kubernetes cluster.
-8. Archive release evidence.
-
-## 21. Production checklist
-
-### SBOM
-
-- [ ] SBOM is generated for each required release.
-- [ ] The SBOM describes the final artifact.
-- [ ] Format and schema are validated.
-- [ ] Component versions and relationships are included where available.
-- [ ] SBOM is linked to the immutable artifact digest.
-- [ ] SBOM is stored and retained with the release.
-- [ ] Generation coverage and limitations are documented.
-
-### Signing and provenance
-
-- [ ] Required artifacts are signed.
-- [ ] Signing identity is trusted and narrowly scoped.
-- [ ] Private keys or identity credentials are protected.
-- [ ] Artifact digest is verified.
-- [ ] Provenance is generated where required.
-- [ ] Attestation subject matches the artifact digest.
-- [ ] Verification checks signer identity and issuer.
-- [ ] Key rotation and compromise procedures are documented.
-
-### CI/CD and deployment
-
-- [ ] SBOM generation and scanning run in CI.
-- [ ] Tool and action versions are pinned and reviewed.
-- [ ] CI permissions follow least privilege.
-- [ ] Signing is restricted to trusted workflows.
-- [ ] Deployment verifies signatures and required attestations.
-- [ ] Admission policy is tested before enforcement.
-- [ ] Build and verification evidence is retained.
-
-### Operations and governance
-
-- [ ] Registry access is restricted and audited.
-- [ ] Vulnerability findings have owners and remediation tracking.
-- [ ] Exceptions are approved and time-bound.
-- [ ] Signing failures generate actionable alerts.
-- [ ] SBOM and provenance formats are documented.
-- [ ] Incident response covers signing key compromise.
-
-## 22. Recommended learning sequence
-
-| Order | Topic | Practical outcome |
-| ---: | --- | --- |
-| 1 | Software supply-chain fundamentals | Understand artifact and dependency risks |
-| 2 | SBOM concepts and formats | Understand SPDX and CycloneDX |
-| 3 | SBOM generation | Generate inventories with Syft and Trivy |
-| 4 | SBOM validation and vulnerability analysis | Check quality and identify affected components |
-| 5 | Cryptographic signing | Sign files and container images |
-| 6 | Sigstore and Cosign | Implement key-based and keyless workflows |
-| 7 | Provenance and SLSA | Verify how artifacts were built |
-| 8 | CI/CD integration | Automate SBOM, scanning and signing |
-| 9 | Kubernetes admission verification | Enforce trusted artifact deployment |
-| 10 | Governance and key operations | Operate signing and SBOM processes securely |
-
-## 23. Official documentation and references
-
-- [SPDX](https://spdx.dev/)
-- [CycloneDX](https://cyclonedx.org/)
-- [Syft](https://github.com/anchore/syft)
-- [Trivy](https://trivy.dev/)
-- [CycloneDX CLI](https://github.com/CycloneDX/cyclonedx-cli)
-- [Microsoft SBOM Tool](https://github.com/microsoft/sbom-tool)
-- [Sigstore](https://www.sigstore.dev/)
-- [Cosign documentation](https://docs.sigstore.dev/cosign/)
-- [SLSA](https://slsa.dev/)
-- [in-toto](https://in-toto.io/)
-- [OWASP Software Component Verification Standard](https://scvs.owasp.org/)
-- [Kubernetes image verification with Kyverno](https://kyverno.io/docs/policy-types/cluster-policy/verify-images/)
+**Important hardening for this workflow:**
+
+- Replace each `uses:` tag with a **full commit SHA** and let Dependabot or Renovate update them. Tool and action versions change often, so check the current ones.
+- Keep `permissions` **minimal** at the top and grant `id-token: write` only to the signing job.
+- Run signing only on **protected branches and tags**, from a **protected environment** if you need approvals.
+- Do not run signing for **pull requests from forks**.
+- The signing identity will be this workflow path and ref, so **a small, well-protected release workflow** is the thing you trust.
+
+### Sign release files too
+
+```bash
+sha256sum myapp-linux-amd64 myapp-darwin-arm64 > SHA256SUMS
+cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+# publish: binaries, SHA256SUMS, SHA256SUMS.sigstore.json, sbom.cdx.json
+```
+
+Signing the checksum list with one signature covers every file in it, and users run `sha256sum -c` after verifying the signature.
+
+### A quality gate for SBOMs in CI
+
+```bash
+set -euo pipefail
+total=$(jq '.components | length' sbom.cdx.json)
+no_purl=$(jq '[.components[] | select((.purl // "") == "")] | length' sbom.cdx.json)
+echo "components: $total, without purl: $no_purl"
+test "$total" -gt 0 || { echo "SBOM is empty"; exit 1; }
+test "$no_purl" -eq 0 || { echo "some components have no PURL"; exit 1; }
+```
+
+## 13. Verify before you run
+
+Signing without **verification** is theatre. Verify at every point where you **receive or deploy** software.
+
+```text
+  Build ---> Registry ---> [verify in CD pipeline] ---> Cluster ---> [verify at ADMISSION] ---> Run
+                                  |                                         |
+                      signature + provenance + SBOM present?     only run what passes policy
+```
+
+### What to check
+
+| Check | Question |
+|---|---|
+| **Signature valid** | does it verify against the expected key or identity? |
+| **Right identity** | signed by **our** release workflow, on **our** repo, on a tag or `main`? Not just "someone's" |
+| **By digest** | verifying the exact digest that will run (deploy by digest, not tag) |
+| **Provenance** | built by the expected builder from the expected source repo and branch |
+| **SBOM present** | an SBOM attestation exists, from the same trusted identity |
+| **Vulnerability policy** | no known-exploited or critical, fixable flaws (using SBOM scan results and VEX) |
+| **Freshness** | not older than your policy allows |
+| **Revocation and expiry** | trust roots are up to date, and no known compromise of the signer |
+
+### In the delivery pipeline
+
+```bash
+IMAGE=registry.example.com/myapp
+DIGEST=$(crane digest "$IMAGE:1.0.0")          # resolve the tag once, then use the digest everywhere
+
+cosign verify "$IMAGE@$DIGEST" \
+  --certificate-identity "https://github.com/my-org/my-repo/.github/workflows/release.yml@refs/tags/v1.0.0" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+
+cosign verify-attestation "$IMAGE@$DIGEST" --type cyclonedx \
+  --certificate-identity-regexp '^https://github\.com/my-org/my-repo/\.github/workflows/release\.yml@.*$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+
+echo "verified, deploying $IMAGE@$DIGEST"
+```
+
+### In Kubernetes (admission control)
+
+Use a policy engine so the **cluster refuses** unsigned or wrongly signed images. Options include **Kyverno** (`verifyImages`), the Sigstore **policy-controller**, **Ratify** with Notation, and **Connaisseur**.
+
+```yaml
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: verify-image-signatures
+spec:
+  validationFailureAction: Enforce
+  webhookTimeoutSeconds: 30
+  rules:
+    - name: verify-release-signature
+      match:
+        any:
+          - resources:
+              kinds: ["Pod"]
+      verifyImages:
+        - imageReferences:
+            - "registry.example.com/*"
+          mutateDigest: true
+          attestors:
+            - entries:
+                - keyless:
+                    issuer: https://token.actions.githubusercontent.com
+                    subject: "https://github.com/my-org/my-repo/.github/workflows/release.yml@refs/heads/main"
+                    rekor:
+                      url: https://rekor.sigstore.dev
+```
+
+Field names and options in policy engines change between versions, so check the documentation of the version you run. Roll out in **audit** mode first, then enforce. `mutateDigest` rewrites tags to digests so what you verified is what runs. The **Kubernetes security** guide covers admission control in depth.
+
+### For downloaded tools and scripts
+
+Do not `curl | bash` unverified scripts. Download, **verify the checksum and signature**, then run. In CI, install tools from pinned versions and verify them (many projects publish cosign bundles or GPG signatures).
+
+## 14. Keys, identity and trust
+
+| Approach | Pros | Cons | Good for |
+|---|---|---|---|
+| **Sigstore keyless** | no key to steal, identity in a public log, easy in CI | depends on Sigstore services (or your own instance), public metadata | open source, most cloud pipelines |
+| **KMS or HSM key** | key never leaves the service, audit trail, company control | you manage key rotation and trust distribution | enterprises, regulated software |
+| **Self-managed key file** | simple, offline | easy to leak, hard to rotate, no audit | small or air-gapped setups (protect it well) |
+| **GPG** | very widely supported for packages | complex key management, weak usability | Linux distributions, older ecosystems |
+| **X.509 with a private CA (Notation)** | fits existing PKI, revocation, air-gap | needs PKI operation | enterprises with PKI |
+
+### Rules for keys and identities
+
+1. **Separate** signing identities by purpose: for example one for releases, one for internal builds. Never sign test builds with the release identity.
+2. Make the signing identity as **narrow** as possible: one workflow, one repository, protected tags or branches, a protected environment.
+3. Keep private keys in a **KMS or HSM**. Never in the repository, CI variables for pull request jobs, or developer laptops.
+4. **Rotate** keys on a schedule and after any suspicion. Publish how users learn about a new key.
+5. Plan **revocation**: how will consumers learn that an identity or key is no longer trusted? (Update the policy, rotate trust roots, publish a notice, and check logs.)
+6. Use **timestamps or a transparency log** so you can show a signature was made when the key or certificate was still valid.
+7. Protect the **trust root** that clients use. Distribute it through a secure channel and update it (TUF is designed for this).
+8. **Log and alert** on signing events: who signed what, from where.
+9. Require **two-person control** (approvals) for changes to the signing workflow and its policy.
+10. Test **verification failures**: your deploy should fail closed (refuse to run) when verification fails.
+
+```text
+  Who may sign?          ONLY the release workflow on protected tags
+  What do consumers pin? That exact identity + issuer (or your public key / CA)
+  What if it leaks?      Revoke, rotate, re-sign, notify, review logs  (chapter 19)
+```
+
+## 15. Storing and sharing SBOMs
+
+An SBOM only helps if people can **find** it and **trust** it.
+
+| Where | How |
+|---|---|
+| **Attached to the artifact in the registry** | OCI referrers or attestations, so SBOM travels with the image |
+| **Release files** | publish `sbom.cdx.json` and its signature next to the binaries |
+| **An SBOM platform** | OWASP Dependency-Track keeps every SBOM, watches for new vulnerabilities, and answers "who uses X?" |
+| **A graph of software metadata** | GUAC (Graph for Understanding Artifact Composition) links SBOMs, attestations and vulnerabilities |
+| **Customers and auditors** | share through a portal or on request. Sign them. |
+
+```bash
+# Attach an SBOM to an image in an OCI registry (with the ORAS tool)
+oras attach --artifact-type application/vnd.cyclonedx+json \
+  registry.example.com/myapp@sha256:EXAMPLEDIGEST sbom.cdx.json:application/vnd.cyclonedx+json
+oras discover registry.example.com/myapp@sha256:EXAMPLEDIGEST
+
+# Upload to Dependency-Track
+curl -sS -X POST "https://dtrack.example.com/api/v1/bom" \
+  -H "X-Api-Key: ${DTRACK_API_KEY}" \
+  -F "autoCreate=true" -F "projectName=my-app" -F "projectVersion=1.0.0" \
+  -F "bom=@sbom.cdx.json"
+```
+
+### Habits
+
+- **One SBOM per release** (per artifact), stored with the release and **kept** as long as the release is supported.
+- **Sign** SBOMs and keep them **immutable**.
+- Re-scan stored SBOMs **continuously**, because new vulnerabilities are published for old releases.
+- Think about **confidentiality**: an SBOM can reveal internal component names and versions. Share the right level with the right party (some organisations share under agreement).
+- Keep **an inventory linking each running service to its SBOM**, so "where do we use Log4j?" takes minutes.
+
+### Level 4 practice
+
+1. Why must the signing job have its own minimal permissions?
+2. What goes wrong if you verify a **tag** and later deploy the same tag?
+3. Name two ways to hold a signing key safely.
+4. Where would you store SBOMs so you can answer "who uses package X?" quickly?
+
+<details>
+<summary>Show answers</summary>
+
+1. The job can obtain an identity that others trust. If it is broad or runs untrusted code, an attacker could sign malicious software as you.
+2. The tag can be moved to different content between verification and deployment (a time-of-check to time-of-use gap). Verify and deploy the **digest**.
+3. In a KMS or HSM, or use keyless signing so there is no long-term key. (Also: no keys in the repo or in jobs that run untrusted code.)
+4. In an SBOM platform such as Dependency-Track, with each SBOM linked to the service and version, plus a copy attached to the release.
+
+</details>
 
 ---
 
-**Learning objective:** Be able to generate and validate SBOMs, analyse software components, sign and verify artifacts, establish build provenance, integrate supply-chain controls into CI/CD and enforce trusted artifacts before production deployment.
+# Level 5: Expert
+
+## 16. VEX and vulnerability data
+
+An SBOM says a component **is present**. A scanner may then say it has a CVE. But the product may **not be exploitable**. **VEX** (Vulnerability Exploitability eXchange) lets you state that, in a standard, signed way.
+
+```text
+  SBOM (log4j-core 2.14.1 present)  +  scanner (CVE-2021-44228 matches)
+                    |
+              Is it exploitable HERE?
+                    |
+        VEX: "not_affected, vulnerable code not in execute path"   (with evidence)
+```
+
+| VEX status | Meaning |
+|---|---|
+| `not_affected` | the product is not affected (needs a **justification**) |
+| `affected` | it is affected, and an action is recommended |
+| `fixed` | a fixed version exists or was applied |
+| `under_investigation` | being checked |
+
+Justifications include: component not present, vulnerable code not present, vulnerable code not in execute path, vulnerable code cannot be controlled by an adversary, inline mitigations already exist.
+
+### OpenVEX
+
+```json
+{
+  "@context": "https://openvex.dev/ns/v0.2.0",
+  "@id": "https://example.com/vex/2026-014",
+  "author": "Example Corp Product Security",
+  "timestamp": "2026-12-23T00:00:00Z",
+  "version": 1,
+  "statements": [
+    {
+      "vulnerability": { "name": "CVE-2021-44228" },
+      "products": [{ "@id": "pkg:oci/my-app@sha256:0000000000000000000000000000000000000000000000000000000000000000" }],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The JNDI lookup class is removed from the shipped log4j-core jar."
+    }
+  ]
+}
+```
+
+### CycloneDX VEX
+
+```json
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "vulnerabilities": [
+    {
+      "id": "CVE-2021-44228",
+      "source": { "name": "NVD", "url": "https://nvd.nist.gov/vuln/detail/CVE-2021-44228" },
+      "analysis": {
+        "state": "not_affected",
+        "justification": "code_not_reachable",
+        "detail": "The vulnerable lookup class is removed and message lookups are disabled."
+      },
+      "affects": [{ "ref": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1" }]
+    }
+  ]
+}
+```
+
+### Using VEX
+
+```bash
+grype sbom:sbom.cdx.json --vex vex.openvex.json
+trivy sbom sbom.cdx.json --vex vex.openvex.json
+cosign attest --yes --type openvex --predicate vex.openvex.json registry.example.com/myapp@sha256:EXAMPLEDIGEST
+```
+
+Check each tool's current flags and supported formats.
+
+### Rules for good VEX
+
+- **Evidence first.** Only say `not_affected` when you have checked, and write why.
+- VEX is a **living document**. Update it when code or configuration changes.
+- **Sign** it, and keep it linked to the exact product version.
+- A **vulnerability disclosure report (VDR)** is a related idea: a record of known vulnerabilities and their status for a product.
+- Tool-generated reachability results are **hints**, so have a person confirm important statements.
+
+## 17. SBOM quality
+
+A poor SBOM gives **false comfort**. Quality means it is **complete, accurate, detailed enough, and current**.
+
+| Problem | Cause | Fix |
+|---|---|---|
+| **Missing components** | scanned only the lockfile, or only the image | combine build-time and image scans. Include OS packages |
+| **Missing transitive dependencies** | no resolution of the full tree | use language-native tools with the lockfile |
+| **Vendored or copied code not listed** | source copied into the repo, static binaries | file-level scanning, copy-detection tools, declare them manually |
+| **No exact versions** | version ranges, no lockfile | install from a lockfile before generating |
+| **Weak identifiers** | no PURL, only names | require PURLs and hashes |
+| **No relationships** | flat list | include the dependency graph |
+| **Wrong or missing licences** | metadata not filled in | review, correct, and use `NOASSERTION` only when truly unknown |
+| **Stale** | made once, never updated | generate on every release |
+| **Not tied to the artifact** | SBOM for source, but you ship a different build | generate from the shipped artifact and link by digest |
+| **Tampered or unsigned** | no signature | sign and verify |
+
+```text
+  QUALITY LADDER
+  Level 0:  a list of names
+  Level 1:  names + exact versions + PURLs + supplier           (the minimum elements)
+  Level 2:  + hashes + licences + dependency graph + generation context
+  Level 3:  + signed, linked to the artifact digest, VEX, continuous monitoring
+```
+
+### Measure it
+
+- Percentage of components with PURL, version, licence, hash, supplier.
+- Percentage of releases that have a signed SBOM.
+- Time to answer "where is X used?".
+- Differences between the build-time and image-scan SBOMs (a big gap points to blind spots).
+- Score with tools such as `sbomqs`, and validate the schema in CI.
+
+### Merging SBOMs
+
+```bash
+cyclonedx merge --input-files app.cdx.json os.cdx.json --output-file merged.cdx.json
+```
+
+Check for duplicates and conflicting data after merging.
+
+## 18. Compliance and running a programme
+
+### Rules and standards pushing this area
+
+Requirements change, so **read the current texts and dates**. Examples of what exists:
+
+| Source | Idea |
+|---|---|
+| US Executive Order 14028 (2021) and NTIA's minimum elements | started the modern SBOM push in federal software supply. Federal requirements have since been revised more than once |
+| CISA SBOM guidance and its updated minimum elements | more detailed fields and guidance on types of SBOM |
+| **EU Cyber Resilience Act** | products with digital elements need vulnerability handling and a software bill of materials. Obligations apply in stages, with reporting duties and the main obligations coming later |
+| Germany's BSI TR-03183 | technical guidance on SBOMs |
+| India's CERT-In | has published technical guidelines for SBOM and related bills of materials |
+| **PCI DSS 4.0** (requirement 6.3.2) | keep an inventory of bespoke and custom software and its third-party components |
+| FDA (medical devices) | cybersecurity submissions include an SBOM |
+| NIST SSDF (SP 800-218), SLSA, OpenSSF Scorecard | practices and maturity frameworks |
+
+### A roadmap
+
+```text
+  CRAWL (1 to 3 months)                  WALK (3 to 9 months)                    RUN (9 months and on)
+  generate SBOMs in CI for top services  sign images and SBOMs (keyless/KMS)     provenance on all releases (SLSA L2/L3)
+  store them, scan them                  verify in CD pipelines                  admission control everywhere
+  inventory: service <-> SBOM            VEX for common false alarms             VEX workflow, supplier SBOM intake
+  learn "where is X used?"               attach SBOMs to releases                reproducible builds for key products
+```
+
+### Consuming SBOMs from suppliers
+
+1. **Ask** for SBOMs (and VEX) in contracts and security reviews, in a standard format.
+2. **Verify** the signature, and check the quality (the ladder in chapter 17).
+3. **Ingest** into your SBOM platform and link to the product in your inventory.
+4. **Monitor** continuously and ask suppliers about exploitable findings, using VEX to separate real from false.
+5. Remember **open-source dependencies are also suppliers**: use the same checks.
+
+### Roles and measures
+
+| Role | Job |
+|---|---|
+| Engineering | generate and publish SBOMs, keep the pipeline healthy |
+| Product security | policy, VEX decisions, verification rules |
+| Platform | signing infrastructure, admission control, SBOM platform |
+| Legal and procurement | licences, supplier clauses, regulatory mapping |
+| Incident response | uses SBOMs in the first hour of a new vulnerability |
+
+| Metric | Why |
+|---|---|
+| % of releases with signed SBOM and provenance | coverage |
+| % of deployments verified at admission | enforcement |
+| Time to find all uses of a component | readiness |
+| SBOM quality score trend | accuracy |
+| Number of VEX statements and their age | maturity and honesty |
+| Signing events by identity | audit and anomaly detection |
+
+## 19. Threats and incident playbooks
+
+### Threats to your signing and SBOM system
+
+| Threat | What it means | Defence |
+|---|---|---|
+| **Compromised build**, valid signature on bad software (the SolarWinds pattern) | attacker controls the build, so the signature is real | hardened, isolated, reproducible builds, provenance with a trusted builder, source review, anomaly detection |
+| **Stolen signing key** | attacker signs anything as you | KMS or HSM, keyless identities, narrow scope, rotation, alerts |
+| **Stolen CI identity** (OIDC token or workflow control) | attacker signs through your pipeline | protected workflows and branches, approvals, no untrusted code in signing jobs |
+| **Malicious change to the signing workflow** | the identity stays the same, but the workflow changed | code owners and required reviews on workflow files, pin actions, verify the **exact ref** |
+| **Wrong trust policy** | consumers accept any identity from the issuer | verify exact identity and issuer. Never accept "any GitHub repository" |
+| **Rollback and freeze attacks** | attacker serves an old, vulnerable but signed version | freshness checks, TUF-style metadata, deploy policy on minimum versions |
+| **Forged or tampered SBOM** | the SBOM hides a component | sign SBOMs, generate in the build, cross-check with an image scan |
+| **SBOM mismatch** | SBOM belongs to a different build | bind to the artifact digest, attest rather than loose files |
+| **Skipped verification** | signatures exist but nobody checks | admission control that fails closed, tests of the failure path |
+| **Expired or stale trust roots** | verification breaks or silently weakens | automated trust root updates, monitoring |
+| **False sense of safety** | "it is signed" is treated as "it is safe" | combine with scanning, review and runtime defences |
+
+### Playbook A: a signing key or identity is compromised
+
+1. **Stop** signing (disable the workflow or key). Revoke the key, or disable the identity.
+2. Work out the **time window** when it could have been misused.
+3. List everything signed in that window (registry, logs, transparency log entries for that identity or key).
+4. **Re-verify or rebuild** those artifacts from clean source on a clean builder, and re-sign with a new identity or key.
+5. **Update trust policies** (admission, CI) to block the old key or identity, and to require the new one.
+6. **Notify** consumers with clear instructions (which versions, what to do).
+7. Find the cause, fix it, and add detection.
+
+### Playbook B: the build system may be compromised
+
+1. Treat all recent artifacts as **suspect**, even if signed.
+2. Preserve logs, runner images and build records.
+3. Rebuild from a **known-good** commit on a clean, rebuilt builder, and **compare** the result with the suspect artifacts (reproducible builds make this far easier).
+4. Rotate every secret and identity the builder could reach.
+5. Review the build definition and dependencies for changes.
+6. Harden: isolation, ephemeral runners, pinned inputs, provenance verification.
+
+### Playbook C: a critical vulnerability is announced in a component
+
+1. Query SBOMs: **where is it used**, in which releases, and where is it **deployed**?
+2. Check for existing **VEX** statements. Decide quickly which products are really affected.
+3. Mitigate, patch, rebuild, sign, deploy. Verify the **new** digests at admission.
+4. Update and publish VEX or advisories for customers.
+5. Measure how long step 1 took, and improve it.
+
+### Playbook D: verification starts failing in production
+
+1. Do **not** switch verification off. Find the cause: a changed identity, an expired trust root, a registry problem, a policy typo, or a real attack.
+2. Check the artifact's signature, identity and provenance by hand.
+3. If it is a real attack, treat it as an incident. If it is a mistake, fix the policy or the pipeline and record what happened.
+
+## 20. Build your own SBOM signer and verifier
+
+A short Python tool that **generates an SBOM from the installed Python packages**, **signs** it with an Ed25519 key, and **verifies** it. It teaches the whole idea in about 100 lines. Install the one dependency with `pip install cryptography`.
+
+```python
+import argparse
+import base64
+import hashlib
+import json
+import sys
+import uuid
+from datetime import datetime, timezone
+from importlib import metadata
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+
+
+def generate(output):
+    """Write a CycloneDX SBOM listing the installed Python packages."""
+    found = {}
+    for dist in metadata.distributions():
+        name = dist.metadata["Name"]
+        if name:
+            found[(name.lower().replace("_", "-"), dist.version)] = name
+    components = [
+        {
+            "type": "library",
+            "name": norm_name,
+            "version": version,
+            "purl": f"pkg:pypi/{norm_name}@{version}",
+        }
+        for (norm_name, version) in sorted(found)
+    ]
+    bom = {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "serialNumber": f"urn:uuid:{uuid.uuid4()}",
+        "version": 1,
+        "metadata": {
+            "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "tools": {"components": [{"type": "application", "name": "mini-sbom", "version": "0.1"}]},
+        },
+        "components": components,
+    }
+    with open(output, "w", encoding="utf-8") as f:
+        json.dump(bom, f, indent=2)
+    print(f"wrote {output} with {len(components)} components")
+
+
+def keygen(prefix):
+    private_key = Ed25519PrivateKey.generate()
+    with open(f"{prefix}.key", "wb") as f:
+        f.write(private_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),       # for learning only: protect real keys (KMS, passphrase)
+        ))
+    with open(f"{prefix}.pub", "wb") as f:
+        f.write(private_key.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        ))
+    print(f"wrote {prefix}.key (keep secret) and {prefix}.pub (share)")
+
+
+def fingerprint(public_key):
+    raw = public_key.public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+    )
+    return hashlib.sha256(raw).hexdigest()
+
+
+def sign(path, key_path):
+    with open(key_path, "rb") as f:
+        private_key = serialization.load_pem_private_key(f.read(), password=None)
+    with open(path, "rb") as f:
+        data = f.read()
+    signature = private_key.sign(data)          # signs the exact bytes of the file
+    with open(f"{path}.sig", "wb") as f:
+        f.write(base64.b64encode(signature))
+    print(f"signed {path}, key fingerprint {fingerprint(private_key.public_key())[:16]}")
+
+
+def verify(path, pub_path):
+    with open(pub_path, "rb") as f:
+        public_key = serialization.load_pem_public_key(f.read())
+    with open(path, "rb") as f:
+        data = f.read()
+    with open(f"{path}.sig", "rb") as f:
+        signature = base64.b64decode(f.read())
+    try:
+        public_key.verify(signature, data)
+    except InvalidSignature:
+        print("FAIL: signature does not match")
+        return 1
+    print(f"OK: signed by key {fingerprint(public_key)[:16]}")
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    g = sub.add_parser("generate"); g.add_argument("output")
+    k = sub.add_parser("keygen"); k.add_argument("prefix")
+    s = sub.add_parser("sign"); s.add_argument("file"); s.add_argument("key")
+    v = sub.add_parser("verify"); v.add_argument("file"); v.add_argument("pub")
+    args = parser.parse_args()
+    if args.cmd == "generate":
+        generate(args.output)
+    elif args.cmd == "keygen":
+        keygen(args.prefix)
+    elif args.cmd == "sign":
+        sign(args.file, args.key)
+    elif args.cmd == "verify":
+        return verify(args.file, args.pub)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+```
+
+```bash
+python mini_sbom.py generate sbom.cdx.json
+python mini_sbom.py keygen demo
+python mini_sbom.py sign sbom.cdx.json demo.key
+python mini_sbom.py verify sbom.cdx.json demo.pub     # OK
+
+python - <<'EOF'
+import json
+bom = json.load(open("sbom.cdx.json"))
+bom["components"].pop()                                # an attacker hides a component
+json.dump(bom, open("sbom.cdx.json", "w"), indent=2)
+EOF
+python mini_sbom.py verify sbom.cdx.json demo.pub     # FAIL: the SBOM was changed
+```
+
+What real tools add: file hashes, dependency graphs, many ecosystems, certificates and identities (not bare keys), transparency logs, timestamps, key rotation and revocation, standard envelopes (DSSE), and attestation types. **Never keep an unencrypted private key like this for real signing.** Use a KMS, hardware key or keyless signing.
+
+## 21. Labs and projects
+
+| Level | Project | Skills |
+|---|---|---|
+| 1 | Compute and verify checksums for a download, and explain why that is not enough | hashes |
+| 2 | Sign and verify a file with OpenSSL, then tamper and watch it fail | signatures |
+| 2 | Generate CycloneDX and SPDX SBOMs for a small app, and compare them | formats |
+| 3 | Sign a container image with cosign keyless in a test repository | Sigstore |
+| 3 | Attach an SBOM attestation to an image and verify it | attestations |
+| 4 | Build a release workflow that builds, generates an SBOM, signs and attests | pipeline |
+| 4 | Make an admission policy that rejects unsigned images in a test cluster | verification |
+| 4 | Upload SBOMs to Dependency-Track and answer "which apps use package X?" | inventory |
+| 5 | Write a VEX statement, sign it, and use it to remove a false alarm from a scan | VEX |
+| 5 | Add an SBOM quality gate and a score threshold in CI | quality |
+| 5 | Run a key-compromise drill: rotate the identity and update trust policies | response |
+| 5 | Extend the mini tool to include file hashes and a timestamp in the SBOM | engineering |
+
+### Lab: hashes, signatures and tampering (runs anywhere)
+
+```bash
+mkdir sign-lab && cd sign-lab
+echo "release 1.0" > app.tar.gz
+sha256sum app.tar.gz > app.tar.gz.sha256 && sha256sum -c app.tar.gz.sha256
+
+openssl genpkey -algorithm ed25519 -out key.pem
+openssl pkey -in key.pem -pubout -out key.pub.pem
+openssl pkeyutl -sign -rawin -inkey key.pem -in app.tar.gz -out app.tar.gz.sig
+openssl pkeyutl -verify -rawin -pubin -inkey key.pub.pem -in app.tar.gz -sigfile app.tar.gz.sig
+
+echo "evil" >> app.tar.gz
+sha256sum -c app.tar.gz.sha256 || echo "checksum caught it"
+openssl pkeyutl -verify -rawin -pubin -inkey key.pub.pem -in app.tar.gz -sigfile app.tar.gz.sig || echo "signature caught it"
+```
+
+Questions to answer: which of the two checks would still pass if the attacker also replaced the `.sha256` file? Which would not?
+
+---
+
+# Common mistakes
+
+| Mistake | Better way |
+|---|---|
+| treating "signed" as "safe" | signatures prove who and what, so add scanning, review and provenance |
+| signing tags | sign and deploy **digests** |
+| verifying with "any identity from this issuer" | pin the **exact** identity and issuer |
+| signing but never verifying | enforce verification in CD and at admission, and fail closed |
+| one SBOM made once, never updated | generate and sign on every release, and monitor continuously |
+| SBOM from the source only (or the image only) | combine build-time and image scans |
+| SBOMs without PURLs, hashes or relationships | meet at least the minimum elements, aim for more |
+| long-lived signing keys in CI secrets | keyless identity or KMS-held keys |
+| broad signing permissions or running on pull requests from forks | minimal permissions, protected refs and environments |
+| unpinned actions and tools in the release workflow | pin by SHA and review updates |
+| claiming `not_affected` without evidence | VEX needs evidence and a justification |
+| no plan for key or identity compromise | write and practise the playbook |
+| keeping SBOMs where nobody can find them | platform plus inventory linking services to SBOMs |
+| leaking private information in public logs by accident | know what public transparency logs reveal |
+
+# Test yourself
+
+1. Why is a hash alone not enough to trust a download?
+2. What does a keyless signature's certificate contain, and how long does it last?
+3. What are the two values you must give when verifying a keyless signature?
+4. What is the difference between an SBOM and a VEX?
+5. Name two things provenance tells you.
+6. Why can a signed artifact still be malicious?
+7. What does it mean to "fail closed" for verification?
+8. Which three SBOM data fields are the basis for matching vulnerabilities precisely?
+
+<details>
+<summary>Show answers</summary>
+
+1. If an attacker can change the file they can usually change the hash next to it. A signature ties the file to a key or identity you trust.
+2. An identity (for example a workflow path and the issuer) bound to a throw-away public key. It is valid for only a few minutes, and the log records when it was used.
+3. The expected certificate identity and the expected OIDC issuer.
+4. An SBOM lists what is inside. A VEX says whether specific vulnerabilities in those components actually affect the product.
+5. For example: which source and commit, which builder, which build steps and inputs, and when.
+6. The signature only proves who signed and that it is unchanged. If the build system or the signer was compromised, or the source was malicious, a valid signature can sit on bad software.
+7. If verification cannot succeed (bad signature, wrong identity, error), the deployment is **refused**, not allowed.
+8. Component name, exact version and a standard identifier such as a PURL (a CPE can also help). Supplier and hashes help further.
+
+</details>
+
+---
+
+# Quick reference (cheat sheet)
+
+## Commands
+
+| Task | Command |
+|---|---|
+| hash a file | `sha256sum FILE`, check with `sha256sum -c FILE.sha256` |
+| generate Ed25519 key | `openssl genpkey -algorithm ed25519 -out key.pem` |
+| sign / verify a file (OpenSSL) | `openssl pkeyutl -sign -rawin -inkey key.pem -in FILE -out FILE.sig` and `openssl pkeyutl -verify -rawin -pubin -inkey pub.pem -in FILE -sigfile FILE.sig` |
+| GPG sign / verify | `gpg --armor --detach-sign FILE`, `gpg --verify FILE.asc FILE` |
+| make an SBOM | `syft dir:. -o cyclonedx-json=sbom.cdx.json`, `trivy fs --format cyclonedx -o sbom.cdx.json .` |
+| scan an SBOM | `grype sbom:sbom.cdx.json`, `trivy sbom sbom.cdx.json` |
+| sign an image | `cosign sign --yes IMAGE@DIGEST` |
+| verify an image | `cosign verify IMAGE@DIGEST --certificate-identity ID --certificate-oidc-issuer ISSUER` |
+| sign a file | `cosign sign-blob --yes --bundle F.sigstore.json F` |
+| attest an SBOM | `cosign attest --yes --type cyclonedx --predicate sbom.cdx.json IMAGE@DIGEST` |
+| verify an attestation | `cosign verify-attestation --type cyclonedx ... IMAGE@DIGEST` |
+| GitHub attestation | `gh attestation verify oci://IMAGE@DIGEST --owner ORG` |
+| show attached items | `cosign tree IMAGE@DIGEST`, `oras discover IMAGE@DIGEST` |
+
+## What to verify, in one list
+
+1. Signature valid. 2. Exact identity and issuer. 3. By digest. 4. Provenance: trusted builder, right repo and ref.
+5. SBOM present and signed. 6. Vulnerability policy met (with VEX). 7. Fresh. 8. Trust roots current. 9. **Fail closed.**
+
+## Formats
+
+| Need | Use |
+|---|---|
+| security-focused SBOM with VEX | CycloneDX |
+| licence-focused or regulator-requested SBOM | SPDX |
+| signed statements about artifacts | in-toto with DSSE |
+| build records | SLSA provenance |
+| vulnerability applicability | OpenVEX or CycloneDX VEX |
+
+# Glossary
+
+| Word | Meaning |
+|---|---|
+| Attestation | a signed statement about an artifact |
+| CycloneDX | an SBOM format built for security use |
+| Digest | a content hash that identifies exactly one artifact |
+| DSSE | the signing envelope used for in-toto statements |
+| Fulcio | Sigstore's certificate authority |
+| Keyless signing | signing with a short-lived, identity-bound certificate |
+| in-toto | a framework and format for supply chain statements |
+| Provenance | a record of how an artifact was built |
+| PURL | package URL, a standard component identifier |
+| Rekor | Sigstore's transparency log |
+| SBOM | software bill of materials |
+| SLSA | levels for build integrity |
+| SPDX | an SBOM format with strong licence support |
+| TUF | a framework for securely distributing trust roots and metadata |
+| VEX | statement of whether a product is affected by a vulnerability |
+
+# Next steps
+
+- Sigstore: [sigstore.dev](https://www.sigstore.dev/) and the cosign documentation
+- Standards: [CycloneDX](https://cyclonedx.org/), [SPDX](https://spdx.dev/), [in-toto](https://in-toto.io/), [SLSA](https://slsa.dev/), [OpenVEX](https://openvex.dev/)
+- Tools: [Syft and Grype](https://github.com/anchore), [Trivy](https://trivy.dev/), [OWASP Dependency-Track](https://dependencytrack.org/), [GUAC](https://guac.sh/), [ORAS](https://oras.land/), [Notation](https://notaryproject.dev/), [sbomqs](https://github.com/interlynk-io/sbomqs)
+- Guidance: NTIA and CISA SBOM resources, NIST SSDF, OpenSSF Scorecard
+- Related guides: SCA and dependency scanning, Kubernetes security, IaC security
+
+Start small: generate an SBOM for one service in CI this week, sign its image with a keyless identity, and verify the digest before you deploy it.

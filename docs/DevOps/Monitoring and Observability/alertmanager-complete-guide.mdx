@@ -1,780 +1,100 @@
 ---
-title: Prometheus Alertmanager
-description: Practical Alertmanager guide covering routing, grouping, inhibition, silences, receivers, security and production operations
-sidebar_position: 3
+title: "Alertmanager: Complete Guide"
+description: "Routing, grouping, silencing, inhibition, receivers, templates, high availability and testing."
 ---
 
-# Prometheus Alertmanager
+# Alertmanager: Complete Guide
 
-Alertmanager is the component in the Prometheus monitoring ecosystem responsible for handling alerts sent by Prometheus-compatible alerting systems. It groups related alerts, routes notifications, deduplicates repeated notifications, supports silences and inhibition, and sends notifications to configured receivers.
+> Tested with Alertmanager **0.35**.
 
-Prometheus evaluates alerting rules and sends firing and resolved alerts to Alertmanager. Alertmanager then decides how notifications should be grouped and delivered.
+## Contents
 
-This guide focuses on the practical skills required to deploy and operate Alertmanager in a production monitoring environment.
+1. [Beginner](#level-1-beginner): concepts and setup
+2. [Routing](#level-2-routing-and-grouping)
+3. [Noise control](#level-3-controlling-noise): inhibition, silences, time intervals
+4. [Receivers](#level-4-receivers-and-templates)
+5. [Testing](#level-5-testing-and-api)
+6. [Production](#level-6-production): high availability, security
+7. [Handbook](#level-7-handbook)
 
-## 1. What you must understand
+---
 
-By the end of this guide, you should be able to:
+# Level 1: Beginner
 
-- Explain the relationship between Prometheus alert rules and Alertmanager.
-- Install and configure Alertmanager on Linux.
-- Configure routes, matchers and receivers.
-- Group and deduplicate alerts.
-- Configure inhibition rules and silences.
-- Send notifications through email, webhooks and supported integrations.
-- Use templates to create useful notification messages.
-- Secure Alertmanager and its notification credentials.
-- Monitor, troubleshoot, back up and upgrade Alertmanager.
-- Design a reliable alert notification workflow.
+## 1.1 What it does
 
-## 2. Alertmanager architecture
+Prometheus **decides** that something is wrong. Alertmanager **decides who hears about it, when and how**.
 
-### Alerting flow
-
-```text
-Prometheus
-   |
-   | Evaluates alerting rules
-   |
-   v
-Firing / Resolved Alerts
-   |
-   v
-Alertmanager
-   |
-   +---- Grouping
-   |
-   +---- Deduplication
-   |
-   +---- Inhibition
-   |
-   +---- Silencing
-   |
-   +---- Routing
-   |
-   v
-Receivers
-   |
-   +---- Email
-   +---- Webhook
-   +---- Chat / Collaboration
-   +---- Incident Management
+```mermaid
+flowchart LR
+    P[Prometheus rules] --> D[Deduplicate] --> I[Inhibit and silence] --> R[Route] --> G[Group] --> N[Notify]
 ```
 
-### Responsibilities
-
-| Component | Responsibility |
+| Feature | Meaning |
 | --- | --- |
-| Prometheus | Evaluates alerting expressions and sends alert states |
-| Alertmanager | Groups, deduplicates, silences, inhibits and routes alerts |
-| Receiver | Defines a notification destination and integration |
-| Route | Determines which receiver handles matching alerts |
-| Inhibition rule | Suppresses notifications for dependent alerts |
-| Silence | Temporarily suppresses matching alerts |
-| Template | Formats notification content |
-| Prometheus rule | Defines the condition that creates an alert |
+| Deduplication | Same alert from several sources is one alert |
+| Grouping | Related alerts share a notification |
+| Routing | Labels choose the receiver |
+| Silencing | Mute by matchers for a time |
+| Inhibition | One alert suppresses others |
 
-Alertmanager does not normally decide whether CPU is high or a disk is full. Those conditions are defined in alerting rules evaluated by Prometheus or another compatible alert source.
+This diagram is simplified: routing and grouping happen before the final mute checks.
 
-## 3. Important Alertmanager concepts
+## 1.2 Anatomy of an alert
 
-### Alert lifecycle
+| Part | Use |
+| --- | --- |
+| Labels | Identity, routing, grouping |
+| Annotations | Human details such as summary and runbook |
+| `startsAt`, `endsAt` | Timing |
+| `generatorURL` | Link to the source |
 
-An alert commonly has one of these states:
+Changing any label makes a **different** alert, so keep changing values such as measurements out of labels.
 
-- **Pending:** The alert expression is active, but its configured `for` duration has not completed.
-- **Firing:** The condition has remained active long enough to fire.
-- **Resolved:** The condition is no longer active.
-
-The `for` duration is configured in the alerting rule, not in Alertmanager.
-
-### Labels and annotations
-
-Labels identify and classify an alert. They are used for matching, grouping, routing and inhibition.
-
-Example labels:
-
-```yaml
-labels:
-  severity: critical
-  team: infrastructure
-  environment: production
-  service: postgresql
-```
-
-Annotations provide descriptive information for people responding to the alert.
-
-```yaml
-annotations:
-  summary: "PostgreSQL is unavailable"
-  description: "The PostgreSQL monitoring target is not responding."
-  runbook_url: "https://docs.example.com/runbooks/postgresql-down"
-```
-
-Use stable, bounded label values. Avoid user IDs, email addresses, request IDs and other unbounded values in alert labels.
-
-## 4. Install Alertmanager on Ubuntu
-
-Use the official Prometheus download page to select a release matching your operating system and architecture. Verify the downloaded archive and pin a tested version in production.
-
-### Create a service account and directories
+## 1.3 Run it
 
 ```bash
-sudo useradd --system --no-create-home \
-  --shell /usr/sbin/nologin alertmanager
-
-sudo mkdir -p /etc/alertmanager
-sudo mkdir -p /var/lib/alertmanager
-
-sudo chown -R alertmanager:alertmanager /etc/alertmanager
-sudo chown -R alertmanager:alertmanager /var/lib/alertmanager
+docker run -d --name alertmanager -p 127.0.0.1:9093:9093 \
+  -v "$PWD":/etc/alertmanager:ro prom/alertmanager:latest
 ```
 
-Download and verify the Alertmanager release archive. Extract the binaries and install them:
+Put `alertmanager.yml` (section 2.1) in the current folder first. Open `http://localhost:9093`. Pin an image version in production.
 
-```bash
-sudo install -m 0755 alertmanager /usr/local/bin/alertmanager
-sudo install -m 0755 amtool /usr/local/bin/amtool
-
-alertmanager --version
-amtool --version
-```
-
-### Initial configuration
-
-Create `/etc/alertmanager/alertmanager.yml`:
-
-```yaml
-global:
-  resolve_timeout: 5m
-
-route:
-  receiver: default
-
-receivers:
-  - name: default
-```
-
-Validate the configuration:
-
-```bash
-amtool check-config /etc/alertmanager/alertmanager.yml
-```
-
-### systemd service
-
-Create `/etc/systemd/system/alertmanager.service`:
-
-```ini
-[Unit]
-Description=Prometheus Alertmanager
-Wants=network-online.target
-After=network-online.target
-
-[Service]
-User=alertmanager
-Group=alertmanager
-Type=simple
-ExecStart=/usr/local/bin/alertmanager \
-  --config.file=/etc/alertmanager/alertmanager.yml \
-  --storage.path=/var/lib/alertmanager \
-  --web.listen-address=127.0.0.1:9093
-Restart=on-failure
-RestartSec=5
-NoNewPrivileges=true
-ProtectSystem=full
-ProtectHome=true
-PrivateTmp=true
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Start the service:
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now alertmanager
-sudo systemctl status alertmanager
-```
-
-View logs:
-
-```bash
-sudo journalctl -u alertmanager -f
-```
-
-The example binds the web interface to localhost. Use a private management network or a secured reverse proxy for remote access. Do not expose an unauthenticated Alertmanager interface directly to the public internet.
-
-## 5. Connect Prometheus to Alertmanager
-
-Add an Alertmanager destination to the Prometheus configuration:
+## 1.4 Connect Prometheus
 
 ```yaml
 alerting:
   alertmanagers:
     - static_configs:
-        - targets:
-            - 127.0.0.1:9093
+        - targets: ["alertmanager:9093"]
+rule_files:
+  - rules.yml
 ```
 
-If Alertmanager runs on a different host, replace the address with the private address reachable from Prometheus.
-
-Validate and restart or reload Prometheus:
-
-```bash
-promtool check config /etc/prometheus/prometheus.yml
-sudo systemctl restart prometheus
-```
-
-Check the Prometheus logs and the Alertmanager status page to confirm communication.
-
-### Verify connectivity
-
-From the Prometheus host:
-
-```bash
-curl -fsS http://ALERTMANAGER_HOST:9093/-/ready
-```
-
-Check the Prometheus configuration status and alerting integration in its web interface.
-
-## 6. Basic Alertmanager configuration
-
-Alertmanager configuration is normally stored in YAML.
-
-Example:
-
-```yaml
-global:
-  resolve_timeout: 5m
-
-route:
-  receiver: default
-  group_by:
-    - alertname
-    - cluster
-    - service
-  group_wait: 30s
-  group_interval: 5m
-  repeat_interval: 4h
-
-receivers:
-  - name: default
-```
-
-### Important global settings
-
-| Setting | Purpose |
-| --- | --- |
-| `resolve_timeout` | Default resolution timeout for alerts that do not provide an end time |
-| SMTP settings | Global email server settings |
-| HTTP client settings | Shared HTTP behavior for supported integrations |
-| TLS settings | Secure transport configuration where supported |
-
-Use the configuration reference for the exact options supported by the deployed Alertmanager release.
-
-## 7. Routing alerts
-
-Routing determines which receiver handles an alert.
-
-### Main route fields
-
-| Field | Purpose |
-| --- | --- |
-| `receiver` | Default notification receiver for the route |
-| `group_by` | Labels used to group alerts |
-| `group_wait` | Initial wait before sending a new group |
-| `group_interval` | Minimum interval between notifications for changes in a group |
-| `repeat_interval` | Interval before repeating a notification for an unchanged alert group |
-| `matchers` | Conditions that an alert must satisfy |
-| `continue` | Whether matching continues to sibling routes |
-| `routes` | Child routes |
-
-### Severity-based routing
-
-```yaml
-route:
-  receiver: default
-  group_by: ["alertname", "environment", "service"]
-  routes:
-    - matchers:
-        - severity="critical"
-      receiver: critical-team
-
-    - matchers:
-        - severity="warning"
-      receiver: operations-team
-
-receivers:
-  - name: default
-
-  - name: critical-team
-
-  - name: operations-team
-```
-
-A child route is evaluated according to the routing tree. Route order and the `continue` setting matter when more than one route could match.
-
-### Team-based routing
-
-```yaml
-route:
-  receiver: default
-  group_by: ["alertname", "team", "service"]
-  routes:
-    - matchers:
-        - team="database"
-      receiver: database-team
-
-    - matchers:
-        - team="infrastructure"
-      receiver: infrastructure-team
-```
-
-Ensure alert rules consistently apply the `team` label.
-
-### Environment-based routing
-
-```yaml
-route:
-  receiver: operations
-  routes:
-    - matchers:
-        - environment="production"
-      receiver: production-operations
-
-    - matchers:
-        - environment="staging"
-      receiver: staging-operations
-```
-
-Use explicit and consistent environment labels across all alert sources.
-
-## 8. Alert grouping
-
-Grouping combines related alerts into one notification.
-
-Without grouping, a failure affecting many servers can create a large number of separate messages.
-
-### Example
-
-```yaml
-route:
-  receiver: operations
-  group_by:
-    - alertname
-    - environment
-    - service
-  group_wait: 30s
-  group_interval: 5m
-  repeat_interval: 4h
-```
-
-### Grouping settings
-
-- `group_by`: Defines which label values identify a notification group.
-- `group_wait`: Gives related alerts time to arrive before the initial notification.
-- `group_interval`: Controls notification timing when the group changes.
-- `repeat_interval`: Controls reminders for an unchanged group.
-
-### Grouping recommendations
-
-- Group by alert name, environment and service for many infrastructure alerts.
-- Include cluster when the same service name exists in multiple clusters.
-- Do not group unrelated services into one large notification.
-- Keep groups understandable to the responding team.
-- Test behavior when many instances fail together.
-
-Grouping is not the same as suppressing alerts. The individual alerts remain available in Alertmanager.
-
-## 9. Deduplication
-
-Alertmanager deduplicates notifications so that the same alert group is not repeatedly sent on every received update.
-
-Deduplication works together with grouping and notification timing.
-
-To improve deduplication:
-
-- Use stable labels.
-- Avoid labels that change on every evaluation.
-- Avoid putting timestamps or random values into labels.
-- Use annotations for descriptive information.
-- Keep grouping keys consistent.
-- Configure repeat intervals based on operational requirements.
-
-Do not add unique values to labels merely to make a notification message more descriptive.
-
-## 10. Inhibition rules
-
-Inhibition suppresses notifications for one alert when another alert with specified matching labels is active.
-
-Example: if an entire node is down, suppress alerts about individual services on that node.
-
-```yaml
-inhibit_rules:
-  - source_matchers:
-      - alertname="InstanceDown"
-    target_matchers:
-      - alertname=~"HighCPUUsage|HighMemoryUsage|FilesystemAlmostFull"
-    equal:
-      - instance
-```
-
-### How it works
-
-- A source alert is active.
-- A target alert matches the target matchers.
-- Values for labels in `equal` match between source and target.
-- The target alert's notification is inhibited.
-
-### Inhibition design principles
-
-- Choose source alerts that represent a genuine higher-level failure.
-- Match on stable identifiers such as instance, cluster or service.
-- Avoid broad rules that suppress unrelated incidents.
-- Test source and target label sets.
-- Remember that inhibition suppresses notifications; it does not delete the target alert.
-
-## 11. Silences
-
-A silence temporarily suppresses notifications for alerts matching specified label matchers.
-
-Common uses:
-
-- Planned maintenance.
-- Server migration.
-- Database upgrade.
-- Network maintenance.
-- Temporary suppression during an approved incident response.
-
-### Create a silence using the UI
-
-1. Open the Alertmanager web interface.
-2. Navigate to the silence section.
-3. Create a silence.
-4. Add one or more label matchers.
-5. Set the start and end times.
-6. Add a creator and a clear comment.
-7. Review the match count and create the silence.
-
-### Create a silence using amtool
-
-Example:
-
-```bash
-amtool silence add \
-  alertname=InstanceDown \
-  instance=10.10.10.11:9100 \
-  --duration=2h \
-  --comment="Approved maintenance" \
-  --author="operations"
-```
-
-Exact CLI flags can vary by version. Check:
-
-```bash
-amtool silence --help
-```
-
-### List silences
-
-```bash
-amtool silence query
-```
-
-### Silence best practices
-
-- Use precise matchers.
-- Set an expiry.
-- Include a useful comment and owner.
-- Review active silences regularly.
-- Avoid broad silence rules.
-- Do not use silences as a permanent substitute for fixing noisy alerts.
-
-## 12. Receivers and notification integrations
-
-A receiver defines one or more notification integrations.
-
-Common integrations include:
-
-- Email.
-- Generic webhook.
-- PagerDuty.
-- Opsgenie where supported by the installed release.
-- Slack.
-- Other supported chat and incident-management integrations.
-
-Integration availability and configuration fields depend on the Alertmanager release. Consult the official configuration reference before using a specific integration.
-
-### Email receiver
-
-Example:
-
-```yaml
-global:
-  smtp_smarthost: "smtp.example.com:587"
-  smtp_from: "alerts@example.com"
-  smtp_auth_username: "alerts@example.com"
-  smtp_auth_password_file: "/etc/alertmanager/secrets/smtp_password"
-  smtp_require_tls: true
-
-route:
-  receiver: email-operations
-
-receivers:
-  - name: email-operations
-    email_configs:
-      - to: "operations@example.com"
-        send_resolved: true
-```
-
-Protect the password file:
-
-```bash
-sudo chown alertmanager:alertmanager \
-  /etc/alertmanager/secrets/smtp_password
-
-sudo chmod 600 /etc/alertmanager/secrets/smtp_password
-```
-
-Ensure the Alertmanager service account can read the secret. Do not commit credentials to Git or place them in public configuration examples.
-
-### Webhook receiver
-
-```yaml
-route:
-  receiver: operations-webhook
-
-receivers:
-  - name: operations-webhook
-    webhook_configs:
-      - url: "https://automation.example.com/alertmanager"
-        send_resolved: true
-```
-
-A webhook receiver sends Alertmanager's notification payload to the configured endpoint. The receiving application must validate the request, parse the payload and handle retries or duplicate deliveries safely.
-
-Use TLS and authentication controls appropriate to the integration. Avoid placing bearer tokens in URLs.
-
-### Multiple integrations in one receiver
-
-```yaml
-receivers:
-  - name: critical-operations
-    email_configs:
-      - to: "oncall@example.com"
-        send_resolved: true
-    webhook_configs:
-      - url: "https://automation.example.com/critical-alerts"
-        send_resolved: true
-```
-
-A receiver can contain multiple notification integrations. Consider whether every integration should receive every alert routed to that receiver.
-
-## 13. Notification templates
-
-Templates let you control the content of notification messages.
-
-Alertmanager uses Go templates and provides data structures and functions for alert and group information.
-
-### Template file
-
-Create `/etc/alertmanager/templates/notifications.tmpl`:
-
-```gotemplate
-{{ define "custom.subject" }}
-[{{ .Status | toUpper }}] {{ .CommonLabels.alertname }}
-{{ end }}
-
-{{ define "custom.message" }}
-Alert status: {{ .Status }}
-
-Alert name: {{ .CommonLabels.alertname }}
-Environment: {{ .CommonLabels.environment }}
-Service: {{ .CommonLabels.service }}
-
-{{ range .Alerts }}
-Instance: {{ .Labels.instance }}
-Summary: {{ .Annotations.summary }}
-Description: {{ .Annotations.description }}
-{{ end }}
-{{ end }}
-```
-
-Load the template:
-
-```yaml
-templates:
-  - "/etc/alertmanager/templates/*.tmpl"
-```
-
-Use a template in a receiver where supported:
-
-```yaml
-receivers:
-  - name: email-operations
-    email_configs:
-      - to: "operations@example.com"
-        send_resolved: true
-        headers:
-          subject: '{{ template "custom.subject" . }}'
-        html: '{{ template "custom.message" . }}'
-```
-
-Template fields differ between notification integrations. Verify the supported fields and template data for the receiver type in the official configuration reference.
-
-### Template best practices
-
-- Keep the subject short.
-- Include alert name and severity.
-- Include affected service and environment.
-- Include a summary and actionable description.
-- Include a runbook URL where available.
-- Distinguish firing from resolved alerts.
-- Avoid exposing secrets or personal information.
-
-## 14. amtool command-line administration
-
-`amtool` is the command-line utility for inspecting and managing Alertmanager.
-
-### Check configuration
-
-```bash
-amtool check-config /etc/alertmanager/alertmanager.yml
-```
-
-### Query alerts
-
-```bash
-amtool alert query
-```
-
-### Query alerts with a matcher
-
-```bash
-amtool alert query alertname=InstanceDown
-```
-
-### Query silences
-
-```bash
-amtool silence query
-```
-
-### Add a silence
-
-```bash
-amtool silence add \
-  alertname=HighCPUUsage \
-  instance=10.10.10.11:9100 \
-  --duration=1h \
-  --comment="Planned maintenance" \
-  --author="operations"
-```
-
-### Use a remote Alertmanager
-
-The CLI can be configured to connect to a remote Alertmanager URL. Check the installed version's help:
-
-```bash
-amtool --help
-amtool silence --help
-amtool alert --help
-```
-
-Protect remote API access and do not expose management credentials in shell history.
-
-## 15. Prometheus alert rules for Alertmanager
-
-Alertmanager requires alerts from Prometheus or another compatible source. The following examples show typical rules that can be routed.
-
-### Instance down
+`rules.yml`:
 
 ```yaml
 groups:
-  - name: infrastructure-alerts
+  - name: basics
     rules:
       - alert: InstanceDown
-        expr: up{job="node"} == 0
+        expr: up == 0
         for: 2m
         labels:
           severity: critical
-          team: infrastructure
-          environment: production
+          team: platform
         annotations:
-          summary: "Node exporter is unavailable on {{ $labels.instance }}"
-          description: "Prometheus has failed to scrape this target for more than two minutes."
+          summary: "{{ $labels.instance }} is down"
+          runbook_url: "https://example.com/runbooks/instance-down"
 ```
 
-### High CPU
+---
 
-```yaml
-- alert: HighCPUUsage
-  expr: |
-    100 * (
-      1 -
-      avg by (instance) (
-        rate(node_cpu_seconds_total{mode="idle"}[5m])
-      )
-    ) > 90
-  for: 10m
-  labels:
-    severity: warning
-    team: infrastructure
-  annotations:
-    summary: "High CPU utilization on {{ $labels.instance }}"
-    description: "CPU utilization has remained above 90 percent."
-```
+# Level 2: Routing and grouping
 
-### High memory
+## 2.1 Full configuration
 
-```yaml
-- alert: HighMemoryUsage
-  expr: |
-    100 * (
-      1 -
-      node_memory_MemAvailable_bytes
-      /
-      node_memory_MemTotal_bytes
-    ) > 90
-  for: 10m
-  labels:
-    severity: warning
-    team: infrastructure
-  annotations:
-    summary: "High memory utilization on {{ $labels.instance }}"
-```
-
-### Filesystem almost full
-
-```yaml
-- alert: FilesystemAlmostFull
-  expr: |
-    100 * (
-      1 -
-      node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"}
-      /
-      node_filesystem_size_bytes{fstype!~"tmpfs|overlay"}
-    ) > 90
-  for: 10m
-  labels:
-    severity: warning
-    team: infrastructure
-  annotations:
-    summary: "Filesystem usage is high on {{ $labels.instance }}"
-    description: "Mount point {{ $labels.mountpoint }} is above 90 percent used."
-```
-
-Ensure the alert rules are correctly nested under a rule group in the actual rule file. Validate them with:
-
-```bash
-promtool check rules /etc/prometheus/rules/*.yml
-```
-
-## 16. Complete routing example
-
-This example shows a practical routing layout for infrastructure and database teams.
+`alertmanager.yml`:
 
 ```yaml
 global:
@@ -782,468 +102,355 @@ global:
 
 route:
   receiver: default
-  group_by:
-    - alertname
-    - environment
-    - cluster
-    - service
+  group_by: [alertname, cluster]
   group_wait: 30s
   group_interval: 5m
   repeat_interval: 4h
-
   routes:
     - matchers:
-        - severity="critical"
-      receiver: critical-operations
-
+        - alertname="Watchdog"
+      receiver: deadman
+      group_wait: 0s
+      repeat_interval: 5m
     - matchers:
         - team="database"
-      receiver: database-team
-
+      receiver: database
+      routes:
+        - matchers:
+            - severity="critical"
+          receiver: database-oncall
     - matchers:
-        - team="infrastructure"
-      receiver: infrastructure-team
+        - severity="critical"
+      receiver: oncall
+    - matchers:
+        - severity=~"info|warning"
+        - team="platform"
+      receiver: platform
+      mute_time_intervals: [weekends]
+
+inhibit_rules:
+  - source_matchers: [alertname="ClusterDown"]
+    target_matchers: [severity=~"warning|info"]
+    equal: [cluster]
+  - source_matchers: [severity="critical"]
+    target_matchers: [severity="warning"]
+    equal: [alertname, cluster, instance]
+
+time_intervals:
+  - name: weekends
+    time_intervals:
+      - weekdays: [saturday, sunday]
+        location: Asia/Kolkata
 
 receivers:
   - name: default
-
-  - name: critical-operations
-    email_configs:
-      - to: "oncall@example.com"
+    webhook_configs:
+      - url: http://127.0.0.1:5001/default
+  - name: deadman
+    webhook_configs:
+      - url: http://127.0.0.1:5001/deadman
+  - name: database
+    webhook_configs:
+      - url: http://127.0.0.1:5001/database
+  - name: database-oncall
+    webhook_configs:
+      - url: http://127.0.0.1:5001/database-oncall
+  - name: oncall
+    webhook_configs:
+      - url: http://127.0.0.1:5001/oncall
         send_resolved: true
-
-  - name: database-team
-    email_configs:
-      - to: "database@example.com"
-        send_resolved: true
-
-  - name: infrastructure-team
-    email_configs:
-      - to: "infrastructure@example.com"
-        send_resolved: true
-
-inhibit_rules:
-  - source_matchers:
-      - alertname="InstanceDown"
-    target_matchers:
-      - severity="warning"
-    equal:
-      - instance
+  - name: platform
+    webhook_configs:
+      - url: http://127.0.0.1:5001/platform
 ```
 
-This is a starting pattern. Review route precedence, inhibition scope and team ownership before using it in production. The example requires valid SMTP settings if email delivery is enabled.
+The URLs are placeholders for a local test receiver. In Docker, `127.0.0.1` is the Alertmanager container itself, so use real addresses.
 
-## 17. High availability
+## 2.2 The routing tree
 
-Alertmanager supports clustering so multiple instances can coordinate notification handling.
-
-### Why use clustering?
-
-- Reduce notification handling as a single point of failure.
-- Improve availability during host maintenance.
-- Share silences and notification state between peers.
-- Improve resilience for critical monitoring platforms.
-
-### High-availability principles
-
-- Run multiple Alertmanager instances.
-- Configure peer communication between instances.
-- Use stable network connectivity and peer addresses.
-- Keep configuration consistent across peers.
-- Ensure Prometheus sends alerts to the Alertmanager cluster members.
-- Monitor cluster health and notification delivery.
-- Test failure and recovery behavior.
-
-Do not put a simple load balancer in front of independent, unclustered Alertmanager instances and assume that this provides correct HA behavior. Follow the official clustering guidance for the deployed version.
-
-### Prometheus configuration for multiple Alertmanager instances
-
-```yaml
-alerting:
-  alertmanagers:
-    - static_configs:
-        - targets:
-            - alertmanager-1.internal:9093
-            - alertmanager-2.internal:9093
-            - alertmanager-3.internal:9093
+```mermaid
+flowchart TD
+    R[default] --> W[Watchdog: deadman]
+    R --> D["team=database"] --> DC["critical: database-oncall"]
+    R --> C["critical: oncall"]
+    R --> P["platform warning: platform"]
 ```
 
-Prometheus can send alerts to multiple Alertmanager endpoints. Configure the Alertmanager instances as a cluster when using them as HA peers.
+- Every alert enters the root, which must have a receiver and no matchers.
+- Child routes are checked **in order**; the deepest match wins.
+- The first matching sibling stops the search unless it has `continue: true`.
+- If no child matches, the parent handles it.
 
-## 18. Monitoring Alertmanager
+## 2.3 Matchers
 
-Monitor Alertmanager itself so notification failures are visible.
+| Operator | Meaning |
+| --- | --- |
+| `=` / `!=` | Equals / not equals |
+| `=~` / `!~` | Regex match / not match |
 
-Useful metric families include:
+Regular expressions are fully anchored. Several matchers must **all** match.
 
-- Alertmanager notification totals.
-- Notification failures.
-- Notification latency.
-- Alerts received.
-- Alerts by state.
-- Cluster peer status.
-- Configuration reload status.
+## 2.4 Grouping and timers
 
-Example queries; confirm metric names exposed by your version:
+| Setting | Meaning |
+| --- | --- |
+| `group_by` | Labels that define a group |
+| `group_wait` | Delay before a new group's first notification |
+| `group_interval` | Wait before sending changes to that group |
+| `repeat_interval` | Wait before repeating an unchanged notification |
 
-```promql
-up{job="alertmanager"}
+```mermaid
+sequenceDiagram
+    participant P as Prometheus
+    participant A as Alertmanager
+    participant R as Receiver
+    P->>A: alert 1
+    Note over A: group_wait
+    P->>A: alert 2
+    A->>R: one message with both
+    P->>A: alert 3
+    Note over A: group_interval
+    A->>R: updated group
 ```
 
-```promql
-alertmanager_notifications_total
-```
-
-```promql
-alertmanager_notifications_failed_total
-```
-
-```promql
-alertmanager_alerts
-```
-
-Useful operational checks:
-
-```bash
-curl -fsS http://127.0.0.1:9093/-/healthy
-curl -fsS http://127.0.0.1:9093/-/ready
-sudo systemctl status alertmanager
-sudo journalctl -u alertmanager -n 100 --no-pager
-```
-
-### Alertmanager dashboard panels
-
-- Alertmanager availability.
-- Alerts received and active.
-- Notification attempts.
-- Notification failures.
-- Notification latency.
-- Cluster peer status.
-- Configuration reload status.
-- Process CPU and memory.
-
-Use the exact metric names available in the installed release.
-
-## 19. Security
-
-Alertmanager can contain notification destinations and integration credentials. Protect it as a sensitive operational service.
-
-### Security checklist
-
-- Bind the web interface to localhost or a private interface.
-- Restrict access using firewall rules.
-- Use TLS for remote access.
-- Put authentication and authorization in front of the web UI and API where required.
-- Restrict management access to approved administrators.
-- Protect SMTP, webhook and integration credentials.
-- Use secret files or a supported secret-management system.
-- Set restrictive file permissions.
-- Avoid credentials in URLs.
-- Avoid logging sensitive payloads.
-- Keep Alertmanager patched.
-- Review notification destinations and permissions.
-- Protect cluster peer communication within the trusted network.
-
-Alertmanager's built-in web interface should not be treated as a complete user identity and access management system. Use an appropriate access-control layer for administrative access.
-
-## 20. Backup and recovery
-
-Alertmanager stores state such as silences and notification-related data in its storage directory.
-
-Back up:
-
-- `alertmanager.yml`.
-- Template files.
-- Referenced secret files, stored securely.
-- Storage data when required by the recovery design.
-- systemd unit and reverse-proxy configuration.
-- Version and deployment information.
-
-### Backup considerations
-
-- Use a consistent backup procedure appropriate to the Alertmanager version.
-- Protect backup files because they may contain sensitive configuration.
-- Store backups away from the Alertmanager host.
-- Test restoration in a separate environment.
-- Document whether silences need to survive a disaster recovery event.
-
-### Recovery checklist
-
-1. Install a compatible Alertmanager version.
-2. Restore the configuration and templates.
-3. Restore required secrets securely.
-4. Restore state data using a supported procedure if required.
-5. Set file ownership and permissions.
-6. Start Alertmanager.
-7. Validate configuration and readiness.
-8. Confirm Prometheus connectivity.
-9. Test a notification.
-10. Verify clustering if applicable.
-
-## 21. Troubleshooting
-
-### Alertmanager is not receiving alerts
-
-Check:
-
-- Prometheus alerting configuration.
-- Network connectivity and firewall rules.
-- Alertmanager readiness endpoint.
-- Prometheus logs.
-- Alertmanager logs.
-- Target address and port.
-- TLS and authentication settings.
-
-Useful commands:
-
-```bash
-curl -v http://127.0.0.1:9093/-/ready
-sudo journalctl -u prometheus -n 100 --no-pager
-sudo journalctl -u alertmanager -n 100 --no-pager
-```
-
-### Alerts arrive at the wrong receiver
-
-- Inspect alert labels.
-- Check route matchers.
-- Check child route order.
-- Review `continue` behavior.
-- Check the default receiver.
-- Validate the configuration with `amtool`.
-- Use the Alertmanager UI to inspect active alerts and labels.
-
-### Notifications are duplicated
-
-- Review grouping labels.
-- Check whether multiple independent Alertmanager instances are receiving the same alerts.
-- Verify HA cluster configuration.
-- Check whether separate routes intentionally send to multiple receivers.
-- Review repeat intervals.
-- Look for changing alert labels.
-
-### Notifications are not delivered
-
-- Check the receiver configuration.
-- Check SMTP or webhook connectivity.
-- Verify credentials and TLS.
-- Inspect Alertmanager logs.
-- Check notification failure metrics.
-- Verify the route matches the alert.
-- Confirm the receiver integration is supported by the installed version.
-
-### Alerts are unexpectedly inhibited
-
-- Inspect active source alerts.
-- Compare source and target labels.
-- Review the `equal` label list.
-- Check the source and target matchers.
-- Narrow the inhibition rule.
-- Test with representative alert label sets.
-
-### Silence does not match
-
-- Check the exact label names and values.
-- Check regular-expression matchers.
-- Check start and end times.
-- Confirm the alert is not being routed through a different alert source or label set.
-- Review the silence in the UI or `amtool`.
-
-### Configuration fails to load
-
-```bash
-amtool check-config /etc/alertmanager/alertmanager.yml
-sudo journalctl -u alertmanager -n 200 --no-pager
-```
-
-Check YAML indentation, matcher syntax, receiver names, template paths and integration-specific fields.
-
-## 22. Production operating practices
-
-### Alert quality
-
-- Alert on symptoms that require action.
-- Use meaningful severity levels.
-- Include service and environment labels.
-- Set clear ownership.
-- Include actionable summaries and descriptions.
-- Link to runbooks.
-- Avoid duplicate alerts for the same root cause.
-- Review noisy alerts after incidents.
-
-### Notification policy
-
-Define:
-
-- Which team owns each alert.
-- Which alerts are critical.
-- Which destinations receive warnings.
-- Which alerts need an on-call response.
-- How resolved notifications are handled.
-- How maintenance silences are approved.
-- How escalation occurs when an alert is not acknowledged.
-
-Alertmanager routes notifications; it is not itself a complete incident-management or acknowledgement workflow. Use an incident-management platform if you need escalation, acknowledgement and on-call scheduling.
-
-### Operational review
-
-Review regularly:
-
-- Notification failures.
-- Alert volume by service and severity.
-- Repeated alerts.
-- Long-lived firing alerts.
-- Active silences.
-- Inhibition behavior.
-- Unowned alerts.
-- Receiver and integration health.
-- Changes to routes and templates.
-
-## 23. Practical hands-on labs
-
-Complete the labs in a non-production environment first.
-
-### Lab 1 — Install Alertmanager
-
-- Install Alertmanager on Ubuntu.
-- Create a dedicated service account.
-- Configure systemd.
-- Validate the YAML file with `amtool`.
-- Verify health and readiness endpoints.
-
-### Lab 2 — Connect Prometheus
-
-- Configure Prometheus with an Alertmanager endpoint.
-- Restart or reload Prometheus.
-- Confirm communication.
-- Generate a test alert.
-- Inspect the alert in Alertmanager.
-
-### Lab 3 — Configure severity routing
-
-- Create critical and warning receivers.
-- Add severity labels to test rules.
-- Configure child routes.
-- Verify that each alert reaches the expected receiver.
-
-### Lab 4 — Configure alert grouping
-
-- Generate alerts from multiple test nodes.
-- Group by alert name and environment.
-- Adjust `group_wait` and `group_interval`.
-- Observe notification behavior.
-
-### Lab 5 — Configure inhibition
-
-- Create a node-down alert.
-- Create dependent CPU and memory alerts.
-- Configure an inhibition rule.
-- Test matching and non-matching instances.
-
-### Lab 6 — Create and manage silences
-
-- Create a silence from the UI.
-- Create one using `amtool`.
-- Query active silences.
-- Test expiry and matcher behavior.
-
-### Lab 7 — Configure email delivery
-
-- Configure SMTP.
-- Store the password securely.
-- Create an email receiver.
-- Send a test notification.
-- Verify resolved notifications.
-
-### Lab 8 — Configure a webhook
-
-- Deploy a test webhook endpoint.
-- Configure a webhook receiver.
-- Send firing and resolved alerts.
-- Validate payload handling and duplicate-safe processing.
-
-### Lab 9 — Customize templates
-
-- Create a template file.
-- Add alert name, severity, service and summary.
-- Configure an email receiver to use the template.
-- Test firing and resolved messages.
-
-### Lab 10 — Monitor Alertmanager
-
-- Scrape Alertmanager metrics with Prometheus.
-- Build a Grafana dashboard.
-- Monitor notification attempts and failures.
-- Create an alert for Alertmanager unavailability.
-
-### Lab 11 — Build an HA cluster
-
-- Deploy multiple Alertmanager instances.
-- Configure peer communication.
-- Connect Prometheus to the cluster members.
-- Test one peer failure.
-- Verify notification behavior and recovery.
-
-### Lab 12 — Production incident exercise
-
-- Simulate a node outage.
-- Confirm alert routing.
-- Verify inhibition of dependent alerts.
-- Create a maintenance silence.
-- Restore the node.
-- Confirm resolved notifications.
-- Document the incident and improve the runbook.
-
-## 24. What to learn first
-
-Prioritize these skills:
-
-1. Alerting architecture: Prometheus rules and Alertmanager responsibilities.
-2. Alertmanager installation and systemd.
-3. YAML configuration and `amtool`.
-4. Routes, matchers and receivers.
-5. Grouping and deduplication.
-6. Inhibition rules.
-7. Silences and maintenance handling.
-8. Email and webhook notifications.
-9. Templates.
-10. Alertmanager monitoring and troubleshooting.
-11. Security and secret management.
-12. High availability and production operations.
-
-Master routing, grouping, inhibition and notification delivery before moving to advanced clustering.
-
-## 25. Production readiness checklist
-
-- [ ] Alertmanager runs under a dedicated unprivileged service account.
-- [ ] Configuration passes `amtool check-config`.
-- [ ] Prometheus successfully sends alerts to Alertmanager.
-- [ ] A default receiver is configured.
-- [ ] Critical and warning routes are tested.
-- [ ] Grouping labels are consistent.
-- [ ] Notification repeat intervals are appropriate.
-- [ ] Inhibition rules have been tested.
-- [ ] Silences use precise matchers and expiry times.
-- [ ] Notification credentials are protected.
-- [ ] Remote access is restricted and secured.
-- [ ] Templates are validated with test notifications.
-- [ ] Notification failures are monitored.
-- [ ] Alertmanager availability is monitored.
-- [ ] Backup and recovery procedures are documented.
-- [ ] HA behavior is tested if clustering is deployed.
-- [ ] Every important alert has an owner and runbook.
-
-## 26. Official documentation
-
-- [Alertmanager documentation](https://prometheus.io/docs/alerting/latest/alertmanager/)
-- [Alertmanager configuration](https://prometheus.io/docs/alerting/latest/configuration/)
-- [Alertmanager command-line flags](https://prometheus.io/docs/alerting/latest/management_api/)
-- [Prometheus alerting rules](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/)
-- [Prometheus configuration](https://prometheus.io/docs/prometheus/latest/configuration/configuration/)
-- [Prometheus download page](https://prometheus.io/download/)
-- [Prometheus GitHub repository](https://github.com/prometheus/alertmanager)
+`group_by: ['...']` groups by all labels, which effectively disables aggregation. It can flood receivers.
 
 ---
 
-## Final learning outcome
+# Level 3: Controlling noise
 
-You should be able to install and operate Alertmanager, connect it to Prometheus, route alerts to the correct teams, group and deduplicate notifications, suppress dependent alerts, manage maintenance silences, deliver email and webhook notifications, and troubleshoot the alerting pipeline in production.
+## 3.1 Inhibition
+
+While a **source** alert is firing, matching **target** alerts are not notified, if the `equal` labels agree. Include labels that keep the scope narrow. Labels missing on both sides count as equal.
+
+## 3.2 Silences
+
+```bash
+export AM=http://localhost:9093
+
+amtool --alertmanager.url=$AM silence add alertname=InstanceDown \
+  instance=web-1:9100 --duration=2h --author=asha --comment="Planned reboot"
+amtool --alertmanager.url=$AM silence query
+amtool --alertmanager.url=$AM silence expire SILENCE_ID
+```
+
+Keep silences narrow, short and explained.
+
+## 3.3 Time intervals
+
+`mute_time_intervals` stops notifications during the interval. `active_time_intervals` allows them **only** during it. The alerts stay active either way.
+
+| Tool | Use for |
+| --- | --- |
+| Silence | Temporary, known work |
+| Inhibition | Cause and symptom relationships |
+| Time interval | Recurring schedules |
+| `for` in Prometheus | Short spikes |
+| `keep_firing_for` in Prometheus | Flapping |
+
+---
+
+# Level 4: Receivers and templates
+
+## 4.1 Common receivers
+
+Built-in integrations include email, Slack, PagerDuty, Opsgenie, Microsoft Teams, Telegram, Discord, Webex, Jira and webhooks.
+
+```yaml
+global:
+  smtp_smarthost: smtp.example.com:587
+  smtp_from: alerts@example.com
+  smtp_auth_username: alerts@example.com
+  smtp_auth_password_file: /etc/alertmanager/secrets/smtp
+
+route:
+  receiver: team-chat
+
+receivers:
+  - name: team-chat
+    slack_configs:
+      - api_url_file: /etc/alertmanager/secrets/slack_url
+        channel: "#alerts"
+        send_resolved: true
+        title: '{{ template "team.title" . }}'
+        text: '{{ template "team.text" . }}'
+    email_configs:
+      - to: team@example.com
+    pagerduty_configs:
+      - routing_key_file: /etc/alertmanager/secrets/pagerduty_key
+
+templates:
+  - /etc/alertmanager/templates/*.tmpl
+```
+
+Use `_file` settings so secrets are not written in the configuration.
+
+## 4.2 Templates
+
+`team.tmpl`:
+
+```text
+{{ define "team.title" }}[{{ .Status | toUpper }}:{{ .Alerts | len }}] {{ .CommonLabels.alertname }}{{ end }}
+
+{{ define "team.text" }}
+{{ range .Alerts }}
+- {{ .Labels.instance }}: {{ .Annotations.summary }}
+  {{ .Annotations.runbook_url }}
+{{ end }}
+{{ end }}
+```
+
+| Field | Holds |
+| --- | --- |
+| `.Status` | firing or resolved |
+| `.Alerts` | All alerts in the message |
+| `.GroupLabels` | The grouping labels |
+| `.CommonLabels` | Labels shared by every alert |
+| `.CommonAnnotations` | Shared annotations |
+| `.ExternalURL` | Alertmanager address |
+
+## 4.3 Your own webhook receiver
+
+`receiver.py`, using only the standard library:
+
+```python
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        data = json.loads(body)
+        for alert in data["alerts"]:
+            print(self.path, alert["status"], alert["labels"]["alertname"], flush=True)
+        self.send_response(200)
+        self.end_headers()
+
+
+HTTPServer(("127.0.0.1", 5001), Handler).serve_forever()
+```
+
+This is for testing only: it has no authentication. Make real receivers safe to call more than once.
+
+---
+
+# Level 5: Testing and API
+
+## 5.1 Validate and test routes
+
+```bash
+amtool check-config alertmanager.yml
+amtool config routes show --config.file=alertmanager.yml
+amtool config routes test --config.file=alertmanager.yml team=database severity=critical
+amtool config routes test --config.file=alertmanager.yml \
+  --verify.receivers=oncall severity=critical team=web
+```
+
+Run these in CI so a routing mistake fails the build.
+
+## 5.2 Send a test alert
+
+```bash
+amtool --alertmanager.url=http://localhost:9093 alert add \
+  alertname=TestAlert severity=critical instance=web-1 \
+  --annotation='summary="This is a test"'
+amtool --alertmanager.url=http://localhost:9093 alert query
+```
+
+Or use the v2 API:
+
+```bash
+curl -sS -X POST http://localhost:9093/api/v2/alerts \
+  -H "Content-Type: application/json" \
+  -d '[{"labels":{"alertname":"TestAlert","severity":"critical"}}]'
+
+curl -sS http://localhost:9093/api/v2/status
+```
+
+Health endpoints are `/-/healthy` and `/-/ready`. Reload configuration with `SIGHUP` or `POST /-/reload`.
+
+---
+
+# Level 6: Production
+
+## 6.1 High availability
+
+```mermaid
+flowchart LR
+    P1[Prometheus A] --> A1[Alertmanager 1]
+    P1 --> A2[Alertmanager 2]
+    P1 --> A3[Alertmanager 3]
+    P2[Prometheus B] --> A1
+    P2 --> A2
+    P2 --> A3
+    A1 <--> A2
+    A2 <--> A3
+    A1 <--> A3
+```
+
+```bash
+alertmanager --config.file=alertmanager.yml \
+  --cluster.listen-address=0.0.0.0:9094 \
+  --cluster.peer=am-2:9094 --cluster.peer=am-3:9094
+```
+
+Do **not** put a load balancer between Prometheus and Alertmanager: list every instance. Cluster peers share silences and notification state using TCP **and** UDP. Delivery favours at least once, so duplicates can occur.
+
+## 6.2 Security
+
+- Do not expose the UI or API publicly; anyone with access can create silences.
+- Use `--web.config.file` for TLS and basic authentication, or a proxy.
+- Protect cluster ports and secret files.
+
+## 6.3 Monitor the monitor
+
+| Metric | Watch for |
+| --- | --- |
+| `alertmanager_notifications_failed_total` | Delivery failures |
+| `alertmanager_config_last_reload_successful` | Bad reload |
+| `alertmanager_cluster_members` | Missing peer |
+
+Add an always-firing **Watchdog** alert with expression `vector(1)` and have an outside service page you when it **stops** arriving.
+
+## 6.4 Kubernetes
+
+With the Prometheus Operator, use the `Alertmanager` and `AlertmanagerConfig` resources. An `AlertmanagerConfig` is normally limited to alerts from its own namespace, depending on the matcher strategy.
+
+---
+
+# Level 7: Handbook
+
+## 7.1 Alert design
+
+- Page only for urgent, actionable user impact.
+- Send warnings to a queue or chat.
+- Give every alert `severity`, `team`, a summary and a runbook.
+- Review noisy and ignored alerts regularly.
+
+## 7.2 Troubleshooting
+
+| Problem | Check |
+| --- | --- |
+| Alert missing | Is it firing in Prometheus? Is Alertmanager connected? |
+| Wrong receiver | `amtool config routes test`, route order |
+| No notification | Silence, inhibition, time interval, logs |
+| Delayed | `group_wait` and `group_interval` |
+| Too many messages | `group_by`, `repeat_interval` |
+| Duplicates in a cluster | Peer connectivity, TCP and UDP |
+| Resolved not sent | `send_resolved` |
+
+## 7.3 Cheat sheet
+
+| Goal | Command |
+| --- | --- |
+| Validate | `amtool check-config` |
+| Test routing | `amtool config routes test` |
+| List alerts | `amtool alert query` |
+| Silence | `amtool silence add` |
+
+## 7.4 Final challenge
+
+Route two teams, group by cluster, inhibit symptoms, add a silence and a templated message, then run a three-node cluster and stop one node.
+
+**Reference:** prometheus.io/docs/alerting.

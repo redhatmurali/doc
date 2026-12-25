@@ -1,1270 +1,1493 @@
 ---
-title: Microsoft Azure Cloud Administration
-description: Practical Azure cloud administration covering Entra ID, networking, compute, storage, databases, security, monitoring, automation and operations.
-sidebar_position: 6
+title: "Azure Cloud Administration: Complete Guide, Beginner to Expert"
+description: "Learn Azure administration with diagrams, hands-on labs, practice, answers and a quick reference"
 ---
 
-# Microsoft Azure Cloud Administration
+# Azure Cloud Administration: Complete Guide
 
-This guide covers the Azure skills commonly needed by cloud administrators, infrastructure engineers, DevOps engineers and platform engineers. It focuses on designing, deploying, securing, monitoring and operating real workloads.
+## Contents
 
-Azure services, features, names, limits and regional availability change over time. Verify current behavior in Microsoft Learn and the Azure product documentation before applying changes to production.
+**Level 1: Beginner** - 1. Cloud and Azure basics, 2. Account structure and safe setup, 3. Portal, CLI, PowerShell and SDK, 4. Identity and access (Entra ID and RBAC)
 
-## 1. Azure fundamentals
+**Level 2: Foundation** - 5. Virtual machines, 6. Storage accounts, 7. Virtual networks, 8. Load balancing and DNS, 9. Disks and file shares
 
-### 1.1 What is Microsoft Azure?
+**Level 3: Intermediate** - 10. App hosting and serverless, 11. Databases, 12. Monitoring and logs, 13. Scale sets and scaling, 14. Infrastructure as Code (Bicep)
 
-Microsoft Azure is Microsoft's cloud computing platform. It provides infrastructure, managed platforms and application services for compute, networking, storage, databases, identity, security, analytics and automation.
+**Level 4: Advanced** - 15. Governance (management groups, Policy, locks), 16. Security (Key Vault, Defender, PIM), 17. Containers, 18. CI/CD, 19. Backup and disaster recovery
 
-### 1.2 Cloud service models
+**Level 5: Expert** - 20. Well-Architected Framework, 21. Cost control (FinOps), 22. Hybrid and private networking, 23. Automation and operations, 24. Real architectures and projects
 
-- **IaaS:** You manage operating systems and workloads on virtual infrastructure.
-- **PaaS:** Azure manages more of the underlying platform while you manage application configuration and data.
-- **SaaS:** A complete application is delivered as a service.
-
-Understand the shared responsibility model: responsibilities differ by service model and service type.
-
-### 1.3 Azure global infrastructure
-
-Learn these terms:
-
-- **Geography:** A defined market or data residency boundary.
-- **Region:** A geographic area containing one or more datacentres.
-- **Availability Zone:** Physically separate locations within a supported region, designed for resilience.
-- **Region pair:** A pairing used by some Azure services for certain platform recovery and update scenarios.
-- **Sovereign cloud:** A cloud environment with specific operational, regulatory or data residency characteristics.
-- **Edge and connectivity locations:** Facilities supporting selected edge and network services.
-
-Understand regional service availability, data residency, latency, resilience and service-specific zone support before choosing a region.
-
-### 1.4 Azure resource hierarchy
-
-Azure uses a management hierarchy:
+**Extras** - Common mistakes, Test yourself, Quick reference (cheat sheet), AWS to Azure map, Glossary, Next steps
 
 ```text
-Microsoft Entra Tenant
-        |
-  Management Groups
-        |
-   Subscriptions
-        |
-  Resource Groups
-        |
-      Resources
+ Beginner ---> Foundation ---> Intermediate ---> Advanced ---> Expert
+ tenant,       VMs, storage,   databases, apps,  governance,    cost, hybrid,
+ RBAC, CLI     networks        monitoring, IaC   security, DR   architecture
 ```
 
-Learn:
+> **How to use this guide.** Do the labs in a **practice subscription** with a budget alert, and delete resource groups when you finish. Names and IDs such as `00000000-0000-0000-0000-000000000000` are examples. Azure renames services and changes features often, so check Microsoft Learn for current limits, prices and screens.
 
-- Microsoft Entra tenant.
-- Management groups.
-- Subscriptions.
-- Resource groups.
-- Resources and resource providers.
-- Azure Resource Manager (ARM).
-- Azure Policy and role assignments.
-- Tags, locks and resource organization.
+---
 
-A resource group is a management and lifecycle boundary, not a physical network or security boundary.
+# Level 1: Beginner
 
-## 2. Account access and Azure administration tools
+## 1. Cloud and Azure basics
 
-### 2.1 Azure portal
+**Cloud computing** means renting computing power, storage and services over the internet and paying for what you use.
 
-Learn to use:
+```text
+  Your own data centre            Azure cloud
+  buy servers up front   --->     rent by the second or hour
+  weeks to set up        --->     minutes to set up
+  you fix hardware       --->     Microsoft runs the hardware
+```
 
-- Portal search and service navigation.
-- Subscription and directory selectors.
-- Resource groups and resource blades.
-- Activity Log.
-- Cloud Shell.
-- Cost Management.
-- Microsoft Entra admin centre.
-- Azure Monitor.
+### Shared responsibility
 
-Always verify the correct tenant, subscription and region before making changes.
+```text
+  +----------------------------------------------------------+
+  |  YOU:  data, identities, access, configuration           |
+  |  SHARED (changes by service type):                       |
+  |     IaaS (VMs): you also patch the OS and apps           |
+  |     PaaS (App Service, SQL): Microsoft patches the OS    |
+  |     SaaS (Microsoft 365): Microsoft runs nearly all      |
+  |  MICROSOFT: buildings, power, hardware, core network     |
+  +----------------------------------------------------------+
+```
 
-### 2.2 Azure CLI
+| Model | You manage | Example |
+|---|---|---|
+| IaaS | OS, runtime, app, data | Virtual Machines |
+| PaaS | app and data | App Service, Azure SQL Database |
+| SaaS | only your use of it | Microsoft 365 |
 
-Install the Azure CLI using the official instructions.
+### Regions and availability
+
+```text
+  Geography (a country or area, for example India)
+   └── Region (Central India, South India, West India)
+         ├── Availability Zone 1   (separate building with own power, cooling, network)
+         ├── Availability Zone 2
+         └── Availability Zone 3
+  Many regions are "paired" with another region in the same geography for recovery.
+```
+
+| Term | Meaning |
+|---|---|
+| Region | a set of data centres in one area, such as `centralindia` |
+| Availability Zone | an isolated location inside a region. Spread work over zones to survive a building failure |
+| Region pair | two regions in one geography used for some recovery and update planning |
+| Edge location | a site near users used by Front Door and CDN |
+
+Not every region has zones, and not every service is in every region. Check before you design.
+
+### Service families
+
+| Family | Main services |
+|---|---|
+| Compute | Virtual Machines, Scale Sets, App Service, Functions, Container Apps, AKS |
+| Storage | Blob, Files, Queue, Table, Managed Disks |
+| Network | Virtual Network, Load Balancer, Application Gateway, Front Door, DNS, VPN Gateway, ExpressRoute |
+| Database | Azure SQL, PostgreSQL, MySQL, Cosmos DB, Redis |
+| Identity and security | Microsoft Entra ID, Key Vault, Defender for Cloud |
+| Operations | Azure Monitor, Log Analytics, Backup, Policy, Automation |
+
+## 2. Account structure and safe setup
+
+Azure is organised in layers. Learn this picture first, because permissions, policy and billing all follow it.
+
+```text
+  Microsoft Entra tenant  (your organisation's identity directory)
+  └── Management groups   (folders of subscriptions, can be nested)
+       └── Subscription   (billing and limits boundary)
+            └── Resource group   (a folder of related resources)
+                 └── Resource    (VM, disk, storage account, database ...)
+```
+
+| Level | Why it matters |
+|---|---|
+| Tenant | users, groups, sign-in. One tenant can hold many subscriptions |
+| Management group | apply policy and access to many subscriptions at once |
+| Subscription | the bill, the quotas, and a strong separation (dev, prod) |
+| Resource group | a unit for lifecycle: delete the group and everything in it is deleted |
+| Resource | the real thing. Each has a name, type, region and tags |
+
+Settings applied at a higher level are **inherited** by everything below it.
+
+### Safe setup checklist
+
+1. Sign up with a shared, long-lived address, not a personal one that may change.
+2. Turn on **MFA** for every administrator. Create **two emergency (break-glass) accounts** protected by strong, offline-stored credentials, excluded from normal Conditional Access rules but closely monitored.
+3. Do not use the first account for everything. Give people only the roles they need.
+4. Create a **budget** with email alerts (Cost Management, then Budgets).
+5. Pick a naming style and **tags** such as `Owner`, `Environment`, `CostCenter`.
+6. Choose a default region and keep learning resources in one resource group per lab.
+
+**Naming idea:** `type-workload-environment-region-number`, for example `vm-web-prod-cin-001`.
+
+**Free account note:** Microsoft offers free credits and free-tier services for new accounts, but the terms change. Read the current offer before you start.
+
+## 3. Portal, CLI, PowerShell and SDK
+
+| Tool | Use it for |
+|---|---|
+| Azure portal | learning, exploring, one-off tasks |
+| Azure CLI (`az`) | scripts and quick checks, works on Windows, macOS and Linux |
+| Azure PowerShell (`Az` module) | scripting for people who prefer PowerShell |
+| Cloud Shell | browser terminal with CLI and PowerShell already signed in |
+| SDKs | call Azure from your own code (Python, .NET, JavaScript, Java, Go) |
+| Bicep, ARM, Terraform | build environments the same way every time |
+
+### Azure CLI basics
 
 ```bash
 az version
-az login
-az account list --output table
-az account show
-az account set --subscription "SUBSCRIPTION_NAME_OR_ID"
+az login                                   # opens a browser to sign in
+az account list --output table             # your subscriptions
+az account set --subscription "My Practice Subscription"
+az account show --query "{name:name, id:id, tenant:tenantId}" --output table
+
+az group create --name rg-lab --location centralindia
 az group list --output table
+az group delete --name rg-lab --yes --no-wait      # deletes everything inside
 ```
 
-For automation, use workload identity, managed identity or a service principal with carefully scoped permissions. Avoid storing interactive user credentials in scripts.
+Helpful switches: `--output table|json|tsv|yaml`, `--query` (JMESPath filter), `--no-wait`, and `az find "vm create"` or `--help` for help.
 
-### 2.3 Azure PowerShell
+```bash
+az vm list --query "[].{name:name, rg:resourceGroup, size:hardwareProfile.vmSize}" --output table
+az resource list --resource-group rg-lab --output table
+```
 
-Learn the core commands:
+### Azure PowerShell
 
 ```powershell
 Connect-AzAccount
-Get-AzContext
 Get-AzSubscription
-Set-AzContext -Subscription "SUBSCRIPTION_NAME_OR_ID"
-Get-AzResourceGroup
-Get-AzResource
+New-AzResourceGroup -Name rg-lab -Location centralindia
+Get-AzResourceGroup | Select-Object ResourceGroupName, Location
+Remove-AzResourceGroup -Name rg-lab -Force
 ```
 
-Azure CLI and PowerShell are both useful. Become proficient with one first, then learn the other when required by your environment.
+### A first Python program
 
-### 2.4 Infrastructure as Code tools
+```python
+from azure.identity import DefaultAzureCredential
+from azure.mgmt.resource import ResourceManagementClient
 
-Understand the purpose of:
+SUBSCRIPTION_ID = "00000000-0000-0000-0000-000000000000"
 
-- ARM templates.
-- Bicep.
-- Terraform.
-- Azure Verified Modules.
-- Azure Deployment Stacks where appropriate.
+credential = DefaultAzureCredential()
+client = ResourceManagementClient(credential, SUBSCRIPTION_ID)
+for group in client.resource_groups.list():
+    print(group.name, group.location)
+```
 
-Use version-controlled, repeatable deployments instead of relying only on portal clicks.
+Install with `pip install azure-identity azure-mgmt-resource`. `DefaultAzureCredential` tries environment settings, managed identity, and your `az login` session, in turn. **Do not write secrets in code.**
 
-## 3. Microsoft Entra ID and identity administration
+## 4. Identity and access
 
-Microsoft Entra ID (formerly Azure Active Directory) provides identity and access capabilities for Azure and connected applications.
+### Microsoft Entra ID
 
-### 3.1 Identity concepts
+**Microsoft Entra ID** (formerly Azure Active Directory) is the identity service. It holds users, groups, apps and devices, and handles sign-in.
 
-Learn:
+| Item | Meaning |
+|---|---|
+| User | a person. Cloud-only or synced from on-premises |
+| Group | users managed together. Assign roles to groups, not one by one |
+| Service principal | an identity for an app or automation |
+| **Managed identity** | an identity Azure creates and manages for a resource, with no password to store |
+| Conditional Access | rules such as "require MFA and a compliant device" |
+| PIM | gives admin roles only when needed and for limited time |
 
-- Tenant and directory.
-- Users and groups.
-- Guest users and B2B collaboration.
-- Enterprise applications.
-- App registrations.
-- Service principals.
-- Managed identities.
-- Authentication methods.
-- Conditional Access.
-- Privileged Identity Management (PIM).
-- Identity Protection.
+### Two kinds of roles. Do not mix them up
 
-### 3.2 Authentication and access
+| Entra roles | Azure RBAC roles |
+|---|---|
+| manage the **directory** (users, apps, groups) | manage **Azure resources** (VMs, storage, networks) |
+| for example Global Administrator, User Administrator | for example Owner, Contributor, Reader |
+| scope: the tenant | scope: management group, subscription, resource group, resource |
 
-Understand:
+### Azure RBAC
 
-- Multi-factor authentication (MFA).
-- Passwordless authentication.
-- Single sign-on (SSO).
-- OpenID Connect and OAuth 2.0.
-- SAML federation.
-- Workload identity federation.
-- Token and session concepts.
-- Conditional Access policies.
-- Risk-based identity controls where licensed and supported.
+```text
+   WHO (security principal)  +  WHAT (role definition)  +  WHERE (scope)  =  role assignment
+   user, group, service       Reader, Contributor,        subscription, resource group,
+   principal, managed id      Owner, custom ...           or a single resource
+```
 
-### 3.3 Managed identities
-
-Managed identities allow supported Azure resources to obtain Microsoft Entra tokens without embedding credentials in application configuration.
-
-Types:
-
-- System-assigned managed identity.
-- User-assigned managed identity.
-
-Learn how to:
-
-1. Enable a managed identity on a resource.
-2. Grant it the required Azure RBAC or service-specific permissions.
-3. Request a token using the supported identity endpoint or SDK.
-4. Verify access.
-5. Remove unused role assignments.
-
-### 3.4 Identity security
-
-- Enforce MFA and appropriate Conditional Access.
-- Use least-privilege access.
-- Protect privileged accounts.
-- Use PIM for eligible just-in-time privileged access where available.
-- Review guest accounts and application permissions.
-- Monitor risky sign-ins and identity alerts.
-- Avoid permanent high-privilege assignments.
-
-## 4. Azure Role-Based Access Control (Azure RBAC)
-
-Azure RBAC controls access to Azure resources. It is separate from Microsoft Entra directory roles.
-
-### 4.1 Core concepts
-
-| Concept | Purpose |
-| --- | --- |
-| Security principal | User, group, service principal or managed identity receiving access. |
-| Role definition | Collection of permitted actions and data actions. |
-| Scope | Management group, subscription, resource group or resource. |
-| Role assignment | Connects a principal, role and scope. |
-| Deny assignment | Blocks specified actions in supported scenarios. |
-
-### 4.2 Common built-in roles
-
-- Owner.
-- Contributor.
-- Reader.
-- User Access Administrator.
-- Role Based Access Control Administrator.
-- Virtual Machine Contributor.
-- Storage Blob Data Reader.
-- Storage Blob Data Contributor.
-
-Understand the difference between management-plane permissions and data-plane permissions.
-
-### 4.3 RBAC administration
+| Built-in role | Can do |
+|---|---|
+| Owner | everything, including giving access to others |
+| Contributor | create and manage resources, but cannot give access to others |
+| Reader | view only |
+| User Access Administrator | manage access only |
+| many service roles | for example Storage Blob Data Contributor, Key Vault Secrets User, Virtual Machine Contributor |
 
 ```bash
-az role assignment list --all --output table
-az role definition list --name Reader
+SUB=$(az account show --query id --output tsv)
+USER_ID=$(az ad user show --id someone@example.com --query id --output tsv)
+
 az role assignment create \
-  --assignee PRINCIPAL_ID \
-  --role Reader \
-  --scope /subscriptions/SUBSCRIPTION_ID/resourceGroups/RG_NAME
+  --assignee-object-id "$USER_ID" \
+  --assignee-principal-type User \
+  --role "Reader" \
+  --scope "/subscriptions/$SUB/resourceGroups/rg-lab"
+
+az role assignment list --scope "/subscriptions/$SUB/resourceGroups/rg-lab" --output table
 ```
 
-Use the narrowest appropriate scope. Avoid assigning Owner or Contributor at subscription scope when resource-level access is sufficient.
+**Control plane and data plane:** Contributor on a storage account lets you manage the account, but reading blob data needs a data role such as **Storage Blob Data Reader**. Deny assignments and some roles also differ between the two planes.
 
-## 5. Azure governance and policy
+### Best practices
 
-### 5.1 Management groups and subscriptions
+- Give the **least privilege** at the **smallest scope** that works.
+- Assign to **groups** and review access regularly.
+- Use **managed identities** for apps instead of passwords or keys.
+- Require **MFA**, and use **PIM** for powerful roles.
+- Keep break-glass accounts out of daily use.
 
-Use management groups to organize subscriptions and apply governance consistently. Define subscription ownership, purpose, billing and access boundaries.
+### Level 1 practice
 
-### 5.2 Azure Policy
+1. Put these in order from largest to smallest: resource group, tenant, resource, subscription.
+2. What is the difference between an Entra role and an Azure RBAC role?
+3. A developer needs to read blobs in one storage account. Which role and which scope?
+4. Why prefer a managed identity over a client secret?
 
-Learn:
+<details>
+<summary>Show answers</summary>
 
-- Policy definitions.
-- Initiatives (policy sets).
-- Assignments and scopes.
-- Parameters.
-- Effects such as Audit, Deny, Append, Modify and DeployIfNotExists, subject to policy support.
-- Exemptions.
-- Compliance evaluation and remediation tasks.
+1. Tenant, subscription, resource group, resource.
+2. Entra roles manage the directory (users, groups, apps). Azure RBAC roles manage Azure resources.
+3. Storage Blob Data Reader, assigned at the storage account (or the specific container) scope.
+4. There is no password to leak, store or rotate. Azure manages the credential.
 
-Example governance objectives:
+</details>
 
-- Require approved regions.
-- Require tags.
-- Audit public network access.
-- Require diagnostic settings.
-- Restrict selected resource types.
-- Enforce approved VM configurations.
+---
 
-### 5.3 Resource locks and tags
+# Level 2: Foundation
 
-Understand:
+## 5. Virtual machines
 
-- `CanNotDelete` lock.
-- `ReadOnly` lock.
-- Tag inheritance and policy-based tag enforcement.
-- Naming conventions.
-- Resource ownership and environment tags.
+```text
+   Image (OS)  +  Size (CPU + memory)  +  Disk(s)  +  NIC in a subnet  +  NSG
+                          |
+                  Running virtual machine
+```
 
-Locks do not replace RBAC or backups. Test their impact on automation and service operations.
+### VM size names
 
-## 6. Azure networking
+```text
+   Standard_D4s_v5
+            | | | |
+            | | | version
+            | | features (s = premium storage, a = AMD, d = local disk, p = Arm)
+            | vCPU count
+            family (B burstable, D general, E memory, F compute, L storage, N GPU)
+```
 
-Networking is a core Azure administration skill.
+### Ways to pay
 
-### 6.1 Virtual Network (VNet)
+| Option | Good for |
+|---|---|
+| Pay as you go | short or unpredictable work |
+| Reservations / Savings plans | steady use, 1 or 3 year commitment and a discount |
+| Spot VMs | spare capacity at a large discount, can be evicted. For flexible jobs |
+| **Azure Hybrid Benefit** | use existing Windows Server or SQL licences with Software Assurance to cut cost |
 
-Learn:
-
-- VNet address spaces.
-- Subnets.
-- CIDR planning.
-- Subnet delegation.
-- Service endpoints.
-- Private endpoints.
-- DNS settings.
-- VNet peering.
-- Network interfaces.
-- IP address allocation.
-
-### 6.2 Network Security Groups (NSGs)
-
-NSGs filter network traffic using rules that consider source, destination, port, protocol and direction.
-
-Understand:
-
-- Inbound and outbound rules.
-- Priority and rule evaluation.
-- Service tags.
-- Application Security Groups.
-- Effective security rules.
-- NSG flow logging options and current monitoring alternatives.
-
-### 6.3 Routing
-
-Learn:
-
-- System routes.
-- User-defined routes.
-- Route tables.
-- Next-hop types.
-- BGP route propagation.
-- Forced tunnelling.
-- Network Virtual Appliances.
-- Effective routes.
-
-### 6.4 Azure network services
-
-| Service | Purpose |
-| --- | --- |
-| Azure Load Balancer | Layer 4 load balancing. |
-| Application Gateway | Layer 7 web traffic routing and optional WAF. |
-| Azure Front Door | Global application delivery and edge routing. |
-| Azure Firewall | Managed network firewall. |
-| NAT Gateway | Outbound internet connectivity for supported subnet scenarios. |
-| VPN Gateway | Site-to-site, point-to-site and VNet-to-VNet VPN connectivity. |
-| ExpressRoute | Private connectivity between on-premises networks and Azure. |
-| Private Link | Private access to supported services and customer services. |
-| Traffic Manager | DNS-based traffic distribution. |
-| Virtual WAN | Managed hub-and-spoke and branch connectivity architecture. |
-
-### 6.5 VNet peering and hybrid networking
-
-Understand:
-
-- Regional and global VNet peering.
-- Non-transitive peering behavior.
-- Gateway transit and remote gateway use.
-- Hub-and-spoke design.
-- Azure Virtual WAN.
-- Site-to-site VPN.
-- Point-to-site VPN.
-- ExpressRoute.
-- BGP.
-- On-premises route and DNS integration.
-
-### 6.6 Azure DNS
-
-Learn:
-
-- Azure DNS public zones.
-- Azure Private DNS zones.
-- Virtual network links.
-- DNS forwarding and custom DNS servers.
-- Private Endpoint DNS integration.
-- Hybrid DNS resolution.
-
-### 6.7 Network troubleshooting
-
-Use:
-
-- Network Watcher.
-- Connection troubleshoot.
-- IP flow verify.
-- Next hop.
-- Effective security rules.
-- Packet capture where supported.
-- NSG flow logs and supported traffic analytics options.
-- DNS query tests.
-- Route inspection.
-
-Do not assume that a successful ping proves an application path is healthy. Test the actual protocol and destination port.
-
-## 7. Azure compute services
-
-### 7.1 Azure Virtual Machines
-
-Learn:
-
-- VM sizes and families.
-- Images and Azure Compute Gallery.
-- Managed disks.
-- NICs and public/private IPs.
-- Availability Zones and Availability Sets.
-- VM extensions.
-- Custom Script Extension.
-- Boot diagnostics.
-- Run Command.
-- Serial Console.
-- VM Agent.
-- Proximity placement groups where relevant.
-
-### 7.2 Linux VM administration
-
-Practice:
-
-- SSH access and key management.
-- Users, groups and sudo.
-- Package management and patching.
-- systemd services.
-- Disk partitioning and filesystem mounts.
-- Azure Linux Agent.
-- Monitoring agents.
-- Firewall and routing.
-- Backup and recovery.
-- Secure administrative access using Azure Bastion or other approved methods.
-
-### 7.3 Windows VM administration
-
-Understand:
-
-- RDP access controls.
-- Windows Update and patching.
-- Windows services.
-- Active Directory integration where required.
-- PowerShell administration.
-- Disk and event log management.
-- Azure VM extensions.
-- Microsoft Defender integration.
-
-### 7.4 VM Scale Sets
-
-Learn:
-
-- Uniform and Flexible orchestration concepts.
-- Instance configuration.
-- Autoscaling.
-- Rolling upgrades.
-- Health monitoring.
-- Load balancer integration.
-- Capacity and fault-domain planning.
-
-### 7.5 Azure App Service
-
-Understand:
-
-- App Service Plans.
-- Web Apps and API Apps.
-- Deployment slots.
-- Managed identity.
-- App settings and connection strings.
-- VNet integration and private endpoints.
-- TLS and custom domains.
-- Autoscaling.
-- Diagnostics and deployment methods.
-
-### 7.6 Azure Functions and Container Apps
-
-Learn when to use:
-
-- Azure Functions for event-driven serverless execution.
-- Azure Container Apps for managed container workloads and application environments.
-- Azure Kubernetes Service for Kubernetes-based orchestration.
-
-Compare operational responsibility, networking, scaling, runtime support and cost.
-
-## 8. Azure storage services
-
-### 8.1 Storage account fundamentals
-
-Understand:
-
-- Storage account types and performance tiers.
-- Redundancy options.
-- Access tiers.
-- Encryption.
-- Networking and firewall rules.
-- Private endpoints.
-- Shared access signatures (SAS).
-- Access keys and key rotation.
-- Azure RBAC for data access.
-
-Prefer Microsoft Entra-based authorization where supported and appropriate. Avoid distributing account keys as a normal application access method.
-
-### 8.2 Blob Storage
-
-Learn:
-
-- Containers and blobs.
-- Block, append and page blobs.
-- Hot, cool, cold and archive access tiers where supported.
-- Lifecycle management.
-- Versioning.
-- Soft delete.
-- Change feed.
-- Object replication.
-- Immutable storage and legal holds.
-- Static website hosting.
-- Event integration.
-
-### 8.3 Azure Files
-
-Understand:
-
-- SMB and NFS options where supported.
-- File shares.
-- Authentication and authorization.
-- Private networking.
-- Snapshots.
-- Azure File Sync.
-- Backup integration.
-
-### 8.4 Managed disks
-
-Learn:
-
-- Disk types and performance.
-- OS and data disks.
-- Disk encryption.
-- Snapshots.
-- Disk bursting where applicable.
-- Disk resizing.
-- Availability and zone considerations.
-- Restore and attach workflows.
-
-### 8.5 Other storage services
-
-Understand:
-
-- Azure NetApp Files.
-- Azure Data Lake Storage Gen2.
-- Queue Storage.
-- Table Storage.
-- Storage Explorer.
-- AzCopy.
-
-Useful CLI examples:
+### Create and manage
 
 ```bash
-az storage account list --output table
-az storage container list --account-name ACCOUNT_NAME --auth-mode login
-az storage blob list --account-name ACCOUNT_NAME --container-name CONTAINER_NAME --auth-mode login
+az group create --name rg-vm --location centralindia
+
+az vm create \
+  --resource-group rg-vm \
+  --name vm-web \
+  --image Ubuntu2204 \
+  --size Standard_B2s \
+  --admin-username azureuser \
+  --generate-ssh-keys \
+  --public-ip-sku Standard \
+  --nsg-rule NONE
+
+az vm list --resource-group rg-vm --show-details --output table
+az vm deallocate --resource-group rg-vm --name vm-web
+az vm start      --resource-group rg-vm --name vm-web
+az vm delete     --resource-group rg-vm --name vm-web --yes
+az vm image list --output table          # see image aliases
+az vm list-sizes --location centralindia --output table
 ```
 
-## 9. Azure database services
+### Important: stopped versus deallocated
 
-### 9.1 Azure Database for PostgreSQL
+| State | Compute billed? | Notes |
+|---|---|---|
+| Running | yes | |
+| Stopped (inside the OS only) | **yes** | the VM still holds its hardware |
+| **Stopped (deallocated)** | **no** | disks and static IPs still cost money |
+| Deleted | no | delete the disks, IPs and NICs too, or they keep billing |
 
-Learn the managed PostgreSQL service's current deployment model and capabilities.
+Use **deallocate** to stop compute charges.
 
-Core administration:
+### Good habits
 
-- Server and compute configuration.
-- Networking and private access.
-- Authentication and roles.
-- Database parameters.
-- Extensions and compatibility.
-- Backup retention and point-in-time restore.
-- High availability.
-- Read replicas where supported.
-- Maintenance and version upgrades.
-- Monitoring and performance analysis.
+- Reach servers through **Azure Bastion** or just-in-time access, not open SSH or RDP.
+- Use **availability zones** (or an availability set) so one failure does not stop everything.
+- Use **managed disks** and encryption at rest (on by default).
+- Use **Update Manager** for patching and **managed identities** for access to other services.
+- Put the VM in a private subnet and expose it only through a load balancer.
+- Tag every VM.
 
-### 9.2 Azure Database for MySQL
+```bash
+az vm identity assign --resource-group rg-vm --name vm-web
+az vm open-port --resource-group rg-vm --name vm-web --port 443 --priority 1010
+az vm run-command invoke --resource-group rg-vm --name vm-web \
+  --command-id RunShellScript --scripts "uptime"
+```
 
-Understand:
+## 6. Storage accounts
 
-- Compute and storage configuration.
-- Networking.
-- Authentication.
-- Parameter configuration.
-- Backup and restore.
-- High availability.
-- Replication options.
-- Monitoring and maintenance.
+A **storage account** is a container for several storage services.
 
-### 9.3 Azure SQL
+```text
+  Storage account  (name: lowercase letters and digits, 3-24 chars, globally unique)
+   ├── Blob containers   files and objects (images, backups, logs, data lakes)
+   ├── File shares       SMB / NFS file shares
+   ├── Queues            simple message queues
+   └── Tables            simple NoSQL key-value data
+```
 
-Learn:
+### Redundancy (how many copies, and where)
 
-- Azure SQL Database.
-- Azure SQL Managed Instance.
-- SQL Server on Azure VMs.
-- Logical server and database concepts.
-- Elastic pools.
-- Service tiers and compute models.
-- Backup and point-in-time restore.
-- Geo-replication and failover groups.
-- Private endpoints and firewall rules.
-- Microsoft Entra authentication.
+| Option | Copies | Survives |
+|---|---|---|
+| LRS | 3 in one data centre | disk or rack failure |
+| ZRS | 3 across zones in one region | a zone failure |
+| GRS | LRS here + copy in the paired region | a whole region loss |
+| GZRS | ZRS here + copy in the paired region | zone failure and region loss |
+| RA-GRS / RA-GZRS | as above, with read access to the secondary copy | |
 
-### 9.4 Other database services
+### Blob access tiers
 
-| Service | Purpose |
-| --- | --- |
-| Azure Cosmos DB | Globally distributed NoSQL database service with multiple APIs. |
-| Azure Cache for Redis | Managed Redis offering; check current product lifecycle and migration guidance. |
-| Azure Managed Instance for Apache Cassandra | Managed Cassandra-compatible service where available. |
-| Azure Data Explorer | Analytics service for high-volume telemetry and log data. |
+| Tier | Use |
+|---|---|
+| Hot | frequent access |
+| Cool | infrequent, kept at least 30 days |
+| Cold | rarely accessed, kept at least 90 days |
+| Archive | offline, cheapest, takes hours to bring back, kept at least 180 days |
 
-Choose database services based on workload requirements, data model, compatibility, performance, availability, operations and cost.
+Early deletion fees can apply when data leaves Cool, Cold or Archive before the minimum days.
 
-## 10. Containers and Kubernetes on Azure
+```bash
+SA=stlab$RANDOM$RANDOM
+az storage account create \
+  --name "$SA" --resource-group rg-lab --location centralindia \
+  --sku Standard_LRS --kind StorageV2 \
+  --allow-blob-public-access false \
+  --min-tls-version TLS1_2
 
-### 10.1 Azure Container Registry (ACR)
+az storage container create --account-name "$SA" --name reports --auth-mode login
+echo "hello" > hello.txt
+az storage blob upload --account-name "$SA" --container-name reports \
+  --name hello.txt --file hello.txt --auth-mode login
+az storage blob list --account-name "$SA" --container-name reports --auth-mode login --output table
+```
 
-Learn:
+`--auth-mode login` uses your Entra identity, so you need a data role such as **Storage Blob Data Contributor**.
 
-- Registries and repositories.
-- Image push and pull.
-- Authentication and managed identity.
-- Role assignments.
-- Network access and private endpoints.
-- Geo-replication where supported.
-- Image retention and cleanup.
-- Image scanning and supply-chain security integrations.
+### Protect your data
 
-### 10.2 Azure Kubernetes Service (AKS)
+| Feature | What it does |
+|---|---|
+| Entra ID authentication | best way to sign in. Prefer it to account keys |
+| Disable public access | stops anonymous reading |
+| Soft delete (blobs, containers) | recover deleted data for a set number of days |
+| Versioning | keeps older versions of a blob |
+| Lifecycle management | move to cooler tiers or delete by age |
+| Immutable storage | write once, read many, for compliance |
+| Private endpoint and firewall | allow only your network |
+| SAS token | limited, time-bound link. Prefer a user delegation SAS (signed with Entra) over an account-key SAS |
 
-AKS provides managed Kubernetes control-plane capabilities with Azure integrations.
+```json
+{
+  "rules": [
+    {
+      "name": "cool-then-archive",
+      "enabled": true,
+      "type": "Lifecycle",
+      "definition": {
+        "filters": { "blobTypes": ["blockBlob"], "prefixMatch": ["logs/"] },
+        "actions": {
+          "baseBlob": {
+            "tierToCool":    { "daysAfterModificationGreaterThan": 30 },
+            "tierToArchive": { "daysAfterModificationGreaterThan": 90 },
+            "delete":        { "daysAfterModificationGreaterThan": 365 }
+          }
+        }
+      }
+    }
+  ]
+}
+```
 
-Learn:
+```bash
+az storage account management-policy create \
+  --account-name "$SA" --resource-group rg-lab --policy @lifecycle.json
+```
 
-- Cluster architecture and lifecycle.
-- System and user node pools.
-- VM sizes and autoscaling.
-- Azure CNI and supported networking modes.
-- Pod IP planning.
-- Cluster identity and workload identity.
-- Azure RBAC integration.
-- Managed add-ons.
-- Azure Disk and Azure Files CSI drivers.
-- Application Gateway or supported ingress options.
-- Azure Load Balancer integration.
-- Private clusters.
-- Upgrade channels and version lifecycle.
-- Monitoring with Azure Monitor.
-- Backup and disaster recovery options.
+Use the **Python SDK** with Entra sign-in:
 
-Kubernetes fundamentals should be learned before deep AKS administration. Use the separate Kubernetes Administration guide for core Kubernetes objects, kubectl, scheduling, storage, networking and troubleshooting.
+```python
+from azure.identity import DefaultAzureCredential
+from azure.storage.blob import BlobServiceClient
 
-## 11. DNS, CDN and application delivery
+account_url = "https://mystorageaccount.blob.core.windows.net"
+service = BlobServiceClient(account_url, credential=DefaultAzureCredential())
+container = service.get_container_client("reports")
+for blob in container.list_blobs():
+    print(blob.name, blob.size)
+```
 
-### 11.1 Azure DNS
+## 7. Virtual networks
 
-Manage public and private DNS zones, records, delegation, virtual network links and hybrid resolution.
+A **virtual network (VNet)** is your private network in one Azure region.
 
-### 11.2 Azure Front Door
+```text
+  Region: Central India
+  └── VNet 10.0.0.0/16
+       ├── Subnet web       10.0.1.0/24   ---- NSG: allow 443 from Internet
+       ├── Subnet app       10.0.2.0/24   ---- NSG: allow from web subnet only
+       ├── Subnet data      10.0.3.0/24   ---- NSG: allow from app subnet only
+       ├── AzureBastionSubnet 10.0.250.0/26
+       └── NAT Gateway for outbound internet from private subnets
+```
 
-Understand:
+| Part | Job |
+|---|---|
+| Address space (CIDR) | the range, for example `10.0.0.0/16` |
+| Subnet | a slice of the range. Spans all zones in the region |
+| **NSG** (network security group) | firewall rules on a subnet or network interface. Rules have priorities from 100 to 4096, and the **lowest number is checked first** |
+| ASG (application security group) | name groups of VMs so rules read like "web may reach app" |
+| Route table (UDR) | your own routes, for example send traffic through a firewall |
+| NAT Gateway | controlled outbound internet for private subnets |
+| VNet peering | connects two VNets privately (not transitive) |
+| Service endpoint | lets a subnet reach a service over the Azure backbone |
+| **Private endpoint** | gives a service a private IP inside your VNet (Private Link) |
+| Private DNS zone | resolves private endpoint names |
 
-- Profiles and endpoints.
-- Origins and origin groups.
-- Routes.
-- Health probes.
-- Caching.
-- Custom domains and TLS.
-- WAF integration.
-- Rules engine capabilities.
-- Global routing and failover.
+Azure keeps **5 addresses** in every subnet for itself.
 
-### 11.3 Application Gateway
+### NSG default rules
 
-Learn:
+```text
+  Inbound   : allow traffic inside the VNet, allow Azure load balancer probes, DENY everything else
+  Outbound  : allow inside the VNet, allow Internet, deny nothing else by default
+```
 
-- Listeners.
-- Backend pools.
-- HTTP settings.
-- Routing rules.
-- Health probes.
-- TLS termination.
-- Web Application Firewall.
-- Autoscaling and zone support.
+You add rules above these defaults. NSGs are **stateful**: a reply to an allowed request is allowed automatically.
 
-### 11.4 Azure Traffic Manager
+### Build one
 
-Understand DNS-based endpoint selection, health monitoring and routing methods. DNS caching means changes do not always affect every client immediately.
+```bash
+az network vnet create \
+  --resource-group rg-net --name vnet-lab --location centralindia \
+  --address-prefixes 10.0.0.0/16 \
+  --subnet-name snet-web --subnet-prefixes 10.0.1.0/24
 
-## 12. Azure security services
+az network vnet subnet create \
+  --resource-group rg-net --vnet-name vnet-lab \
+  --name snet-app --address-prefixes 10.0.2.0/24
 
-### 12.1 Microsoft Defender for Cloud
+az network nsg create --resource-group rg-net --name nsg-web
 
-Learn:
+az network nsg rule create \
+  --resource-group rg-net --nsg-name nsg-web --name allow-https \
+  --priority 100 --direction Inbound --access Allow --protocol Tcp \
+  --source-address-prefixes Internet --destination-port-ranges 443
 
-- Secure score.
-- Recommendations.
-- Regulatory compliance views.
-- Workload protections.
-- Security alerts.
-- Defender plans and supported resource coverage.
-- Workflow automation and integrations.
+az network vnet subnet update \
+  --resource-group rg-net --vnet-name vnet-lab --name snet-web \
+  --network-security-group nsg-web
+```
 
-### 12.2 Microsoft Sentinel
+**Rules of thumb:** never open SSH (22) or RDP (3389) to the internet. Plan address ranges so VNets that must connect never overlap. Microsoft is retiring "default outbound access" for new subnets, so give private subnets an explicit outbound path such as a NAT Gateway.
 
-Understand:
+## 8. Load balancing and DNS
 
-- Workspaces and data connectors.
-- Analytics rules.
-- Incidents.
-- Hunting queries using Kusto Query Language (KQL).
-- Workbooks.
-- Automation rules and playbooks.
-- Threat intelligence.
-- Data retention and ingestion cost.
+```text
+  Azure has four traffic services. Pick by SCOPE and LAYER:
 
-### 12.3 Key Vault
+                 Regional                     Global
+  Layer 4        Load Balancer                (Traffic Manager = DNS-based)
+  Layer 7 (web)  Application Gateway          Front Door
+```
 
-Learn:
+| Service | Scope | Use |
+|---|---|---|
+| Load Balancer | one region, TCP/UDP | fast spread of traffic across VMs. Standard SKU is zone-aware |
+| Application Gateway | one region, HTTP/HTTPS | path and host routing, TLS offload, optional WAF |
+| Front Door | global, HTTP/HTTPS | global entry, CDN-like caching, WAF, fast failover between regions |
+| Traffic Manager | global, DNS | route clients to healthy endpoints by DNS answers |
 
-- Secrets.
-- Keys.
-- Certificates.
-- RBAC and access policy models.
-- Managed identity integration.
-- Soft delete and purge protection.
-- Network restrictions and private endpoints.
-- Rotation and lifecycle.
-- Diagnostic logging.
+```text
+                         +--> VM 1 (zone 1)
+  Users --> Load Balancer +--> VM 2 (zone 2)       unhealthy VMs are removed by health probes
+                         +--> VM 3 (zone 3)
+```
 
-### 12.4 Other security capabilities
+### Azure DNS
 
-Understand the roles of:
+Host your DNS zones in Azure. Record types: A, AAAA, CNAME, MX, TXT, and **alias records** that point at Azure resources. **Private DNS zones** give names inside VNets.
 
-- Azure Firewall.
-- Web Application Firewall.
-- DDoS Protection.
-- Microsoft Defender for Endpoint.
-- Microsoft Entra ID Protection.
-- Microsoft Entra Conditional Access.
-- Microsoft Purview for data governance and compliance use cases.
+```bash
+az network dns zone create --resource-group rg-net --name example.com
+az network dns record-set a add-record --resource-group rg-net \
+  --zone-name example.com --record-set-name www --ipv4-address 203.0.113.10
+```
 
-### 12.5 Security administration checklist
+Use **Key Vault**-stored or App Service managed certificates for TLS instead of buying and tracking files by hand.
 
-- Enforce MFA and privileged identity controls.
-- Use managed identities for workloads.
-- Apply least-privilege RBAC.
-- Protect Key Vault and storage access.
-- Restrict public network exposure.
-- Enable diagnostic logging.
-- Review Defender for Cloud findings.
-- Patch and scan workloads.
-- Protect backups and test restores.
-- Maintain incident response procedures.
+## 9. Disks and file shares
 
-## 13. Monitoring, logging and observability
+| Service | Type | Use |
+|---|---|---|
+| Managed Disks | block disk for a VM | OS and data disks |
+| Azure Files | managed SMB and NFS shares | shared files, lift-and-shift file servers |
+| Azure NetApp Files | high-performance file service | demanding shared workloads |
+| Blob (via NFS or BlobFuse) | object storage as a file system | big data and analytics |
 
-### 13.1 Azure Monitor
+### Managed disk types
 
-Learn:
+| Type | Use |
+|---|---|
+| Standard HDD | backups, rarely used data |
+| Standard SSD | web servers, light workloads |
+| Premium SSD | production databases and busy apps |
+| Premium SSD v2 | set size, IOPS and throughput separately |
+| Ultra Disk | the most demanding, lowest latency |
 
-- Metrics.
-- Logs.
-- Activity Log.
-- Alerts.
-- Action Groups.
-- Diagnostic settings.
-- Data Collection Rules.
-- Azure Monitor Agent.
-- Log Analytics workspaces.
-- Workbooks.
-- Application Insights.
+```bash
+az disk create --resource-group rg-vm --name disk-data1 --size-gb 64 --sku Premium_LRS --zone 1
+az vm disk attach --resource-group rg-vm --vm-name vm-web --name disk-data1
+az snapshot create --resource-group rg-vm --name snap-before-upgrade --source disk-data1
+```
 
-### 13.2 Log Analytics and KQL
+After attaching a new disk, **initialise, partition and format it inside the OS**. When you grow a disk, also grow the partition and file system.
 
-Learn the Kusto Query Language fundamentals:
+### Level 2 practice
 
-- `where`
-- `project`
-- `summarize`
-- `count`
-- `extend`
-- `join`
-- `sort by`
-- `bin`
-- Time filters and aggregations
+1. Which stop state avoids compute charges for a VM?
+2. A subnet has rules with priority 200 (Deny) and priority 300 (Allow) for the same traffic. Which applies?
+3. Which redundancy option survives the loss of a whole region?
+4. Which service gives global HTTP routing with a WAF option?
 
-Example query:
+<details>
+<summary>Show answers</summary>
 
-```kusto
+1. Stopped (deallocated).
+2. Priority 200, because lower numbers are checked first, so the traffic is denied.
+3. GRS or GZRS (and the read-access versions).
+4. Azure Front Door.
+
+</details>
+
+---
+
+# Level 3: Intermediate
+
+## 10. App hosting and serverless
+
+| Service | Use |
+|---|---|
+| **App Service** | host web apps and APIs (Python, .NET, Node, Java, PHP, containers) without managing servers |
+| **Functions** | run code on events (HTTP, timer, queue, blob) |
+| **Container Apps** | run containers and microservices, scales to zero, no Kubernetes to manage |
+| Container Instances | run a single container quickly |
+| Logic Apps | build workflows with connectors |
+| Service Bus | reliable enterprise messaging (queues and topics) |
+| Event Grid | react to events from Azure services |
+| Event Hubs | stream huge amounts of events |
+| API Management | publish, secure and monitor APIs |
+
+```text
+  App Service plan  (the servers: size, region, OS)
+       ├── Web app A
+       ├── Web app B        apps in one plan share its CPU and memory
+       └── Deployment slot "staging"  --- swap --->  "production" (near zero downtime)
+```
+
+```bash
+az group create --name rg-app --location centralindia
+az appservice plan create --resource-group rg-app --name plan-lab --sku B1 --is-linux
+az webapp create --resource-group rg-app --plan plan-lab \
+  --name webapp-lab-$RANDOM --runtime "PYTHON:3.12"
+az webapp identity assign --resource-group rg-app --name webapp-lab-12345
+az webapp config appsettings set --resource-group rg-app --name webapp-lab-12345 \
+  --settings ENVIRONMENT=dev
+az webapp log tail --resource-group rg-app --name webapp-lab-12345
+```
+
+Features that matter: **deployment slots**, **autoscale**, **managed identity**, **custom domain and managed certificate**, **VNet integration** and **private endpoints** for private access.
+
+### An Azure Function (Python)
+
+```python
+import azure.functions as func
+
+app = func.FunctionApp()
+
+@app.route(route="hello", auth_level=func.AuthLevel.FUNCTION)
+def hello(req: func.HttpRequest) -> func.HttpResponse:
+    name = req.params.get("name", "world")
+    return func.HttpResponse(f"Hello, {name}")
+```
+
+```text
+  Reliable processing pattern:
+  Producer ---> Service Bus queue ---> Function  --(too many failures)--> Dead-letter queue
+```
+
+Function hosting plans differ in scaling, cold-start behaviour and network features (Consumption, Flex Consumption, Premium, Dedicated). Compare them on Microsoft Learn before choosing.
+
+## 11. Databases
+
+| Service | Type | Use |
+|---|---|---|
+| **Azure SQL Database** | managed SQL Server database | most new SQL Server apps |
+| SQL Managed Instance | near-complete SQL Server compatibility | lift and shift |
+| SQL Server on a VM | full control, you manage it | special needs |
+| Azure Database for PostgreSQL / MySQL (Flexible Server) | managed open-source SQL | PostgreSQL and MySQL apps |
+| **Cosmos DB** | globally distributed NoSQL (several APIs) | huge scale, low latency |
+| Redis (Azure Managed Redis and Azure Cache for Redis) | in-memory cache | speed, sessions |
+| Synapse, Fabric, Data Lake | analytics | warehouses and big data |
+
+Microsoft patches and backs up managed databases. You manage schema, queries, access and sizing.
+
+### High availability and recovery
+
+```text
+  Zone redundancy                          Geo-replication / failover groups
+  Primary (zone 1) ==sync== Replica (zone 2)   Primary (region A) ==async==> Secondary (region B)
+  survives a zone failure                      survives a region failure
+```
+
+| Feature | Notes |
+|---|---|
+| Automatic backups | point-in-time restore within the retention period |
+| Long-term retention | keep backups for months or years |
+| Read replicas / read scale-out | spread read load |
+| Failover groups (SQL) | managed failover to another region |
+| Private endpoint + firewall | keep the database off the public internet |
+| **Entra ID authentication** | sign in with identities, avoid shared passwords |
+| Defender for SQL | threat detection |
+
+```bash
+az sql server create \
+  --resource-group rg-data --name sql-lab-$RANDOM --location centralindia \
+  --enable-ad-only-auth \
+  --external-admin-principal-type User \
+  --external-admin-name admin@example.com \
+  --external-admin-sid "$USER_ID"
+
+az sql db create --resource-group rg-data --server sql-lab-12345 --name appdb \
+  --edition GeneralPurpose --family Gen5 --capacity 2 --compute-model Serverless \
+  --auto-pause-delay 60
+```
+
+A serverless SQL database pauses when idle, so you pay only for storage while paused.
+
+### Cosmos DB ideas
+
+- Pick a **partition key** with many different values so data and load spread evenly.
+- You pay for **request units (RU)**. Cost depends on how efficient your queries are.
+- Choose a **consistency level** (strong to eventual) to balance accuracy and speed.
+
+## 12. Monitoring and logs
+
+```text
+   Sources                         Azure Monitor
+   VMs, apps, resources  ---->   +--------------------------+
+   Activity log                   |  Metrics   (numbers)     |---> Alerts ---> Action group
+   Resource logs                  |  Logs      (Log Analytics|         (email, SMS, webhook, runbook)
+   Application Insights           |             workspace)   |---> Workbooks / dashboards
+                                  +--------------------------+
+```
+
+| Item | Meaning |
+|---|---|
+| Metrics | numbers over time (CPU, requests, latency) |
+| **Log Analytics workspace** | store you query with KQL |
+| **Activity log** | who did what to a resource (control plane audit, kept for 90 days by default) |
+| Resource logs / diagnostic settings | detailed logs you must send to a workspace or storage |
+| Application Insights | app performance, traces, failures |
+| Alerts | metric, log or activity log rules |
+| Action group | who to notify and what to run |
+| Defender for Cloud | security posture and threat alerts |
+| Microsoft Sentinel | SIEM and SOAR |
+
+**Diagnostic settings are not on by default** for most resources. Turn them on and send them to a Log Analytics workspace, and keep long-term audit logs in storage if rules require it.
+
+```bash
+az monitor log-analytics workspace create --resource-group rg-mon --workspace-name law-lab
+az monitor action-group create --resource-group rg-mon --name ag-ops \
+  --short-name ops --action email admin admin@example.com
+
+VM_ID=$(az vm show --resource-group rg-vm --name vm-web --query id --output tsv)
+az monitor metrics alert create --resource-group rg-mon --name vm-cpu-high \
+  --scopes "$VM_ID" \
+  --condition "avg Percentage CPU > 80" \
+  --window-size 5m --evaluation-frequency 1m \
+  --action ag-ops
+
+az monitor activity-log list --offset 1d --query "[?contains(operationName.value, 'delete')].{who:caller, what:operationName.value}" --output table
+```
+
+### KQL (Kusto Query Language)
+
+```text
 AzureActivity
-| where TimeGenerated > ago(24h)
-| summarize EventCount = count() by OperationNameValue
-| sort by EventCount desc
+| where TimeGenerated > ago(1d)
+| where OperationNameValue endswith "DELETE"
+| project TimeGenerated, Caller, OperationNameValue, ResourceGroup
+| order by TimeGenerated desc
 ```
 
-### 13.3 Application Insights
+```text
+Heartbeat
+| summarize LastSeen = max(TimeGenerated) by Computer
+| where LastSeen < ago(15m)
+```
 
-Understand:
+The first query shows who deleted things in the last day. The second finds machines that stopped reporting.
 
-- Requests and dependencies.
-- Exceptions.
-- Traces and custom events.
-- Availability tests.
-- Application maps.
-- Distributed tracing.
-- Sampling and ingestion cost.
+## 13. Scale sets and scaling
 
-### 13.4 What to monitor
+A **Virtual Machine Scale Set (VMSS)** runs many identical VMs and adds or removes them automatically.
 
-**Compute**
-- VM availability and CPU.
-- Memory and disk through appropriate agents or telemetry.
-- VM health and boot diagnostics.
-- Scale set instance health.
+```text
+  Image + config
+       |
+  Scale set: min 2  default 2  max 8, spread over zones 1, 2, 3
+       |
+  Rule: "add 1 VM when average CPU > 70% for 10 minutes"
+       |
+  Load Balancer or Application Gateway sends traffic, bad instances are replaced
+```
 
-**Networking**
-- VPN and ExpressRoute health.
-- Load balancer health probes.
-- Application Gateway and Front Door metrics.
-- Firewall logs.
-- DNS resolution and latency.
+| Approach | Notes |
+|---|---|
+| Autoscale rules | based on metrics or a schedule |
+| Flexible orchestration | the current recommended mode for new scale sets |
+| Rolling upgrades | update a few instances at a time |
+| Automatic instance repair | replace unhealthy instances |
 
-**Storage and databases**
-- Capacity and transactions.
-- Availability and throttling.
-- Database connections and performance.
-- Backup status and restore readiness.
+Design servers to be **stateless**: keep files in Blob, sessions in Redis and data in a database, so any instance can be replaced at any moment.
 
-**Applications**
-- Request rate.
-- Error rate.
-- Latency.
-- Dependency failures.
-- Saturation and queue depth.
+```bash
+az monitor autoscale create --resource-group rg-vm --resource vmss-web \
+  --resource-type Microsoft.Compute/virtualMachineScaleSets \
+  --name autoscale-web --min-count 2 --max-count 8 --count 2
+az monitor autoscale rule create --resource-group rg-vm --autoscale-name autoscale-web \
+  --condition "Percentage CPU > 70 avg 10m" --scale out 1
+az monitor autoscale rule create --resource-group rg-vm --autoscale-name autoscale-web \
+  --condition "Percentage CPU < 30 avg 10m" --scale in 1
+```
 
-## 14. Automation and configuration management
+App Service and Container Apps also autoscale, usually with less to manage.
 
-### 14.1 Azure Automation
+## 14. Infrastructure as Code (Bicep)
 
-Learn:
+Describe your infrastructure in files, keep them in Git, and let Azure build it the same way every time.
 
-- Automation accounts.
-- Runbooks.
-- PowerShell and Python runbooks.
-- Managed identities.
-- Schedules.
-- Webhooks and event integration.
-- Update management capabilities and current alternatives.
+```text
+  Bicep file in Git ---> review ---> what-if preview ---> deploy ---> real resources
+         ^                                                        |
+         +------------------ change and redeploy -----------------+
+```
 
-### 14.2 Azure Functions and Logic Apps
+| Tool | Notes |
+|---|---|
+| **Bicep** | Microsoft's own readable language. Compiles to ARM templates. No separate state file |
+| ARM templates | the JSON format Azure understands underneath |
+| Terraform / OpenTofu | multi-cloud, state file kept by you (often in a storage account) |
+| Template specs and deployment stacks | reuse and manage groups of resources |
 
-Use Functions for code-driven event processing and Logic Apps for workflow orchestration and connector-based integration.
-
-### 14.3 Azure Arc
-
-Understand how Azure Arc extends Azure management capabilities to supported servers, Kubernetes clusters and other environments outside Azure.
-
-### 14.4 Configuration management
-
-Apply tools such as:
-
-- Ansible.
-- PowerShell DSC where applicable.
-- Azure VM extensions.
-- Azure Policy.
-- Terraform and Bicep.
-- Git-based configuration workflows.
-
-## 15. Infrastructure as Code with Bicep and Terraform
-
-### 15.1 Bicep
-
-Learn:
-
-- Resource declarations.
-- Parameters and variables.
-- Outputs.
-- Modules.
-- Resource dependencies.
-- Conditions and loops.
-- Scope and deployment modes.
-- What-if operations.
-- Template specifications where applicable.
-
-Example:
+Bicep is **declarative**: you say what you want and Azure works out how.
 
 ```bicep
-param location string = resourceGroup().location
+@description('Storage account name (3-24 lowercase letters and digits)')
 param storageName string
+
+param location string = resourceGroup().location
+
+@allowed([
+  'Standard_LRS'
+  'Standard_GRS'
+  'Standard_ZRS'
+])
+param skuName string = 'Standard_LRS'
 
 resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
   name: storageName
   location: location
   sku: {
-    name: 'Standard_LRS'
+    name: skuName
   }
   kind: 'StorageV2'
   properties: {
-    supportsHttpsTrafficOnly: true
+    allowBlobPublicAccess: false
     minimumTlsVersion: 'TLS1_2'
+    supportsHttpsTrafficOnly: true
+  }
+  tags: {
+    Environment: 'lab'
+  }
+}
+
+output storageId string = storage.id
+```
+
+```bash
+az bicep install
+az bicep build --file main.bicep                        # compile to ARM JSON
+az deployment group what-if --resource-group rg-lab \
+  --template-file main.bicep --parameters storageName=stlabdemo12345
+az deployment group create  --resource-group rg-lab \
+  --template-file main.bicep --parameters storageName=stlabdemo12345
+```
+
+Use **what-if** before every deployment. Keep **modules** small and reusable, and check API versions in the Azure reference, because they change.
+
+### Level 3 practice
+
+1. Which App Service feature lets you test a new version and then swap it in?
+2. Why turn on diagnostic settings?
+3. Which pause setting reduces SQL cost for a quiet development database?
+4. What command previews a Bicep deployment?
+
+<details>
+<summary>Show answers</summary>
+
+1. Deployment slots (a staging slot swapped with production).
+2. Most resources do not send detailed logs anywhere until you enable it, so you could not investigate problems or audit access.
+3. Serverless compute with an auto-pause delay.
+4. `az deployment group what-if`.
+
+</details>
+
+---
+
+# Level 4: Advanced
+
+## 15. Governance
+
+Governance means setting rules so that many teams can work safely and consistently.
+
+```text
+  Tenant Root Management Group
+  ├── mg-platform     (identity, connectivity, management subscriptions)
+  ├── mg-landing-zones
+  │     ├── mg-prod   (policy: strict, allowed regions, required tags)
+  │     └── mg-dev    (policy: relaxed, budgets)
+  └── mg-sandbox      (learning, auto-cleanup)
+```
+
+| Tool | Purpose |
+|---|---|
+| **Management groups** | apply policy and RBAC to many subscriptions |
+| **Azure Policy** | rules and checks on resources (audit, deny, modify, deploy if missing) |
+| Initiatives | groups of policies |
+| **Resource locks** | `CanNotDelete` or `ReadOnly` to prevent accidents |
+| Tags | owner, cost centre, environment |
+| Cost Management | budgets and cost reports |
+| Azure Resource Graph | fast queries across all subscriptions |
+| Azure landing zones | Microsoft's reference design for a well-governed environment |
+
+### Azure Policy
+
+```text
+  Request to create a resource ---> Policy evaluates ---> Allow / Audit / Deny / Modify
+```
+
+| Effect | Meaning |
+|---|---|
+| Audit | allow, but report as non-compliant |
+| Deny | block the request |
+| Modify | add or fix settings, for example add a tag |
+| DeployIfNotExists | create a missing related resource, for example diagnostic settings |
+
+A custom policy that denies resources without an `Owner` tag:
+
+```json
+{
+  "mode": "Indexed",
+  "policyRule": {
+    "if": {
+      "field": "tags['Owner']",
+      "exists": "false"
+    },
+    "then": {
+      "effect": "deny"
+    }
   }
 }
 ```
 
-Validate the API version and supported properties against current resource-provider documentation.
-
-### 15.2 Terraform with Azure
-
-Learn:
-
-- AzureRM provider.
-- Authentication and workload identity.
-- Resource groups.
-- VNets and subnets.
-- NSGs and route tables.
-- VMs and managed disks.
-- Storage accounts.
-- Key Vault.
-- Azure Database services.
-- AKS.
-- Modules and remote state.
-- State locking and access controls.
-- Plan review and controlled apply.
-- Import and drift management.
-
-### 15.3 IaC delivery workflow
-
-1. Store configuration in Git.
-2. Run formatting and validation.
-3. Run static security checks.
-4. Generate and review a plan or what-if result.
-5. Require approval for production changes.
-6. Apply using a controlled identity.
-7. Verify deployed resources and monitor drift.
-
-## 16. CI/CD and deployment
-
-Understand Azure DevOps and GitHub-based delivery options.
-
-### 16.1 Azure DevOps
-
-Learn:
-
-- Organizations and projects.
-- Repositories.
-- Azure Pipelines.
-- YAML pipelines.
-- Variable groups and secure files.
-- Service connections and workload identity.
-- Environments and approvals.
-- Artifacts.
-- Deployment strategies.
-- Azure Boards and work tracking.
-
-### 16.2 GitHub Actions with Azure
-
-Learn:
-
-- Workflow triggers and jobs.
-- Azure login using OIDC federation.
-- Deployment identities and permissions.
-- Build and test.
-- Container build and ACR push.
-- Deploy to App Service, AKS or VMs.
-- Environments and approval gates.
-
-### 16.3 Deployment strategies
-
-Understand:
-
-- Rolling deployments.
-- Blue-green deployments.
-- Canary releases.
-- Deployment slots.
-- Health checks and rollback.
-- Database migration coordination.
-
-## 17. Backup, disaster recovery and business continuity
-
-### 17.1 Azure Backup
-
-Learn:
-
-- Recovery Services vaults.
-- Backup vaults.
-- Backup policies.
-- Protected workloads.
-- Retention.
-- Soft delete and security features.
-- Cross-region restore where supported.
-- Restore testing and reporting.
-
-### 17.2 Azure Site Recovery
-
-Understand:
-
-- Replication.
-- Recovery plans.
-- Failover and test failover.
-- Failback.
-- Replication health.
-- Recovery point and recovery time objectives.
-
-### 17.3 Service-level recovery
-
-Plan and test recovery for:
-
-- Azure VMs and managed disks.
-- Azure Files and Blob Storage.
-- PostgreSQL, MySQL and Azure SQL.
-- AKS configuration and persistent application data.
-- Key Vault and identity dependencies.
-- DNS, routing and network security.
-- Application configuration and secrets.
-
-A backup is not proven until a restore has been completed and the application has been validated.
-
-## 18. Cost management and optimization
-
-Learn:
-
-- Azure Pricing Calculator.
-- Cost Management + Billing.
-- Budgets and alerts.
-- Cost analysis.
-- Exports.
-- Tags and cost allocation.
-- Azure Advisor.
-- Reservations.
-- Azure savings plans for compute.
-- Spot Virtual Machines.
-- VM and database rightsizing.
-- Storage lifecycle and redundancy costs.
-- Network egress and service costs.
-
-Operational practices:
-
-- Tag resources with owner, application, environment and cost centre.
-- Remove unused disks, public IPs and other idle resources.
-- Right-size compute and databases.
-- Review storage redundancy and access tiers.
-- Monitor network egress and managed-service consumption.
-- Set budgets and review cost anomalies.
-- Estimate costs before deploying.
-
-## 19. Azure Well-Architected Framework
-
-Learn the five pillars:
-
-1. Reliability.
-2. Security.
-3. Cost Optimization.
-4. Operational Excellence.
-5. Performance Efficiency.
-
-Use the framework to assess workload design, operational readiness, resilience and cost. Apply recommendations according to workload requirements and business priorities.
-
-## 20. Production architecture patterns
-
-### 20.1 Highly available web application
-
-Typical building blocks:
-
-- Azure DNS.
-- Azure Front Door and WAF where appropriate.
-- Application Gateway or another suitable ingress layer.
-- App Service, VM Scale Sets, Container Apps or AKS.
-- Private application subnets.
-- Azure Database for PostgreSQL, Azure SQL or another suitable database.
-- Blob Storage.
-- Key Vault and managed identities.
-- Azure Monitor and Application Insights.
-- Azure Backup and a tested recovery design.
-
-### 20.2 Hub-and-spoke enterprise network
-
-Typical building blocks:
-
-- Central hub VNet.
-- Spoke VNets for applications and environments.
-- Azure Firewall or network virtual appliances.
-- VPN Gateway or ExpressRoute.
-- Private DNS and DNS forwarding.
-- Centralized monitoring.
-- Network segmentation and controlled routing.
-
-### 20.3 Hybrid infrastructure
-
-Typical building blocks:
-
-- On-premises network.
-- ExpressRoute or VPN.
-- Hub VNet and spoke VNets.
-- Hybrid DNS.
-- Entra identity integration.
-- Azure Arc for supported external resources.
-- Centralized logging and security.
-
-## 21. Troubleshooting Azure services
-
-### 21.1 VM connection failure
-
-Check:
-
-- VM power and provisioning state.
-- Boot diagnostics and serial console.
-- NSG effective rules.
-- Route table and next hop.
-- Public/private IP and access path.
-- Guest OS firewall.
-- SSH/RDP service status.
-- Azure Bastion or VPN connectivity.
-- VM agent and extension status.
-
-### 21.2 VM cannot reach the internet
-
-Check:
-
-- Subnet route table.
-- NAT Gateway or approved outbound path.
-- NSG outbound rules.
-- Azure Firewall or network appliance policy.
-- DNS configuration.
-- Guest OS routing and firewall.
-- Current platform requirements for outbound connectivity.
-
-Do not assume every subnet or VM automatically has the same outbound internet behavior. Verify the actual network design and current Azure defaults.
-
-### 21.3 Storage access denied
-
-Check:
-
-- Correct tenant and subscription.
-- Storage account network rules.
-- Private endpoint and DNS resolution.
-- Data-plane RBAC role.
-- SAS permissions and expiry.
-- Account key or identity configuration.
-- Firewall and routing.
-- Encryption and customer-managed key permissions.
-
-### 21.4 Database connectivity failure
-
-Check:
-
-- Database server state.
-- Endpoint and port.
-- Firewall and private networking.
-- Private DNS.
-- Authentication and database roles.
-- TLS requirements.
-- Connection limits.
-- Database logs and metrics.
-
-### 21.5 AKS workload failure
-
-Check:
-
-- Node pool health.
-- Pod events and logs.
-- Image pull and registry permissions.
-- Azure CNI IP capacity.
-- Service and ingress configuration.
-- Network policy.
-- Storage CSI events.
-- Workload identity and RBAC.
-- Cluster and add-on version compatibility.
-
-### 21.6 RBAC authorization failure
-
-Check:
-
-- Correct tenant and subscription context.
-- Principal identity.
-- Role assignment scope.
-- Management-plane versus data-plane permissions.
-- Inherited assignments.
-- Deny assignments and policy restrictions.
-- Token refresh and propagation delay.
-
-## 22. Azure administration runbooks
-
-### Daily checks
-
-- Review Azure Service Health and Resource Health.
-- Review Azure Monitor alerts.
-- Check critical VM, database and AKS health.
-- Review security findings and identity alerts.
-- Check backup job status.
-- Review Activity Log for unexpected changes.
-- Check capacity and application availability.
-
-### Weekly checks
-
-- Review privileged role assignments and PIM activity.
-- Check patch compliance.
-- Review public endpoints and network rules.
-- Review database and storage capacity.
-- Check backup retention and restore readiness.
-- Review cost trends and anomalies.
-- Investigate recurring alerts.
-
-### Monthly or scheduled checks
-
-- Test backup restoration and disaster recovery.
-- Review subscriptions, management groups and policy compliance.
-- Review service quotas and capacity forecasts.
-- Plan platform and Kubernetes upgrades.
-- Review identity access and application credentials.
-- Reassess architecture against the Well-Architected Framework.
-
-## 23. Hands-on Azure labs and projects
-
-Use a sandbox subscription with budgets and alerts. Remove billable resources after each lab.
-
-1. **Identity security:** Configure Entra users, groups, MFA and scoped Azure RBAC assignments.
-2. **Governance:** Create management groups, subscriptions or a lab hierarchy, tags, locks and Azure Policy assignments.
-3. **VNet design:** Build a VNet with public-facing and private workload subnets, NSGs and route tables.
-4. **Linux VM administration:** Deploy a Linux VM, secure access, patch it and monitor it.
-5. **Hybrid connectivity design:** Build and document a hub-and-spoke network with a simulated or lab VPN design.
-6. **Storage security:** Create a storage account, configure Blob access, private networking, lifecycle and recovery settings.
-7. **Load balancing:** Deploy a web application behind an Application Gateway or Load Balancer and validate health probes.
-8. **Managed database:** Deploy a test PostgreSQL or MySQL service with private access, backup and monitoring.
-9. **Key Vault integration:** Use a managed identity to access a secret without embedding credentials in the application.
-10. **Monitoring:** Configure Azure Monitor, Log Analytics, KQL queries and actionable alerts.
-11. **Infrastructure as Code:** Deploy a VNet and compute environment using Bicep or Terraform.
-12. **Container registry and AKS:** Push an image to ACR and deploy a test workload to AKS.
-13. **CI/CD:** Build and deploy an application using Azure Pipelines or GitHub Actions with federated authentication.
-14. **Backup and recovery:** Back up a test VM or database and perform a restore exercise.
-15. **Cost optimization:** Tag resources, create a budget and identify idle or oversized resources.
-
-## 24. What to master first
-
-### Must learn
-
-- Azure global infrastructure and resource hierarchy.
-- Azure portal, CLI and PowerShell basics.
-- Microsoft Entra ID and identity fundamentals.
-- Azure RBAC and least privilege.
-- VNet, subnets, NSGs, routes and DNS.
-- Linux and Windows VM administration.
-- Managed disks and Blob Storage.
-- Load Balancer and Application Gateway fundamentals.
-- Azure Monitor, Activity Log and Log Analytics.
-- Backup, restore and cost management.
-
-### Next-level cloud engineering
-
-- Private Link and hybrid networking.
-- Azure Firewall and network security.
-- PostgreSQL, MySQL and Azure SQL services.
-- Key Vault and managed identities.
-- Azure Policy and management groups.
-- Terraform and Bicep.
-- ACR, AKS and Container Apps.
-- Azure DevOps and GitHub Actions.
-- Defender for Cloud and Microsoft Sentinel.
-- Site Recovery and enterprise disaster recovery.
-
-### Suggested learning sequence
-
-1. Azure fundamentals and resource hierarchy.
-2. Entra ID, authentication and Azure RBAC.
-3. Azure CLI and PowerShell.
-4. VNet, NSG, routing and DNS.
-5. Linux/Windows VMs and compute.
-6. Storage and backup.
-7. Load balancing and application delivery.
-8. Managed databases.
-9. Monitoring and security.
-10. Terraform or Bicep.
-11. Containers and AKS.
-12. CI/CD, governance and disaster recovery.
-
-## 25. Official Microsoft documentation
-
-- [Microsoft Learn](https://learn.microsoft.com/)
-- [Azure Documentation](https://learn.microsoft.com/azure/)
-- [Azure Architecture Center](https://learn.microsoft.com/azure/architecture/)
-- [Azure CLI Documentation](https://learn.microsoft.com/cli/azure/)
-- [Azure PowerShell Documentation](https://learn.microsoft.com/powershell/azure/)
-- [Microsoft Entra Documentation](https://learn.microsoft.com/entra/)
-- [Azure RBAC Documentation](https://learn.microsoft.com/azure/role-based-access-control/)
-- [Azure Virtual Network Documentation](https://learn.microsoft.com/azure/virtual-network/)
-- [Azure Virtual Machines Documentation](https://learn.microsoft.com/azure/virtual-machines/)
-- [Azure Storage Documentation](https://learn.microsoft.com/azure/storage/)
-- [Azure Database for PostgreSQL](https://learn.microsoft.com/azure/postgresql/)
-- [Azure Kubernetes Service](https://learn.microsoft.com/azure/aks/)
-- [Azure Monitor](https://learn.microsoft.com/azure/azure-monitor/)
-- [Azure Well-Architected Framework](https://learn.microsoft.com/azure/well-architected/)
+```bash
+az policy definition create --name require-owner-tag \
+  --rules policy.json --mode Indexed --display-name "Require Owner tag"
+az policy assignment create --name require-owner-tag \
+  --policy require-owner-tag \
+  --scope "/subscriptions/$SUB/resourceGroups/rg-lab"
+az policy state list --resource-group rg-lab --query "[?complianceState=='NonCompliant'].resourceId" --output tsv
+
+az lock create --name no-delete --lock-type CanNotDelete --resource-group rg-lab
+az account management-group create --name mg-prod
+az graph query -q "Resources | summarize count() by type | order by count_ desc"
+```
+
+**Policy does not grant access.** RBAC says who can act. Policy says what is allowed to exist. Start new policies in **audit** mode, review the results, and only then switch to deny.
+
+## 16. Security
+
+| Service | Job |
+|---|---|
+| **Key Vault** | keep secrets, keys and certificates, with audit logs |
+| **Defender for Cloud** | posture score, recommendations, threat protection |
+| **Conditional Access** | require MFA, device compliance, location rules |
+| **PIM** | just-in-time, approved, time-limited admin roles |
+| Private Link | keep traffic off the public internet |
+| Azure Firewall | central filtering for networks |
+| WAF (Front Door, App Gateway) | block common web attacks |
+| DDoS Protection | extra protection for public IPs |
+| Microsoft Sentinel | collect logs, detect and respond |
+
+```text
+  Identity   --> Entra ID, MFA, Conditional Access, PIM, managed identities
+  Network    --> NSGs, Private Link, firewall, WAF, no public IPs by default
+  Data       --> encryption at rest and in transit, Key Vault, soft delete, backups
+  Detect     --> Defender for Cloud, Sentinel, Activity and resource logs
+```
+
+```bash
+az keyvault create --resource-group rg-sec --name kv-lab-$RANDOM --location centralindia \
+  --enable-rbac-authorization true --enable-purge-protection true
+
+az role assignment create --assignee-object-id "$USER_ID" --assignee-principal-type User \
+  --role "Key Vault Secrets Officer" \
+  --scope "/subscriptions/$SUB/resourceGroups/rg-sec/providers/Microsoft.KeyVault/vaults/kv-lab-12345"
+
+az keyvault secret set --vault-name kv-lab-12345 --name db-password --value "change-me-now"
+az keyvault secret show --vault-name kv-lab-12345 --name db-password --query value --output tsv
+```
+
+Give an application the **Key Vault Secrets User** role through its **managed identity**, and read secrets at run time:
+
+```python
+from azure.identity import DefaultAzureCredential
+from azure.keyvault.secrets import SecretClient
+
+client = SecretClient(
+    vault_url="https://kv-lab-12345.vault.azure.net",
+    credential=DefaultAzureCredential(),
+)
+print(client.get_secret("db-password").name)
+```
+
+**Security habits:** MFA for everyone, PIM for admin roles, managed identities instead of secrets, Key Vault with soft delete and purge protection, Defender for Cloud turned on, no public IP unless needed, private endpoints for data services, and logs sent to one workspace.
+
+## 17. Containers
+
+| Service | Use |
+|---|---|
+| **Azure Container Registry (ACR)** | store and scan container images |
+| **Container Apps** | simplest way to run containers and microservices, scale to zero |
+| **AKS** | managed Kubernetes |
+| Container Instances | run a single container quickly |
+| App Service for containers | run one web container on App Service |
+
+```text
+  Code --> Docker image --> ACR --> AKS cluster / Container Apps
+                                         |
+                      Ingress / Front Door <--- pods in private subnets (zones 1, 2, 3)
+```
+
+```bash
+az acr create --resource-group rg-app --name acrlab$RANDOM --sku Basic
+az acr build --registry acrlab12345 --image myapp:v1 .          # build in the cloud
+
+az aks create --resource-group rg-app --name aks-lab \
+  --node-count 2 --enable-managed-identity --generate-ssh-keys \
+  --attach-acr acrlab12345 --zones 1 2 3
+az aks get-credentials --resource-group rg-app --name aks-lab
+kubectl get nodes
+```
+
+AKS terms: the **control plane** is run by Azure, **node pools** are the VMs that run your pods. Use **Entra workload identity** so pods use Azure services without secrets. Choose Container Apps when you do not need Kubernetes features, and AKS when you do.
+
+## 18. CI/CD
+
+```text
+  Git push --> Build and test --> Build image / package --> Deploy to dev --> approval --> prod
+               (Actions / Pipelines)  (to ACR or storage)    (slots, AKS, Bicep)
+```
+
+| Tool | Notes |
+|---|---|
+| GitHub Actions | popular, works well with Azure |
+| Azure DevOps Pipelines | boards, repos, pipelines and artifacts in one service |
+| Bicep / Terraform | deploy the infrastructure itself |
+| **Workload identity federation (OIDC)** | the pipeline signs in with no stored secret |
+
+A GitHub Actions workflow that signs in with OIDC (no password stored):
+
+```yaml
+name: deploy
+on:
+  push:
+    branches: [main]
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Preview and deploy
+        run: |
+          az deployment group what-if --resource-group rg-lab --template-file main.bicep
+          az deployment group create  --resource-group rg-lab --template-file main.bicep
+```
+
+Deployment methods: **rolling**, **blue/green** (slots), **canary** (a small share first). Always keep a quick way to roll back.
+
+## 19. Backup and disaster recovery
+
+Two numbers define your plan:
+
+- **RPO**: how much data you can afford to lose, measured in time.
+- **RTO**: how long you can be down.
+
+```text
+  cheaper, slower recovery                                costlier, fastest recovery
+  Backup & restore --> Pilot light --> Warm standby --> Active/active (multi-region)
+```
+
+| Service | Job |
+|---|---|
+| **Azure Backup** | back up VMs, disks, SQL in VMs, Files, Blobs, databases into a vault |
+| Recovery Services vault / Backup vault | where backups are stored |
+| **Azure Site Recovery** | replicate VMs to another region for failover |
+| Soft delete, immutability | protect backups from deletion by attackers or mistakes |
+| Geo-redundant storage, failover groups | data copies in another region |
+
+```bash
+az backup vault create --resource-group rg-bkp --name rsv-lab --location centralindia
+az backup protection enable-for-vm --resource-group rg-bkp --vault-name rsv-lab \
+  --vm "$VM_ID" --policy-name DefaultPolicy
+az backup job list --resource-group rg-bkp --vault-name rsv-lab --output table
+```
+
+**A backup you have never restored is not a backup.** Test restores regularly, write a runbook, keep backups in a separate subscription or vault with immutability, and rehearse a regional failover.
+
+### Level 4 practice
+
+1. What is the difference between Azure Policy and RBAC?
+2. Why start a new policy in audit mode?
+3. How can a pipeline sign in to Azure without a stored secret?
+4. A company can lose at most 15 minutes of data and be down at most 4 hours. Which numbers are these?
+
+<details>
+<summary>Show answers</summary>
+
+1. RBAC controls who can do what. Policy controls what resources are allowed to exist and how they are configured.
+2. You can see what would break before blocking anything.
+3. Workload identity federation (OIDC) with a federated credential on an app registration or managed identity.
+4. RPO 15 minutes and RTO 4 hours.
+
+</details>
 
 ---
 
-**Administration principle:** secure identities first, govern subscriptions consistently, design networks deliberately, automate infrastructure, monitor critical workloads and test recovery before depending on it.
+# Level 5: Expert
+
+## 20. The Azure Well-Architected Framework
+
+Microsoft describes good design in five pillars.
+
+| Pillar | Key question |
+|---|---|
+| Reliability | does it keep working and recover from failure? |
+| Security | is data, identity and access protected? |
+| Cost Optimization | do we pay only for value? |
+| Operational Excellence | can we deploy, watch and improve it safely? |
+| Performance Efficiency | does it scale and perform for demand? |
+
+Use **Azure Advisor** for recommendations in all five areas, and the **Azure Well-Architected Review** to assess a workload.
+
+### Design principles
+
+- **Design for failure.** Use zones and tested failover.
+- **Loosely couple** with queues and events.
+- **Automate** with Bicep or Terraform and pipelines.
+- **Secure by default:** private networking, least privilege, managed identities.
+- **Measure first, then tune.**
+
+## 21. Cost control (FinOps)
+
+```text
+   Visibility --> Allocation --> Optimization --> Governance --> repeat
+   see spend      by tag/team     right-size       budgets, policy
+```
+
+| Tool | Use |
+|---|---|
+| Cost Management | analyse and forecast spend, set **budgets** |
+| Cost alerts and anomaly alerts | warn about unusual spend |
+| **Advisor** | right-sizing and idle resource recommendations |
+| Tags and management groups | divide the bill by team or project |
+| Azure Pricing Calculator | estimate before building |
+
+### Where money usually leaks
+
+| Leak | Fix |
+|---|---|
+| VMs stopped but not **deallocated** | deallocate, or use auto-shutdown |
+| oversized VMs and databases | right-size using Advisor and metrics |
+| unattached disks, old snapshots, unused public IPs | find and delete them |
+| steady workloads on pay as you go | Reservations or Savings plans |
+| Windows or SQL licences you already own | **Azure Hybrid Benefit** |
+| dev and test running all night | schedules, Dev/Test pricing, serverless tiers |
+| data leaving Azure or crossing regions | cache with Front Door, keep traffic in one region |
+| hot storage for old data | lifecycle rules to Cool, Cold, Archive |
+| log ingestion growing without limit | set retention, use basic logs tiers, filter noisy sources |
+
+```bash
+az advisor recommendation list --category Cost --output table
+az disk list --query "[?managedBy==null].{name:name, rg:resourceGroup, sizeGb:diskSizeGb}" --output table
+az network public-ip list --query "[?ipConfiguration==null].{name:name, rg:resourceGroup}" --output table
+```
+
+Reservations and savings plans are commitments. Study steady usage for several weeks first, and commit to a safe base, not your peak.
+
+## 22. Hybrid and private networking
+
+```text
+  On-premises network
+       |   Site-to-Site VPN (encrypted over the internet)
+       |   ExpressRoute (private connection through a provider)
+       v
+  VPN Gateway / ExpressRoute Gateway  or  Virtual WAN hub
+       |
+  Hub VNet (firewall, DNS, shared services)
+       |---- peering ----> Spoke VNet: production
+       |---- peering ----> Spoke VNet: development
+```
+
+| Tool | Use |
+|---|---|
+| VPN Gateway | quick encrypted link over the internet |
+| **ExpressRoute** | private, steadier connection |
+| VNet peering | connect VNets (not transitive, ranges must not overlap) |
+| **Hub-and-spoke** | a central hub VNet shares firewall, DNS and gateways with spokes |
+| **Virtual WAN** | managed global hub for many branches and VNets |
+| Private Link / private endpoints | private access to PaaS services |
+| Private DNS zones, DNS Private Resolver | name resolution across Azure and on-premises |
+| Azure Firewall | central filtering and logging |
+| Azure Arc | manage servers and Kubernetes outside Azure from Azure |
+
+Plan IP ranges for the whole company **before** you build, because overlapping ranges are very hard to fix later. Many security teams require private endpoints for storage, databases and Key Vault.
+
+## 23. Automation and operations
+
+| Tool | Use |
+|---|---|
+| Azure Automation | runbooks, update schedules |
+| **Azure Update Manager** | patch VMs and Arc servers |
+| Azure Functions / Logic Apps | glue and event-driven fixes |
+| Event Grid | react to resource events |
+| Run Command | run a script on a VM without opening ports |
+| Azure Resource Graph | find resources across all subscriptions in seconds |
+| Azure Service Health | notices about Azure incidents and planned maintenance |
+| Alerts + action groups | notify and trigger automatic fixes |
+
+```text
+  "A VM was deallocated"  --->  Event Grid  --->  Function / Logic App  --->  notify a channel
+```
+
+### Automate with the SDK
+
+```python
+from azure.identity import DefaultAzureCredential
+from azure.mgmt.compute import ComputeManagementClient
+
+SUBSCRIPTION_ID = "00000000-0000-0000-0000-000000000000"
+compute = ComputeManagementClient(DefaultAzureCredential(), SUBSCRIPTION_ID)
+
+def deallocate_dev_vms():
+    names = []
+    for vm in compute.virtual_machines.list_all():
+        if (vm.tags or {}).get("Environment") == "dev":
+            group = vm.id.split("/")[4]
+            compute.virtual_machines.begin_deallocate(group, vm.name)
+            names.append(vm.name)
+    return names
+
+if __name__ == "__main__":
+    print("Deallocating:", deallocate_dev_vms())
+```
+
+Test automation in a sandbox subscription first, and add logging and retries.
+
+### Incident habits
+
+1. Detect (alert), 2. Triage (impact), 3. Contain, 4. Fix, 5. Write a blameless review, 6. Improve the runbook and alerts.
+
+### Quotas
+
+Each subscription has limits per region (for example VM cores). Check usage before large launches and ask for increases early:
+
+```bash
+az vm list-usage --location centralindia --output table
+```
+
+## 24. Real architectures and projects
+
+### Architecture A: highly available web application
+
+```text
+  Users --> Front Door (+WAF) --> Application Gateway or App Service (zone-redundant)
+                                         |
+                        +----------------+----------------+
+                    Zone 1 apps                      Zone 2 apps
+                         \                               /
+                          +-- Azure SQL (zone redundant) -+
+                          +-- Redis, Blob storage --------+  via private endpoints
+  Logs: Log Analytics.  Secrets: Key Vault.  Identity: managed identities.
+```
+
+### Architecture B: serverless API
+
+```text
+  Client --> Front Door --> API Management --> Functions --> Cosmos DB
+                                                  |
+                                   Service Bus queue --> Functions (background jobs)
+```
+
+### Architecture C: landing zone with hub and spoke
+
+```text
+  Platform: identity | connectivity (hub VNet, firewall, VPN/ExpressRoute) | management (logs, policy)
+  Landing zones: prod subscription(s) | dev subscription(s) -- each a spoke peered to the hub
+  Guardrails: Azure Policy at management group level, RBAC by group, budgets per subscription
+```
+
+### Practice projects
+
+| Level | Project | Skills |
+|---|---|---|
+| 1 | Set up a subscription with MFA, budget and a Reader group | Entra ID, RBAC, billing |
+| 2 | Static website on Blob storage with Front Door and HTTPS | storage, CDN, DNS |
+| 2 | Two-VM web tier behind a Load Balancer in a custom VNet | VMs, VNet, NSG |
+| 3 | Python web app on App Service with Azure SQL and Key Vault | PaaS, managed identity |
+| 3 | Same environment deployed with Bicep | IaC |
+| 4 | Pipeline to AKS or Container Apps with OIDC login | containers, CI/CD |
+| 4 | Management group structure with Policy and locks | governance |
+| 5 | Cross-region recovery drill with timed RTO | DR, Site Recovery |
+| 5 | Cost dashboard and auto-deallocate of dev VMs | FinOps, automation |
+
+### Lab: a private, protected storage account (end to end)
+
+```bash
+RG=rg-lab-storage
+az group create --name "$RG" --location centralindia
+SA=stlab$RANDOM$RANDOM
+az storage account create --name "$SA" --resource-group "$RG" --location centralindia \
+  --sku Standard_ZRS --kind StorageV2 \
+  --allow-blob-public-access false --min-tls-version TLS1_2 \
+  --allow-shared-key-access false
+az storage account blob-service-properties update --account-name "$SA" --resource-group "$RG" \
+  --enable-delete-retention true --delete-retention-days 14 \
+  --enable-versioning true
+az lock create --name keep --lock-type CanNotDelete --resource-group "$RG"
+# Clean up when finished: remove the lock, then delete the resource group
+az lock delete --name keep --resource-group "$RG"
+az group delete --name "$RG" --yes --no-wait
+```
+
+---
+
+# Common mistakes
+
+| Mistake | Better way |
+|---|---|
+| everyone is Owner of the subscription | least privilege, groups, PIM for admin roles |
+| only the OS "shutdown" a VM and still pay | use **Stopped (deallocated)** |
+| passwords and keys in code or Git | managed identities and Key Vault |
+| SSH or RDP open to the internet | Bastion, just-in-time access, private subnets |
+| storage account with public access and account keys | Entra authentication, disable public access and shared keys |
+| all resources in one resource group forever | group by lifecycle, one group per workload and environment |
+| no diagnostic settings | send logs to Log Analytics, set retention |
+| everything in one subscription | separate prod and dev, use management groups |
+| manual portal changes | Bicep or Terraform, with what-if or plan |
+| policy set to deny straight away | start with audit, then deny |
+| backups never restored | scheduled restore tests |
+| forgetting lab resources | delete the resource group, check Cost Management weekly |
+| untagged resources | require tags by policy |
+
+# Test yourself
+
+1. What is the order of Azure's management hierarchy?
+2. Difference between Contributor and Owner?
+3. Which VM state stops compute billing?
+4. What does an NSG priority of 100 mean compared with 200?
+5. When would you pick Application Gateway instead of Front Door?
+6. What is the difference between Azure Policy and RBAC?
+7. How do you let an app read a Key Vault secret without a password?
+8. What do RPO and RTO mean?
+
+<details>
+<summary>Show answers</summary>
+
+1. Tenant, management groups, subscriptions, resource groups, resources.
+2. Contributor can manage resources but cannot give access to others. Owner can also manage access.
+3. Stopped (deallocated).
+4. Priority 100 is checked before 200. The first matching rule applies.
+5. When you only need regional Layer 7 routing (for example inside one region or a private app). Front Door is for global entry and failover.
+6. RBAC says who can do what. Policy says what is allowed to exist.
+7. Give the app a managed identity and assign it Key Vault Secrets User on the vault.
+8. RPO is how much data you can lose. RTO is how long you can be down.
+
+</details>
+
+---
+
+# Quick reference (cheat sheet)
+
+## CLI patterns
+
+```bash
+az login                                        # sign in
+az account show                                 # current subscription
+az account set --subscription "NAME-OR-ID"
+az find "storage account"                       # example finder
+az vm --help                                    # help for a group
+az group list --output table
+az ... --query "[].name" --output tsv
+az ... --no-wait
+az ... --debug                                  # troubleshooting
+```
+
+## Most used commands
+
+| Task | Command |
+|---|---|
+| create resource group | `az group create -n NAME -l LOCATION` |
+| delete everything in a group | `az group delete -n NAME --yes` |
+| list VMs with state | `az vm list -d -o table` |
+| start / deallocate a VM | `az vm start` / `az vm deallocate -g RG -n VM` |
+| create storage account | `az storage account create -n NAME -g RG --sku Standard_LRS` |
+| upload a blob | `az storage blob upload --auth-mode login ...` |
+| list role assignments | `az role assignment list --scope SCOPE -o table` |
+| create a role assignment | `az role assignment create --assignee-object-id ID --role ROLE --scope SCOPE` |
+| show activity log | `az monitor activity-log list --offset 1d` |
+| preview a deployment | `az deployment group what-if -g RG -f main.bicep` |
+| deploy | `az deployment group create -g RG -f main.bicep` |
+| policy compliance | `az policy state list` |
+| cost advice | `az advisor recommendation list --category Cost` |
+| query all resources | `az graph query -q "Resources \| count"` |
+
+## Which service?
+
+| I need to... | Use |
+|---|---|
+| run a server | Virtual Machines |
+| host a web app or API | App Service |
+| run code on events | Functions |
+| run containers | Container Apps or AKS |
+| store files and objects | Blob Storage |
+| shared file share | Azure Files |
+| SQL database | Azure SQL, PostgreSQL or MySQL Flexible Server |
+| huge NoSQL data | Cosmos DB |
+| cache | Redis |
+| spread traffic in a region | Load Balancer or Application Gateway |
+| global web entry | Front Door |
+| DNS | Azure DNS |
+| messages | Service Bus, Event Grid, Event Hubs |
+| secrets and keys | Key Vault |
+| identity | Microsoft Entra ID |
+| watch and alert | Azure Monitor, Log Analytics |
+| rules and compliance | Azure Policy |
+| build environments | Bicep or Terraform |
+| backups and recovery | Azure Backup, Site Recovery |
+
+## Numbers worth knowing
+
+| Item | Value |
+|---|---|
+| Reserved addresses per subnet | 5 |
+| NSG rule priority range | 100 to 4096, lowest number first |
+| Storage account name | 3 to 24 lowercase letters and digits, globally unique |
+| Bastion subnet | named `AzureBastionSubnet`, size /26 or larger |
+| Common ports | SSH 22, HTTP 80, HTTPS 443, RDP 3389, SQL Server 1433, PostgreSQL 5432, MySQL 3306 |
+
+Quotas, limits and prices change. Check Microsoft Learn and the pricing calculator.
+
+# AWS to Azure map
+
+| AWS | Azure |
+|---|---|
+| Account / Organizations | Subscription / Management groups |
+| IAM, Identity Center | Microsoft Entra ID, Azure RBAC |
+| EC2 | Virtual Machines |
+| Auto Scaling group | Virtual Machine Scale Sets |
+| S3 | Blob Storage |
+| EBS / EFS | Managed Disks / Azure Files |
+| VPC / Security group | Virtual Network / NSG |
+| ALB / NLB | Application Gateway / Load Balancer |
+| CloudFront | Front Door, CDN |
+| Route 53 | Azure DNS, Traffic Manager |
+| Lambda | Functions |
+| ECS/EKS/Fargate | Container Apps/AKS/Container Apps or ACI |
+| RDS / DynamoDB | Azure SQL, PostgreSQL, MySQL / Cosmos DB |
+| CloudWatch / CloudTrail | Azure Monitor / Activity log |
+| CloudFormation | Bicep / ARM templates |
+| KMS / Secrets Manager | Key Vault |
+| SCP | Azure Policy and management groups (different mechanism) |
+| AWS Backup | Azure Backup |
+
+The match is rough. Services behave differently, so read the docs for each.
+
+# Glossary
+
+| Word | Meaning |
+|---|---|
+| ARM | Azure Resource Manager, the layer that creates and manages resources |
+| Bicep | Microsoft's language for describing Azure resources |
+| Entra ID | Microsoft's cloud identity service |
+| KQL | query language for Azure Monitor logs |
+| Managed identity | automatic identity for an Azure resource |
+| NSG | network security group, a firewall rule set |
+| PIM | Privileged Identity Management, time-limited admin roles |
+| RBAC | role-based access control for Azure resources |
+| Resource group | folder that holds related resources |
+| RPO / RTO | acceptable data loss / acceptable downtime |
+| Subscription | billing and limits boundary |
+| VNet | your private network in Azure |
+
+# Next steps
+
+- Documentation and free courses: [Microsoft Learn](https://learn.microsoft.com/azure/)
+- Design guidance: [Azure Well-Architected Framework](https://learn.microsoft.com/azure/well-architected/)
+- Landing zone guidance: [Cloud Adoption Framework](https://learn.microsoft.com/azure/cloud-adoption-framework/)
+- Prices: [Azure Pricing Calculator](https://azure.microsoft.com/pricing/calculator/)
+- Certifications to consider: AZ-900 (fundamentals), AZ-104 (Azure Administrator), then AZ-305, AZ-500 and AZ-400. Check the current exam list on Microsoft Learn, because exams are renamed and retired.
+
+Build small, delete what you do not need, and review your costs every week while learning.

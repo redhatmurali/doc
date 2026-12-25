@@ -1,0 +1,536 @@
+---
+title: "GitHub Actions Handbook"
+description: "Workflows, caching, reusable automation, deployment and security, from beginner to expert."
+---
+
+# GitHub Actions: The Complete Learning Guide and Handbook
+
+> Action versions were checked in December 2026. Confirm newer releases on each action's page.
+
+## Contents
+
+1. [Beginner](#level-1-beginner): concepts and first workflow
+2. [Core skills](#level-2-core-skills): events, expressions, passing data
+3. [Advanced](#level-3-advanced): matrix, cache, artifacts, services
+4. [Reuse](#level-4-reuse)
+5. [Delivery and security](#level-5-delivery-and-security)
+6. [Handbook](#level-6-handbook)
+
+---
+
+# Level 1: Beginner
+
+## 1.1 What is GitHub Actions?
+
+GitHub Actions is the automation system built into GitHub. It runs **workflows** when something happens in a repository.
+
+```mermaid
+flowchart LR
+    E[Event] --> W[Workflow] --> J[Jobs] --> S[Steps]
+    J --> R[Runner machine]
+```
+
+| Term | Meaning |
+| --- | --- |
+| Workflow | YAML file in `.github/workflows/` |
+| Event | Trigger, such as a push |
+| Job | Steps on one runner |
+| Step | A shell command (`run`) or an action (`uses`) |
+| Action | Reusable unit of work |
+| Runner | GitHub-hosted or self-hosted machine |
+
+## 1.2 First workflow
+
+`.github/workflows/hello.yml`:
+
+```yaml
+name: Hello
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  greet:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Say hello
+        run: echo "Hello from Actions"
+      - name: Show context
+        run: |
+          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Commit: $GITHUB_SHA"
+```
+
+Push it, then open the **Actions** tab. `workflow_dispatch` adds a manual run button once the file is on the default branch.
+
+## 1.3 First CI workflow
+
+```yaml
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+```
+
+Without `checkout`, the runner does not have your code.
+
+---
+
+# Level 2: Core skills
+
+## 2.1 Events
+
+| Event | Runs when |
+| --- | --- |
+| `push` | Commits or tags are pushed |
+| `pull_request` | PR opened, updated or reopened (default types) |
+| `workflow_dispatch` | Started manually |
+| `schedule` | Cron time (UTC by default) |
+| `release` | Release activity |
+| `workflow_call` | Called by another workflow |
+| `workflow_run` | Another workflow runs or completes |
+
+```yaml
+name: Filters
+on:
+  push:
+    branches: [main, "release/**"]
+    paths-ignore: ["docs/**"]
+  schedule:
+    - cron: "30 2 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      target:
+        type: choice
+        options: [dev, staging]
+        default: dev
+
+jobs:
+  show:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Target is ${TARGET:-none}"
+        env:
+          TARGET: ${{ inputs.target }}
+```
+
+Scheduled runs can be delayed at busy times.
+
+## 2.2 Contexts and expressions
+
+| Context | Holds |
+| --- | --- |
+| `github` | Event, ref, actor |
+| `env` | Environment values |
+| `vars` | Configuration variables |
+| `secrets` | Secrets |
+| `matrix` | Current combination |
+| `steps` / `needs` | Earlier results |
+| `runner` | Machine details |
+
+Functions include `contains()`, `startsWith()`, `hashFiles()`, `toJSON()`. Status checks are `success()`, `failure()`, `cancelled()` and `always()`.
+
+```yaml
+name: Conditions
+on: push
+jobs:
+  demo:
+    runs-on: ubuntu-latest
+    steps:
+      - if: startsWith(github.ref, 'refs/tags/v')
+        run: echo "Release tag"
+      - run: exit 1
+        continue-on-error: true
+      - if: ${{ !cancelled() }}
+        run: echo "Runs unless cancelled"
+```
+
+## 2.3 Passing data
+
+```mermaid
+flowchart LR
+    S1[step] -- GITHUB_OUTPUT --> S2[later step]
+    J1[job A] -- outputs --> J2["job B (needs A)"]
+```
+
+```yaml
+name: Outputs
+on: push
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - id: ver
+        run: echo "version=1.2.3" >> "$GITHUB_OUTPUT"
+      - run: echo "STAGE=build" >> "$GITHUB_ENV"
+      - run: echo "Stage is $STAGE"
+      - run: echo "### Build ready" >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Publishing $VERSION"
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+```
+
+---
+
+# Level 3: Advanced
+
+## 3.1 Matrix
+
+```yaml
+name: Matrix
+on: pull_request
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [22, 24]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci
+      - run: npm test
+```
+
+This creates four jobs. Use `include` and `exclude` to adjust combinations.
+
+## 3.2 Cache and artifacts
+
+**Cache** speeds up repeat work. **Artifacts** keep or pass build results.
+
+```yaml
+name: Build
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-npm-${{ hashFiles('**/package-lock.json') }}
+          restore-keys: ${{ runner.os }}-npm-
+      - run: npm ci && npm run build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          retention-days: 7
+
+  verify:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - run: ls dist
+```
+
+## 3.3 Service containers
+
+```yaml
+name: Database test
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      db:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: test-only
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-retries 10
+    steps:
+      - run: psql -h localhost -U postgres -c "SELECT 1"
+        env:
+          PGPASSWORD: test-only
+```
+
+## 3.4 Concurrency
+
+```yaml
+name: Latest only
+on: pull_request
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Only the newest run continues"
+```
+
+---
+
+# Level 4: Reuse
+
+| | Reusable workflow | Composite action |
+| --- | --- | --- |
+| Reuses | Whole jobs | A group of steps |
+| Used at | Job level | Step level |
+| File | `.github/workflows/x.yml` | `action.yml` |
+| Picks runner | Yes | No, uses the caller's |
+
+## 4.1 Reusable workflow
+
+`.github/workflows/reusable-test.yml`:
+
+```yaml
+name: Reusable test
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        type: string
+        default: "24"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node-version }}
+      - run: npm ci && npm test
+```
+
+Caller:
+
+```yaml
+name: Caller
+on: push
+jobs:
+  call:
+    uses: my-org/shared/.github/workflows/reusable-test.yml@v1
+    with:
+      node-version: "22"
+```
+
+## 4.2 Composite action
+
+`.github/actions/setup/action.yml`:
+
+```yaml
+name: Setup project
+description: Install Node and dependencies
+inputs:
+  node-version:
+    description: Node version
+    default: "24"
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v7
+      with:
+        node-version: ${{ inputs.node-version }}
+    - run: npm ci
+      shell: bash
+```
+
+Use it after checkout with `uses: ./.github/actions/setup`.
+
+## 4.3 Other action types
+
+**JavaScript actions** (`using: node24`) run code directly on the runner. **Docker actions** package a whole environment and need a Linux runner.
+
+For quick API calls:
+
+```yaml
+name: Comment
+on:
+  issues:
+    types: [opened]
+permissions:
+  issues: write
+jobs:
+  welcome:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number: context.issue.number,
+              body: "Thanks for opening this issue."
+            });
+```
+
+---
+
+# Level 5: Delivery and security
+
+## 5.1 Deployment with environments
+
+**Environments** hold their own secrets and can require approval. Availability of protection rules depends on your plan and repository visibility.
+
+```yaml
+name: Deploy Pages
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: public
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
+```
+
+Set the Pages source to **GitHub Actions** in repository settings.
+
+## 5.2 Cloud login with OIDC
+
+```mermaid
+sequenceDiagram
+    participant J as Job
+    participant G as GitHub OIDC
+    participant C as Cloud
+    J->>G: request token (id-token: write)
+    G-->>J: signed token
+    J->>C: exchange token
+    C->>C: check repository, branch, environment
+    C-->>J: short-lived credentials
+```
+
+No long-lived cloud key is stored. Restrict the cloud trust policy tightly.
+
+## 5.3 Security rules
+
+- Set minimal `permissions`.
+- Pin third-party actions to a **full commit SHA**; tags can move.
+- Never put untrusted text directly in a script:
+
+```yaml
+name: Safe title
+on: pull_request
+jobs:
+  show:
+    runs-on: ubuntu-latest
+    steps:
+      # Unsafe would be: run: echo "${{ github.event.pull_request.title }}"
+      - run: echo "$TITLE"
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+```
+
+- Avoid running PR code under `pull_request_target` or privileged `workflow_run`.
+- Secrets are generally withheld from fork PRs. Keep it that way.
+- Avoid self-hosted runners for public repositories.
+- Update actions with Dependabot.
+
+## 5.4 Self-hosted runners
+
+Add them under **Settings → Actions → Runners** and select with labels: `runs-on: [self-hosted, linux, x64]`. You must patch and isolate them. Prefer short-lived runners; **Actions Runner Controller** manages them on Kubernetes.
+
+---
+
+# Level 6: Handbook
+
+## 6.1 Debugging
+
+- Read the first failing step.
+- Choose **Re-run jobs** with debug logging, or set `ACTIONS_STEP_DEBUG` to `true`.
+- Lint with `actionlint`.
+- Use the CLI:
+
+```bash
+gh workflow list
+gh workflow run hello.yml
+gh run list
+gh run view RUN_ID --log-failed
+gh run rerun RUN_ID --failed
+```
+
+## 6.2 Troubleshooting
+
+| Problem | Check |
+| --- | --- |
+| Workflow missing | Folder, extension, YAML, event, branch |
+| `Resource not accessible` | `permissions` |
+| Secret empty | Fork PR, environment, name |
+| Script permission denied | `chmod +x` or run with `bash` |
+| Cache never hits | Key and path |
+| Job waits forever | Runner labels, approvals, concurrency |
+| Required check stays pending | Workflow skipped by path or branch filters |
+
+## 6.3 Cost and speed
+
+Cache dependencies, cancel stale runs, set `timeout-minutes`, filter by path and keep artifacts briefly. Private repositories have usage quotas and billing, so check your plan.
+
+## 6.4 Cheat sheet
+
+| Key | Purpose |
+| --- | --- |
+| `on` | Triggers |
+| `jobs.ID.runs-on` | Runner |
+| `needs` | Order |
+| `if` | Condition |
+| `uses` / `run` | Action / command |
+| `with` / `env` | Inputs / variables |
+| `strategy.matrix` | Variations |
+| `permissions` | Token access |
+| `concurrency` | Limit overlapping runs |
+| `environment` | Deployment target |
+
+## 6.5 Final challenge
+
+Build CI with a matrix, cache and artifacts, move it into a reusable workflow, then deploy through a protected environment.
+
+**Reference:** docs.github.com/actions.

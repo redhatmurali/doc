@@ -1,0 +1,753 @@
+---
+title: "Kubernetes: The Complete Learning Guide and Handbook"
+description: "Architecture, workloads, networking, storage, security, scaling and troubleshooting."
+---
+
+# Kubernetes: The Complete Learning Guide and Handbook
+
+> Written for Kubernetes **1.37**. Managed services often run slightly older versions, so check yours. You should know Docker basics.
+
+## Contents
+
+| Part | Topics |
+| --- | --- |
+| [1. Foundations](#part-1-foundations) | Architecture, setup, kubectl |
+| [2. Workloads](#part-2-workloads) | Pods, Deployments and other controllers |
+| [3. Networking](#part-3-networking) | Services, DNS, Ingress, Gateway API, policies |
+| [4. Configuration and storage](#part-4-configuration-and-storage) | ConfigMaps, Secrets, volumes |
+| [5. Reliability](#part-5-reliability-and-scaling) | Probes, resources, scheduling, autoscaling |
+| [6. Security](#part-6-security) | RBAC, Pod Security |
+| [7. Operations](#part-7-operations) | Delivery, observability, upgrades |
+| [8. Expert](#part-8-expert) | Extensions and internals |
+| [9. Handbook](#part-9-handbook) | Troubleshooting, cheat sheet |
+
+---
+
+# Part 1: Foundations
+
+## 1.1 What is Kubernetes?
+
+Kubernetes (**K8s**) runs containers across a group of machines. You declare the **desired state**, and controllers keep working to make reality match it: restarting, rescheduling, scaling and rolling out changes.
+
+```mermaid
+flowchart LR
+    D[Desired state] --> C[Controller compares] --> A[Act] --> R[Actual state] --> C
+```
+
+## 1.2 Architecture
+
+```mermaid
+flowchart TD
+    subgraph CP[Control plane]
+      API[API server] <--> E[(etcd)]
+      S[Scheduler] <--> API
+      CM[Controller manager] <--> API
+      CCM[Cloud controller] <--> API
+    end
+    subgraph N[Worker node]
+      K[kubelet] --> R[Container runtime] --> P[Pods]
+      KP[Service proxy]
+    end
+    U[kubectl] --> API
+    K <--> API
+    KP <--> API
+```
+
+| Component | Job |
+| --- | --- |
+| API server | Front door for every change |
+| etcd | Stores cluster state |
+| Scheduler | Picks a node for new Pods |
+| Controller manager | Runs control loops |
+| kubelet | Runs Pods on a node |
+| Runtime | containerd, CRI-O or similar |
+| kube-proxy or equivalent | Implements Services |
+| CNI plugin | Pod networking |
+
+## 1.3 Set up a practice cluster
+
+```bash
+kind create cluster --name lab      # or: minikube start
+kubectl version
+kubectl cluster-info
+kubectl get nodes -o wide
+```
+
+## 1.4 kubectl essentials
+
+```bash
+kubectl config get-contexts
+kubectl config use-context kind-lab      # always check before changing things
+kubectl get pods -A
+kubectl get deploy,svc -n default
+kubectl describe pod NAME
+kubectl explain deployment.spec --recursive
+kubectl apply -f file.yaml
+kubectl diff -f file.yaml
+kubectl delete -f file.yaml
+kubectl create deployment demo --image=nginx --dry-run=client -o yaml
+```
+
+**Declarative** `apply` with files in Git is preferred over one-off commands.
+
+## 1.5 Anatomy of an object
+
+Every manifest has `apiVersion`, `kind`, `metadata` and usually `spec`. The system writes `status`.
+
+**Namespaces** divide names and policy. **Labels** identify and select objects; **annotations** hold other metadata.
+
+```bash
+kubectl create namespace shop
+kubectl get pods -l app=web -n shop
+```
+
+---
+
+# Part 2: Workloads
+
+## 2.1 Pods
+
+A Pod is the smallest deployable unit: one or more containers sharing a network address and volumes. Pods are **disposable**.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: hello
+  labels:
+    app: hello
+spec:
+  containers:
+    - name: web
+      image: nginx:1.29-alpine
+      ports:
+        - containerPort: 80
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending
+    Pending --> Running
+    Running --> Succeeded
+    Running --> Failed
+    Pending --> Failed
+```
+
+`CrashLoopBackOff` is not a phase; it is the reason shown while restarts back off.
+
+## 2.2 Deployments
+
+For stateless applications. A Deployment manages ReplicaSets, which manage Pods.
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: shop
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web
+          image: nginxinc/nginx-unprivileged:1.29-alpine
+          ports:
+            - name: http
+              containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            httpGet: { path: /, port: http }
+          livenessProbe:
+            httpGet: { path: /, port: http }
+            initialDelaySeconds: 10
+          resources:
+            requests: { cpu: 100m, memory: 64Mi }
+            limits: { memory: 128Mi }
+```
+
+```bash
+kubectl apply -f web.yaml
+kubectl rollout status deploy/web -n shop
+kubectl set image deploy/web web=nginxinc/nginx-unprivileged:stable-alpine -n shop
+kubectl rollout history deploy/web -n shop
+kubectl rollout undo deploy/web -n shop
+kubectl scale deploy/web --replicas=5 -n shop
+```
+
+## 2.3 Other controllers
+
+| Controller | Use |
+| --- | --- |
+| StatefulSet | Stable names and storage, such as databases |
+| DaemonSet | One Pod per matching node, such as log agents |
+| Job | Run to completion |
+| CronJob | Jobs on a schedule |
+
+```yaml
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: nightly
+  namespace: shop
+spec:
+  schedule: "0 2 * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 3
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: task
+              image: busybox:1.37
+              command: ["sh", "-c", "date; echo backup goes here"]
+```
+
+## 2.4 Init containers and sidecars
+
+Init containers run before the app. An init container with `restartPolicy: Always` is a **native sidecar** that keeps running alongside it.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: with-sidecar
+spec:
+  initContainers:
+    - name: setup
+      image: busybox:1.37
+      command: ["sh", "-c", "echo ready > /work/status"]
+      volumeMounts: [{ name: work, mountPath: /work }]
+    - name: logger
+      image: busybox:1.37
+      restartPolicy: Always
+      command: ["sh", "-c", "touch /work/app.log; tail -f /work/app.log"]
+      volumeMounts: [{ name: work, mountPath: /work }]
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: ["sh", "-c", "while true; do date >> /work/app.log; sleep 5; done"]
+      volumeMounts: [{ name: work, mountPath: /work }]
+  volumes:
+    - name: work
+      emptyDir: {}
+```
+
+---
+
+# Part 3: Networking
+
+## 3.1 The model
+
+Each Pod gets its own IP, and Pods can normally reach each other. A **Service** gives a changing set of Pods a stable address.
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: shop
+spec:
+  type: ClusterIP
+  selector:
+    app: web
+  ports:
+    - port: 80
+      targetPort: http
+```
+
+| Type | Reachable from |
+| --- | --- |
+| ClusterIP | Inside the cluster |
+| NodePort | A port on each node |
+| LoadBalancer | An external load balancer, if supported |
+| ExternalName | A DNS alias |
+| Headless (`clusterIP: None`) | DNS returns Pod addresses |
+
+DNS name: `web.shop.svc.cluster.local`, or simply `web` from the same namespace.
+
+```bash
+kubectl port-forward -n shop svc/web 8080:80
+kubectl get endpointslices -n shop
+```
+
+## 3.2 Ingress and Gateway API
+
+```mermaid
+flowchart LR
+    I[Internet] --> G[Gateway] --> R[HTTPRoute] --> S[Service] --> P[Pods]
+```
+
+The **Ingress** API is stable but frozen. The community **ingress-nginx** controller was retired in March 2026, so do not choose it for new work. **Gateway API** is the recommended modern approach. It needs its custom resources and a controller installed.
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: public
+  namespace: shop
+spec:
+  gatewayClassName: example-class   # supplied by your controller
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: web
+  namespace: shop
+spec:
+  parentRefs:
+    - name: public
+  hostnames: ["shop.example.com"]
+  rules:
+    - backendRefs:
+        - name: web
+          port: 80
+```
+
+Use TLS listeners in production; cert-manager can manage certificates.
+
+## 3.3 NetworkPolicy
+
+By default traffic is allowed. Policies work only if your network plugin enforces them.
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: web-only-from-clients
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels:
+      app: web
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              access: web
+      ports:
+        - port: 8080
+```
+
+Gateway Pods in another namespace need their own allow rule. If you restrict egress, remember DNS.
+
+---
+
+# Part 4: Configuration and storage
+
+## 4.1 ConfigMaps and Secrets
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-config
+  namespace: shop
+data:
+  LOG_LEVEL: info
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: db-secret
+  namespace: shop
+type: Opaque
+stringData:
+  POSTGRES_PASSWORD: replace-me
+```
+
+Use them with `envFrom`, `valueFrom` or mounted files. Environment values do not update in a running container.
+
+> **Base64 is not encryption.** Turn on encryption at rest, restrict access with RBAC and never commit real Secrets. Consider an external secrets manager.
+
+## 4.2 Storage
+
+```mermaid
+flowchart LR
+    P[Pod] --> C[PersistentVolumeClaim] --> V[PersistentVolume] --> D[Disk]
+    S[StorageClass] -. provisions .-> V
+```
+
+| Item | Meaning |
+| --- | --- |
+| `emptyDir` | Lives as long as the Pod |
+| PVC | Request for storage |
+| PV | The actual volume |
+| StorageClass | How volumes are created |
+| Access modes | ReadWriteOnce, ReadOnlyMany, ReadWriteMany, ReadWriteOncePod |
+
+## 4.3 StatefulSet example
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: db
+  namespace: shop
+spec:
+  clusterIP: None
+  selector: { app: db }
+  ports: [{ port: 5432 }]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: db
+  namespace: shop
+spec:
+  serviceName: db
+  replicas: 1
+  selector:
+    matchLabels: { app: db }
+  template:
+    metadata:
+      labels: { app: db }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        fsGroup: 999
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: postgres
+          image: postgres:17
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+          envFrom:
+            - secretRef: { name: db-secret }
+          env:
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: { storage: 5Gi }
+```
+
+This is a learning setup. Extra replicas do **not** replicate PostgreSQL by themselves; use an operator or managed database and test backups.
+
+---
+
+# Part 5: Reliability and scaling
+
+## 5.1 Probes
+
+| Probe | Failure means |
+| --- | --- |
+| Startup | Still starting; restarts if it never succeeds |
+| Readiness | Remove from Service traffic |
+| Liveness | Restart the container |
+
+Do not make liveness depend on an external database.
+
+## 5.2 Requests and limits
+
+**Requests** guide scheduling. **Limits** cap usage: exceeding a memory limit can get the container killed; CPU is throttled.
+
+| Quality of service | When |
+| --- | --- |
+| Guaranteed | Requests equal limits for CPU and memory |
+| Burstable | Some requests or limits set |
+| BestEffort | None set; evicted first under pressure |
+
+Use `ResourceQuota` and `LimitRange` per namespace. Recent versions can also resize Pod CPU and memory in place.
+
+## 5.3 Scheduling
+
+| Tool | Purpose |
+| --- | --- |
+| `nodeSelector`, node affinity | Choose nodes |
+| Pod affinity and anti-affinity | Place near or apart |
+| Taints and tolerations | Keep Pods off nodes unless tolerated |
+| Topology spread | Spread across zones or nodes |
+| PriorityClass | Decide who goes first |
+
+## 5.4 Disruption and autoscaling
+
+```yaml
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: web
+  namespace: shop
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels: { app: web }
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: web
+  namespace: shop
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: web
+  minReplicas: 3
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+```
+
+CPU autoscaling needs a metrics source such as **metrics-server** and CPU requests. A disruption budget limits voluntary evictions, not crashes. **Vertical Pod Autoscaler**, **Cluster Autoscaler**, **Karpenter** and **KEDA** are add-ons.
+
+---
+
+# Part 6: Security
+
+## 6.1 Request path
+
+```mermaid
+flowchart LR
+    R[Request] --> A[Authentication] --> Z[Authorisation: RBAC] --> M[Admission control] --> E[(etcd)]
+```
+
+## 6.2 RBAC
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: reader
+  namespace: shop
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pod-reader
+  namespace: shop
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: reader-pods
+  namespace: shop
+subjects:
+  - kind: ServiceAccount
+    name: reader
+    namespace: shop
+roleRef:
+  kind: Role
+  name: pod-reader
+  apiGroup: rbac.authorization.k8s.io
+```
+
+```bash
+kubectl auth can-i list pods -n shop \
+  --as=system:serviceaccount:shop:reader
+```
+
+`Role` is namespaced; `ClusterRole` is cluster-wide or reusable.
+
+## 6.3 Pod Security Standards
+
+```yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted
+```
+
+The levels are `privileged`, `baseline` and `restricted`. Apply this namespace first. Under `restricted`, the simple `hello`, sidecar and CronJob examples are rejected until you add security settings like those in the `web` Deployment.
+
+## 6.4 Checklist
+
+- Least-privilege RBAC; avoid `cluster-admin`.
+- Non-root containers, no privileged mode, dropped capabilities.
+- NetworkPolicies, starting from deny.
+- Scan and verify images; pin versions or digests.
+- Encrypt Secrets, enable audit logs and patch the cluster.
+- Enforce rules with `ValidatingAdmissionPolicy`, Kyverno or Gatekeeper.
+
+---
+
+# Part 7: Operations
+
+## 7.1 Kustomize and Helm
+
+```text
+app/
+├── base/
+│   ├── kustomization.yaml
+│   └── deployment.yaml
+└── overlays/prod/
+    └── kustomization.yaml
+```
+
+```bash
+kubectl apply -k app/overlays/prod
+```
+
+Kustomize patches plain YAML; Helm packages templated charts and tracks releases.
+
+## 7.2 GitOps
+
+```mermaid
+flowchart LR
+    Dev[Commit] --> Git[(Git)] --> C[Argo CD or Flux] --> K[Cluster]
+    K -. drift detected .-> C
+```
+
+## 7.3 Observability
+
+| Signal | Common tools |
+| --- | --- |
+| Metrics | Prometheus, Grafana |
+| Logs | Fluent Bit, Loki, OpenSearch |
+| Traces | OpenTelemetry |
+
+```bash
+kubectl top nodes
+kubectl top pods -A
+kubectl get events -n shop --sort-by=.lastTimestamp
+```
+
+## 7.4 Upgrades and backup
+
+- Read release notes and check removed APIs.
+- Upgrade the control plane before nodes, one minor version at a time.
+- Drain nodes: `kubectl drain NODE --ignore-daemonsets`, then `kubectl uncordon NODE`.
+- Back up etcd (self-managed) and application data; tools such as Velero help. Test restores.
+
+---
+
+# Part 8: Expert
+
+## 8.1 Extending Kubernetes
+
+| Extension | Purpose |
+| --- | --- |
+| CustomResourceDefinition | New object types |
+| Operator | Controller encoding operational knowledge |
+| Admission webhook | Validate or change requests |
+| CNI, CSI, CRI | Network, storage and runtime plugins |
+
+```mermaid
+flowchart LR
+    CR[Custom resource] --> O[Operator watches] --> A[Creates and repairs resources] --> S[Updates status] --> O
+```
+
+Controllers **reconcile** repeatedly, so their actions must be safe to repeat. **Finalizers** delay deletion for cleanup; **owner references** enable garbage collection.
+
+## 8.2 What happens on `apply`
+
+```mermaid
+sequenceDiagram
+    participant U as kubectl
+    participant A as API server
+    participant C as Controllers
+    participant S as Scheduler
+    participant K as kubelet
+    U->>A: Deployment
+    C->>A: create ReplicaSet and Pods
+    S->>A: assign Pods to nodes
+    K->>A: watch assigned Pods
+    K->>K: pull images and start
+    K->>A: report status
+```
+
+## 8.3 Beyond one cluster
+
+Service meshes (Istio, Linkerd, Cilium) add identity, encryption and traffic control. Multiple clusters improve isolation and availability but add operational work. For GPUs and special hardware, look at **Dynamic Resource Allocation**.
+
+---
+
+# Part 9: Handbook
+
+## 9.1 Troubleshooting flow
+
+```mermaid
+flowchart TD
+    A[kubectl get pods] --> B{Status}
+    B -- Pending --> C[describe: resources, taints, PVC]
+    B -- ImagePullBackOff --> D[image name, tag, registry secret]
+    B -- CrashLoopBackOff --> E[logs --previous, command, config]
+    B -- Running but unreachable --> F[readiness, labels, ports, policies]
+```
+
+```bash
+kubectl describe pod NAME
+kubectl logs NAME --previous
+kubectl logs NAME -c CONTAINER -f
+kubectl exec -it NAME -- sh
+kubectl debug -it NAME --image=busybox:1.37 --target=CONTAINER
+```
+
+| Symptom | Check |
+| --- | --- |
+| `OOMKilled` | Memory use and limit |
+| Service has no endpoints | Selector labels and readiness |
+| `Forbidden` | RBAC or admission policy |
+| Node `NotReady` | kubelet, network, disk pressure |
+| Stuck `Terminating` | Finalizers and node health |
+
+## 9.2 Cheat sheet
+
+| Goal | Command |
+| --- | --- |
+| List | `kubectl get` |
+| Details | `kubectl describe` |
+| Create or update | `kubectl apply -f` |
+| Logs | `kubectl logs` |
+| Shell | `kubectl exec` |
+| Rollback | `kubectl rollout undo` |
+| Schema help | `kubectl explain` |
+| Permissions | `kubectl auth can-i` |
+
+## 9.3 Practice path and certifications
+
+1. Deploy the `web` app and Service.
+2. Break the image tag, diagnose it and roll back.
+3. Add config, a Secret and storage.
+4. Add probes, limits and autoscaling.
+5. Lock it down with RBAC, Pod Security and NetworkPolicy.
+6. Deliver it with Helm or Kustomize through GitOps.
+
+Certifications include KCNA, CKAD, CKA and CKS.
+
+**Reference:** kubernetes.io/docs.

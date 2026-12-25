@@ -1,0 +1,423 @@
+---
+title: "YAML Handbook"
+description: "Learn YAML from basic key-value pairs to anchors, schemas and safe parsing."
+---
+
+# YAML: Learning Guide and Handbook
+
+## Contents
+
+1. [Beginner](#level-1-beginner): syntax, scalars, lists, maps
+2. [Intermediate](#level-2-intermediate): nesting, quoting, multi-line text, multiple documents
+3. [Advanced](#level-3-advanced): anchors, aliases, merge keys, tags
+4. [Expert](#level-4-expert): type traps, safety, schemas, tooling
+5. [Real examples](#level-5-real-world-examples)
+6. [Handbook](#level-6-handbook): errors, style, cheat sheet
+
+---
+
+# Level 1: Beginner
+
+## 1.1 What is YAML?
+
+YAML ("YAML Ain't Markup Language") is a **human-readable data format**, common in configuration files: GitHub Actions, Docker Compose, Kubernetes and Ansible. Files end in `.yaml` or `.yml`.
+
+```mermaid
+flowchart LR
+    A[YAML text] --> B[Parser] --> C[Data: maps, lists, values] --> D[Your tool]
+```
+
+## 1.2 The golden rules
+
+1. Indent with **spaces, never tabs**.
+2. Indentation shows structure. Use 2 spaces consistently.
+3. Put a space after `:` and after `-`.
+4. Keys are case-sensitive and must be unique within a map.
+5. `#` starts a comment when at the line start or after a space.
+
+## 1.3 Three building blocks
+
+```mermaid
+flowchart TD
+    V[YAML value] --> S[Scalar: one value]
+    V --> Q[Sequence: a list]
+    V --> M[Mapping: key and value]
+```
+
+```yaml
+# Mapping
+name: Asha
+age: 28
+active: true
+
+# Sequence
+skills:
+  - Git
+  - Python
+```
+
+## 1.4 Data types
+
+```yaml
+text: Hello world
+integer: 42
+decimal: 3.14
+boolean: false
+empty: null          # ~ also means null
+quoted: "42"         # a string, not a number
+date: 2026-12-22     # some parsers turn this into a date
+```
+
+### Practice 1
+Write a file describing yourself: name, age, three hobbies and whether you are a student.
+
+---
+
+# Level 2: Intermediate
+
+## 2.1 Nesting
+
+```yaml
+company:
+  name: Acme
+  employees:
+    - name: Ravi
+      role: developer
+      skills:
+        - Java
+        - SQL
+    - name: Meena
+      role: designer
+```
+
+```mermaid
+flowchart TD
+    C[company] --> N[name: Acme]
+    C --> E[employees]
+    E --> R[item 1: Ravi]
+    E --> M[item 2: Meena]
+    R --> S[skills: Java, SQL]
+```
+
+The same data in JSON:
+
+```json
+{"company": {"name": "Acme", "employees": [
+  {"name": "Ravi", "role": "developer", "skills": ["Java", "SQL"]},
+  {"name": "Meena", "role": "designer"}
+]}}
+```
+
+## 2.2 Flow style
+
+```yaml
+colors: [red, green, blue]
+point: {x: 1, y: 2}
+empty_list: []
+empty_map: {}
+```
+
+## 2.3 Quoting
+
+| Style | Escapes | Use for |
+| --- | --- | --- |
+| Plain | None | Simple words |
+| `'single'` | Only `''` for one quote | Regex, Windows paths |
+| `"double"` | `\n`, `\t`, `\"`, `\\` | Control characters |
+
+```yaml
+path: 'C:\new\table'
+message: "Line one\nLine two"
+apostrophe: 'It''s fine'
+needs_quotes: "Error: file not found"
+hash: "color #ff0000"
+```
+
+Quote a value if it contains `: ` or ` #`, starts with a symbol such as `*`, `&`, `{`, `[`, `!`, `%` or `@`, or looks like another type.
+
+## 2.4 Multi-line strings
+
+```yaml
+literal: |
+  Line one
+  Line two
+folded: >
+  These two lines
+  become one.
+```
+
+`|` keeps line breaks. `>` folds them into spaces, except around blank or more-indented lines.
+
+| Indicator | Trailing newlines |
+| --- | --- |
+| `\|` or `>` | Keeps exactly one |
+| `\|-` or `>-` | Removes all |
+| `\|+` or `>+` | Keeps all |
+
+## 2.5 Multiple documents
+
+```yaml
+---
+name: first
+---
+name: second
+...
+```
+
+`---` starts a document and `...` ends it.
+
+### Practice 2
+Store a shell script of three lines using `|`, and a long sentence using `>-`.
+
+---
+
+# Level 3: Advanced
+
+## 3.1 Anchors and aliases
+
+`&name` marks a value. `*name` reuses it.
+
+```yaml
+default_tags: &tags
+  - web
+  - prod
+
+service_a:
+  tags: *tags
+service_b:
+  tags: *tags
+```
+
+## 3.2 Merge keys
+
+```yaml
+defaults: &defaults
+  timeout: 30
+  retries: 3
+
+production:
+  <<: *defaults
+  timeout: 60       # explicit keys win
+```
+
+`production` becomes `timeout: 60`, `retries: 3`. The merge key is a YAML 1.1 extension, not part of YAML 1.2, so **check that your tool supports it**. Merging is shallow: a nested map is replaced, not combined.
+
+```mermaid
+flowchart LR
+    D["&defaults<br/>timeout 30, retries 3"] --> P["production<br/>timeout 60, retries 3"]
+```
+
+## 3.3 Tags
+
+Tags state a type explicitly.
+
+```yaml
+id: !!str 123
+ratio: !!float 5
+```
+
+Custom tags such as `!Ref` (AWS CloudFormation) only work in tools that define them.
+
+## 3.4 Complex keys
+
+```yaml
+? [x, y]
+: point
+```
+
+This is valid, but many languages and tools handle it poorly. Prefer string keys.
+
+---
+
+# Level 4: Expert
+
+## 4.1 Type traps
+
+YAML 1.1 and 1.2 parsers read some values differently. Many libraries still follow 1.1 rules.
+
+| You write | Possible surprise | Safe form |
+| --- | --- | --- |
+| `country: NO` | Boolean false (the "Norway problem") | `"NO"` |
+| `answer: yes` / `on` / `off` | Boolean | Quote it |
+| `version: 1.10` | Number 1.1 | `"1.10"` |
+| `zip: 01234` | Octal or changed number | `"01234"` |
+| `time: 12:30` | Base-60 number in some 1.1 parsers | `"12:30"` |
+| `value: null` | Null, not the word | `"null"` |
+
+**Rule:** if it must be text, quote it.
+
+## 4.2 Safe loading
+
+Never load untrusted YAML with a loader that can construct arbitrary objects.
+
+```python
+import yaml  # pip install pyyaml
+
+with open("config.yaml", encoding="utf-8") as f:
+    data = yaml.safe_load(f)          # one document
+
+with open("many.yaml", encoding="utf-8") as f:
+    docs = list(yaml.safe_load_all(f))
+
+print(yaml.safe_dump(data, sort_keys=False))
+```
+
+```javascript
+import fs from "node:fs";
+import { parse, stringify } from "yaml"; // npm install yaml
+
+const data = parse(fs.readFileSync("config.yaml", "utf8"));
+console.log(stringify(data));
+```
+
+Also limit input size for untrusted files: heavily nested aliases can exhaust memory (the "billion laughs" attack).
+
+## 4.3 Validate structure with a schema
+
+Valid syntax does not mean correct configuration. **JSON Schema** checks the shape.
+
+```yaml
+# yaml-language-server: $schema=./app.schema.json
+name: my-app
+port: 8080
+```
+
+```json
+{
+  "type": "object",
+  "required": ["name", "port"],
+  "properties": {
+    "name": {"type": "string"},
+    "port": {"type": "integer", "minimum": 1, "maximum": 65535}
+  },
+  "additionalProperties": false
+}
+```
+
+The comment above is understood by editors using the YAML language server.
+
+## 4.4 Tooling
+
+```bash
+pip install yamllint
+yamllint config.yaml
+yq '.company.name' data.yaml                  # mikefarah yq
+yq -i '.company.name = "Globex"' data.yaml    # edit in place
+yq -o=json data.yaml                          # convert to JSON
+```
+
+`.yamllint`:
+
+```yaml
+extends: default
+rules:
+  line-length:
+    max: 120
+  indentation:
+    spaces: 2
+```
+
+```mermaid
+flowchart LR
+    A[Edit] --> B[Lint syntax] --> C[Validate schema] --> D[Dry run in tool] --> E[Deploy]
+```
+
+---
+
+# Level 5: Real-world examples
+
+## 5.1 Docker Compose
+
+```yaml
+services:
+  web:
+    image: nginx:alpine
+    ports:
+      - "8080:80"
+```
+
+## 5.2 GitHub Actions
+
+```yaml
+name: CI
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: echo "Hello"
+```
+
+## 5.3 Kubernetes
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+spec:
+  containers:
+    - name: nginx
+      image: nginx:alpine
+      ports:
+        - containerPort: 80
+```
+
+## 5.4 Ansible
+
+```yaml
+- name: Set up web server
+  hosts: web
+  become: true
+  tasks:
+    - name: Install nginx
+      ansible.builtin.apt:
+        name: nginx
+        state: present
+```
+
+YAML does not expand environment variables itself. Syntax such as `${VAR}` is handled by the tool reading the file.
+
+---
+
+# Level 6: Handbook
+
+## 6.1 Common errors
+
+| Message or symptom | Cause | Fix |
+| --- | --- | --- |
+| Found character that cannot start any token | A tab, `@` or backtick | Use spaces or quote |
+| Mapping values are not allowed here | Unquoted `: ` or bad indentation | Quote or realign |
+| Did not find expected key | Uneven indentation | Align siblings |
+| Duplicate key | Same key twice | Remove or rename |
+| Undefined alias | Alias used before its anchor | Define the anchor first |
+| Value has the wrong type | Automatic typing | Quote it |
+
+## 6.2 Best practices
+
+- Use 2 spaces and one consistent list style.
+- Quote versions, IDs, port mappings and yes/no words.
+- Keep nesting shallow and use anchors sparingly.
+- Never commit passwords or tokens.
+- Lint and validate in CI.
+
+## 6.3 Cheat sheet
+
+| Syntax | Meaning |
+| --- | --- |
+| `key: value` | Mapping |
+| `- item` | List item |
+| `[a, b]` / `{a: 1}` | Flow list / map |
+| `\|` / `>` | Literal / folded text |
+| `&a` / `*a` | Anchor / alias |
+| `<<: *a` | Merge (where supported) |
+| `!!str` | Type tag |
+| `---` / `...` | Document start / end |
+| `#` | Comment |
+
+## 6.4 Final challenge
+
+Create a config for an app with three environments that share defaults, include a multi-line welcome message, then lint it and validate it against a schema.
+
+**Reference:** the official specification is at yaml.org.

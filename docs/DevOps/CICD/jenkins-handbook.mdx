@@ -1,0 +1,520 @@
+---
+title: "Jenkins Handbook"
+description: "Install Jenkins, write pipelines and operate it safely, from beginner to expert."
+---
+
+# Jenkins: The Complete Learning Guide and Handbook
+
+> Since LTS 2.555.1, Jenkins needs **Java 21 or 25**, on the controller and on agents.
+
+## Contents
+
+1. [Beginner](#level-1-beginner): concepts, installation, first job
+2. [Pipelines](#level-2-pipelines): Jenkinsfile basics
+3. [Advanced](#level-3-advanced): parallel, matrix, Docker, multibranch
+4. [Administration](#level-4-administration): agents, plugins, security, backup
+5. [Expert](#level-5-expert): shared libraries, configuration as code, scaling
+6. [Handbook](#level-6-handbook): full example, troubleshooting, cheat sheet
+
+---
+
+# Level 1: Beginner
+
+## 1.1 What is Jenkins?
+
+Jenkins is an open-source **automation server**, mostly used for CI/CD: building, testing and deploying software. You host it yourself and extend it with plugins.
+
+```mermaid
+flowchart LR
+    D[Developer] -- push --> G[Git repository]
+    G -- webhook --> C[Jenkins controller]
+    C --> A1[Agent: build]
+    A1 --> T[Test] --> P[Package] --> R[Deploy]
+```
+
+## 1.2 Vocabulary
+
+| Term | Meaning |
+| --- | --- |
+| Controller | Manages configuration, UI and scheduling |
+| Agent | Machine or container that runs builds |
+| Executor | A slot for running one task on a node |
+| Job / project | A configured task |
+| Build | One run of a job |
+| Pipeline | A build process written as code |
+| Workspace | Folder where a build works |
+| Artifact | A file kept from a build |
+| Plugin | An extension |
+
+## 1.3 Install with Docker
+
+```bash
+docker run -d --name jenkins --restart=on-failure \
+  -p 8080:8080 -p 50000:50000 \
+  -v jenkins_home:/var/jenkins_home \
+  jenkins/jenkins:lts-jdk21
+
+docker exec jenkins cat /var/jenkins_home/secrets/initialAdminPassword
+```
+
+1. Open `http://localhost:8080` and paste the password.
+2. Choose **Install suggested plugins**.
+3. Create your admin user and set the Jenkins URL.
+
+Port 50000 is only needed for inbound agents over TCP. For Linux packages, Windows or a WAR file, follow jenkins.io/doc/book/installing.
+
+## 1.4 Your first job
+
+**New Item → Freestyle project → Build Steps → Execute shell:**
+
+```bash
+echo "Hello from Jenkins"
+date
+```
+
+Click **Save**, then **Build Now**, and open **Console Output**. Freestyle jobs are good for learning; use Pipelines for real projects.
+
+---
+
+# Level 2: Pipelines
+
+## 2.1 Your first Jenkinsfile
+
+A `Jenkinsfile` lives in your repository, so the build is versioned and reviewed like code.
+
+```groovy
+pipeline {
+    agent any
+
+    stages {
+        stage('Build') {
+            steps {
+                sh 'echo Building'
+            }
+        }
+        stage('Test') {
+            steps {
+                sh 'echo Testing'
+            }
+        }
+    }
+}
+```
+
+Use `bat` instead of `sh` on Windows agents. To run it, create a **Pipeline** job and choose **Pipeline script from SCM**.
+
+## 2.2 Structure
+
+```mermaid
+flowchart TD
+    P[pipeline] --> A[agent: where]
+    P --> E[environment and options]
+    P --> S[stages]
+    S --> S1[stage] --> ST[steps: what]
+    P --> PO[post: afterwards]
+```
+
+| Declarative | Scripted |
+| --- | --- |
+| Structured `pipeline {}` block | Groovy code in `node {}` |
+| Easier, recommended to start | More flexible |
+
+## 2.3 Environment, parameters and conditions
+
+```groovy
+pipeline {
+    agent any
+
+    parameters {
+        choice(name: 'TARGET', choices: ['dev', 'staging'], description: 'Environment')
+        booleanParam(name: 'RUN_TESTS', defaultValue: true)
+    }
+
+    environment {
+        APP_NAME = 'demo'
+    }
+
+    stages {
+        stage('Test') {
+            when { expression { params.RUN_TESTS } }
+            steps {
+                sh 'echo "Testing $APP_NAME build $BUILD_NUMBER"'
+            }
+        }
+        stage('Deploy') {
+            when { branch 'main' }
+            steps {
+                echo "Deploying to ${params.TARGET}"
+            }
+        }
+    }
+}
+```
+
+`when { branch ... }` works in multibranch pipelines. Parameters may appear in the UI only after the first run.
+
+## 2.4 Post actions
+
+```groovy
+pipeline {
+    agent any
+    stages {
+        stage('Test') {
+            steps {
+                sh './run-tests.sh'
+            }
+        }
+    }
+    post {
+        always  { junit allowEmptyResults: true, testResults: 'reports/*.xml' }
+        success { archiveArtifacts artifacts: 'dist/**', allowEmptyArchive: true }
+        failure { echo 'Build failed' }
+        cleanup { deleteDir() }
+    }
+}
+```
+
+## 2.5 Credentials
+
+Add them under **Manage Jenkins → Credentials**, then refer to them by ID.
+
+```groovy
+pipeline {
+    agent any
+    stages {
+        stage('Publish') {
+            steps {
+                withCredentials([usernamePassword(
+                    credentialsId: 'registry',
+                    usernameVariable: 'REG_USER',
+                    passwordVariable: 'REG_PASS')]) {
+                    sh 'echo "$REG_PASS" | docker login -u "$REG_USER" --password-stdin'
+                }
+            }
+        }
+    }
+}
+```
+
+> Use **single quotes** around shell commands that use secrets, so the shell expands them instead of Groovy. Masking does not catch every leak.
+
+## 2.6 Triggers
+
+```groovy
+triggers {
+    cron('H 2 * * 1-5')     // weekdays, around 2 a.m.
+    pollSCM('H/5 * * * *')  // fallback if webhooks are impossible
+}
+```
+
+`H` spreads jobs out so they do not all start together. Prefer webhooks to polling.
+
+---
+
+# Level 3: Advanced
+
+## 3.1 Parallel stages
+
+```groovy
+pipeline {
+    agent any
+    stages {
+        stage('Checks') {
+            failFast true
+            parallel {
+                stage('Lint') { steps { sh 'npm run lint' } }
+                stage('Unit') { steps { sh 'npm test' } }
+            }
+        }
+    }
+}
+```
+
+## 3.2 Matrix
+
+```groovy
+pipeline {
+    agent none
+    stages {
+        stage('Test') {
+            matrix {
+                axes {
+                    axis { name 'NODE_VERSION'; values '22', '24' }
+                }
+                agent {
+                    docker { image "node:${NODE_VERSION}" }
+                }
+                stages {
+                    stage('Run') {
+                        steps {
+                            sh 'npm ci && npm test'
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+```
+
+Docker agents need the **Docker Pipeline** plugin and an agent with Docker.
+
+## 3.3 Approval, options and retries
+
+```groovy
+pipeline {
+    agent none
+    options {
+        timeout(time: 1, unit: 'HOURS')
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+    }
+    stages {
+        stage('Approve') {
+            steps {
+                input message: 'Deploy to production?'
+            }
+        }
+        stage('Deploy') {
+            agent any
+            steps {
+                retry(3) {
+                    sh './deploy.sh'
+                }
+            }
+        }
+    }
+}
+```
+
+Keeping `agent none` around `input` stops the wait from holding an executor. Retry only actions that are safe to repeat.
+
+## 3.4 Passing files between agents
+
+```groovy
+pipeline {
+    agent none
+    stages {
+        stage('Build') {
+            agent { label 'linux' }
+            steps {
+                sh 'mkdir -p dist && echo app > dist/app.txt'
+                stash name: 'build', includes: 'dist/**'
+            }
+        }
+        stage('Test') {
+            agent { label 'test' }
+            steps {
+                unstash 'build'
+                sh 'cat dist/app.txt'
+            }
+        }
+    }
+}
+```
+
+## 3.5 Multibranch pipelines
+
+A **Multibranch Pipeline** finds branches and pull requests that contain a Jenkinsfile and builds each one. An **Organization Folder** does this across many repositories. Pull request discovery depends on the branch source plugin for your Git host.
+
+---
+
+# Level 4: Administration
+
+## 4.1 Agents
+
+```mermaid
+flowchart TD
+    C[Controller] -- SSH --> L[Linux agent]
+    W[Windows agent] -- inbound --> C
+    C --> K[Kubernetes pods on demand]
+```
+
+Add one under **Manage Jenkins → Nodes**, give it labels, and set the built-in node's executors to **0** so builds do not run on the controller.
+
+## 4.2 Plugins
+
+Common ones: Pipeline, Git, Credentials Binding, Docker Pipeline, Kubernetes, Matrix Authorization and Configuration as Code. Install only what you need, update regularly and read security advisories.
+
+## 4.3 Security checklist
+
+- Require login and grant the least privilege (matrix or role-based authorization).
+- Keep CSRF protection on.
+- Serve over HTTPS.
+- Run no builds on the controller.
+- Do not mount the Docker socket casually: it gives host-level power.
+- Restrict the **Script Console**, which can run any code on the controller.
+- Never run untrusted pull requests with secrets.
+- Keep the Groovy sandbox on and review script approvals.
+
+## 4.4 Backup and upgrade
+
+Back up `JENKINS_HOME`, including `secrets/`, and protect the backup. Test that you can restore it.
+
+```bash
+docker run --rm -v jenkins_home:/data -v "$PWD":/backup alpine \
+  tar czf /backup/jenkins-home.tgz -C /data .
+```
+
+For a consistent copy, stop Jenkins first. Before upgrading, read the LTS upgrade guide, back up and try it on a test instance.
+
+---
+
+# Level 5: Expert
+
+## 5.1 Shared libraries
+
+Reuse pipeline code across repositories.
+
+```text
+shared-lib/
+├── vars/sayHello.groovy
+├── src/org/example/
+└── resources/
+```
+
+```groovy
+// vars/sayHello.groovy
+def call(String name = 'world') {
+    echo "Hello, ${name}"
+}
+```
+
+```groovy
+// Jenkinsfile, after adding the library in Jenkins settings
+@Library('shared-lib') _
+
+pipeline {
+    agent any
+    stages {
+        stage('Greet') {
+            steps { sayHello 'team' }
+        }
+    }
+}
+```
+
+Protect library repositories: globally configured trusted libraries run with high privileges.
+
+## 5.2 Configuration as Code (JCasC)
+
+With the Configuration as Code plugin, settings live in YAML.
+
+```yaml
+jenkins:
+  systemMessage: "Managed by code. Do not edit by hand."
+  numExecutors: 0
+unclassified:
+  location:
+    url: "https://jenkins.example.com/"
+```
+
+Point `CASC_JENKINS_CONFIG` to the file and keep secrets outside it.
+
+## 5.3 Custom image
+
+```dockerfile
+FROM jenkins/jenkins:lts-jdk21
+COPY plugins.txt /usr/share/jenkins/ref/plugins.txt
+RUN jenkins-plugin-cli --plugin-file /usr/share/jenkins/ref/plugins.txt
+```
+
+`plugins.txt`:
+
+```text
+workflow-aggregator
+git
+configuration-as-code
+docker-workflow
+```
+
+Pin image and plugin versions for repeatable production builds.
+
+## 5.4 Scaling and performance
+
+- Use temporary agents, such as Kubernetes pods.
+- Do heavy work in shell tools, not in Groovy.
+- Keep few old builds and large artifacts in an artifact repository.
+- Monitor queue length, disk, memory and build duration.
+- Split very large installations into several controllers.
+
+## 5.5 Validate a Jenkinsfile
+
+```bash
+curl -X POST --user "USER:API_TOKEN" \
+  -F "jenkinsfile=<Jenkinsfile" \
+  https://jenkins.example.com/pipeline-model-converter/validate
+```
+
+This checks Declarative syntax. The **Replay** button and **Pipeline Syntax** snippet generator also help.
+
+---
+
+# Level 6: Handbook
+
+## 6.1 Complete example
+
+```groovy
+pipeline {
+    agent { label 'linux' }
+
+    options {
+        timestamps()
+        timeout(time: 30, unit: 'MINUTES')
+        disableConcurrentBuilds()
+    }
+
+    stages {
+        stage('Install') { steps { sh 'npm ci' } }
+        stage('Test')    { steps { sh 'npm test' } }
+        stage('Build')   { steps { sh 'npm run build' } }
+        stage('Deploy') {
+            when { branch 'main' }
+            steps {
+                withCredentials([string(credentialsId: 'deploy-token', variable: 'TOKEN')]) {
+                    sh './deploy.sh'
+                }
+            }
+        }
+    }
+
+    post {
+        success { archiveArtifacts artifacts: 'dist/**' }
+        cleanup { deleteDir() }
+    }
+}
+```
+
+## 6.2 Troubleshooting
+
+| Problem | Check |
+| --- | --- |
+| Build stuck in queue | Agent online, label spelling, free executors |
+| `command not found` | Tool installed on that agent, `PATH` |
+| Docker permission denied | Agent user's Docker access |
+| Webhook does nothing | Delivery log, URL reachability, job trigger |
+| `No such DSL method` | Missing plugin or wrong block |
+| `NotSerializableException` | Keep non-serializable objects out of variables that live across steps |
+| Script not permitted | Review the sandbox approval; do not approve blindly |
+| Java version error | Use Java 21 or 25 on controller and agents |
+| Disk full | Discard old builds, clean workspaces and images |
+
+## 6.3 Cheat sheet
+
+| Step | Purpose |
+| --- | --- |
+| `checkout scm` | Get the source in scripted or custom checkouts |
+| `sh` / `bat` | Run commands |
+| `echo` | Print |
+| `dir` | Change folder |
+| `stash` / `unstash` | Move small file sets |
+| `archiveArtifacts` | Keep files |
+| `junit` | Publish test results |
+| `input` | Wait for approval |
+| `retry` / `timeout` | Handle failures |
+
+## 6.4 Final challenge
+
+Build a multibranch pipeline that tests two versions in parallel, stores results, requires approval for production, and is configured with JCasC.
+
+**Reference:** jenkins.io/doc.

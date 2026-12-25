@@ -1,0 +1,972 @@
+---
+title: "Git Handbook"
+description: "Learn Git from first commit to internals, with diagrams, exercises and recovery recipes."
+---
+
+# Git: The Complete Learning Guide and Handbook
+
+> **How to use this guide:** read Levels 1 to 4 in order and type every command yourself. Use the later parts as a reference.
+>
+> Diagrams use Mermaid. GitHub renders it in Markdown files, and most MDX sites need a Mermaid plugin.
+
+## Contents
+
+| Level | Topics |
+| --- | --- |
+| [1. Beginner](#level-1-beginner) | Concepts, setup, first commits, history, ignoring files |
+| [2. Branching](#level-2-branching-and-merging) | Branches, merging, conflicts |
+| [3. Remotes](#level-3-remotes-and-collaboration) | Clone, fetch, pull, push, pull requests, authentication |
+| [4. Undoing](#level-4-undoing-and-recovering) | Restore, reset, revert, reflog, stash |
+| [5. Advanced](#level-5-advanced) | Rebase, cherry-pick, tags, bisect, worktrees |
+| [6. Expert](#level-6-expert) | Internals, hooks, large repos, signing, history rewriting |
+| [7. Handbook](#level-7-handbook-and-reference) | Workflows, conventions, troubleshooting, cheat sheet, glossary |
+
+---
+
+# Level 1: Beginner
+
+## 1.1 What is Git?
+
+Git is a **distributed version control system**. It records snapshots of your project so that you can:
+
+- see what changed, when, and who changed it
+- go back to an earlier version
+- work on several ideas at the same time
+- combine your work with other people's work
+
+**Distributed** means every clone normally holds the full history, so most commands work offline.
+
+| Git | GitHub, GitLab, Bitbucket |
+| --- | --- |
+| A program on your computer | Websites that host Git repositories |
+| Tracks history | Adds pull requests, issues, CI and permissions |
+
+## 1.2 The four places your work lives
+
+This is the most important idea in Git.
+
+```mermaid
+flowchart LR
+    W["Working directory<br/>files you edit"] -- git add --> S["Staging area (index)<br/>next commit"]
+    S -- git commit --> L["Local repository<br/>.git history"]
+    L -- git push --> R["Remote repository<br/>shared server"]
+    R -- git fetch --> L
+    L -- git switch --> W
+```
+
+Think of packing a parcel: you choose items (**add**), seal the box with a label (**commit**), then post it (**push**).
+
+## 1.3 File states
+
+```mermaid
+stateDiagram-v2
+    [*] --> Untracked: create file
+    Untracked --> Staged: git add
+    Staged --> Unmodified: git commit
+    Unmodified --> Modified: edit file
+    Modified --> Staged: git add
+    Unmodified --> Untracked: git rm --cached, then commit
+```
+
+## 1.4 Install
+
+| System | Command or action |
+| --- | --- |
+| Windows | `winget install --id Git.Git -e` or download from git-scm.com |
+| macOS | `xcode-select --install` or `brew install git` |
+| Ubuntu, Debian | `sudo apt install git` |
+| Fedora | `sudo dnf install git` |
+
+```bash
+git --version
+```
+
+## 1.5 First-time setup
+
+```bash
+git config --global user.name "Your Name"
+git config --global user.email "you@example.com"
+git config --global init.defaultBranch main
+git config --global core.editor "code --wait"   # VS Code; use any editor
+git config --list --show-origin                 # see settings and their files
+```
+
+Settings have three common levels. The more specific one wins.
+
+| Level | Flag | Applies to |
+| --- | --- | --- |
+| System | `--system` | Every user on the machine |
+| Global | `--global` | Your user account |
+| Local | `--local` (default when writing) | One repository |
+
+**Line endings:** on Windows use `core.autocrlf true`; on macOS and Linux use `core.autocrlf input`. Teams should also commit a `.gitattributes` file containing `* text=auto`.
+
+## 1.6 Your first repository
+
+```bash
+mkdir my-project
+cd my-project
+git init                      # creates the hidden .git folder
+echo "# My Project" > README.md
+git status                    # README.md is untracked
+git add README.md             # stage it
+git commit -m "Add README"    # save a snapshot
+git log --oneline             # view history
+```
+
+## 1.7 Everyday commands
+
+```bash
+git status                # what is going on?
+git status -s             # short form
+git add file.txt          # stage one file
+git add src/              # stage a folder
+git add -A                # stage all changes, including deletions
+git add -p                # choose changes piece by piece
+git commit                # opens the editor for a longer message
+git commit -am "msg"      # stage tracked files and commit (skips new files)
+git rm file.txt           # delete and stage the deletion
+git mv old.txt new.txt    # rename
+```
+
+## 1.8 See what changed
+
+```bash
+git diff                     # working directory vs staging area
+git diff --staged            # staging area vs last commit
+git diff HEAD                # all uncommitted changes to tracked files
+git diff main..feature       # difference between two branch tips
+git diff main...feature      # changes on feature since it left main
+```
+
+## 1.9 Read the history
+
+```bash
+git log
+git log --oneline --graph --all --decorate
+git log -p -3                      # last 3 commits with their changes
+git log --stat                     # files changed per commit
+git log --author="Asha"
+git log --since="2 weeks ago"
+git log --grep="login"             # search commit messages
+git log -S"calculateTax"           # commits that added or removed this text
+git log --follow -- path/file      # history across renames
+git show HEAD~2                    # one commit in detail
+git blame file.txt                 # who last changed each line
+```
+
+## 1.10 Naming commits
+
+| Name | Meaning |
+| --- | --- |
+| `a1b2c3d` | Short commit ID (hash) |
+| `HEAD` | The commit you are on now |
+| `HEAD~1` | Its first parent |
+| `HEAD~3` | Three first-parent steps back |
+| `HEAD^2` | Second parent of a merge commit |
+| `main@{yesterday}` | Where your local `main` pointed yesterday |
+
+## 1.11 Ignore files
+
+Create a `.gitignore` file in the project root:
+
+```gitignore
+# dependencies and build output
+node_modules/
+dist/
+__pycache__/
+
+# secrets and local files
+.env
+*.log
+
+# ignore a folder's contents but keep one file
+logs/*
+!logs/.gitkeep
+```
+
+`.gitignore` does **not** affect files that are already tracked. To stop tracking one and keep it on disk:
+
+```bash
+git rm --cached .env
+git commit -m "Stop tracking .env"
+```
+
+> **Warning:** removing a secret this way leaves it in history. Change (rotate) the secret first. See section 6.8.
+
+### Practice 1
+
+1. Create a repository with two files and commit them separately.
+2. Edit one file, then compare `git diff` before and after `git add`.
+3. Add a `.gitignore` that hides `*.tmp` and prove it with `git status`.
+
+---
+
+# Level 2: Branching and Merging
+
+## 2.1 What a branch is
+
+A branch is a **movable pointer to a commit**. Creating one is instant and cheap. `HEAD` normally points to your current branch.
+
+```mermaid
+gitGraph
+    commit id: "A"
+    commit id: "B"
+    branch feature
+    checkout feature
+    commit id: "C"
+    commit id: "D"
+    checkout main
+    commit id: "E"
+    merge feature id: "M"
+```
+
+## 2.2 Branch commands
+
+```bash
+git branch                    # list local branches
+git branch -a                 # include remote-tracking branches
+git branch -vv                # show upstream and last commit
+git switch -c feature/login   # create and switch
+git switch main               # switch
+git switch -                  # go to the previous branch
+git branch -m new-name        # rename the current branch
+git branch -d feature/login   # delete if merged
+git branch -D feature/login   # force delete (can orphan commits)
+```
+
+Older tutorials use `git checkout`. It still works; `switch` (branches) and `restore` (files) split its jobs more clearly.
+
+## 2.3 Merging
+
+```bash
+git switch main
+git merge feature/login
+```
+
+**Fast-forward:** `main` has no new commits, so its pointer simply moves forward.
+
+```text
+Before:  A---B  (main)
+              \
+               C---D  (feature)
+
+After:   A---B---C---D  (main, feature)
+```
+
+**Three-way merge:** both sides moved, so Git creates a merge commit with two parents.
+
+```text
+         A---B---E---M  (main)
+              \     /
+               C---D    (feature)
+```
+
+| Option | Effect |
+| --- | --- |
+| `--ff-only` | Merge only if a fast-forward is possible |
+| `--no-ff` | Always create a merge commit |
+| `--squash` | Stage all the changes so you can make one commit |
+| `--abort` | Cancel a merge that has conflicts |
+
+## 2.4 Merge conflicts
+
+A conflict happens when Git cannot combine changes safely, for example two edits to the same line.
+
+```text
+<<<<<<< HEAD
+color = "blue"
+=======
+color = "green"
+>>>>>>> feature/theme
+```
+
+The top part is your current branch. The bottom part is the branch coming in.
+
+```mermaid
+flowchart TD
+    A[git merge] --> B{Conflict?}
+    B -- No --> C[Done]
+    B -- Yes --> D[git status lists the files]
+    D --> E[Edit files and remove the markers]
+    E --> F[Test the code]
+    F --> G[git add files]
+    G --> H[git merge --continue]
+    D -. give up .-> I[git merge --abort]
+```
+
+Helpful tools:
+
+```bash
+git config --global merge.conflictStyle zdiff3   # also show the original lines
+git restore --ours file.txt      # take the current branch's version
+git restore --theirs file.txt    # take the incoming version
+git mergetool                    # open a visual tool
+```
+
+> During a **rebase**, "ours" and "theirs" feel reversed: "ours" is the branch you are rebasing onto, and "theirs" is your commit being replayed.
+
+### Practice 2
+
+Make a conflict on purpose: change the same line on two branches, merge, and resolve it.
+
+---
+
+# Level 3: Remotes and Collaboration
+
+## 3.1 Clone and connect
+
+```bash
+git clone https://github.com/user/repo.git
+git clone git@github.com:user/repo.git my-folder
+
+# connect an existing local repository
+git remote add origin git@github.com:user/repo.git
+git push -u origin main          # -u remembers the upstream
+
+git remote -v
+git remote show origin
+git remote set-url origin NEW_URL
+git remote rename origin old-origin
+git remote remove old-origin
+```
+
+`origin` is only the default nickname for a remote.
+
+## 3.2 Fetch, pull and push
+
+```mermaid
+sequenceDiagram
+    participant W as Working files
+    participant L as Local branch
+    participant T as origin/main (tracking)
+    participant R as Remote server
+    R->>T: git fetch
+    T->>L: git merge or git rebase
+    L->>W: files updated
+    L->>R: git push
+```
+
+| Command | What it does |
+| --- | --- |
+| `git fetch` | Downloads new commits; your branches and files stay as they are |
+| `git pull` | Fetch, then merge or rebase |
+| `git push` | Uploads your commits |
+
+```bash
+git fetch --all --prune          # also remove stale tracking branches
+git log HEAD..origin/main        # what would I receive?
+git log origin/main..HEAD        # what would I send?
+git pull --rebase                # keep history linear
+git pull --ff-only               # refuse to create surprise merges
+git config --global pull.rebase true
+git push origin --delete old-branch
+git push --force-with-lease      # safer force push
+```
+
+> **Never use plain `--force` on a shared branch.** `--force-with-lease` refuses if the remote is not what you last saw. Adding `--force-if-includes` protects you further when tools fetch in the background.
+
+## 3.3 Pull request flow
+
+A pull request (GitLab calls it a merge request) asks others to review a branch before it is merged.
+
+```mermaid
+flowchart LR
+    A[Update main] --> B[Create branch]
+    B --> C[Commit work]
+    C --> D[Push branch]
+    D --> E[Open pull request]
+    E --> F{Review and checks pass?}
+    F -- No --> C
+    F -- Yes --> G[Merge]
+    G --> H[Delete branch]
+```
+
+```bash
+git switch main && git pull
+git switch -c feature/search
+# edit files
+git add -A && git commit -m "Add search box"
+git push -u origin feature/search
+# open the pull request on the website
+```
+
+## 3.4 Forking (open source)
+
+```mermaid
+flowchart LR
+    U["Original repo<br/>(upstream)"] -- fork --> F["Your fork<br/>(origin)"]
+    F -- clone --> L[Your computer]
+    L -- push --> F
+    F -- pull request --> U
+    U -- fetch --> L
+```
+
+```bash
+git remote add upstream https://github.com/original/repo.git
+git fetch upstream
+git switch main
+git merge --ff-only upstream/main
+git push origin main
+```
+
+## 3.5 Authentication
+
+**SSH keys (recommended for daily use):**
+
+```bash
+ssh-keygen -t ed25519 -C "you@example.com"
+eval "$(ssh-agent -s)"
+ssh-add ~/.ssh/id_ed25519
+cat ~/.ssh/id_ed25519.pub     # add this PUBLIC key to your Git host
+ssh -T git@github.com         # test
+```
+
+**HTTPS:** use a credential manager or a personal access token. GitHub does not accept account passwords for Git operations. Never share a private key or token, and never commit one.
+
+### Practice 3
+
+Create an empty repository on a host, push your project, edit a file on the website, then `fetch`, inspect, and `pull`.
+
+---
+
+# Level 4: Undoing and Recovering
+
+## 4.1 Choose the right tool
+
+```mermaid
+flowchart TD
+    A[What do you want to undo?] --> B{Committed?}
+    B -- No, only edited --> C["git restore FILE"]
+    B -- No, but staged --> D["git restore --staged FILE"]
+    B -- Yes --> E{Already pushed and shared?}
+    E -- Yes --> F["git revert COMMIT"]
+    E -- No --> G{What to fix?}
+    G -- Last commit --> H["git commit --amend"]
+    G -- Remove commits --> I["git reset"]
+    G -- Older commits --> J["git rebase -i"]
+```
+
+## 4.2 Restore and amend
+
+```bash
+git restore file.txt                     # discard unstaged edits (permanent!)
+git restore --staged file.txt            # unstage, keep the edits
+git restore --source=HEAD~2 file.txt     # bring back an older version
+git commit --amend                       # edit the last message or content
+git commit --amend --no-edit             # add staged changes, same message
+```
+
+## 4.3 Reset
+
+`reset` moves the current branch to another commit.
+
+| Mode | Branch moves | Staging area | Working files | Use it to |
+| --- | --- | --- | --- | --- |
+| `--soft` | Yes | Kept | Kept | Recombine commits |
+| `--mixed` (default) | Yes | Reset | Kept | Re-stage differently |
+| `--hard` | Yes | Reset | **Overwritten** | Throw work away |
+
+```bash
+git reset --soft HEAD~1      # undo commit, keep changes staged
+git reset HEAD~1             # undo commit, keep changes unstaged
+git reset --hard HEAD~1      # undo commit and discard changes
+```
+
+## 4.4 Revert
+
+Revert creates a **new commit** that cancels an old one, so shared history stays intact.
+
+```bash
+git revert a1b2c3d
+git revert HEAD~3..HEAD      # the last three commits
+git revert -m 1 MERGE_ID     # revert a merge, keeping parent 1
+```
+
+> If you revert a merge and later want that branch back, revert the revert.
+
+## 4.5 Reflog: your safety net
+
+The reflog records where `HEAD` and branches have been on **your** computer.
+
+```bash
+git reflog
+git branch rescue HEAD@{2}       # save a lost state as a branch
+git reset --hard HEAD@{1}        # or move back (discards uncommitted work)
+```
+
+Entries expire (by default after 90 days, or 30 for unreachable commits). Work that was **never committed or staged** usually cannot be recovered by Git.
+
+## 4.6 Stash: put work aside
+
+```bash
+git stash push -m "half-done form"
+git stash -u                   # include untracked files
+git stash list
+git stash show -p "stash@{0}"
+git stash apply                # restore and keep the stash
+git stash pop                  # restore and drop it if there is no conflict
+git stash branch new-branch    # turn a stash into a branch
+git stash drop "stash@{0}"
+git stash clear                # delete all stashes
+```
+
+## 4.7 Clean untracked files
+
+```bash
+git clean -n       # preview first
+git clean -fd      # delete untracked files and folders
+git clean -fdx     # also delete ignored files, such as .env
+```
+
+### Practice 4
+
+Make three commits, run `git reset --hard HEAD~2`, then recover them with the reflog.
+
+---
+
+# Level 5: Advanced
+
+## 5.1 Rebase
+
+Rebase replays your commits on a new base. The replayed commits get **new IDs**.
+
+```text
+Before:        C---D  (feature)
+              /
+         A---B---E---F  (main)
+
+After:                 C'---D'  (feature)
+                      /
+         A---B---E---F  (main)
+```
+
+```bash
+git switch feature
+git rebase main
+# on conflict: fix, git add, then
+git rebase --continue
+git rebase --skip        # drop the current commit
+git rebase --abort       # return to where you started
+```
+
+| | Merge | Rebase |
+| --- | --- | --- |
+| History | Keeps the true branching shape | Linear and tidy |
+| Commit IDs | Unchanged | Rewritten |
+| Safe on shared branches | Yes | No, unless the team agrees |
+
+> **Golden rule:** do not rebase commits that other people have built on.
+
+## 5.2 Interactive rebase
+
+```bash
+git rebase -i HEAD~4
+```
+
+| Command | Effect |
+| --- | --- |
+| `pick` | Keep the commit |
+| `reword` | Change its message |
+| `edit` | Stop to change or split it |
+| `squash` | Combine with the one above, merge messages |
+| `fixup` | Combine and discard this message |
+| `drop` | Remove it |
+
+Reorder lines to reorder commits. To tidy fixes automatically:
+
+```bash
+git commit --fixup a1b2c3d
+git rebase -i --autosquash main
+git config --global rebase.autoStash true
+```
+
+To move a branch from one base to another:
+
+```bash
+git rebase --onto main old-base feature
+```
+
+## 5.3 Cherry-pick
+
+Copy a chosen commit onto the current branch.
+
+```bash
+git cherry-pick a1b2c3d
+git cherry-pick A^..B        # A through B
+git cherry-pick -x a1b2c3d   # record the source in the message
+git cherry-pick --abort
+```
+
+## 5.4 Tags and releases
+
+```bash
+git tag v1.0.0                          # lightweight
+git tag -a v1.0.0 -m "First release"    # annotated, preferred for releases
+git tag -l "v1.*"
+git show v1.0.0
+git push origin v1.0.0
+git push --follow-tags                  # commits plus their annotated tags
+git tag -d v1.0.0                       # delete locally
+git push origin --delete v1.0.0         # delete on the remote
+git describe --tags
+```
+
+**Semantic versioning:** `MAJOR.MINOR.PATCH` means breaking change, new feature, bug fix.
+
+## 5.5 Bisect: find the commit that broke it
+
+Bisect does a binary search, so 1,000 commits need about 10 tests.
+
+```bash
+git bisect start
+git bisect bad                 # current commit is broken
+git bisect good v1.0.0         # this one worked
+# test, then mark: git bisect good  OR  git bisect bad
+git bisect reset               # finish
+
+# automate: exit 0 = good, 1 = bad, 125 = skip
+git bisect run ./test.sh
+```
+
+## 5.6 Worktrees: several branches at once
+
+```bash
+git worktree add ../hotfix -b hotfix/crash main
+git worktree list
+git worktree remove ../hotfix
+```
+
+## 5.7 Submodules and subtrees
+
+```bash
+git submodule add https://github.com/org/lib.git libs/lib
+git clone --recurse-submodules URL
+git submodule update --init --recursive
+```
+
+| Submodule | Subtree |
+| --- | --- |
+| Stores a pointer to a commit in another repository | Copies the other project's files into yours |
+| Small, but needs extra commands | Simple to clone, harder to send changes back |
+
+## 5.8 Useful extras
+
+```bash
+git grep "TODO"                            # search tracked files
+git shortlog -sn                           # commits per author
+git archive --format=zip -o app.zip HEAD   # export without .git
+git bundle create repo.bundle --all        # move a repo without a network
+git range-diff main old-feature feature    # compare before and after a rebase
+git config --global rerere.enabled true    # remember conflict resolutions
+```
+
+## 5.9 Aliases
+
+```bash
+git config --global alias.st "status -sb"
+git config --global alias.lg "log --oneline --graph --all --decorate"
+git config --global alias.unstage "restore --staged"
+git config --global alias.last "log -1 --stat"
+```
+
+---
+
+# Level 6: Expert
+
+## 6.1 Inside Git: objects
+
+Git is a content-addressed database. Each object's ID is a hash of its content.
+
+| Object | Stores |
+| --- | --- |
+| **Blob** | File content (no file name) |
+| **Tree** | A directory: names, modes, and IDs of blobs and trees |
+| **Commit** | One tree, parent IDs, author, committer, message |
+| **Annotated tag** | A named, described pointer to an object |
+
+```mermaid
+flowchart TD
+    HEAD --> main["refs/heads/main"]
+    main --> C2[commit 2]
+    C2 --> C1[commit 1]
+    C2 --> T[tree: root]
+    T --> B1[blob: README.md]
+    T --> T2[tree: src]
+    T2 --> B2[blob: app.js]
+```
+
+```bash
+git cat-file -t HEAD          # object type
+git cat-file -p HEAD          # object content
+git ls-tree -r HEAD           # files in a commit
+git ls-files --stage          # contents of the index
+git hash-object file.txt      # ID Git would give this content
+git rev-parse HEAD            # resolve a name to an ID
+```
+
+Commits are **snapshots**, not stored diffs. Unchanged files are reused, and packfiles compress similar objects.
+
+## 6.2 Refs and HEAD
+
+```text
+.git/
+├── HEAD          current branch or commit
+├── config        repository settings
+├── index         staging area
+├── objects/      the database
+├── refs/         branches, tags, remote-tracking refs
+├── logs/         reflogs
+└── hooks/        scripts
+```
+
+Refs may also be packed into one file or stored in another format, so read them with `git show-ref` instead of opening files.
+
+**Detached HEAD** means `HEAD` points to a commit, not a branch. To keep work made there:
+
+```bash
+git switch -c keep-my-work
+```
+
+## 6.3 Plumbing: build a commit by hand
+
+```bash
+git init demo && cd demo
+blob=$(echo "hello" | git hash-object -w --stdin)
+git update-index --add --cacheinfo 100644 "$blob" hello.txt
+tree=$(git write-tree)
+commit=$(echo "manual commit" | git commit-tree "$tree")
+git update-ref refs/heads/main "$commit"
+git log --oneline main
+```
+
+## 6.4 Hooks
+
+Hooks are scripts that run at certain moments. Put them in `.git/hooks/` and make them executable.
+
+| Hook | Runs | Typical use |
+| --- | --- | --- |
+| `pre-commit` | Before a commit | Lint, format, scan for secrets |
+| `commit-msg` | After writing the message | Enforce a message format |
+| `pre-push` | Before push | Run tests |
+| `pre-receive` | On the server | Enforce policy |
+
+```bash
+#!/bin/sh
+# .githooks/pre-commit
+if git diff --cached | grep -E "^\+.*(API_KEY|SECRET)="; then
+  echo "Possible secret found. Commit blocked."
+  exit 1
+fi
+```
+
+```bash
+chmod +x .githooks/pre-commit
+git config core.hooksPath .githooks    # share hooks through the repository
+```
+
+Each person must enable this, and client hooks can be skipped with `--no-verify`. Enforce important rules on the server or in CI.
+
+## 6.5 Large repositories
+
+```bash
+git clone --depth 1 URL                  # shallow: recent history only
+git clone --filter=blob:none URL         # partial: fetch file contents on demand
+git sparse-checkout set apps/web libs    # check out only some folders
+git maintenance start                    # scheduled background upkeep
+git count-objects -vH                    # repository size
+```
+
+**Git LFS** (a separate extension) keeps large files outside normal history:
+
+```bash
+git lfs install
+git lfs track "*.psd"
+git add .gitattributes
+```
+
+## 6.6 Attributes
+
+```gitattributes
+* text=auto
+*.sh text eol=lf
+*.bat text eol=crlf
+*.png binary
+```
+
+## 6.7 Signed commits
+
+```bash
+git config --global gpg.format ssh
+git config --global user.signingkey ~/.ssh/id_ed25519.pub
+git config --global commit.gpgsign true
+git commit -S -m "Signed change"
+git log --show-signature
+```
+
+Add the key to your host as a **signing** key. Local verification with SSH also needs `gpg.ssh.allowedSignersFile`.
+
+## 6.8 Removing secrets or huge files from history
+
+1. **Revoke or rotate the secret immediately.** Assume it has been copied.
+2. Tell your team, because history will change.
+3. Work in a fresh clone and use `git filter-repo` (installed separately).
+
+```bash
+git filter-repo --invert-paths --path .env
+git filter-repo --strip-blobs-bigger-than 50M
+```
+
+4. Re-add the remote if it was removed, then force push the affected branches and tags.
+5. Ask your host to purge cached data. Collaborators should clone again.
+
+## 6.9 Repair and maintenance
+
+```bash
+git fsck --full               # check integrity
+git fsck --lost-found         # find dangling objects
+git gc                        # compress and tidy
+```
+
+---
+
+# Level 7: Handbook and Reference
+
+## 7.1 Team workflows
+
+| Workflow | How it works | Good for |
+| --- | --- | --- |
+| Feature branch / GitHub flow | Short branches, pull request into `main` | Most teams |
+| Trunk-based | Very small, frequent merges; feature flags | Strong CI, fast delivery |
+| Gitflow | `main`, `develop`, feature, release, hotfix branches | Scheduled or multi-version releases |
+| Forking | Contributors push to their own copies | Open source |
+
+```mermaid
+gitGraph
+    commit
+    branch develop
+    commit
+    branch feature
+    commit
+    commit
+    checkout develop
+    merge feature
+    branch release
+    commit
+    checkout main
+    merge release tag: "v1.0.0"
+    checkout develop
+    merge release
+```
+
+## 7.2 Good commits
+
+- One logical change per commit.
+- Subject line in the imperative, about 50 characters: "Fix login timeout".
+- Blank line, then explain **why**.
+- Never commit secrets, dependencies or build output.
+
+**Conventional Commits** format:
+
+```text
+feat(auth): add password reset
+
+Users could not recover locked accounts.
+
+Refs: #142
+```
+
+Common types: `feat`, `fix`, `docs`, `style`, `refactor`, `test`, `chore`.
+
+**Branch names:** `feature/search`, `fix/142-timeout`, `release/2.1`.
+
+## 7.3 Team checklist
+
+- [ ] Protect `main`: require reviews and passing checks
+- [ ] Keep pull requests small
+- [ ] Commit `.gitignore` and `.gitattributes`
+- [ ] Agree on merge, squash or rebase
+- [ ] Turn on secret scanning
+- [ ] Delete merged branches
+
+## 7.4 Troubleshooting
+
+| Problem | Fix |
+| --- | --- |
+| Committed to the wrong branch (not pushed, clean tree) | `git branch right-branch`, then `git reset --hard HEAD~1`, then `git switch right-branch`. For an existing branch, switch to it and `cherry-pick`, then remove the original |
+| Wrong commit message | `git commit --amend` |
+| Forgot a file | `git add file`, then `git commit --amend --no-edit` |
+| Wrong author on last commit | Fix config, then `git commit --amend --reset-author` |
+| Push rejected (non-fast-forward) | `git pull --rebase`, resolve, `git push` |
+| Deleted a branch | `git reflog`, then `git switch -c name COMMIT_ID` |
+| Deleted a file, not committed | `git restore file` (add `--staged --worktree` if the deletion is staged) |
+| Find when a file was deleted | `git log --diff-filter=D -- path` |
+| "Local changes would be overwritten" | Commit or `git stash`, then retry |
+| "Refusing to merge unrelated histories" | If truly intended: `git pull --allow-unrelated-histories` |
+| "Not a git repository" | `cd` into the project, or `git init` |
+| "Permission denied (publickey)" | Check `ssh -T git@github.com` and your added key |
+| File name case change ignored | `git mv -f Name.txt name.txt` |
+| Stuck in the Vim editor | Press Esc, type `:wq` to save or `:cq` to cancel |
+| `index.lock` exists | Make sure no Git process is running, then delete `.git/index.lock` |
+
+## 7.5 Danger zone
+
+| Command | Risk | Safer habit |
+| --- | --- | --- |
+| `git reset --hard` | Loses uncommitted work | `git stash -u` first |
+| `git clean -fdx` | Deletes untracked and ignored files | Run with `-n` first |
+| `git restore file` | Loses unstaged edits | Check `git diff` first |
+| `git push --force` | Overwrites others' commits | `--force-with-lease` |
+| `git branch -D` | Orphans commits | Note the commit ID |
+
+## 7.6 Cheat sheet
+
+| Goal | Command |
+| --- | --- |
+| Start | `git init`, `git clone URL` |
+| Check | `git status`, `git diff`, `git log --oneline` |
+| Save | `git add -p`, `git commit -m "msg"` |
+| Branch | `git switch -c NAME`, `git merge NAME` |
+| Sync | `git fetch`, `git pull --rebase`, `git push` |
+| Undo | `git restore`, `git revert`, `git reset` |
+| Pause | `git stash`, `git stash pop` |
+| Recover | `git reflog` |
+| Investigate | `git blame`, `git bisect`, `git log -S"text"` |
+| Help | `git help COMMAND`, `git COMMAND -h` |
+
+## 7.7 Glossary
+
+| Term | Meaning |
+| --- | --- |
+| Repository | A project plus its history |
+| Commit | A saved snapshot with a message |
+| Branch | A movable pointer to a commit |
+| HEAD | Where you are now |
+| Index | The staging area |
+| Remote | Another copy of the repository |
+| Upstream | The branch yours tracks; in forks, also the original repository |
+| Tracking branch | Your local record of a remote branch, such as `origin/main` |
+| Fast-forward | Moving a pointer ahead without a merge commit |
+| Conflict | Changes Git cannot combine by itself |
+| Fork | A server-side copy under your account |
+
+## 7.8 Learning path and final challenge
+
+| Stage | You can... |
+| --- | --- |
+| Beginner | Commit, read history, ignore files |
+| Intermediate | Branch, resolve conflicts, open pull requests |
+| Advanced | Clean up with rebase, recover lost work, bisect |
+| Expert | Explain objects and refs, write hooks, manage large repositories |
+
+**Final challenge:**
+
+1. Create a repository and publish it.
+2. Build two features on separate branches and cause a conflict.
+3. Squash your work with interactive rebase.
+4. Tag a release.
+5. Plant a bug and find it with `git bisect`.
+6. "Lose" a commit and recover it.
+7. Inspect your latest commit with `git cat-file -p`.
+
+**Keep learning:** the free *Pro Git* book and the official reference are both at git-scm.com.

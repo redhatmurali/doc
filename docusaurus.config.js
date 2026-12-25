@@ -65,7 +65,10 @@ const config = {
       },
     ],
   ],
-
+// PlantUML Plugin
+plugins: [
+  '@matfsw/docusaurus-plantuml-plugin',
+],
   // Themes and plugins
   themes: [
     '@docusaurus/theme-mermaid',
@@ -104,14 +107,14 @@ const config = {
           position: 'left',
           label: 'Databases',
         },
-
+/*
         {
           type: 'docSidebar',
           sidebarId: 'devopsSidebar',
           position: 'left',
           label: 'DevOps',
         },
-
+*/
         {
           to: '/blog',
           label: 'Blog',

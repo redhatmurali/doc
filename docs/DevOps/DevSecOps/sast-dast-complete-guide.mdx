@@ -1,747 +1,400 @@
 ---
-title: SAST and DAST
-description: Practical application security testing guide covering static and dynamic analysis, tools, CI/CD integration, vulnerability triage, reporting and DevSecOps workflows.
-sidebar_position: 8
+title: "SAST and DAST: Complete Guide"
+description: "Static and dynamic application security testing, with labs, CI/CD and triage."
 ---
 
-# SAST and DAST
+# SAST and DAST: Complete Guide
 
-SAST (Static Application Security Testing) and DAST (Dynamic Application Security Testing) are two core application security testing approaches used in secure software development and DevSecOps.
+> **Only scan systems you own or have written permission to test.** Active DAST sends attack traffic and can change or damage data.
 
-They help teams identify security weaknesses before release and while an application is running. They are complementary: neither one replaces the other, and neither alone proves that an application is secure.
+## Contents
 
-## 1. Application security testing overview
+1. [Beginner](#level-1-beginner): concepts and the testing family
+2. [Lab](#level-2-a-small-vulnerable-app): a deliberately flawed app
+3. [SAST](#level-3-sast)
+4. [DAST](#level-4-dast)
+5. [Pipelines](#level-5-cicd)
+6. [Expert](#level-6-running-a-programme): triage, tuning, metrics
+7. [Handbook](#level-7-handbook)
 
-### 1.1 Why application security testing matters
+---
 
-Applications can contain weaknesses in:
+# Level 1: Beginner
 
-- Input validation and output encoding.
-- Authentication and session management.
-- Authorization and access control.
-- Data handling and cryptography.
-- Database queries.
-- File uploads and downloads.
-- API endpoints.
-- Business logic.
-- Error handling.
-- Dependency and component usage.
-- Configuration and deployment.
+## 1.1 The difference
 
-Security testing should be part of the software development lifecycle, not an activity performed only before production release.
+**SAST** (Static Application Security Testing) reads code **without running it**. **DAST** (Dynamic Application Security Testing) tests a **running** application from outside.
 
-### 1.2 Main testing approaches
-
-| Testing type | Full name | Main focus |
+| | SAST | DAST |
 | --- | --- | --- |
-| SAST | Static Application Security Testing | Source code, bytecode or binaries without executing the application. |
-| DAST | Dynamic Application Security Testing | Running application behavior through requests and responses. |
-| SCA | Software Composition Analysis | Third-party and open-source dependencies. |
-| IAST | Interactive Application Security Testing | Runtime analysis using instrumentation inside the application. |
-| RASP | Runtime Application Self-Protection | Runtime detection and/or blocking of attacks within an application. |
-| MAST | Mobile Application Security Testing | Security testing of mobile applications. |
-| API Security Testing | API-focused testing | API authentication, authorization, validation and business logic. |
-| Secret Scanning | Credential and secret detection | Accidental exposure of keys, tokens and passwords. |
+| Needs source | Yes (or compiled code) | No |
+| Needs a running app | No | Yes |
+| When | From the first commit | Test or staging |
+| Points to | File and line | URL and request |
+| Good at | Injection patterns, unsafe APIs | Headers, configuration, runtime flaws |
+| Weak at | Runtime configuration, business logic | Unreached pages, locating the code |
+| Noise | Can be high | Varies; also misses things |
 
-### 1.3 Where SAST and DAST fit
-
-- SAST can run early during development, in pull requests and in CI pipelines.
-- DAST usually runs against a deployed test or staging application.
-- SCA checks dependencies and their known vulnerabilities.
-- Secret scanning checks repositories and changes for credentials.
-- Manual penetration testing investigates complex attack paths and business logic.
-
-A mature program combines multiple methods based on risk.
-
-## 2. SAST fundamentals
-
-### 2.1 What is SAST?
-
-SAST analyzes application code or compiled artifacts without requiring the application to be running. It searches for patterns and data flows that may indicate security weaknesses.
-
-SAST can analyze:
-
-- Source code.
-- Intermediate representations or bytecode.
-- Compiled binaries, depending on the tool.
-- Configuration and infrastructure code, depending on the product.
-
-### 2.2 How SAST works
-
-A typical SAST process:
-
-1. Read source code or supported artifacts.
-2. Parse the code and build an internal representation.
-3. Identify functions, variables, control flow and data flow.
-4. Track sources of untrusted input.
-5. Track sensitive operations or sinks.
-6. Apply security rules and framework knowledge.
-7. Report possible vulnerabilities with file and line references.
-8. Developers review, fix and validate findings.
-
-### 2.3 Common SAST detection methods
-
-- Pattern matching.
-- Abstract syntax tree analysis.
-- Control-flow analysis.
-- Data-flow analysis.
-- Taint analysis.
-- Semantic analysis.
-- Framework-specific rules.
-- Security query rules.
-
-### 2.4 Common SAST findings
-
-- SQL injection patterns.
-- Cross-site scripting (XSS) patterns.
-- Command injection.
-- Path traversal.
-- Insecure deserialization.
-- Weak cryptographic algorithms.
-- Hardcoded credentials.
-- Insecure random number generation.
-- Unsafe file handling.
-- Missing or weak validation.
-- Insecure TLS configuration in supported code contexts.
-- Potential authorization mistakes.
-- Sensitive information exposure.
-
-A SAST finding is evidence for investigation, not automatically a confirmed exploitable vulnerability. Context and reachability matter.
-
-## 3. SAST tools
-
-### 3.1 Common tools
-
-| Tool | Main use | Notes |
-| --- | --- | --- |
-| SonarQube / SonarQube Server | Code quality and security analysis | Supports multiple languages and quality/security rules. |
-| Semgrep | Static analysis using configurable rules | Useful for custom and community rules. |
-| CodeQL | Semantic code analysis | Supports security queries and repository analysis workflows. |
-| Checkmarx | Commercial application security testing | Enterprise SAST and related capabilities. |
-| Fortify Static Code Analyzer | Static code security analysis | Enterprise-focused toolset. |
-| Veracode Static Analysis | Managed application security testing | Commercial platform. |
-| GitHub Code Security | Code scanning and security workflows | Capabilities and licensing depend on repository and plan. |
-| Brakeman | Ruby on Rails static security analysis | Framework-specific tool. |
-| Bandit | Python security linting | Detects selected risky Python code patterns. |
-| Gosec | Go security scanner | Checks Go source for selected security issues. |
-| SpotBugs with Find Security Bugs | Java bytecode analysis | Finds selected Java security weaknesses. |
-| ESLint security plugins | JavaScript/TypeScript linting rules | Useful checks, but not a complete SAST program. |
-
-Tool language support, editions, integrations and pricing change. Confirm the supported languages and features before selecting a product.
-
-### 3.2 Semgrep example
-
-Install Semgrep using the official instructions for the environment. A simple local scan can be run with:
-
-```bash
-semgrep scan --config auto .
+```mermaid
+flowchart LR
+    C[Code: SAST] --> B[Build: dependency and image scans] --> T[Test: DAST] --> R[Release] --> O[Operate: monitoring]
 ```
 
-For CI, use a pinned and reviewed configuration. Consider rule selection, scan scope, baseline behavior and how findings are uploaded to the security platform.
+## 1.2 The wider family
 
-### 3.3 Bandit example for Python
-
-```bash
-python -m pip install bandit
-bandit -r src/
-```
-
-Bandit reports selected Python security patterns. Review findings in context; it does not cover every application security risk.
-
-### 3.4 Gosec example for Go
-
-```bash
-go install github.com/securego/gosec/v2/cmd/gosec@latest
-gosec ./...
-```
-
-For repeatable CI, pin tool versions rather than automatically using the latest release.
-
-### 3.5 CodeQL workflow concept
-
-A CodeQL workflow typically:
-
-1. Checks out the repository.
-2. Initializes the CodeQL analysis environment.
-3. Builds or autobuilds the supported project.
-4. Runs analysis.
-5. Publishes code-scanning results.
-
-Follow the current GitHub documentation for supported languages, build modes and workflow permissions.
-
-## 4. SAST implementation
-
-### 4.1 Prepare the repository
-
-Before enabling SAST:
-
-- Identify application languages and frameworks.
-- Identify build systems and monorepo structure.
-- Identify generated and vendored code.
-- Decide which directories should be scanned.
-- Select a supported scanner.
-- Define a baseline for existing findings.
-- Decide how results are reviewed and assigned.
-
-### 4.2 SAST in the development lifecycle
-
-**Developer workstation**
-- Run fast checks before committing.
-- Use IDE integrations where available.
-- Fix clear findings close to the code change.
-
-**Pull request**
-- Scan changed code or the relevant project.
-- Report findings directly to developers.
-- Block only well-defined high-risk conditions at first.
-
-**Main branch**
-- Run a broader scan.
-- Track security debt and trends.
-- Publish results to a central dashboard.
-
-**Release**
-- Confirm required scans completed.
-- Review unresolved high-risk findings.
-- Record exceptions with owner and expiry.
-
-### 4.3 SAST policy design
-
-Define:
-
-- Which repositories must be scanned.
-- Which languages and file types are in scope.
-- Scan frequency.
-- Severity thresholds.
-- Rules for blocking merges.
-- Ownership and remediation SLA.
-- Exception approval and expiry.
-- Retest requirements.
-- Evidence retention.
-
-Avoid enabling every possible rule as a blocking check on the first day. Start with a baseline, tune noise and progressively strengthen enforcement.
-
-## 5. DAST fundamentals
-
-### 5.1 What is DAST?
-
-DAST tests an application while it is running. A scanner or tester sends requests to the application and analyzes responses and observed behavior for potential security weaknesses.
-
-DAST generally does not require access to the application's source code.
-
-It can test:
-
-- Web applications.
-- HTTP APIs.
-- Authentication flows.
-- Session behavior.
-- Server responses.
-- Input handling.
-- Selected configuration weaknesses.
-
-### 5.2 How DAST works
-
-A typical DAST process:
-
-1. Identify an approved target environment.
-2. Configure the target URL and scope.
-3. Configure authentication if required.
-4. Discover pages, routes and API endpoints.
-5. Crawl the application.
-6. Send selected test requests.
-7. Analyze responses and behavior.
-8. Report potential vulnerabilities.
-9. Validate findings.
-10. Retest after fixes.
-
-### 5.3 Common DAST findings
-
-- Reflected or stored XSS indicators.
-- SQL injection indicators.
-- Security header weaknesses.
-- TLS and transport configuration issues.
-- Cookie security attribute issues.
-- Directory listing.
-- Information disclosure.
-- Server and framework fingerprinting.
-- Path traversal indicators.
-- Authentication and session weaknesses.
-- Access-control weaknesses detectable through configured tests.
-- Unsafe HTTP methods or exposed endpoints.
-
-DAST coverage depends heavily on what the scanner can discover, authenticate to and exercise. Business logic and authorization flaws often require manual testing.
-
-## 6. DAST tools
-
-### 6.1 Common tools
-
-| Tool | Main use | Notes |
-| --- | --- | --- |
-| OWASP ZAP | Web application and API DAST | Open-source scanner with automation options. |
-| Burp Suite Professional | Web application security testing | Interactive proxy and testing platform. |
-| Burp Suite DAST | Automated web application scanning | Commercial automated scanning offering. |
-| Invicti | Automated web application security testing | Commercial DAST platform. |
-| Acunetix | Web application and API security testing | Commercial product; capabilities depend on edition. |
-| Nuclei | Template-based vulnerability scanning | Can check known exposures and configurations; not a complete DAST replacement. |
-| StackHawk | Developer-oriented DAST | Integrates application scanning into CI/CD workflows. |
-| HCL AppScan | Application security testing | Commercial product family. |
-| Qualys WAS | Web application scanning | Commercial web application scanning service. |
-
-Do not assume a port scanner or generic vulnerability scanner is a complete web application DAST solution.
-
-### 6.2 OWASP ZAP baseline scan
-
-Use only against an application you own or have explicit authorization to test.
-
-A baseline scan is intended as a relatively passive starting point and is not equivalent to a full active security assessment.
-
-```bash
-docker run --rm \
-  -t ghcr.io/zaproxy/zaproxy:stable \
-  zap-baseline.py \
-  -t https://staging.example.com \
-  -r zap-baseline-report.html
-```
-
-The command assumes Docker is available and the target is authorized. Review the current ZAP documentation for image names, command options and report behavior.
-
-### 6.3 OWASP ZAP API testing
-
-For API testing:
-
-- Provide an OpenAPI definition or supported API description.
-- Configure the target environment.
-- Configure authentication.
-- Define in-scope endpoints.
-- Run appropriate passive and active tests.
-- Review coverage and findings.
-
-A scanner cannot test API operations it does not know about or cannot reach.
-
-### 6.4 Burp Suite workflow
-
-A common manual workflow:
-
-1. Configure the browser to use Burp Proxy.
-2. Browse the authorized test application.
-3. Review the site map.
-4. Identify important requests and parameters.
-5. Test input validation and authorization.
-6. Use Repeater for controlled request testing.
-7. Use automated scanning only within the approved scope.
-8. Document evidence and reproduce findings.
-9. Retest fixes.
-
-Use a dedicated test account and avoid production data unless the test is explicitly approved and safely designed.
-
-## 7. DAST authentication and coverage
-
-### 7.1 Why authentication matters
-
-An unauthenticated scan may only see public pages. Many important weaknesses are behind login and role-based access.
-
-Configure:
-
-- Login workflow.
-- Test credentials.
-- Session handling.
-- CSRF token handling.
-- Multi-step authentication where supported.
-- API bearer tokens or supported authentication methods.
-- Role-specific test accounts.
-
-Do not place production credentials in scan configuration or CI logs.
-
-### 7.2 Role-based test coverage
-
-For applications with different roles, test with separate identities, for example:
-
-- Anonymous visitor.
-- Standard user.
-- Manager.
-- Administrator.
-- Service account or API client.
-
-The goal is to verify that each identity can perform only its permitted operations.
-
-### 7.3 API DAST coverage
-
-Include:
-
-- REST endpoints.
-- GraphQL endpoints where supported.
-- Authentication and token handling.
-- Authorization checks.
-- Input validation.
-- Rate limiting.
-- Error responses.
-- File upload and download.
-- Object-level authorization.
-- API version differences.
-
-Automated DAST should be supplemented with manual tests for business logic and object-level authorization.
-
-## 8. SAST versus DAST
-
-| Area | SAST | DAST |
-| --- | --- | --- |
-| Testing target | Source code or supported compiled artifacts | Running application |
-| Requires running application | No | Yes |
-| Source code access | Usually required for source analysis | Usually not required |
-| Typical stage | Development and CI | Test, staging and pre-release |
-| Main visibility | Code patterns and data flow | Externally observable behavior |
-| Finds code-level weaknesses | Strong fit | May identify symptoms, not code location |
-| Finds runtime configuration issues | Limited | Stronger fit |
-| Authentication coverage | Not generally runtime login testing | Can test authenticated flows if configured |
-| False positives | Possible | Possible |
-| False negatives | Possible | Possible |
-| Remediation guidance | Often points to code location | Often points to URL, request and response |
-| Main limitation | May not understand deployed runtime context | May not reach hidden routes or understand complex business logic |
-
-### 8.1 When to use SAST
-
-Use SAST when:
-
-- Developers are changing source code.
-- You want early feedback.
-- You need to identify risky code patterns.
-- You want to prevent vulnerable code from entering the main branch.
-- You need security checks across many repositories.
-
-### 8.2 When to use DAST
-
-Use DAST when:
-
-- An application is deployed to a test environment.
-- You need to test actual HTTP behavior.
-- You need to check externally observable weaknesses.
-- You want to assess authenticated application flows.
-- You need to validate the deployed configuration.
-
-### 8.3 Why both are needed
-
-Example: a source-code scan may identify a potentially unsafe SQL query. DAST may test whether an application endpoint is actually vulnerable under the deployed configuration. SAST can help locate the code; DAST can provide runtime evidence. Neither result alone establishes the full risk without validation.
-
-## 9. DevSecOps and CI/CD integration
-
-### 9.1 Recommended pipeline
-
-```text
-Developer Commit
-       |
-       v
-Pull Request
-       |
-       +---- Secret Scanning
-       |
-       +---- SAST
-       |
-       +---- SCA / Dependency Scanning
-       |
-       v
-Build and Unit Tests
-       |
-       v
-Container Image Build and Scan
-       |
-       v
-Deploy to Test Environment
-       |
-       +---- DAST
-       |
-       +---- API Security Tests
-       |
-       v
-Security Review / Approval
-       |
-       v
-Production Deployment
-       |
-       v
-Runtime Monitoring
-```
-
-### 9.2 Pipeline controls
-
-- Run fast checks on pull requests.
-- Run full scans on main branch or scheduled builds.
-- Scan dependencies and container images separately.
-- Run DAST against isolated test environments.
-- Keep scan credentials in a secure secret store.
-- Publish machine-readable reports.
-- Track findings centrally.
-- Define thresholds and exception handling.
-- Retest after remediation.
-
-### 9.3 SAST pipeline example with GitHub Actions
-
-This is an illustrative Semgrep workflow. Pin and review the action version and configuration used by your organization.
-
-```yaml
-name: SAST
-
-on:
-  pull_request:
-  push:
-    branches:
-      - main
-
-permissions:
-  contents: read
-
-jobs:
-  semgrep:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Run Semgrep
-        uses: semgrep/semgrep-action@v1
-        with:
-          config: p/default
-```
-
-For production, review the action's current maintenance status, permissions, supported configuration and result-upload behavior. Pin actions to reviewed commit SHAs according to your supply-chain policy.
-
-### 9.4 DAST pipeline example with ZAP
-
-A simplified scheduled or post-deployment workflow can run ZAP against a dedicated staging URL.
-
-```yaml
-name: DAST
-
-on:
-  workflow_dispatch:
-  schedule:
-    - cron: "0 2 * * 1"
-
-permissions:
-  contents: read
-
-jobs:
-  zap-baseline:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Run ZAP baseline against staging
-        run: |
-          docker run --rm \
-            -v "$PWD:/zap/wrk/:rw" \
-            ghcr.io/zaproxy/zaproxy:stable \
-            zap-baseline.py \
-            -t https://staging.example.com \
-            -r zap-report.html
-```
-
-Before using this example:
-
-- Replace the target with an authorized staging URL.
-- Ensure the runner can reach the target.
-- Define report retention and upload steps.
-- Pin the scanner image to an approved version or digest.
-- Review scanner exit codes and fail conditions.
-- Use a separate authenticated scan configuration when required.
-
-### 9.5 Jenkins and GitLab CI/CD integration
-
-The same process applies to Jenkins and GitLab:
-
-1. Checkout source.
-2. Run SAST and SCA.
-3. Publish reports.
-4. Build and deploy to a test environment.
-5. Run DAST.
-6. Evaluate policy thresholds.
-7. Require approval for unresolved risks.
-8. Promote the tested artifact.
-
-Use CI credentials with minimal permissions. Do not allow untrusted pull-request code to access privileged deployment secrets.
-
-## 10. Vulnerability severity and triage
-
-### 10.1 Severity classification
-
-Use a consistent risk model. CVSS can help describe technical severity, but business context and exploitability must also be considered.
-
-| Severity | Example handling |
+| Name | Checks |
 | --- | --- |
-| Critical | Immediate triage and urgent containment/remediation. |
-| High | Prioritized remediation with a short agreed SLA. |
-| Medium | Planned remediation based on exposure and business impact. |
-| Low | Track and address through normal maintenance. |
-| Informational | Review for relevance and retain only useful findings. |
+| SCA | Third-party dependencies |
+| Secret scanning | Committed keys and tokens |
+| IaC scanning | Terraform, Kubernetes and similar |
+| Container scanning | Image packages and settings |
+| IAST | Instruments the running app |
+| RASP | Protects at runtime |
+| Penetration test | Skilled human testing |
 
-Exact remediation SLAs should be defined by organizational policy and regulatory requirements.
+No tool proves that software is secure. Threat modelling and code review still matter, especially for **authorisation** and business logic.
 
-### 10.2 Triage questions
+## 1.3 Shared language
 
-For every finding, ask:
-
-1. Is the affected component in scope?
-2. Can the finding be reproduced?
-3. Is the vulnerable code or endpoint reachable?
-4. Does authentication or authorization limit exposure?
-5. Is sensitive data involved?
-6. Is there a known exploit?
-7. What is the business impact?
-8. Is a compensating control present?
-9. Is the issue already tracked?
-10. What fix and retest evidence are required?
-
-### 10.3 False positives and accepted risks
-
-A false positive is a scanner result that does not represent the reported vulnerability in the actual context. An accepted risk is a real or plausible issue that the organization formally decides not to remediate immediately.
-
-For each exception record:
-
-- Finding identifier.
-- Affected application and version.
-- Reason for the decision.
-- Evidence and validation.
-- Business owner.
-- Security approver.
-- Compensating controls.
-- Expiry or review date.
-- Remediation plan.
-
-Do not mark findings as false positives merely to make a dashboard green.
-
-## 11. Reporting and metrics
-
-### 11.1 Useful security metrics
-
-- Repositories covered by SAST.
-- Applications covered by DAST.
-- Scan success rate.
-- Findings by severity.
-- Confirmed vulnerability count.
-- Mean time to remediate.
-- Findings past SLA.
-- Reopened findings.
-- Exception count and age.
-- Authenticated DAST coverage.
-- Critical routes and APIs tested.
-- Vulnerabilities found after production release.
-
-### 11.2 Report contents
-
-A useful report includes:
-
-- Executive summary.
-- Application and version.
-- Scope and exclusions.
-- Tools and versions.
-- Scan dates.
-- Authentication coverage.
-- Findings by severity.
-- Reproduction evidence.
-- Business impact.
-- Recommended remediation.
-- Accepted risks and exceptions.
-- Retest results.
-
-Do not include live secrets, personal data or unnecessary sensitive request/response content in reports.
-
-## 12. Application security standards and references
-
-### 12.1 OWASP references
-
-Learn:
-
-- OWASP Top 10.
-- OWASP Web Security Testing Guide.
-- OWASP Application Security Verification Standard (ASVS).
-- OWASP API Security Top 10.
-- OWASP Cheat Sheet Series.
-- OWASP SAMM.
-
-The OWASP Top 10 is an awareness document, not a complete testing checklist or certification.
-
-### 12.2 CWE and CVE
-
-- **CWE:** Common Weakness Enumeration, a classification of software weakness types.
-- **CVE:** Common Vulnerabilities and Exposures, identifiers for publicly disclosed vulnerabilities.
-- **CVSS:** Common Vulnerability Scoring System, a framework for expressing technical severity.
-
-Understand the distinction between a weakness category, a specific disclosed vulnerability and a severity score.
-
-## 13. Practical labs and projects
-
-Perform scanning only against applications you own or are explicitly authorized to test. Use intentionally vulnerable training applications in an isolated lab.
-
-1. **SAST baseline:** Run Semgrep against a sample application and review findings.
-2. **Python security scan:** Run Bandit against a Python project and investigate the reported code.
-3. **JavaScript/TypeScript analysis:** Configure a suitable static analysis tool and review security rules.
-4. **Java analysis:** Run a supported Java SAST tool and inspect a data-flow finding.
-5. **Custom rule:** Create a Semgrep rule for a project-specific insecure coding pattern.
-6. **Pull request gate:** Add SAST to GitHub Actions, GitLab CI/CD or Jenkins.
-7. **ZAP baseline:** Scan an authorized local training application with ZAP baseline.
-8. **Authenticated DAST:** Configure a test login and verify authenticated crawl coverage.
-9. **API scan:** Import an OpenAPI definition into a DAST tool and scan a test API.
-10. **Role testing:** Create standard-user and administrator test identities and compare accessible functions.
-11. **Finding triage:** Validate sample findings and document false-positive decisions with evidence.
-12. **Fix and retest:** Correct a training-app weakness and rerun the relevant scan.
-13. **Security dashboard:** Build a report of findings by severity, age and application.
-14. **DevSecOps pipeline:** Combine SAST, SCA, secret scanning, container scanning and DAST in a test pipeline.
-
-## 14. Recommended learning sequence
-
-| Stage | Topic | Expected outcome |
-| --- | --- | --- |
-| 1 | HTTP, web and API fundamentals | Understand requests, responses, cookies, sessions and APIs. |
-| 2 | OWASP Top 10 and secure coding | Recognize common application weaknesses. |
-| 3 | SAST concepts | Understand source analysis, taint tracking and findings. |
-| 4 | Semgrep or SonarQube | Run and tune static analysis. |
-| 5 | DAST concepts | Understand crawling, authentication and active/passive scanning. |
-| 6 | OWASP ZAP | Scan a controlled web application. |
-| 7 | API security testing | Test authenticated API behavior and authorization. |
-| 8 | CI/CD integration | Automate SAST and DAST with safe pipeline controls. |
-| 9 | Vulnerability triage | Validate findings and prioritize remediation. |
-| 10 | Reporting and governance | Establish coverage, SLAs and exception processes. |
-
-## 15. What to master
-
-### Must master
-
-- SAST versus DAST and their limitations.
-- HTTP, HTTPS, cookies, sessions and REST APIs.
-- OWASP Top 10 and common web vulnerabilities.
-- SAST workflow and source-code findings.
-- DAST crawling, authentication and scope.
-- Semgrep or SonarQube fundamentals.
-- OWASP ZAP fundamentals.
-- Vulnerability validation and false-positive triage.
-- CI/CD integration and secure scan credentials.
-- Reporting, remediation tracking and retesting.
-
-### Next-level skills
-
-- CodeQL and custom semantic queries.
-- Advanced taint analysis.
-- Authenticated API DAST.
-- Business-logic testing.
-- IAST and RASP.
-- Threat modeling and ASVS-based verification.
-- Centralized AppSec dashboards.
-- Policy-as-code and risk-based release gates.
-- Secure software supply-chain practices.
-
-## 16. Official documentation and learning resources
-
-- [OWASP](https://owasp.org/)
-- [OWASP Web Security Testing Guide](https://owasp.org/www-project-web-security-testing-guide/)
-- [OWASP ASVS](https://owasp.org/www-project-application-security-verification-standard/)
-- [OWASP API Security](https://owasp.org/www-project-api-security/)
-- [OWASP ZAP Documentation](https://www.zaproxy.org/docs/)
-- [Semgrep Documentation](https://semgrep.dev/docs/)
-- [SonarQube Documentation](https://docs.sonarsource.com/sonarqube-server/)
-- [GitHub Code Security](https://docs.github.com/en/code-security)
-- [CodeQL Documentation](https://codeql.github.com/docs/)
-- [Bandit Documentation](https://bandit.readthedocs.io/)
-- [CWE](https://cwe.mitre.org/)
-- [CVE](https://www.cve.org/)
-- [CVSS](https://www.first.org/cvss/)
+| Term | Meaning |
+| --- | --- |
+| CWE | A type of weakness |
+| CVE | A specific known vulnerability |
+| CVSS | Severity score |
+| OWASP Top 10 | Common web risk categories |
+| OWASP ASVS | Verification requirements |
+| False positive / negative | Wrong alarm / missed flaw |
 
 ---
 
-**Security principle:** use SAST early to find risky code, use DAST against authorized running environments to test observable behavior, validate every important finding, and make remediation part of the normal development workflow.
+# Level 2: A small vulnerable app
+
+**Run it only on your own machine.** It listens on `127.0.0.1` on purpose.
+
+`app.py`:
+
+```python
+import sqlite3
+
+from flask import Flask, request
+
+app = Flask(__name__)
+
+
+def get_db():
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE users (name TEXT)")
+    db.execute("INSERT INTO users VALUES ('asha')")
+    return db
+
+
+@app.get("/")
+def index():
+    return '<a href="/user?name=asha">user</a> <a href="/hello?name=asha">hello</a>'
+
+
+@app.get("/user")
+def user():
+    name = request.args.get("name", "")
+    query = f"SELECT name FROM users WHERE name = '{name}'"  # SQL injection
+    return {"rows": get_db().execute(query).fetchall()}
+
+
+@app.get("/hello")
+def hello():
+    name = request.args.get("name", "")
+    return f"<h1>Hello {name}</h1>"  # cross-site scripting
+
+
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=5000, debug=True)  # unsafe debug mode
+```
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install flask bandit semgrep
+python app.py
+```
+
+---
+
+# Level 3: SAST
+
+## 3.1 How it finds bugs
+
+```mermaid
+flowchart LR
+    S[Source: user input] --> P[Propagation] --> K[Sink: SQL query]
+    P -. "sanitiser stops the flow" .-> X[Safe]
+```
+
+| Technique | Idea |
+| --- | --- |
+| Pattern matching | Look for risky code shapes |
+| Data flow / taint | Follow untrusted data to a sink |
+| Control flow | Analyse possible paths |
+
+## 3.2 Tools
+
+| Tool | Notes |
+| --- | --- |
+| Semgrep | Many languages, readable custom rules |
+| CodeQL | Deep queries; check licence terms for private code |
+| SonarQube | Quality and security dashboards |
+| Bandit | Python |
+| gosec, Brakeman, SpotBugs | Go, Rails, Java |
+
+## 3.3 Run scans
+
+```bash
+bandit -r . -x ./.venv
+semgrep scan --config auto .
+semgrep scan --config p/python --error .
+```
+
+`--config auto` downloads rules and uses online features; check your data policy. `--error` returns a failing exit code when there are findings.
+
+## 3.4 Write a custom rule
+
+`rules.yml`:
+
+```yaml
+rules:
+  - id: flask-sql-fstring
+    languages: [python]
+    severity: ERROR
+    message: User input may reach SQL text. Use query parameters.
+    mode: taint
+    pattern-sources:
+      - pattern: flask.request.args.get(...)
+    pattern-sinks:
+      - patterns:
+          - pattern: $DB.execute($QUERY, ...)
+          - focus-metavariable: $QUERY
+```
+
+```bash
+semgrep scan --config rules.yml app.py
+```
+
+## 3.5 Fix it
+
+```python
+rows = get_db().execute("SELECT name FROM users WHERE name = ?", (name,)).fetchall()
+```
+
+```python
+from markupsafe import escape
+
+body = f"<h1>Hello {escape(name)}</h1>"
+```
+
+Also remove `debug=True`. Templates with auto-escaping are better than building HTML strings. Rescan and add a regression test.
+
+## 3.6 Secrets and dependencies
+
+```bash
+gitleaks git .                 # scan history
+pip install pip-audit && pip-audit
+trivy fs --scanners vuln,secret,misconfig .
+```
+
+If a real secret is found, **revoke it first**; deleting the line is not enough.
+
+---
+
+# Level 4: DAST
+
+## 4.1 Passive and active
+
+| Scan | What it does | Where |
+| --- | --- | --- |
+| Passive / baseline | Observes responses while crawling | Safer; still sends requests |
+| Active / full | Sends attack payloads | Disposable test environments |
+| API scan | Uses an OpenAPI, SOAP or GraphQL definition | Test APIs |
+
+```mermaid
+flowchart LR
+    C[Set scope] --> L[Log in] --> S[Crawl or import API] --> P[Passive scan] --> A[Active scan] --> R[Report]
+```
+
+Coverage matters: a page the scanner never reaches is never tested.
+
+## 4.2 ZAP with Docker
+
+With the lab app running on Linux:
+
+```bash
+mkdir -p zap && chmod 777 zap     # lab convenience only
+
+docker run --rm --network host -v "$PWD/zap":/zap/wrk:rw \
+  ghcr.io/zaproxy/zaproxy:stable \
+  zap-baseline.py -t http://127.0.0.1:5000 -r baseline.html
+
+# ACTIVE attack scan: lab only
+docker run --rm --network host -v "$PWD/zap":/zap/wrk:rw \
+  ghcr.io/zaproxy/zaproxy:stable \
+  zap-full-scan.py -t http://127.0.0.1:5000 -r full.html
+```
+
+On Docker Desktop, host networking behaves differently; put the app and scanner on a shared Docker network instead.
+
+For an API:
+
+```bash
+zap-api-scan.py -t https://staging.example.com/openapi.json -f openapi -r api.html
+```
+
+Run it inside the ZAP container, against your own authorised host.
+
+## 4.3 Automation Framework
+
+`zap.yaml`:
+
+```yaml
+env:
+  contexts:
+    - name: lab
+      urls: ["http://127.0.0.1:5000"]
+  parameters:
+    failOnError: true
+jobs:
+  - type: spider
+    parameters:
+      context: lab
+      maxDuration: 2
+  - type: passiveScan-wait
+    parameters:
+      maxDuration: 5
+  - type: report
+    parameters:
+      template: traditional-html
+      reportDir: /zap/wrk
+      reportFile: report.html
+```
+
+```bash
+docker run --rm --network host -v "$PWD":/zap/wrk:rw \
+  ghcr.io/zaproxy/zaproxy:stable zap.sh -cmd -autorun /zap/wrk/zap.yaml
+```
+
+This plan only crawls and runs **passive** checks. Against the lab app it reports missing security headers, **not** the SQL injection or cross-site scripting, because finding those needs active testing.
+
+## 4.4 Authenticated scans
+
+- Use a dedicated low-privilege **test** account.
+- Define how login works and how to detect a lost session.
+- Exclude logout and destructive actions.
+- Test more than one role to find access control problems, mostly with custom checks.
+
+## 4.5 Other tools
+
+Burp Suite (manual and automated testing), Nuclei (template checks) and commercial scanners.
+
+---
+
+# Level 5: CI/CD
+
+## 5.1 Where each scan goes
+
+| Stage | Scan | Gate |
+| --- | --- | --- |
+| Editor and commit | Quick SAST, secrets | Advise |
+| Pull request | SAST and SCA on changes | Block new serious issues |
+| Build | Image and IaC scan | Block by policy |
+| Staging | DAST baseline | Block agreed findings |
+| Scheduled | Full SAST and DAST | Ticket |
+
+## 5.2 GitHub Actions
+
+```yaml
+name: Security
+on: pull_request
+permissions:
+  contents: read
+
+jobs:
+  sast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: pipx install semgrep
+      - run: semgrep scan --config p/python --error .
+
+  dast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: pip install flask
+      - run: |
+          python app.py &
+          for i in $(seq 1 30); do curl -fs http://127.0.0.1:5000 && break; sleep 1; done
+          mkdir zap && chmod 777 zap
+          docker run --rm --network host -v "$PWD/zap":/zap/wrk:rw \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py -t http://127.0.0.1:5000 -r report.html -I
+```
+
+`-I` stops warnings from failing the job; configure rules before you make it a gate. The deliberately vulnerable app will fail the SAST job.
+
+In real pipelines, pin actions and images to fixed versions or digests, and never give untrusted pull requests access to secrets.
+
+---
+
+# Level 6: Running a programme
+
+## 6.1 Triage
+
+```mermaid
+flowchart TD
+    F[Finding] --> V{Real?}
+    V -- No --> S[Record reason, tune rule]
+    V -- Yes --> R[Rate: exposure, impact, exploitability] --> O[Assign owner and date] --> X[Fix] --> T[Retest and add test]
+```
+
+Scanner severity is a starting point, not the final business risk. Accepted risks need an owner and an expiry date.
+
+## 6.2 Reduce noise
+
+- Start with high-confidence rules.
+- Block only **new** findings while working down the backlog.
+- Exclude generated and third-party code thoughtfully.
+- Deduplicate across tools; **SARIF** is a common result format.
+
+## 6.3 Measure
+
+Time to fix by severity, open age, coverage of applications, false positive rate and repeat weakness types. Raw finding counts alone mislead.
+
+## 6.4 Protect the results
+
+Reports can reveal weaknesses, tokens and personal data. Restrict access and set retention.
+
+---
+
+# Level 7: Handbook
+
+## 7.1 Troubleshooting
+
+| Problem | Check |
+| --- | --- |
+| SAST finds nothing | Language support, rules, ignored paths |
+| Too slow | Scan changes in PRs, full scan nightly |
+| DAST finds little | Login, crawl coverage, API definition |
+| Cannot reach target | Container networking and address |
+| Scan damages data | Stop; use disposable data and safer scope |
+| Blocked by WAF | Coordinate; decide what you are testing |
+
+## 7.2 Starting checklist
+
+- [ ] Written scope and authorisation
+- [ ] Secret and dependency scanning on
+- [ ] SAST on pull requests
+- [ ] DAST baseline in staging
+- [ ] Owner and deadline for findings
+- [ ] Periodic manual testing
+
+## 7.3 Final challenge
+
+Scan the lab, confirm each finding in the code, fix all three flaws, rescan, then add the pipeline and a custom rule.
+
+**References:** owasp.org, zaproxy.org/docs and semgrep.dev/docs.

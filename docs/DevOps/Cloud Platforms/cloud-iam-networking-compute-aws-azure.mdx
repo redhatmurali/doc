@@ -1,92 +1,427 @@
 ---
-title: Cloud IAM, Networking and Compute
-description: Practical AWS and Microsoft Azure administration guide covering identity and access management, cloud networking, compute services, operational differences and hands-on labs.
-sidebar_position: 7
+title: "Cloud IAM, Networking and Compute: AWS and Azure Side by Side, Beginner to Expert"
+description: "Learn identity, networking and compute on AWS and Azure together, with diagrams, side-by-side commands, troubleshooting and answers"
 ---
 
-# Cloud IAM, Networking and Compute
+# Cloud IAM, Networking and Compute: AWS and Azure Side by Side
 
-This guide covers three essential cloud engineering domains across **Amazon Web Services (AWS)** and **Microsoft Azure**:
+## Contents
 
-1. Identity and Access Management (IAM)
-2. Cloud Networking
-3. Compute Services
+**Level 1: Beginner** - 1. The big picture, 2. How each cloud is organised, 3. Tools and commands compared
 
-The AWS and Azure sections are presented together by domain, with a comparison at the end of each domain. The objective is to understand the concepts, learn the native services and operate workloads in either cloud.
+**Level 2: Foundation** - 4. IAM basics, 5. Networking basics, 6. Compute basics
+
+**Level 3: Intermediate** - 7. IAM in depth, 8. Networking in depth, 9. Compute in depth
+
+**Level 4: Advanced** - 10. Governance guardrails, 11. Hybrid connectivity, 12. Workload identity and federation, 13. Logging and detection
+
+**Level 5: Expert** - 14. Reference architecture side by side, 15. Using both clouds together, 16. Troubleshooting playbooks, 17. Choosing and migrating, 18. Labs and projects
+
+**Extras** - Biggest differences at a glance, Common mistakes, Test yourself, Master mapping tables, Glossary, Next steps
+
+```text
+ Beginner ---> Foundation ---> Intermediate ---> Advanced ---> Expert
+ structure,    IAM, network,   policies, SG/NSG,  guardrails,   multi-cloud,
+ tools         compute         scaling            hybrid, logs  troubleshooting
+```
+
+> **How to read this guide.** Each topic shows **AWS** and **Azure** together so you can learn one by comparing it with the other. The match between services is rough: similar names often hide different behaviour, and this guide points those out. Use a practice account or subscription with a budget alert, and delete labs when you finish. IDs such as `123456789012` are examples. Both clouds change quickly, so confirm limits, prices and defaults in the official documentation.
 
 ---
 
-# Part I — Identity and Access Management
+# Level 1: Beginner
 
-## 1. IAM fundamentals
+## 1. The big picture
 
-Identity and Access Management controls who or what can access cloud resources and which operations they can perform.
+Both clouds rent you computing power, storage and networks, and charge for use. Three ideas come first.
 
-### 1.1 Core concepts
+```text
+   WHO can do things?          WHERE can things talk?         WHAT runs my code?
+   IAM / identity              Networking                     Compute
+   (users, roles, policies)    (VPC or VNet, firewalls, DNS)  (VMs, containers, functions)
+```
 
-| Concept | Meaning |
-| --- | --- |
-| Identity | A user, group, application, service or workload identity. |
-| Authentication | Verifying an identity. |
-| Authorization | Deciding what an authenticated identity can do. |
-| Permission | An allowed or denied operation on a resource. |
-| Policy | A document or rule that defines permissions. |
-| Role | A set of permissions that an identity can assume or receive. |
-| Federation | Trusting an external identity provider. |
-| Least privilege | Granting only the permissions needed to perform a task. |
-| MFA | Requiring more than one authentication factor. |
-| Workload identity | An identity used by an application, service or automated workload. |
+### Shared responsibility (same idea in both)
 
-### 1.2 Authentication versus authorization
+```text
+  YOU:        data, identities and permissions, network rules, OS patches on VMs
+  PROVIDER:   buildings, hardware, core network, the software of managed services
+```
 
-- Authentication answers: **Who are you?**
-- Authorization answers: **What are you allowed to do?**
+### Regions and zones
 
-Example: an administrator signs in using Microsoft Entra ID or an AWS-federated identity. The cloud platform authenticates the person, then evaluates role and policy permissions when the person requests access to a virtual machine or storage account.
+| Idea | AWS | Azure |
+|---|---|---|
+| Geographic area | Region (`ap-south-1`) | Region (`centralindia`) |
+| Isolated building group | Availability Zone (`ap-south-1a`) | Availability Zone (1, 2, 3) |
+| Near the user | edge locations | edge locations |
+| Paired region idea | none, you choose any other region | many regions are paired (used by some features) |
 
-### 1.3 Identity types
+```text
+  Same design rule in both clouds:
+  put each important tier in at least TWO zones, so one building failure does not stop you.
+```
 
-Learn to distinguish:
+**Zone naming difference:** an AWS zone name such as `ap-south-1a` can map to a different physical zone in each account, so use zone IDs (`aps1-az1`) when you must match zones between accounts. Azure zones are numbers, and their physical mapping can also differ between subscriptions.
 
-- Human users.
-- Groups.
-- Application identities.
-- Service principals.
-- Managed identities.
-- Service accounts.
-- Federated identities.
-- Temporary session identities.
+## 2. How each cloud is organised
 
-Use temporary credentials and workload identities wherever possible instead of embedding long-lived access keys or passwords in applications.
+```text
+  AWS                                       Azure
+  Organization                              Microsoft Entra tenant  (identity directory)
+  └── Organizational Units (OUs)            └── Management groups
+       └── Account  (boundary)                   └── Subscription  (boundary)
+            └── Resources (in a Region)               └── Resource group (folder)
+                                                           └── Resources
+```
 
-## 2. AWS IAM
+| Question | AWS | Azure |
+|---|---|---|
+| Billing and strong boundary | **Account** | **Subscription** |
+| Folders of those boundaries | Organizational Units | Management groups |
+| Where are users defined? | in IAM of each account, or centrally in IAM Identity Center | in **one tenant** (Entra ID), shared by all its subscriptions |
+| Grouping resources inside | tags (no required folder) | **Resource group** (every resource lives in one) |
+| Rules over many boundaries | Service Control Policies (SCPs) | Azure Policy and RBAC at management group level |
 
-### 2.1 AWS identity components
+**Biggest structural difference:** in Azure, identities live in the **tenant** and you grant them access to subscriptions. In AWS, identities usually live **inside accounts**, and people reach other accounts by **assuming roles**.
 
-| AWS component | Purpose |
-| --- | --- |
-| IAM User | Identity that can represent a person or legacy workload. |
-| IAM Group | Collection of IAM users to which policies can be attached. |
-| IAM Role | Assumable identity for users, services or federated principals. |
-| IAM Policy | JSON permissions document. |
-| Trust Policy | Defines which principals can assume a role. |
-| Instance Profile | Delivers an IAM role to an EC2 instance. |
-| STS | Provides temporary security credentials and role-assumption operations. |
-| IAM Identity Center | Centralized workforce access and account federation. |
-| Organizations SCP | Organization-level permission guardrail for member accounts. |
+```text
+  AWS:    person --sign in--> Identity Center --assume role--> role in Account A / Account B
+  Azure:  person --sign in--> Entra ID tenant --RBAC assignment--> Subscription A / Subscription B
+```
 
-### 2.2 IAM policy structure
+## 3. Tools and commands compared
 
-An identity-based policy commonly contains:
+| Task | AWS | Azure |
+|---|---|---|
+| Web console | Management Console | Azure portal |
+| Command line | `aws` (CLI v2) | `az` (Azure CLI) or Azure PowerShell |
+| Browser terminal | CloudShell | Cloud Shell |
+| Code libraries | SDKs (boto3 for Python) | SDKs (`azure-identity`, `azure-mgmt-*`) |
+| Infrastructure as code | CloudFormation, CDK, Terraform | Bicep, ARM, Terraform |
 
-- `Version`
-- `Statement`
-- `Effect`
-- `Action` or `NotAction`
-- `Resource` or `NotResource`
-- Optional `Condition`
+### Sign in and check who you are
 
-Example: allow read access to objects in one bucket.
+```bash
+# AWS
+aws configure sso
+aws sso login --profile dev
+aws sts get-caller-identity --profile dev
+aws configure list-profiles
+```
+
+```bash
+# Azure
+az login
+az account show --query "{name:name, id:id, tenant:tenantId}" --output table
+az account list --output table
+az account set --subscription "My Practice Subscription"
+```
+
+### Output filtering
+
+```bash
+aws ec2 describe-instances \
+  --query 'Reservations[].Instances[].{id:InstanceId,state:State.Name,type:InstanceType}' \
+  --output table
+```
+
+```bash
+az vm list --show-details \
+  --query "[].{name:name, rg:resourceGroup, state:powerState, size:hardwareProfile.vmSize}" \
+  --output table
+```
+
+Both use **JMESPath** for `--query`, and both support `table`, `json`, `yaml` and `tsv`/`text` output.
+
+### Python SDK, same job in each cloud
+
+```python
+import boto3
+
+for bucket in boto3.client("s3").list_buckets()["Buckets"]:
+    print(bucket["Name"])
+```
+
+```python
+from azure.identity import DefaultAzureCredential
+from azure.mgmt.resource import ResourceManagementClient
+
+client = ResourceManagementClient(DefaultAzureCredential(), "00000000-0000-0000-0000-000000000000")
+for group in client.resource_groups.list():
+    print(group.name)
+```
+
+Both SDKs search for credentials in a chain: environment variables, config files or CLI sign-in, then a managed identity or role on the machine. **Do not write secrets in code.**
+
+### Level 1 practice
+
+1. In which cloud do you grant a user access to a subscription through an RBAC assignment, and in which do you usually assume a role in another account?
+2. What is the Azure equivalent of an AWS account?
+3. Name the rule for zones that both clouds recommend.
+
+<details>
+<summary>Show answers</summary>
+
+1. Azure uses RBAC assignments on a subscription. AWS usually uses roles that people assume in each account.
+2. A subscription.
+3. Put each important tier in at least two zones.
+
+</details>
+
+---
+
+# Level 2: Foundation
+
+## 4. IAM basics
+
+```text
+   Principal (who)  ---- asks to do ---->  Action (what)  on  Resource (which)
+                              |
+                       the cloud checks permissions and answers ALLOW or DENY
+```
+
+### Building blocks
+
+| Idea | AWS | Azure |
+|---|---|---|
+| Directory of people | IAM users (per account) or IAM Identity Center | **Microsoft Entra ID** users |
+| Group | IAM group | Entra group (also for RBAC assignment) |
+| Identity for an app | IAM **role** (assumed) | **Service principal** or **managed identity** |
+| Identity attached to a machine | instance profile with a role | **managed identity** (system or user assigned) |
+| Permission document | **IAM policy** (JSON) | **role definition** (JSON) |
+| Connecting permission to identity | attach the policy | **role assignment** (who + role + scope) |
+| Short-term credentials | STS (`AssumeRole`) | tokens from Entra ID |
+| Strong sign-in | MFA | MFA and Conditional Access |
+
+### The model in one picture
+
+```text
+  AWS:   Identity ---(has attached)---> Policy: "Allow s3:GetObject on bucket X"
+
+  Azure: Role assignment = [ Who: group Dev ] + [ What: Reader ] + [ Where: resource group rg-app ]
+```
+
+| Behaviour | AWS | Azure |
+|---|---|---|
+| Starting point | everything denied | everything denied |
+| Where permissions are defined | policies on identities or on resources | roles assigned at a **scope** |
+| Inheritance | none by default. A policy applies to what it names | assignments are **inherited down** the scope tree |
+| Explicit deny | **yes. Deny always wins** | not in normal RBAC (deny assignments exist but are created only by special features) |
+| Combining | union of allows, minus any explicit deny | union of all assignments |
+
+### Safe habits in both
+
+- Use **least privilege**: only the actions and scope needed.
+- Use **roles or managed identities** for machines and apps, not long-lived keys or passwords.
+- Require **MFA** for people. Keep the top-level account (AWS root user, Azure first admin) for rare tasks and protect it.
+- Give access to **groups**, not to one person at a time.
+- Review access regularly and remove what is unused.
+
+### A first permission, in each cloud
+
+```bash
+# AWS: attach an AWS managed read-only policy to a group
+aws iam create-group --group-name auditors
+aws iam attach-group-policy --group-name auditors \
+  --policy-arn arn:aws:iam::aws:policy/ReadOnlyAccess
+aws iam add-user-to-group --group-name auditors --user-name asha
+```
+
+```bash
+# Azure: give a group the Reader role on one resource group
+SUB=$(az account show --query id --output tsv)
+GROUP_ID=$(az ad group show --group auditors --query id --output tsv)
+
+az role assignment create \
+  --assignee-object-id "$GROUP_ID" \
+  --assignee-principal-type Group \
+  --role "Reader" \
+  --scope "/subscriptions/$SUB/resourceGroups/rg-lab"
+```
+
+## 5. Networking basics
+
+```text
+  AWS:    Region > VPC > Subnet (inside ONE zone)
+  Azure:  Region > VNet > Subnet (spans ALL zones of the region)
+```
+
+That single difference changes how you design for zones. In AWS you create one subnet per zone. In Azure one subnet can hold machines in every zone.
+
+| Idea | AWS | Azure |
+|---|---|---|
+| Private network | **VPC** | **VNet** (virtual network) |
+| Address range | CIDR on the VPC | address space on the VNet |
+| Subnet | tied to **one AZ** | spans **all zones** in the region |
+| Reserved addresses per subnet | 5 | 5 |
+| Internet door | **Internet Gateway** + route + public IP | public IP on the resource. The system route already points to the internet, so there is no gateway object |
+| Outbound from private subnets | **NAT Gateway** | **NAT Gateway** (and an explicit outbound path is now recommended) |
+| Fixed public address | Elastic IP | static Public IP |
+| Instance firewall | **Security group** | **NSG** on a NIC or subnet |
+| Subnet firewall | **Network ACL** | NSG on the subnet (no separate ACL object) |
+| Routes | route table per subnet | system routes plus optional **route table (UDR)** |
+| Link two networks | VPC peering | VNet peering |
+| Private path to cloud services | gateway and interface endpoints | service endpoints and **private endpoints** |
+
+```text
+  AWS VPC 10.0.0.0/16                              Azure VNet 10.0.0.0/16
+  ├── AZ a: public  10.0.1.0/24  (route -> IGW)    ├── snet-web 10.0.1.0/24   (zones 1,2,3)
+  │         private 10.0.11.0/24 (route -> NAT)    ├── snet-app 10.0.2.0/24   (NSG: from web only)
+  ├── AZ b: public  10.0.2.0/24                    ├── snet-data 10.0.3.0/24  (NSG: from app only)
+  │         private 10.0.12.0/24                    └── NAT Gateway for outbound
+  └── IGW, NAT Gateway
+```
+
+### Reading CIDR (same in both)
+
+```text
+  10.0.0.0/16  -> 65,536 addresses     10.0.1.0/24 -> 256 addresses (5 reserved, 251 usable)
+  Each +1 in the slash number halves the size:  /24 = 256,  /25 = 128,  /26 = 64
+```
+
+### Firewall rules compared
+
+| Feature | AWS security group | AWS network ACL | Azure NSG |
+|---|---|---|---|
+| Attached to | resource (network interface) | subnet | subnet or network interface |
+| State | **stateful** | **stateless** | **stateful** |
+| Rule types | **allow only** | allow and deny | allow and deny |
+| Order | all rules checked together | numbered, lowest first | **priority** 100 to 4096, lowest first |
+| Default inbound | deny all | allow all (default ACL) | deny all from outside the VNet (default rules also allow VNet traffic and load balancer probes) |
+
+### Build a network, side by side
+
+```bash
+# AWS
+VPC=$(aws ec2 create-vpc --cidr-block 10.0.0.0/16 --query 'Vpc.VpcId' --output text)
+SUBNET=$(aws ec2 create-subnet --vpc-id "$VPC" --cidr-block 10.0.1.0/24 \
+  --availability-zone ap-south-1a --query 'Subnet.SubnetId' --output text)
+IGW=$(aws ec2 create-internet-gateway --query 'InternetGateway.InternetGatewayId' --output text)
+aws ec2 attach-internet-gateway --internet-gateway-id "$IGW" --vpc-id "$VPC"
+RT=$(aws ec2 create-route-table --vpc-id "$VPC" --query 'RouteTable.RouteTableId' --output text)
+aws ec2 create-route --route-table-id "$RT" --destination-cidr-block 0.0.0.0/0 --gateway-id "$IGW"
+aws ec2 associate-route-table --route-table-id "$RT" --subnet-id "$SUBNET"
+
+SG=$(aws ec2 create-security-group --group-name web --description "web" --vpc-id "$VPC" \
+  --query 'GroupId' --output text)
+aws ec2 authorize-security-group-ingress --group-id "$SG" --protocol tcp --port 443 --cidr 0.0.0.0/0
+```
+
+```bash
+# Azure
+az group create --name rg-net --location centralindia
+
+az network vnet create --resource-group rg-net --name vnet-lab \
+  --address-prefixes 10.0.0.0/16 \
+  --subnet-name snet-web --subnet-prefixes 10.0.1.0/24
+
+az network nsg create --resource-group rg-net --name nsg-web
+az network nsg rule create --resource-group rg-net --nsg-name nsg-web --name allow-https \
+  --priority 100 --direction Inbound --access Allow --protocol Tcp \
+  --source-address-prefixes Internet --destination-port-ranges 443
+
+az network vnet subnet update --resource-group rg-net --vnet-name vnet-lab \
+  --name snet-web --network-security-group nsg-web
+```
+
+Notice that in Azure there is no Internet Gateway step. A resource is reachable from the internet only if it has a public IP **and** the NSG allows the traffic.
+
+**Rules of thumb in both clouds:** never open SSH (22) or RDP (3389) to the whole internet. Keep databases in private subnets. Plan address ranges so networks that must connect never overlap.
+
+## 6. Compute basics
+
+| Idea | AWS | Azure |
+|---|---|---|
+| Virtual machine | **EC2 instance** | **Virtual Machine** |
+| Machine image | AMI | image (marketplace or Compute Gallery) |
+| Size | instance type (`m7g.large`) | VM size (`Standard_D4s_v5`) |
+| Boot disk and data disks | **EBS** volumes | **managed disks** |
+| Startup script | user data | custom data or cloud-init |
+| Identity for the machine | instance profile (IAM role) | managed identity |
+| Secure shell without open ports | SSM Session Manager | Azure Bastion, just-in-time access |
+| Group of identical machines | Auto Scaling group | Virtual Machine Scale Set |
+| Spare-capacity pricing | Spot | Spot |
+| Commitment discount | Savings Plans, Reserved Instances | Reservations, Savings plans |
+
+### Size names
+
+```text
+  AWS   m7g.large              family=m (general)  generation=7  g=Graviton(Arm)  size=large
+  Azure Standard_D4s_v5        family=D (general)  vCPUs=4  s=premium storage  version=5
+```
+
+Families: general purpose, compute, memory, storage, GPU. Start small, measure, then resize.
+
+### Billing when a machine is "stopped"
+
+| | AWS | Azure |
+|---|---|---|
+| Compute billing when stopped | **stops** | **continues** unless you **deallocate** |
+| Disks and fixed IPs | still billed | still billed |
+
+```text
+  Azure: use "Stopped (deallocated)" to stop compute charges.
+         "Stopped" from inside the operating system still bills compute.
+```
+
+### Launch a VM, side by side
+
+```bash
+# AWS
+AMI=$(aws ssm get-parameter \
+  --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 \
+  --query 'Parameter.Value' --output text)
+
+aws ec2 run-instances --image-id "$AMI" --instance-type t3.micro \
+  --subnet-id subnet-0123456789abcdef0 --security-group-ids sg-0123456789abcdef0 \
+  --metadata-options HttpTokens=required \
+  --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=lab-web}]'
+
+aws ec2 stop-instances      --instance-ids i-0123456789abcdef0
+aws ec2 terminate-instances --instance-ids i-0123456789abcdef0
+```
+
+```bash
+# Azure
+az vm create --resource-group rg-vm --name vm-web \
+  --image Ubuntu2204 --size Standard_B2s \
+  --admin-username azureuser --generate-ssh-keys \
+  --nsg-rule NONE
+
+az vm deallocate --resource-group rg-vm --name vm-web
+az vm start      --resource-group rg-vm --name vm-web
+az vm delete     --resource-group rg-vm --name vm-web --yes
+```
+
+Delete leftover disks, network interfaces and public IPs after deleting a VM, or they keep costing money.
+
+### Level 2 practice
+
+1. In which cloud does one subnet span every zone?
+2. Which firewall objects in each cloud are stateful?
+3. What must you do in Azure to stop paying for VM compute?
+4. A machine needs to read from storage. What is the better identity method in each cloud?
+
+<details>
+<summary>Show answers</summary>
+
+1. Azure.
+2. AWS security groups. Azure NSGs. (AWS network ACLs are stateless.)
+3. Deallocate the VM.
+4. An IAM role through an instance profile in AWS. A managed identity in Azure. Neither needs stored keys.
+
+</details>
+
+---
+
+# Level 3: Intermediate
+
+## 7. IAM in depth
+
+### The same permission, written both ways
+
+**AWS policy:** allow starting and stopping only EC2 instances tagged with the person's team.
 
 ```json
 {
@@ -94,1307 +429,832 @@ Example: allow read access to objects in one bucket.
   "Statement": [
     {
       "Effect": "Allow",
-      "Action": ["s3:GetObject"],
-      "Resource": "arn:aws:s3:::company-reports/*"
+      "Action": ["ec2:StartInstances", "ec2:StopInstances"],
+      "Resource": "arn:aws:ec2:*:*:instance/*",
+      "Condition": {
+        "StringEquals": { "aws:ResourceTag/Team": "${aws:PrincipalTag/Team}" }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": "ec2:DescribeInstances",
+      "Resource": "*"
     }
   ]
 }
 ```
 
-This policy grants object read permission only; listing the bucket may require a separate `s3:ListBucket` permission on the bucket ARN.
+**Azure custom role:** allow viewing, starting and deallocating VMs.
 
-### 2.3 AWS policy types
-
-Understand:
-
-- Identity-based policies.
-- Resource-based policies.
-- Trust policies.
-- Permissions boundaries.
-- Session policies.
-- Service Control Policies (SCPs).
-- Resource control policies where applicable.
-- Explicit deny statements.
-
-An explicit deny overrides an allow. Effective access can also be constrained by organization policies, permission boundaries, session policies and resource policies.
-
-### 2.4 IAM roles and STS
-
-Roles are central to secure AWS administration.
-
-Common role use cases:
-
-- EC2 instance accessing S3.
-- Lambda function accessing DynamoDB.
-- CI/CD pipeline deploying infrastructure.
-- Administrator assuming a role in another AWS account.
-- External identity provider accessing AWS.
-- EKS workload accessing AWS services.
-
-Example role-assumption command:
-
-```bash
-aws sts assume-role \
-  --role-arn arn:aws:iam::123456789012:role/ReadOnlyOperations \
-  --role-session-name operations-review
+```json
+{
+  "Name": "VM Operator",
+  "Description": "View, start and deallocate virtual machines",
+  "Actions": [
+    "Microsoft.Compute/virtualMachines/read",
+    "Microsoft.Compute/virtualMachines/start/action",
+    "Microsoft.Compute/virtualMachines/deallocate/action",
+    "Microsoft.Compute/virtualMachines/powerOff/action",
+    "Microsoft.Resources/subscriptions/resourceGroups/read"
+  ],
+  "NotActions": [],
+  "DataActions": [],
+  "AssignableScopes": ["/subscriptions/00000000-0000-0000-0000-000000000000"]
+}
 ```
 
-The command returns temporary credentials. Do not print or store those credentials in logs.
-
-### 2.5 AWS IAM Identity Center
-
-Learn:
-
-- Workforce identity federation.
-- Permission sets.
-- Account assignments.
-- Group-based access.
-- External identity provider integration.
-- CLI access and temporary sessions.
-- Centralized access across AWS accounts.
-
-### 2.6 AWS IAM security practices
-
-- Protect the root user and enable MFA.
-- Avoid root access keys.
-- Use IAM Identity Center or federation for workforce access.
-- Prefer roles and temporary credentials.
-- Avoid shared IAM users.
-- Avoid wildcard permissions unless clearly justified.
-- Scope policies to specific resources.
-- Review access keys and remove unused credentials.
-- Use Access Analyzer to identify unintended access.
-- Audit role trust policies.
-- Use SCPs as guardrails, not as a substitute for identity-level permissions.
-
-### 2.7 AWS IAM administration commands
-
 ```bash
-aws sts get-caller-identity
-aws iam list-users
-aws iam list-roles
-aws iam list-groups
-aws iam list-policies --scope Local
-aws iam get-account-summary
-aws iam list-access-keys --user-name USER_NAME
+# AWS
+aws iam create-policy --policy-name vm-team-operator --policy-document file://policy.json
+aws iam attach-role-policy --role-name dev-role --policy-arn arn:aws:iam::123456789012:policy/vm-team-operator
 ```
 
-For a role or user permission issue, inspect the identity policy, resource policy, trust relationship, permissions boundary, session policy and organization-level restrictions.
-
-## 3. Microsoft Entra ID and Azure access management
-
-Azure uses Microsoft Entra ID for identity and authentication, and Azure RBAC for access to Azure resources. These are related but distinct authorization systems.
-
-### 3.1 Microsoft Entra ID components
-
-| Component | Purpose |
-| --- | --- |
-| Tenant | Dedicated identity directory for an organization. |
-| User | Human identity. |
-| Group | Collection of users or supported principals. |
-| Enterprise Application | Tenant representation of an application/service principal. |
-| App Registration | Application identity and configuration registration. |
-| Service Principal | Application identity in a tenant. |
-| Managed Identity | Azure-managed identity for supported workloads. |
-| Conditional Access | Policy-based access control at sign-in and token-use stages. |
-| PIM | Just-in-time and eligible privileged role management. |
-
-### 3.2 Azure authentication methods
-
-Learn:
-
-- Password and MFA-based authentication.
-- Passwordless authentication.
-- Single sign-on (SSO).
-- OAuth 2.0.
-- OpenID Connect (OIDC).
-- SAML federation.
-- Workload identity federation.
-- Conditional Access.
-- Token lifetime and session behavior.
-
-### 3.3 Managed identities
-
-Managed identities allow supported Azure resources to authenticate to services without storing application credentials.
-
-Two types:
-
-- **System-assigned:** lifecycle is tied to the Azure resource.
-- **User-assigned:** independent identity that can be attached to multiple supported resources.
-
-Typical workflow:
-
-1. Enable a managed identity on a VM, App Service or supported workload.
-2. Assign the identity a suitable role on the target resource.
-3. Configure the application to use the platform identity endpoint or SDK.
-4. Test access.
-5. Review and remove unused role assignments.
-
-### 3.4 Azure RBAC
-
-Azure RBAC grants access to Azure resources through role assignments.
-
-A role assignment combines:
-
-- Security principal.
-- Role definition.
-- Scope.
-
-Common scopes:
-
-1. Management group.
-2. Subscription.
-3. Resource group.
-4. Individual resource.
-
-Common built-in roles:
-
-- Owner.
-- Contributor.
-- Reader.
-- User Access Administrator.
-- Role Based Access Control Administrator.
-- Virtual Machine Contributor.
-- Storage Blob Data Reader.
-- Storage Blob Data Contributor.
-
-Understand management-plane permissions versus data-plane permissions. For example, permission to manage a storage account does not automatically mean permission to read every blob.
-
-### 3.5 Azure RBAC commands
-
 ```bash
-az account show
-az role assignment list --all --output table
-az role definition list --name Reader
-az role assignment create \
-  --assignee PRINCIPAL_ID \
-  --role Reader \
-  --scope /subscriptions/SUBSCRIPTION_ID/resourceGroups/RG_NAME
+# Azure
+az role definition create --role-definition @role.json
+az role assignment create --assignee-object-id "$GROUP_ID" --assignee-principal-type Group \
+  --role "VM Operator" --scope "/subscriptions/$SUB/resourceGroups/rg-vm"
 ```
 
-### 3.6 Azure governance and privileged access
+| Part | AWS policy | Azure role definition |
+|---|---|---|
+| What is allowed | `Action` | `Actions` |
+| What is excluded | `Deny` statement or `NotAction` | `NotActions` |
+| Data inside a service | part of the same action list (`s3:GetObject`) | separate **`DataActions`** (control plane and data plane are split) |
+| Which things | `Resource` (ARN) | `AssignableScopes` (where the role may be assigned) |
+| Extra checks | `Condition` block | attribute-based conditions on the assignment (for some services such as storage) |
+| Reuse | managed or inline policies | built-in or custom roles |
 
-Learn:
+### Policy types compared
 
-- Management groups.
-- Subscription boundaries.
-- Azure Policy.
-- Resource locks.
-- Tags and naming standards.
-- Conditional Access.
-- Privileged Identity Management.
-- Access reviews.
-- Defender for Cloud identity recommendations.
+| Layer | AWS | Azure |
+|---|---|---|
+| Permissions for an identity | identity-based policies | role assignments |
+| Permissions on a resource | resource-based policies (bucket policy, KMS key policy, trust policy) | resource-level RBAC, plus service firewalls and access policies |
+| Upper limit for an identity | permissions boundary | none exactly equal (use scope, custom roles, PIM) |
+| Upper limit for an account | **SCP** | **Azure Policy** limits configuration (RBAC limits are different) |
+| Limit one temporary session | session policy | not the same concept |
 
-Use management groups and Azure Policy for governance guardrails. Use Azure RBAC and Entra roles for access assignments at their respective scopes.
+### How a request is decided
 
-## 4. AWS IAM versus Azure identity and access
+```text
+  AWS:   explicit DENY anywhere?  -> deny
+         SCP / boundary allow it?  and an identity or resource policy ALLOWS it? -> allow
+         otherwise                 -> deny
 
-| Area | AWS | Microsoft Azure |
-| --- | --- | --- |
-| Main workforce identity approach | IAM Identity Center and federation; IAM users also exist | Microsoft Entra ID |
-| Resource authorization | IAM policies and resource policies | Azure RBAC and resource-specific data permissions |
-| Role concept | IAM Role | Azure RBAC role assignment; Entra directory roles are separate |
-| Workload identity | IAM roles, instance profiles, STS, EKS workload identity integrations | Managed identities and workload identity federation |
-| Temporary credentials | STS credentials | Entra access tokens and managed identity tokens |
-| Organization guardrail | Service Control Policies (SCPs) | Management groups and Azure Policy; other tenant governance controls |
-| Permission document | JSON IAM policy | Azure role definition JSON and policy definitions |
-| Cross-account/tenant access | Cross-account role assumption and resource policies | Entra B2B/federation and Azure RBAC assignments across supported scopes |
-| Privileged access | IAM role design, federation and external privileged-access tooling | PIM for eligible Entra and Azure roles where supported |
-| Audit | CloudTrail, IAM Access Analyzer and security services | Entra audit/sign-in logs, Azure Activity Log and Defender/Sentinel integrations |
-
-### 4.1 Important differences
-
-- AWS IAM is a cloud-native identity and policy system. Microsoft Entra ID is a broader identity platform used across Azure and Microsoft services.
-- AWS IAM role assumption commonly uses STS to issue temporary credentials. Azure managed identities obtain tokens from Microsoft Entra ID.
-- AWS permission evaluation combines identity and resource policies with applicable boundaries and organization controls. Azure resource access commonly uses role assignments at inherited scopes, with additional resource and data-plane authorization rules.
-- Azure Entra directory roles are not the same as Azure RBAC roles.
-- AWS Organizations SCPs limit the maximum permissions available in member accounts; they do not grant permissions.
-- Azure Policy governs resource configuration and compliance; it is not a replacement for Azure RBAC.
-
-## 5. IAM practical labs
-
-1. Create an AWS read-only role for a specific S3 bucket.
-2. Configure an EC2 instance role and access S3 without static access keys.
-3. Create a cross-account AWS role and test role assumption.
-4. Configure AWS IAM Identity Center permission sets in a lab organization.
-5. Create an Azure Entra security group and assign Reader access to one resource group.
-6. Enable a managed identity on an Azure VM and grant it access to a test storage account.
-7. Create a custom Azure RBAC role with only required actions.
-8. Compare management-plane and data-plane permissions for Azure Storage.
-9. Review an AWS policy and Azure role assignment for excessive permissions.
-10. Create a least-privilege access review checklist for both clouds.
-
----
-
-# Part II — Cloud Networking
-
-## 6. Networking fundamentals
-
-Cloud networking relies on the same foundational concepts as enterprise networking.
-
-### 6.1 Must-know networking concepts
-
-- IPv4 and IPv6.
-- CIDR notation and subnetting.
-- Private and public IP addressing.
-- TCP and UDP.
-- DNS.
-- DHCP and address allocation.
-- Routing and route selection.
-- NAT and port translation.
-- Firewalls and stateful inspection.
-- Load balancing.
-- TLS and certificates.
-- VPN.
-- BGP.
-- MTU and fragmentation.
-- Network troubleshooting.
-
-### 6.2 Network design principles
-
-- Plan IP address ranges before creating networks.
-- Avoid overlapping address spaces across connected networks.
-- Separate public-facing, application and data tiers.
-- Use private connectivity for internal services.
-- Restrict inbound and outbound traffic.
-- Design for multiple failure domains where required.
-- Centralize logging and monitoring.
-- Document routing and DNS dependencies.
-
-## 7. AWS networking
-
-### 7.1 Amazon VPC
-
-A Virtual Private Cloud is a logically isolated network in an AWS Region.
-
-Core components:
-
-- VPC CIDR blocks.
-- Subnets.
-- Availability Zones.
-- Route tables.
-- Internet Gateway.
-- NAT Gateway.
-- Security Groups.
-- Network ACLs.
-- Elastic Network Interfaces.
-- VPC endpoints.
-- DHCP options and DNS attributes.
-
-### 7.2 AWS subnet types
-
-**Public subnet:** has a route to an Internet Gateway. A workload also needs an appropriate public IP or other supported internet-facing path to communicate directly with the internet.
-
-**Private subnet:** does not have a direct route to an Internet Gateway. It may use a NAT Gateway for outbound IPv4 access or private endpoints for AWS service access.
-
-**Isolated subnet:** has no general route to the internet or other external networks; it is often used for data tiers.
-
-### 7.3 AWS route tables
-
-Understand:
-
-- Local VPC route.
-- Default route (`0.0.0.0/0` and IPv6 equivalent where used).
-- Internet Gateway routes.
-- NAT Gateway routes.
-- VPC peering routes.
-- Transit Gateway routes.
-- VPN and Direct Connect routes.
-- Longest-prefix matching.
-
-Commands:
-
-```bash
-aws ec2 describe-vpcs
-aws ec2 describe-subnets
-aws ec2 describe-route-tables
-aws ec2 describe-internet-gateways
-aws ec2 describe-nat-gateways
+  Azure: is there a role assignment (at this scope or above) that includes the action? -> allow
+         else deny.   (Policy and resource locks can still block the change separately.)
 ```
 
-### 7.4 AWS Security Groups
-
-Security Groups are stateful virtual firewalls associated with supported network interfaces/resources.
-
-Learn:
-
-- Inbound and outbound rules.
-- Protocol and port ranges.
-- CIDR sources and destinations.
-- Referencing another Security Group.
-- Stateful return traffic.
-- Default behavior and rule evaluation.
-- Rule auditing and least privilege.
-
-Example design:
-
-- Load balancer Security Group: allow HTTPS from approved client ranges.
-- Application Security Group: allow application port only from the load balancer Security Group.
-- Database Security Group: allow database port only from the application Security Group.
-
-### 7.5 AWS Network ACLs
-
-Network ACLs are stateless subnet-level controls.
-
-Learn:
-
-- Inbound and outbound rules.
-- Rule numbers and evaluation order.
-- Allow and deny rules.
-- Ephemeral return ports.
-- Subnet association.
-
-Security Groups are generally the primary workload-level control. Add Network ACL rules only when there is a clear subnet-level requirement and the return path is understood.
-
-### 7.6 AWS NAT and internet connectivity
-
-Understand:
-
-- Internet Gateway.
-- Public NAT Gateway.
-- NAT Gateway placement and route tables.
-- NAT instance as a legacy or specialized pattern.
-- Egress-only Internet Gateway for supported IPv6 outbound use.
-- VPC endpoints to access supported AWS services privately.
-
-A NAT Gateway provides outbound connectivity for private subnet resources; it does not accept unsolicited inbound connections from the internet.
-
-### 7.7 AWS VPC endpoints
-
-- Gateway endpoints for supported services such as S3 and DynamoDB.
-- Interface endpoints using AWS PrivateLink.
-- Endpoint policies.
-- Private DNS.
-- Endpoint Security Group requirements.
-
-Use endpoints to keep supported service traffic on private AWS networking paths and reduce reliance on NAT or public endpoints where appropriate.
-
-### 7.8 AWS multi-VPC and hybrid networking
-
-Learn:
-
-- VPC peering.
-- Transit Gateway.
-- Site-to-Site VPN.
-- Client VPN.
-- Direct Connect.
-- PrivateLink.
-- Route 53 Resolver endpoints.
-- Centralized egress and inspection.
-- Hub-and-spoke architecture.
-
-VPC peering is not transitive. Transit Gateway is commonly used to connect many VPCs and on-premises networks through a central routing service.
-
-## 8. Azure networking
-
-### 8.1 Azure Virtual Network
-
-A VNet is the fundamental private network boundary for many Azure resources.
-
-Core components:
-
-- Address spaces.
-- Subnets.
-- Network interfaces.
-- Private and public IP addresses.
-- Route tables.
-- Network Security Groups.
-- Service endpoints.
-- Private endpoints.
-- DNS settings.
-- VNet peering.
-
-### 8.2 Azure subnet design
-
-Separate subnets based on workload and security needs, for example:
-
-- Application Gateway subnet.
-- Web/application subnet.
-- Database subnet.
-- Private Endpoint subnet.
-- Firewall subnet.
-- AKS node subnet.
-
-Some Azure services require dedicated subnets or subnet delegation. Follow the service's current subnet requirements and reserve sufficient IP capacity.
-
-### 8.3 Azure Network Security Groups
-
-NSGs filter inbound and outbound traffic at subnet or network-interface scope.
-
-Learn:
-
-- Inbound and outbound rules.
-- Priority order.
-- Allow and deny.
-- Source and destination.
-- Service tags.
-- Application Security Groups.
-- Effective security rules.
-- NSG flow logs and current traffic-analysis options.
-
-### 8.4 Azure routing
-
-Understand:
-
-- System routes.
-- User-defined routes (UDRs).
-- Route tables.
-- Next-hop types.
-- BGP route propagation.
-- Forced tunnelling.
-- Virtual appliances.
-- Effective routes.
-
-Use Network Watcher tools to inspect next hop and connectivity when diagnosing traffic paths.
-
-### 8.5 Azure internet and outbound connectivity
-
-Learn:
-
-- Public IP addresses.
-- NAT Gateway.
-- Azure Firewall.
-- Load Balancer outbound behavior.
-- Application Gateway.
-- Private endpoints.
-- Service endpoints.
-- Current default outbound access behavior and migration requirements.
-
-Do not assume that a VM or subnet automatically has internet connectivity. Explicitly design and verify the outbound path.
-
-### 8.6 Azure Private Link and service endpoints
-
-**Private Endpoint / Private Link:**
-- Assigns a private IP in a VNet for supported service access.
-- Uses private DNS integration for name resolution.
-- Supports private access to Azure services and eligible customer services.
-
-**Service Endpoint:**
-- Extends VNet identity to supported Azure services over the Azure backbone.
-- Does not assign a private IP to the service in the VNet.
-
-Understand the security, routing, DNS and service compatibility differences before choosing one.
-
-### 8.7 Azure hybrid and multi-VNet networking
-
-Learn:
-
-- VNet peering.
-- Hub-and-spoke.
-- VPN Gateway.
-- ExpressRoute.
-- Virtual WAN.
-- Azure Firewall.
-- Network Virtual Appliances.
-- BGP.
-- Private DNS Resolver.
-- Hybrid DNS forwarding.
-
-VNet peering provides private connectivity but is not automatically transitive. Use an appropriate hub, gateway or routing architecture for multi-network connectivity.
-
-## 9. Load balancing and application delivery
-
-### 9.1 AWS load balancing
-
-| AWS service | Layer / use |
-| --- | --- |
-| Application Load Balancer (ALB) | Layer 7 HTTP/HTTPS routing. |
-| Network Load Balancer (NLB) | Layer 4 TCP/UDP/TLS use cases. |
-| Gateway Load Balancer (GWLB) | Scaling and routing traffic through network appliances. |
-| Classic Load Balancer | Legacy load-balancing service. |
-
-Learn:
-
-- Listeners.
-- Target groups.
-- Health checks.
-- Host and path routing.
-- TLS certificates.
-- Cross-zone behavior.
-- Access logs.
-- Autoscaling integration.
-
-### 9.2 Azure load balancing
-
-| Azure service | Layer / use |
-| --- | --- |
-| Azure Load Balancer | Layer 4 TCP/UDP load balancing. |
-| Application Gateway | Layer 7 HTTP/HTTPS routing, with WAF option. |
-| Azure Front Door | Global HTTP/HTTPS application delivery and edge routing. |
-| Traffic Manager | DNS-based endpoint routing. |
-
-### 9.3 AWS and Azure load-balancer comparison
-
-| Requirement | AWS | Azure |
-| --- | --- | --- |
-| Regional Layer 4 | Network Load Balancer | Azure Load Balancer |
-| Regional Layer 7 | Application Load Balancer | Application Gateway |
-| Global HTTP/HTTPS delivery | CloudFront with suitable routing/origin design; Global Accelerator for supported network use cases | Azure Front Door |
-| DNS-based endpoint routing | Route 53 routing policies | Traffic Manager |
-| Network appliance insertion | Gateway Load Balancer | Azure Gateway Load Balancer |
-
-These services are not exact one-to-one equivalents. Compare protocol support, routing behavior, health checks, WAF integration, global reach, private connectivity and pricing.
-
-## 10. DNS and hybrid name resolution
-
-### 10.1 AWS DNS
-
-Learn:
-
-- Route 53 public hosted zones.
-- Route 53 private hosted zones.
-- Alias records.
-- Health checks and routing policies.
-- Resolver inbound and outbound endpoints.
-- Resolver forwarding rules.
-- DNSSEC.
-- Private hosted zone associations.
-
-### 10.2 Azure DNS
-
-Learn:
-
-- Azure DNS public zones.
-- Azure Private DNS zones.
-- VNet links.
-- Private Endpoint DNS zones.
-- Azure DNS Private Resolver.
-- Custom DNS servers.
-- Conditional forwarding and hybrid name resolution.
-
-### 10.3 DNS troubleshooting
-
-Check:
-
-- Resolver configuration.
-- Authoritative records.
-- TTL and caching.
-- Search suffixes.
-- Private zone association.
-- Conditional forwarding.
-- Security rules and routing.
-- Split-horizon DNS behavior.
-
-Useful Linux commands:
-
-```bash
-resolvectl status
-getent hosts example.internal
-dig example.com
-dig @DNS_SERVER example.internal
-nslookup example.com
+### Roles for people and machines
+
+```text
+  AWS machine:    EC2 --- instance profile ---> IAM role ---> temporary credentials
+  Azure machine:  VM  --- managed identity  ---> Entra token ---> Azure resource
 ```
 
-## 11. Hybrid connectivity and network security
-
-### 11.1 AWS hybrid connectivity
-
-- Site-to-Site VPN.
-- Direct Connect.
-- Transit Gateway.
-- Direct Connect Gateway.
-- BGP route exchange.
-- Route 53 Resolver.
-- Centralized network inspection.
-
-### 11.2 Azure hybrid connectivity
-
-- Site-to-Site VPN.
-- Point-to-Site VPN.
-- ExpressRoute.
-- Virtual WAN.
-- VPN Gateway.
-- BGP.
-- Azure DNS Private Resolver.
-- Azure Firewall and network virtual appliances.
-
-### 11.3 Cross-cloud connectivity
-
-For AWS-to-Azure connectivity, understand:
-
-- Site-to-Site IPsec VPN between cloud network gateways.
-- Private connectivity through supported colocation and carrier arrangements.
-- BGP route exchange where supported.
-- Non-overlapping address spaces.
-- Redundant tunnels and gateways.
-- Routing symmetry.
-- DNS forwarding between clouds.
-- Firewall and security policy coordination.
-- MTU and throughput constraints.
-
-Do not assume that AWS Transit Gateway and Azure Virtual WAN automatically create a connection to each other. The interconnect, routing and security design must be implemented explicitly.
-
-## 12. Networking troubleshooting toolkit
-
-### Linux tools
-
 ```bash
-ip address
-ip route
-ip neigh
-ss -lntup
-ping DESTINATION
-traceroute DESTINATION
-tracepath DESTINATION
-dig HOSTNAME
-curl -v https://HOSTNAME
-nc -vz HOST PORT
-tcpdump -ni INTERFACE
+# AWS: let a role be assumed by EC2, then attach it to an instance profile
+aws iam create-role --role-name app-role --assume-role-policy-document file://trust-ec2.json
+aws iam create-instance-profile --instance-profile-name app-profile
+aws iam add-role-to-instance-profile --instance-profile-name app-profile --role-name app-role
 ```
 
-### AWS tools and features
-
-- VPC Reachability Analyzer.
-- VPC Flow Logs.
-- Route table inspection.
-- Security Group inspection.
-- Network ACL inspection.
-- NAT Gateway metrics.
-- Transit Gateway route tables.
-- CloudWatch metrics and logs.
-
-### Azure tools and features
-
-- Network Watcher.
-- Connection troubleshoot.
-- IP flow verify.
-- Next hop.
-- Effective routes.
-- Effective security rules.
-- Packet capture.
-- NSG flow logs and supported traffic analytics.
-- Azure Monitor metrics and logs.
-
-### Standard troubleshooting sequence
-
-1. Confirm source and destination IPs and ports.
-2. Verify DNS resolution.
-3. Check local host routes and firewall.
-4. Check subnet route tables.
-5. Check security rules in both directions.
-6. Check NAT, gateway and load-balancer paths.
-7. Check private endpoint or service endpoint DNS and routing.
-8. Check target service listener and health.
-9. Inspect flow logs or packet captures.
-10. Verify the fix from the original source.
-
-## 13. AWS versus Azure networking comparison
-
-| Area | AWS | Azure |
-| --- | --- | --- |
-| Private network | VPC | Virtual Network (VNet) |
-| Subnet scope | Availability Zone | Regional VNet subnet |
-| Workload firewall | Security Group | Network Security Group |
-| Subnet firewall | Network ACL | NSG can be applied at subnet or NIC; Azure also has other network security services |
-| User-defined routing | Route table | User-defined route table |
-| Internet gateway | Internet Gateway | Public IP and Azure routing model; no direct one-to-one IGW object |
-| Outbound NAT | NAT Gateway | NAT Gateway |
-| Private service access | VPC endpoints / PrivateLink | Private Endpoint / Private Link; Service Endpoints are a distinct option |
-| Multi-network hub | Transit Gateway | Virtual WAN or hub-and-spoke |
-| Private network peering | VPC peering | VNet peering |
-| Private WAN | Direct Connect | ExpressRoute |
-| VPN | Site-to-Site VPN / Client VPN | VPN Gateway |
-| DNS | Route 53 and Resolver | Azure DNS and Private DNS Resolver |
-| L4 load balancing | NLB | Azure Load Balancer |
-| L7 regional load balancing | ALB | Application Gateway |
-| Global application delivery | CloudFront and related services | Azure Front Door |
-
-## 14. Networking practical labs
-
-1. Build an AWS VPC with public, private and isolated subnets across two Availability Zones.
-2. Build an Azure VNet with separated application and data subnets.
-3. Configure an AWS Security Group chain for load balancer, application and database tiers.
-4. Configure Azure NSGs for the same three-tier architecture.
-5. Deploy a private EC2 instance with controlled outbound access through NAT Gateway.
-6. Deploy an Azure VM in a private subnet and configure an approved outbound path.
-7. Create an AWS S3 VPC endpoint and test access from a private subnet.
-8. Create an Azure Storage Private Endpoint and configure private DNS.
-9. Configure AWS VPC peering and test routing.
-10. Configure Azure VNet peering and test routing.
-11. Build a small AWS ALB and Azure Application Gateway test deployment.
-12. Use AWS Reachability Analyzer and Azure Network Watcher to diagnose blocked traffic.
-13. Design a redundant VPN connection between an on-premises lab and a cloud VPC/VNet.
-14. Document a secure AWS-to-Azure network connectivity design.
-
----
-
-# Part III — Compute Services
-
-## 15. Compute fundamentals
-
-Compute services provide CPU, memory and execution environments for applications, operating systems, containers and functions.
-
-### 15.1 Compute models
-
-| Model | Description | Common use |
-| --- | --- | --- |
-| Virtual Machines | Full operating-system instances | Legacy applications, custom servers, databases and administration |
-| Containers | Packaged application processes | Microservices and portable deployments |
-| Managed application platforms | Provider-managed runtime and hosting | Web apps and APIs |
-| Serverless functions | Event-triggered code execution | Automation, event processing and APIs |
-| Managed Kubernetes | Managed Kubernetes control plane with customer workload operations | Container orchestration and platform engineering |
-
-### 15.2 Compute selection criteria
-
-Consider:
-
-- CPU and memory requirements.
-- Operating system and runtime compatibility.
-- Stateful versus stateless behavior.
-- Availability and scaling.
-- Network connectivity.
-- Storage and IOPS.
-- Security and patching responsibilities.
-- Licensing.
-- Deployment frequency.
-- Cost and utilization.
-- Operational skills and support requirements.
-
-## 16. AWS compute services
-
-### 16.1 Amazon EC2
-
-EC2 provides virtual machines with configurable compute, memory, storage and networking.
-
-Learn:
-
-- Instance families and sizes.
-- AMIs.
-- Instance lifecycle.
-- Key pairs.
-- Security Groups.
-- Elastic Network Interfaces.
-- EBS volumes.
-- Instance metadata.
-- User data and cloud-init.
-- Instance profiles.
-- Placement groups.
-- Dedicated Hosts and tenancy.
-- On-Demand, Spot and commitment-based purchasing options.
-
-Useful commands:
-
 ```bash
-aws ec2 describe-instances
-aws ec2 describe-instance-types
-aws ec2 describe-images --owners self
-aws ec2 start-instances --instance-ids i-EXAMPLE
-aws ec2 stop-instances --instance-ids i-EXAMPLE
+# Azure: give the VM an identity, then give that identity a role on the resource
+az vm identity assign --resource-group rg-vm --name vm-web
+PRINCIPAL=$(az vm show --resource-group rg-vm --name vm-web --query identity.principalId --output tsv)
+az role assignment create --assignee-object-id "$PRINCIPAL" --assignee-principal-type ServicePrincipal \
+  --role "Storage Blob Data Reader" \
+  --scope "/subscriptions/$SUB/resourceGroups/rg-lab"
 ```
 
-### 16.2 EC2 Linux administration
-
-Master:
-
-- Secure SSH access.
-- User and sudo management.
-- Package updates and patching.
-- systemd.
-- Disk partitioning and filesystems.
-- EBS attachment and expansion.
-- Cloud-init and user data.
-- CloudWatch Agent.
-- Systems Manager Session Manager.
-- AMI creation and recovery.
-- Instance metadata service protections.
-
-### 16.3 EC2 Auto Scaling
-
-Learn:
-
-- Launch templates.
-- Auto Scaling Groups.
-- Minimum, maximum and desired capacity.
-- Health checks.
-- Scaling policies.
-- Scheduled scaling.
-- Lifecycle hooks.
-- Instance refresh.
-- Multi-AZ distribution.
-- Load balancer integration.
-
-### 16.4 AWS container compute
-
-**Amazon ECS**
-- Clusters, services, tasks and task definitions.
-- EC2 and Fargate capacity options.
-- Task execution role and task role.
-- Service discovery.
-- Load balancing.
-- Autoscaling.
-
-**Amazon EKS**
-- Managed Kubernetes control plane.
-- Managed and self-managed node groups.
-- Fargate profiles.
-- Cluster and workload identity.
-- VPC CNI and Pod networking.
-- Add-ons and CSI drivers.
-- Upgrades and monitoring.
-
-**AWS Fargate**
-- Serverless compute capacity for supported ECS and EKS workloads.
-- Task/Pod sizing.
-- Networking.
-- IAM integration.
-- Ephemeral storage and supported storage options.
-- Cost and scaling behavior.
-
-### 16.5 AWS application and serverless compute
-
-**AWS Lambda**
-- Functions and runtimes.
-- Execution roles.
-- Triggers and event sources.
-- Memory and timeout.
-- Concurrency.
-- VPC networking.
-- Layers and deployment packages.
-- Container image deployment.
-- Logging and tracing.
-
-**AWS App Runner and other managed application services**
-- Understand supported application deployment models and current product suitability.
-- Compare with ECS, EKS and EC2 for operational responsibility and control.
-
-## 17. Azure compute services
-
-### 17.1 Azure Virtual Machines
-
-Azure VMs provide Windows and Linux virtual machines.
-
-Learn:
-
-- VM sizes and families.
-- Images and Azure Compute Gallery.
-- Managed disks.
-- Network interfaces.
-- Public and private IPs.
-- Availability Zones and Availability Sets.
-- VM extensions.
-- Custom Script Extension.
-- Boot diagnostics.
-- Run Command.
-- Serial Console.
-- VM Agent.
-- Azure Bastion.
-
-### 17.2 Azure Linux and Windows administration
-
-**Linux**
-- SSH and key management.
-- Users, groups and sudo.
-- Package management and patching.
-- systemd.
-- Managed disks and filesystem mounts.
-- Azure Linux Agent.
-- Azure Monitor Agent.
-- Network and firewall troubleshooting.
-- Backup and restore.
-
-**Windows**
-- RDP access and security.
-- Windows Update.
-- Windows services.
-- PowerShell.
-- Event Viewer.
-- Active Directory integration where required.
-- VM extensions.
-- Defender integration.
-
-### 17.3 Azure Virtual Machine Scale Sets
-
-Learn:
-
-- Flexible and Uniform orchestration concepts.
-- Instance configuration.
-- Autoscaling.
-- Rolling upgrades.
-- Health monitoring.
-- Load balancer integration.
-- Availability and capacity planning.
-
-### 17.4 Azure App Service
-
-A managed application hosting platform.
-
-Learn:
-
-- App Service Plans.
-- Web Apps and API Apps.
-- Deployment slots.
-- Custom domains and TLS.
-- App settings and connection strings.
-- Managed identities.
-- VNet integration.
-- Private endpoints.
-- Autoscaling.
-- Deployment and diagnostics.
-
-### 17.5 Azure container compute
-
-**Azure Kubernetes Service (AKS)**
-- Managed Kubernetes control plane.
-- System and user node pools.
-- Cluster autoscaler.
-- Azure CNI and supported networking modes.
-- Workload identity.
-- Azure RBAC integration.
-- CSI storage drivers.
-- Ingress and load balancer integration.
-- Monitoring and upgrades.
-
-**Azure Container Apps**
-- Managed container application platform.
-- Environments and revisions.
-- Ingress.
-- Scaling rules.
-- Jobs.
-- Managed identity.
-- Networking and observability.
-
-**Azure Container Instances**
-- Run containers without managing a full VM or Kubernetes cluster.
-- Understand supported networking, storage, resource sizing and lifecycle.
-
-### 17.6 Azure Functions
-
-Learn:
-
-- Function apps.
-- Hosting plans.
-- Triggers and bindings.
-- Runtime configuration.
-- Managed identity.
-- Networking.
-- Scaling and concurrency.
-- Durable Functions concepts.
-- Monitoring and deployment.
-
-## 18. Compute comparison: AWS versus Azure
-
-| Requirement | AWS | Azure |
-| --- | --- | --- |
-| Virtual machines | Amazon EC2 | Azure Virtual Machines |
-| VM image catalogue | Amazon Machine Images (AMIs) | Azure Marketplace images and Azure Compute Gallery |
-| VM scaling group | EC2 Auto Scaling Group | Virtual Machine Scale Sets |
-| VM block storage | Amazon EBS | Azure Managed Disks |
-| Shared file storage | Amazon EFS | Azure Files; Azure NetApp Files for relevant use cases |
-| VM administration | Systems Manager | Azure Arc/VM extensions/Run Command and related tools |
-| Managed web app platform | AWS App Runner or other managed application options, depending on workload | Azure App Service |
-| Container registry | Amazon ECR | Azure Container Registry |
-| Managed container service | Amazon ECS | Azure Container Apps is a managed container platform, not a direct ECS clone |
-| Managed Kubernetes | Amazon EKS | Azure Kubernetes Service |
-| Serverless functions | AWS Lambda | Azure Functions |
-| Serverless container compute | AWS Fargate for ECS/EKS | Azure Container Apps and supported serverless container options |
-| Infrastructure automation | CloudFormation, CDK, Terraform | ARM, Bicep, Terraform |
-| VM fleet patching | Systems Manager Patch Manager and related capabilities | Azure Update Manager and related management capabilities |
-
-### 18.1 Important differences
-
-- EC2 and Azure VMs are comparable IaaS services, but image management, network integration, identity attachment and lifecycle tooling differ.
-- AWS Auto Scaling Groups and Azure VM Scale Sets both support fleet scaling, but their configuration and deployment models are different.
-- EKS and AKS both provide managed Kubernetes control planes. Networking, identity integration, node lifecycle, add-ons and upgrade procedures differ.
-- ECS is AWS-specific container orchestration. Azure Container Apps is a managed application platform and should not be treated as an exact ECS equivalent.
-- Lambda and Azure Functions both support event-driven serverless execution, but triggers, hosting plans, runtime behavior, limits and integrations differ.
-- EBS and Azure Managed Disks are block storage services, but performance tiers, attachment behavior and operational workflows differ.
-
-## 19. Compute administration and operations
-
-### 19.1 Provisioning
-
-For every VM or compute workload:
-
-1. Select the correct region and availability design.
-2. Choose a supported image and size.
-3. Design network placement and access.
-4. Attach the correct identity or role.
-5. Configure disks and encryption.
-6. Apply monitoring and logging.
-7. Configure backup and recovery.
-8. Apply tags and governance.
-9. Validate application health.
-10. Document ownership and lifecycle.
-
-### 19.2 Linux server baseline
-
-A cloud Linux server should have:
-
-- Supported operating system release.
-- Updated packages.
-- Non-root administrative accounts.
-- SSH keys or approved identity-based access.
-- Restricted inbound ports.
-- Host firewall.
-- Time synchronization.
-- Log rotation.
-- Monitoring agent.
-- Backup policy.
-- Vulnerability and configuration management.
-
-### 19.3 Windows server baseline
-
-A cloud Windows server should have:
-
-- Supported Windows Server release.
-- Current security updates.
-- Restricted RDP access.
-- Approved administrative identity.
-- Defender and endpoint protection.
-- Event log collection.
-- Monitoring and backup.
-- Disk and service health checks.
-- Documented recovery process.
-
-### 19.4 Capacity and performance
-
-Monitor:
-
-- CPU utilization and saturation.
-- Memory utilization and paging.
-- Disk latency, IOPS and throughput.
-- Network throughput and packet drops.
-- Application response time.
-- Queue depth and concurrency.
-- VM throttling or burst-credit behavior where applicable.
-
-Select VM sizes based on measured workload needs rather than CPU count alone.
-
-### 19.5 Availability and maintenance
-
-Understand:
-
-- Availability Zones.
-- Availability Sets in Azure.
-- Multi-AZ application architecture in AWS.
-- Load balancer health checks.
-- Rolling replacement.
-- Planned maintenance.
-- Instance/VM recovery.
-- Application-level redundancy.
-- Backup and disaster recovery.
-
-A highly available VM is not automatically a highly available application. Design redundancy across the application, data and network layers.
-
-## 20. Compute troubleshooting
-
-### 20.1 VM does not start
-
-Check:
-
-- Resource state and provisioning errors.
-- Quota and capacity availability.
-- Image and disk status.
-- Network interface configuration.
-- Subscription or account restrictions.
-- Platform activity and diagnostic logs.
-
-### 20.2 Cannot connect to a VM
-
-Check:
-
-- Correct IP and access method.
-- Route and gateway path.
-- Security Group or NSG rules.
-- Network ACLs where applicable.
-- Guest firewall.
-- SSH/RDP service.
-- Authentication credentials.
-- Bastion or Session Manager configuration.
-- Boot diagnostics and serial console.
-
-### 20.3 High CPU or memory
-
-Check:
-
-- Process-level utilization.
-- Application traffic and workload changes.
-- Memory leaks.
-- Thread and connection counts.
-- CPU throttling.
-- VM sizing.
-- Autoscaling configuration.
-- Recent deployments.
-
-### 20.4 Disk full or slow
-
-Check:
-
-- Filesystem and inode usage.
-- Log growth.
-- Temporary files.
-- Disk queue and latency.
-- IOPS and throughput limits.
-- Snapshot and backup operations.
-- Filesystem expansion after increasing disk size.
-
-### 20.5 Container workload failure
-
-Check:
-
-- Image pull permissions.
-- Registry connectivity.
-- Container logs.
-- Health probes.
-- CPU and memory limits.
-- Service routing.
-- Workload identity.
-- Persistent storage mounts.
-- Node capacity and scheduling.
-
-## 21. Compute practical labs
-
-1. Launch an AWS Linux EC2 instance with an IAM role and no long-lived access keys.
-2. Launch an Azure Linux VM with a managed identity.
-3. Configure SSH and administrative access securely in both clouds.
-4. Attach and expand an AWS EBS volume and an Azure Managed Disk.
-5. Deploy a three-tier web application using AWS EC2 and an ALB.
-6. Deploy the same three-tier pattern using Azure VMs and Application Gateway or Load Balancer.
-7. Configure EC2 Auto Scaling and Azure VM Scale Sets.
-8. Install monitoring agents and create CPU, memory and disk alerts.
-9. Patch a fleet of Linux VMs using AWS Systems Manager and Azure management tooling.
-10. Deploy a container image to ECS and Azure Container Apps.
-11. Deploy the same Kubernetes workload to EKS and AKS.
-12. Deploy an event-driven function using Lambda and Azure Functions.
-13. Test a controlled VM failure and document recovery steps.
-14. Compare cost and performance for two equivalent compute configurations.
-
----
-
-# Part IV — Operational Standards and Cloud Comparison
-
-## 22. Standard cloud administration workflow
-
-Use this process for AWS and Azure deployments:
-
-1. Confirm account/tenant, subscription and Region.
-2. Confirm identity and effective permissions.
-3. Review the architecture and IP plan.
-4. Review security controls and data classification.
-5. Build infrastructure using approved IaC.
-6. Review the proposed changes.
-7. Deploy through an approved pipeline.
-8. Validate connectivity and workload health.
-9. Enable monitoring, logging and alerting.
-10. Confirm backup, restore and ownership.
-11. Review cost and resource utilization.
-12. Document changes and operational runbooks.
-
-## 23. Essential comparison summary
-
-| Domain | AWS | Azure |
-| --- | --- | --- |
-| Identity platform | IAM and IAM Identity Center | Microsoft Entra ID |
-| Resource authorization | IAM policies and resource policies | Azure RBAC |
-| Workload identity | IAM roles and STS | Managed identities and workload federation |
-| Organization governance | AWS Organizations and SCPs | Management groups and Azure Policy |
-| Network | VPC | VNet |
-| Workload firewall | Security Groups | NSGs |
-| Subnet firewall | Network ACL | NSG can also apply at subnet scope |
-| Network hub | Transit Gateway | Virtual WAN / hub-and-spoke |
-| Private connectivity | PrivateLink and VPC endpoints | Private Link and Private Endpoints |
-| Hybrid private WAN | Direct Connect | ExpressRoute |
-| Virtual machines | EC2 | Azure Virtual Machines |
-| VM scaling | Auto Scaling Groups | VM Scale Sets |
-| Block storage | EBS | Managed Disks |
+### Cross-account and cross-tenant access
+
+```text
+  AWS:    Account A role --sts:AssumeRole--> Account B role (trust policy in B names A)
+  Azure:  User or service in Tenant A --is invited as guest, or granted via Lighthouse--> Tenant B
+          Inside ONE tenant: just assign RBAC on the other subscription. No "assume" step.
+```
+
+### Level 3 IAM tools
+
+| Need | AWS | Azure |
+|---|---|---|
+| Find public or cross-account access | IAM Access Analyzer | Defender for Cloud, Policy, access reviews |
+| Time-limited admin | assume a role with a short session | **PIM** (just-in-time activation) |
+| Who has access? | credential report, Access Analyzer | `az role assignment list`, access reviews |
+| Test a policy | IAM policy simulator | "Check access" in the portal |
+| Conditional sign-in rules | IAM Identity Center and policy conditions | **Conditional Access** |
+
+## 8. Networking in depth
+
+### Private access to cloud services
+
+```text
+  Without privacy:   VM --> internet --> Storage service
+  With private path: VM --> private IP inside your network --> Storage service
+```
+
+| Need | AWS | Azure |
+|---|---|---|
+| Private path to S3 and DynamoDB, free | **gateway endpoint** | service endpoint (subnet-level, to the service's public address) |
+| Private IP for a service | **interface endpoint** (PrivateLink) | **private endpoint** (Private Link) |
+| Name resolution for the private IP | Route 53 private hosted zone or endpoint DNS | Private DNS zone |
+| Expose your own service privately | endpoint service (PrivateLink) | Private Link service |
+
+Private endpoints in both clouds need correct **DNS**. When a private endpoint "does not work", the cause is most often that the name still resolves to the public address.
+
+### Load balancing and traffic
+
+| Need | AWS | Azure |
+|---|---|---|
+| Layer 7 web balancer (one region) | Application Load Balancer | Application Gateway |
+| Layer 4 fast balancer | Network Load Balancer | Load Balancer |
+| Firewall appliance insertion | Gateway Load Balancer | Gateway Load Balancer |
+| Global web entry and caching | CloudFront (+ Global Accelerator) | Front Door (and CDN) |
+| DNS | Route 53 | Azure DNS |
+| DNS-based global routing | Route 53 routing policies | Traffic Manager |
+| Web application firewall | AWS WAF | Azure WAF (on Application Gateway or Front Door) |
+| DDoS protection | Shield | DDoS Protection |
+
+```text
+                          +--> VM / container (zone 1)
+  Users --> balancer ----+--> VM / container (zone 2)    health probes remove bad targets
+                          +--> VM / container (zone 3)
+```
+
+### Network security and inspection
+
+| Need | AWS | Azure |
+|---|---|---|
+| Central firewall | Network Firewall | Azure Firewall |
+| Traffic logs | **VPC Flow Logs** | **VNet flow logs** (NSG flow logs are being retired, so check current guidance) |
+| Check why traffic fails | **Reachability Analyzer** | **Network Watcher** (IP flow verify, next hop, connection troubleshoot) |
+| Remote access without open ports | SSM Session Manager, EC2 Instance Connect Endpoint | Azure Bastion, just-in-time VM access |
+
+### Names (DNS) inside private networks
+
+```text
+  AWS:    Route 53 private hosted zone + Route 53 Resolver (inbound / outbound endpoints)
+  Azure:  Private DNS zones linked to VNets + DNS Private Resolver
+```
+
+### Reading the routes
+
+```bash
+# AWS: which route table applies to a subnet, and what does it say?
+aws ec2 describe-route-tables --filters Name=association.subnet-id,Values=subnet-0123456789abcdef0 \
+  --query 'RouteTables[].Routes' --output table
+```
+
+```bash
+# Azure: what routes and NSG rules actually apply to a network interface?
+az network nic show-effective-route-table --resource-group rg-vm --name vm-webVMNic --output table
+az network nic list-effective-nsg --resource-group rg-vm --name vm-webVMNic
+```
+
+## 9. Compute in depth
+
+### Scaling groups
+
+| Idea | AWS Auto Scaling group | Azure scale set (VMSS) |
+|---|---|---|
+| Template | launch template | scale set model (image, size, network) |
+| Zones | choose subnets in several AZs | choose zones 1, 2, 3 |
+| Balancer | ALB or NLB target group | Load Balancer or Application Gateway pool |
+| Scaling rules | target tracking, step, scheduled, predictive | autoscale rules on metrics or schedule |
+| Health and repair | health checks replace instances | automatic instance repair |
+| Rolling change | instance refresh | rolling upgrade policy |
+
+```bash
+# AWS: keep average CPU near 50 percent
+aws autoscaling put-scaling-policy --auto-scaling-group-name web-asg --policy-name cpu50 \
+  --policy-type TargetTrackingScaling \
+  --target-tracking-configuration '{
+    "PredefinedMetricSpecification": {"PredefinedMetricType": "ASGAverageCPUUtilization"},
+    "TargetValue": 50.0
+  }'
+```
+
+```bash
+# Azure: scale out above 70 percent, scale in below 30 percent
+az monitor autoscale create --resource-group rg-vm --resource vmss-web \
+  --resource-type Microsoft.Compute/virtualMachineScaleSets \
+  --name autoscale-web --min-count 2 --max-count 8 --count 2
+az monitor autoscale rule create --resource-group rg-vm --autoscale-name autoscale-web \
+  --condition "Percentage CPU > 70 avg 10m" --scale out 1
+az monitor autoscale rule create --resource-group rg-vm --autoscale-name autoscale-web \
+  --condition "Percentage CPU < 30 avg 10m" --scale in 1
+```
+
+**Design rule for both:** make servers **stateless**. Keep files in object storage, sessions in a cache, and data in a database, so any machine can be replaced at any time.
+
+### Disks
+
+| | AWS EBS | Azure managed disks |
+|---|---|---|
+| General SSD | gp3 | Standard SSD or Premium SSD |
+| Highest performance | io2 | Premium SSD v2, Ultra Disk |
+| Cheap hard disk | st1, sc1 | Standard HDD |
+| Zone behaviour | **one AZ** | one zone (zonal) or zone-redundant (ZRS) for some types |
+| Backup | snapshots | snapshots, Azure Backup |
+| Shared file system | EFS | Azure Files |
+| Temporary local disk | instance store | temporary disk (varies by size) |
+
+### Containers and serverless
+
+| Need | AWS | Azure |
+|---|---|---|
 | Container registry | ECR | ACR |
-| Managed Kubernetes | EKS | AKS |
-| Managed application hosting | App Runner and other options | App Service / Container Apps |
-| Functions | Lambda | Azure Functions |
-| Monitoring | CloudWatch | Azure Monitor |
-| Audit activity | CloudTrail | Azure Activity Log and Entra logs |
-| Infrastructure as Code | CloudFormation / CDK / Terraform | Bicep / ARM / Terraform |
+| Orchestrator (simple) | ECS | Container Apps |
+| Kubernetes | EKS | AKS |
+| Serverless containers | Fargate | Container Apps, Container Instances |
+| Run code on events | Lambda (up to 15 minutes) | Functions |
+| Simple web app platform | Elastic Beanstalk, App Runner | **App Service** |
+| Queue and events | SQS, SNS, EventBridge | Service Bus, Event Grid |
 
-## 24. Must-master checklist
+### Instance metadata
 
-### IAM
+A machine can ask for its own details at `http://169.254.169.254` in both clouds. Protect it.
 
-- [ ] Authentication and authorization.
-- [ ] Users, groups, roles and workload identities.
-- [ ] AWS IAM policy structure and evaluation.
-- [ ] AWS role assumption and STS.
-- [ ] Entra ID users, groups and applications.
-- [ ] Azure RBAC scopes and role assignments.
-- [ ] Managed identities and federated access.
-- [ ] MFA, Conditional Access and privileged access.
-- [ ] Least privilege and access reviews.
-- [ ] Audit logs and permission troubleshooting.
+```bash
+# AWS (IMDSv2: get a token first)
+TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" \
+  -H "X-aws-ec2-metadata-token-ttl-seconds: 60")
+curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id
+```
 
-### Networking
+```bash
+# Azure (needs the Metadata header)
+curl -s -H "Metadata: true" \
+  "http://169.254.169.254/metadata/instance?api-version=2021-02-01"
+```
 
-- [ ] IPv4, IPv6 and CIDR subnetting.
-- [ ] VPC and VNet architecture.
-- [ ] Public, private and isolated subnet design.
-- [ ] Routing tables and route selection.
-- [ ] Security Groups and NSGs.
-- [ ] Network ACLs and subnet security.
-- [ ] NAT and outbound connectivity.
-- [ ] Private endpoints and service access.
-- [ ] Load balancers and health checks.
-- [ ] DNS and private DNS.
-- [ ] VPN, Direct Connect and ExpressRoute.
-- [ ] Transit Gateway and Virtual WAN.
-- [ ] Flow logs and network troubleshooting.
+Require IMDSv2 on AWS (`HttpTokens=required`). On both clouds, a web app with a flaw that makes requests for an attacker (SSRF) can be used to steal the machine's credentials, so restrict who can reach the metadata address.
 
-### Compute
+### Pricing ideas that map across
 
-- [ ] EC2 and Azure VM provisioning.
-- [ ] Linux and Windows administration.
-- [ ] VM images and instance sizing.
-- [ ] IAM roles and managed identities for workloads.
-- [ ] Block and file storage attachment.
-- [ ] Auto Scaling Groups and VM Scale Sets.
-- [ ] Load balancer integration.
-- [ ] Patching and fleet administration.
-- [ ] Monitoring and capacity planning.
-- [ ] ECS, EKS, ACR and AKS fundamentals.
-- [ ] Lambda and Azure Functions fundamentals.
-- [ ] Backup, recovery and availability.
+| Idea | AWS | Azure |
+|---|---|---|
+| Pay as you go | On-Demand | Pay as you go |
+| Commit for a discount | Savings Plans, Reserved | Reservations, Savings plans |
+| Cheap interruptible | Spot | Spot |
+| Use licences you own | BYOL, Dedicated Hosts | **Azure Hybrid Benefit** |
+| Estimate | Pricing Calculator | Pricing Calculator |
+| Alerts | Budgets | Cost Management budgets |
 
-## 25. Recommended learning sequence
+### Level 3 practice
 
-| Stage | Subject | Practical outcome |
-| --- | --- | --- |
-| 1 | IAM fundamentals | Understand identity, authentication and least privilege. |
-| 2 | AWS IAM | Build secure AWS users, roles and policies. |
-| 3 | Entra ID and Azure RBAC | Configure Azure identity and scoped resource access. |
-| 4 | Networking fundamentals | Master IP addressing, subnetting, routing, DNS and firewalls. |
-| 5 | AWS VPC | Build a secure multi-subnet VPC. |
-| 6 | Azure VNet | Build an equivalent Azure network. |
-| 7 | Compute fundamentals | Understand VM, container and serverless models. |
-| 8 | EC2 | Administer and scale AWS Linux/Windows instances. |
-| 9 | Azure VMs | Administer and scale Azure Linux/Windows instances. |
-| 10 | Containers and serverless | Deploy workloads on ECS/EKS and Azure container/function services. |
-| 11 | Monitoring and security | Create alerts, audit access and troubleshoot failures. |
-| 12 | IaC and automation | Rebuild the environment using Terraform, Bicep or CloudFormation. |
+1. Which cloud splits permissions on data into a separate list in the role?
+2. What does a gateway endpoint in AWS compare to most closely in Azure?
+3. A private endpoint "does not work". Which setting do you check first: a network rule or DNS?
+4. Name the scaling object in each cloud.
 
-## 26. Official documentation
+<details>
+<summary>Show answers</summary>
 
-### AWS
+1. Azure (`DataActions`).
+2. A service endpoint, though a private endpoint gives a private IP like an interface endpoint.
+3. Usually DNS. The name still resolves to the public address instead of the private IP.
+4. Auto Scaling group in AWS. Virtual Machine Scale Set in Azure.
 
-- [AWS Documentation](https://docs.aws.amazon.com/)
-- [AWS IAM User Guide](https://docs.aws.amazon.com/IAM/latest/UserGuide/)
-- [AWS IAM Identity Center](https://docs.aws.amazon.com/singlesignon/latest/userguide/)
-- [Amazon VPC](https://docs.aws.amazon.com/vpc/)
-- [Amazon EC2](https://docs.aws.amazon.com/ec2/)
-- [Elastic Load Balancing](https://docs.aws.amazon.com/elasticloadbalancing/)
-- [Amazon ECS](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/)
-- [Amazon EKS](https://docs.aws.amazon.com/eks/)
-- [AWS Lambda](https://docs.aws.amazon.com/lambda/)
-
-### Microsoft Azure
-
-- [Azure Documentation](https://learn.microsoft.com/azure/)
-- [Microsoft Entra ID](https://learn.microsoft.com/entra/)
-- [Azure RBAC](https://learn.microsoft.com/azure/role-based-access-control/)
-- [Azure Virtual Network](https://learn.microsoft.com/azure/virtual-network/)
-- [Azure Network Watcher](https://learn.microsoft.com/azure/network-watcher/)
-- [Azure Virtual Machines](https://learn.microsoft.com/azure/virtual-machines/)
-- [Azure Virtual Machine Scale Sets](https://learn.microsoft.com/azure/virtual-machine-scale-sets/)
-- [Azure Kubernetes Service](https://learn.microsoft.com/azure/aks/)
-- [Azure Functions](https://learn.microsoft.com/azure/azure-functions/)
+</details>
 
 ---
 
-**Final objective:** be able to design, secure, deploy, operate and troubleshoot identity, network and compute infrastructure in both AWS and Azure, while understanding where their services are similar and where their implementation models differ.
+# Level 4: Advanced
+
+## 10. Governance guardrails
+
+```text
+  AWS                                              Azure
+  Organization root                                Tenant root management group
+  ├── OU: Security    (SCP: no leaving org)        ├── mg-platform
+  ├── OU: Workloads                                ├── mg-landing-zones
+  │     ├── prod account (SCP: allowed regions)    │     ├── mg-prod  (Policy: allowed locations, tags)
+  │     └── dev account                            │     └── mg-dev
+  └── OU: Sandbox                                  └── mg-sandbox
+```
+
+| Guardrail | AWS | Azure |
+|---|---|---|
+| Hard limit on what accounts can do | **SCP** | **Azure Policy** (deny) for configuration, RBAC for who |
+| Check and report compliance | AWS Config rules | Azure Policy compliance |
+| Auto-fix | Config remediation, Systems Manager | Policy **modify** and **deployIfNotExists** |
+| Stop accidental deletion | termination protection, deletion protection | **resource locks** (`CanNotDelete`, `ReadOnly`) |
+| Required tags | tag policies, SCP conditions | Policy |
+| Landing zone set-up | Control Tower | Azure landing zones |
+| Query everything | AWS Config, Resource Explorer | **Resource Graph** |
+
+**An important difference:** an AWS SCP limits **permissions**. An Azure Policy limits **what resources can exist and how they are configured**. RBAC is the Azure tool for who can act. Azure has no direct SCP equivalent for blocking an action for everyone below a management group, other than Policy for resource settings and RBAC design.
+
+An SCP and a Policy doing similar jobs (keep resources in India):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Sid": "DenyOutsideAllowedRegions",
+    "Effect": "Deny",
+    "NotAction": ["iam:*", "organizations:*", "support:*", "sts:*"],
+    "Resource": "*",
+    "Condition": {
+      "StringNotEquals": { "aws:RequestedRegion": ["ap-south-1", "ap-south-2"] }
+    }
+  }]
+}
+```
+
+```json
+{
+  "mode": "Indexed",
+  "policyRule": {
+    "if": {
+      "not": {
+        "field": "location",
+        "in": ["centralindia", "southindia"]
+      }
+    },
+    "then": { "effect": "deny" }
+  }
+}
+```
+
+Start new guardrails in audit or test accounts first. A wrong deny blocks real work.
+
+## 11. Hybrid connectivity
+
+```text
+  On-premises network
+       |    Site-to-Site VPN   (encrypted, over the internet)
+       |    Dedicated link      (private, steadier)
+       v
+  Hub:  AWS Transit Gateway           |   Azure hub VNet or Virtual WAN
+       |                              |
+  Spokes: many VPCs and accounts      |   Spokes: many VNets and subscriptions
+```
+
+| Need | AWS | Azure |
+|---|---|---|
+| Encrypted link over the internet | Site-to-Site VPN | VPN Gateway |
+| Private dedicated connection | **Direct Connect** | **ExpressRoute** |
+| Hub that connects many networks | **Transit Gateway** | **Virtual WAN**, or a hub VNet with peering |
+| Peering two networks | VPC peering (not transitive) | VNet peering (not transitive) |
+| Central inspection | Network Firewall, GWLB | Azure Firewall, network virtual appliances |
+| DNS between cloud and on-premises | Route 53 Resolver | DNS Private Resolver |
+| Manage outside servers | Systems Manager hybrid | **Azure Arc** |
+
+**Planning rule for both:** decide all address ranges for the whole company before building. Overlapping ranges block peering and VPNs, and they are painful to fix.
+
+```text
+  Example plan (non-overlapping):
+  AWS        10.16.0.0/12      (10.16.0.0 to 10.31.255.255)
+  Azure      10.32.0.0/12      (10.32.0.0 to 10.47.255.255)
+  On-premises 10.64.0.0/12
+  Keep spare blocks for new regions and accounts.
+```
+
+## 12. Workload identity and federation
+
+The aim in both clouds: a pipeline or app proves who it is **without a stored secret**.
+
+```text
+  GitHub Actions job  --(signed OIDC token)-->  Cloud trust rule  --(checks repo and branch)--> short-term credentials
+```
+
+**AWS trust policy for GitHub Actions:**
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": {
+      "Federated": "arn:aws:iam::123456789012:oidc-provider/token.actions.githubusercontent.com"
+    },
+    "Action": "sts:AssumeRoleWithWebIdentity",
+    "Condition": {
+      "StringEquals": { "token.actions.githubusercontent.com:aud": "sts.amazonaws.com" },
+      "StringLike":   { "token.actions.githubusercontent.com:sub": "repo:my-org/my-repo:ref:refs/heads/main" }
+    }
+  }]
+}
+```
+
+**Azure federated credential for GitHub Actions:**
+
+```json
+{
+  "name": "github-main",
+  "issuer": "https://token.actions.githubusercontent.com",
+  "subject": "repo:my-org/my-repo:ref:refs/heads/main",
+  "audiences": ["api://AzureADTokenExchange"]
+}
+```
+
+```bash
+# Azure: create an app registration and trust the repository
+APP_ID=$(az ad app create --display-name github-deploy --query appId --output tsv)
+az ad sp create --id "$APP_ID"
+az ad app federated-credential create --id "$APP_ID" --parameters credential.json
+az role assignment create --assignee "$APP_ID" --role "Contributor" \
+  --scope "/subscriptions/$SUB/resourceGroups/rg-lab"
+```
+
+| | AWS | Azure |
+|---|---|---|
+| Trust object | IAM OIDC identity provider + role trust policy | federated credential on an app registration or managed identity |
+| What it checks | `sub`, `aud` claims | issuer, subject, audience |
+| Result | temporary STS credentials | Entra access token |
+| Workload on Kubernetes | EKS Pod Identity or IRSA | AKS workload identity |
+
+Always lock the `sub` (subject) to **one repository and branch or environment**. A trust rule that accepts any repository is a serious hole.
+
+## 13. Logging and detection
+
+| Need | AWS | Azure |
+|---|---|---|
+| Who did what to resources (control plane) | **CloudTrail** | **Activity log** |
+| Detailed service logs | service logs, CloudWatch Logs | resource logs via **diagnostic settings** |
+| Metrics and alerts | CloudWatch | Azure Monitor |
+| Log search | CloudWatch Logs Insights, Athena | **Log Analytics (KQL)** |
+| Configuration history and rules | AWS Config | Policy, Resource Graph, change tracking |
+| Threat detection | GuardDuty | Defender for Cloud |
+| Central findings | Security Hub | Defender for Cloud, Microsoft Sentinel |
+| Sign-in logs | CloudTrail sign-in events, Identity Center logs | **Entra sign-in and audit logs** |
+
+```bash
+# AWS: who stopped instances in the last events?
+aws cloudtrail lookup-events \
+  --lookup-attributes AttributeKey=EventName,AttributeValue=StopInstances \
+  --max-results 5 \
+  --query 'Events[].{time:EventTime,user:Username,event:EventName}' --output table
+```
+
+```bash
+# Azure: who deallocated VMs in the last day?
+az monitor activity-log list --offset 1d \
+  --query "[?contains(operationName.value, 'deallocate')].{when:eventTimestamp, who:caller, what:operationName.value}" \
+  --output table
+```
+
+**Habits for both:** send audit logs to a separate protected account or workspace, keep them as long as your rules require, alert on powerful actions (changing policies, turning off logging, root or global admin sign-in), and turn on threat detection everywhere.
+
+### Level 4 practice
+
+1. Which tool in each cloud answers "who deleted this resource"?
+2. Why is an OIDC trust rule limited to one repository and branch?
+3. What does an SCP limit, and what does an Azure Policy limit?
+4. Choose the private connection product in each cloud for a company that needs steady, private links to a data centre.
+
+<details>
+<summary>Show answers</summary>
+
+1. CloudTrail in AWS. The Activity log in Azure.
+2. Otherwise any repository could get cloud credentials.
+3. An SCP limits permissions. An Azure Policy limits resource configuration and what can be created.
+4. Direct Connect in AWS. ExpressRoute in Azure.
+
+</details>
+
+---
+
+# Level 5: Expert
+
+## 14. Reference architecture side by side
+
+```text
+  AWS                                              Azure
+  Route 53                                         Azure DNS
+  CloudFront + WAF                                 Front Door + WAF
+  ALB (public subnets, 2+ AZs)                     Application Gateway (zone-redundant)
+  EC2 Auto Scaling in private subnets              Scale Set or App Service in private subnets
+  Aurora / RDS Multi-AZ                            Azure SQL zone-redundant
+  ElastiCache                                      Redis
+  S3 via gateway endpoint                          Storage via private endpoint
+  NAT Gateway (outbound)                           NAT Gateway (outbound)
+  Roles through instance profiles                  Managed identities
+  KMS, Secrets Manager                             Key Vault
+  CloudWatch, CloudTrail, GuardDuty                Azure Monitor, Activity log, Defender
+  SCPs on OUs                                      Policy on management groups
+```
+
+### Principles that hold in both clouds
+
+1. **Identity is the new perimeter.** Use roles or managed identities, MFA, least privilege.
+2. **Private by default.** Public entry only through a controlled front door.
+3. **Two zones minimum** for anything important.
+4. **Everything as code,** with previews before changes.
+5. **Log and alert** from the first day.
+6. **Test recovery,** not just backups.
+
+## 15. Using both clouds together
+
+Many companies use both. Keep it deliberate.
+
+```text
+              Entra ID (one workforce identity)
+              /                          \
+      SSO + SCIM                         native RBAC
+          |                                  |
+  AWS IAM Identity Center ----> AWS accounts      Azure subscriptions
+          |                                         |
+          +---- Site-to-Site VPN or private links ----+   (non-overlapping CIDRs, BGP)
+```
+
+| Topic | Practical approach |
+|---|---|
+| People sign in | One identity provider for both. **IAM Identity Center** can use an external provider such as Entra ID, and SCIM can create users and groups automatically |
+| Groups to access | Name groups by job and environment, for example `cloud-prod-readonly`, and map them to roles in each cloud |
+| Network between clouds | A VPN between a VPC (or Transit Gateway) and a VNet (VPN Gateway) using BGP, or a private link through a provider. Keep address ranges unique |
+| Data movement | Watch **egress charges** when data leaves a cloud. Move compute to data where possible |
+| Pipelines | One CI system, each cloud trusted by OIDC, no stored keys |
+| Infrastructure as code | Terraform or OpenTofu can manage both with different providers. Keep modules per cloud, not one "universal" abstraction |
+| Monitoring | Collect logs into one place if you need a single view, and account for transfer cost |
+| Skills | Train staff on the **differences** in this guide, because wrong assumptions cause outages |
+
+Do not choose multi-cloud only to "avoid lock-in" without a clear need. It adds cost, complexity and security surface. Valid reasons include a merger, a regulation, a customer requirement, or one best-fit service.
+
+## 16. Troubleshooting playbooks
+
+### "Access denied" or "not authorised"
+
+```text
+  1. WHO am I?          aws sts get-caller-identity    |   az account show / az ad signed-in-user show
+  2. WHAT exactly failed? read the full error message and the action name
+  3. WHERE is the denial? check each permission layer, from the outside in
+```
+
+| Check | AWS | Azure |
+|---|---|---|
+| Right identity and account or subscription? | `sts get-caller-identity` | `az account show` |
+| Permission present? | identity policy, group, role | `az role assignment list --assignee ID --all` |
+| Right level of access? | resource policy, KMS key policy | **data role** needed (data plane) versus management role |
+| Higher limits? | SCP, permissions boundary, session policy | Policy deny, resource **lock** |
+| Service firewalls? | bucket policy conditions, VPC endpoint policy | storage or Key Vault **firewall**, private endpoint only |
+| Sign-in rules? | MFA condition in a policy | **Conditional Access** |
+| Recent change? | allow a few minutes | allow a few minutes for role assignment to take effect |
+| Evidence | **CloudTrail** event shows the error and the policy type | **Activity log** and sign-in logs |
+
+```bash
+# AWS: simulate whether a role may perform an action
+aws iam simulate-principal-policy \
+  --policy-source-arn arn:aws:iam::123456789012:role/dev-role \
+  --action-names s3:GetObject \
+  --resource-arns arn:aws:s3:::my-bucket/file.txt
+```
+
+```bash
+# Azure: list what an identity can do at a scope
+az role assignment list --assignee "$USER_ID" --all --output table
+az role assignment list --scope "/subscriptions/$SUB/resourceGroups/rg-lab" --include-inherited --output table
+```
+
+### "I cannot reach my VM"
+
+```text
+  Check from the inside out:
+  1. Is the VM running and healthy?                   (state, status checks)
+  2. Is the program listening on the port?            (OS: ss -tulpn, OS firewall)
+  3. Does the firewall rule allow this traffic?       (SG and NACL  |  NSG on NIC and subnet)
+  4. Is there a route to the destination?             (route tables  |  effective routes)
+  5. Is there a public address or private path?       (IGW + public IP  |  Public IP + NSG)
+  6. Is DNS returning the right address?              (nslookup, private zones)
+```
+
+```bash
+# AWS: let Reachability Analyzer test the path
+PATH_ID=$(aws ec2 create-network-insights-path \
+  --source eni-0123456789abcdef0 --destination eni-0fedcba9876543210 \
+  --protocol tcp --destination-port 443 \
+  --query 'NetworkInsightsPath.NetworkInsightsPathId' --output text)
+aws ec2 start-network-insights-analysis --network-insights-path-id "$PATH_ID"
+```
+
+```bash
+# Azure: IP flow verify tells you which NSG rule allows or blocks traffic
+az network watcher test-ip-flow --resource-group rg-vm --vm vm-web \
+  --direction Inbound --protocol TCP \
+  --local 10.0.1.4:443 --remote 203.0.113.50:50000
+az network nic list-effective-nsg --resource-group rg-vm --name vm-webVMNic
+az network nic show-effective-route-table --resource-group rg-vm --name vm-webVMNic --output table
+```
+
+Common causes: a NACL (AWS) or an NSG at the subnet (Azure) blocks what the instance-level rule allows, the route table sends traffic somewhere unexpected, a Standard public IP in Azure has no NSG allow rule, or a private endpoint name resolves to the wrong address.
+
+### "A VM is slow or unreachable after a change"
+
+1. Look at the change history (CloudTrail or Activity log).
+2. Compare with the last known good state, using code in Git where you have it.
+3. Roll back the smallest change first.
+4. Write down what happened and add an alert.
+
+## 17. Choosing and migrating
+
+### Honest decision points
+
+| Question | Points toward |
+|---|---|
+| Heavy Microsoft 365, Windows Server, SQL Server, Entra ID already | Azure (identity fits, Hybrid Benefit can cut cost) |
+| Wide range of mature building-block services, large open-source community | AWS |
+| Existing team skills | whichever the team already knows |
+| Regulation or data location | check which regions and certifications each provider offers |
+| Partner or customer demands | follow the requirement |
+| Price | compare real workloads with each provider's calculator. List prices alone mislead |
+
+### Migration steps
+
+```text
+  Assess --> Plan landing zone --> Pilot one workload --> Migrate in waves --> Optimise
+  inventory   identity, network,    prove the pattern      rehost, replatform,    right-size,
+  and risks   guardrails, logging                          or refactor            cost, security
+```
+
+| Strategy | Meaning |
+|---|---|
+| Rehost | move the VM as it is |
+| Replatform | small changes, such as a managed database |
+| Refactor | redesign for cloud services |
+| Retire / retain | switch off or keep on-premises |
+
+## 18. Labs and projects
+
+| Level | Project | Skills |
+|---|---|---|
+| 1 | Secure a new account and subscription: MFA, budget, a read-only group | IAM basics |
+| 2 | Build the same two-tier network in AWS and Azure | VPC/VNet, SG/NSG |
+| 2 | Launch the same Linux web server in both | compute, images |
+| 3 | Give a VM a role or managed identity and read a storage object with no keys | machine identity |
+| 3 | Put an autoscaling web tier behind a balancer in each cloud | scaling |
+| 4 | Make a private endpoint work, including DNS, in both | private access |
+| 4 | Deploy from GitHub Actions to both clouds with OIDC | federation |
+| 5 | Connect a VPC and a VNet with a VPN and non-overlapping ranges | hybrid |
+| 5 | Break things on purpose (bad NSG rule, missing route) and fix them with the playbooks | troubleshooting |
+
+### Lab: read storage with no stored keys
+
+```bash
+# AWS: role on an instance, then use it from the VM
+aws s3 ls s3://my-lab-bucket-12345        # works through the instance role, no keys on disk
+```
+
+```bash
+# Azure: managed identity on a VM, then use it from the VM
+az login --identity
+az storage blob list --account-name stlab12345 --container-name reports --auth-mode login --output table
+```
+
+If it fails, use the troubleshooting table above: identity, permission, data role, firewall, DNS.
+
+---
+
+# Biggest differences at a glance
+
+| Topic | AWS | Azure |
+|---|---|---|
+| Strong boundary | account | subscription |
+| Where users live | per account, or Identity Center | one tenant (Entra ID) |
+| Permission style | JSON policies with explicit deny | role assignments at a scope with inheritance |
+| Subnets and zones | subnet in **one** AZ | subnet spans **all** zones |
+| Internet access | Internet Gateway object and routes | public IP on the resource, no gateway |
+| Firewalls | security group (allow only) + NACL | NSG with priorities |
+| Stopped VM billing | compute stops | compute continues until deallocated |
+| Resource folders | tags | resource groups |
+| Org-wide limits | SCPs | Policy and RBAC |
+| Machine identity | instance profile and role | managed identity |
+
+# Common mistakes
+
+| Mistake | Better way |
+|---|---|
+| assuming a service works the same in both clouds | read the differences in this guide, then the docs |
+| long-lived keys or secrets in code | roles, managed identities, OIDC |
+| SSH or RDP open to the internet | Session Manager or Bastion, private subnets |
+| forgetting the NACL (AWS) or the subnet NSG (Azure) | check every firewall layer |
+| "stopped" Azure VM still billing | deallocate |
+| giving Owner or admin to everyone | least privilege, groups, time-limited roles |
+| private endpoint without DNS | link private DNS zones and test name resolution |
+| overlapping address ranges | plan ranges before building |
+| deploying guardrails straight to deny | audit first, then deny |
+| OIDC trust open to any repository | lock the subject to one repo and branch |
+| manual changes in the console | infrastructure as code with preview |
+
+# Test yourself
+
+1. In which cloud does a subnet span all zones?
+2. How do you stop compute charges for a stopped Azure VM?
+3. What wins in AWS when one policy allows and another denies?
+4. Which Azure role type manages users and groups, and which manages resources?
+5. What gives a VM an identity in each cloud?
+6. Which tool shows the cause of a blocked connection in each cloud?
+7. What is a service control policy, and what is the closest Azure tool for the same job?
+8. Why must address ranges not overlap when you link networks?
+
+<details>
+<summary>Show answers</summary>
+
+1. Azure.
+2. Deallocate it.
+3. The explicit deny.
+4. Entra roles manage the directory. Azure RBAC roles manage resources.
+5. An instance profile with an IAM role in AWS. A managed identity in Azure.
+6. Reachability Analyzer in AWS. Network Watcher (IP flow verify, effective rules) in Azure.
+7. A policy that sets the maximum permissions for accounts. Azure Policy and RBAC design, though they work differently.
+8. Routers cannot tell which network an address belongs to, so traffic cannot be routed.
+
+</details>
+
+---
+
+# Master mapping tables
+
+## IAM
+
+| AWS | Azure |
+|---|---|
+| Account | Subscription |
+| Organizations, OU | Management groups |
+| IAM user | Entra user |
+| IAM group | Entra group |
+| IAM role | Managed identity, service principal, RBAC role (partly) |
+| IAM policy | Role definition and assignment |
+| STS AssumeRole | Token from Entra ID, PIM activation |
+| IAM Identity Center | Entra ID SSO |
+| SCP | Azure Policy and RBAC at management groups |
+| Access Analyzer | access reviews, Defender for Cloud |
+| KMS | Key Vault |
+| Secrets Manager | Key Vault secrets |
+
+## Networking
+
+| AWS | Azure |
+|---|---|
+| VPC | VNet |
+| Subnet (one AZ) | Subnet (all zones) |
+| Internet Gateway | not needed (public IP) |
+| NAT Gateway | NAT Gateway |
+| Elastic IP | Public IP |
+| Security group | NSG, ASG |
+| Network ACL | NSG on the subnet |
+| Route table | Route table (UDR) and system routes |
+| VPC peering | VNet peering |
+| Transit Gateway | Virtual WAN / hub VNet |
+| Gateway endpoint | Service endpoint |
+| Interface endpoint | Private endpoint |
+| Site-to-Site VPN | VPN Gateway |
+| Direct Connect | ExpressRoute |
+| ALB / NLB | Application Gateway / Load Balancer |
+| CloudFront | Front Door, CDN |
+| Route 53 | Azure DNS, Traffic Manager |
+| WAF / Shield | WAF / DDoS Protection |
+| Network Firewall | Azure Firewall |
+| VPC Flow Logs | VNet flow logs |
+| Reachability Analyzer | Network Watcher |
+
+## Compute
+
+| AWS | Azure |
+|---|---|
+| EC2 | Virtual Machines |
+| AMI | Image, Compute Gallery |
+| Instance type | VM size |
+| EBS | Managed disks |
+| EFS / FSx | Azure Files / NetApp Files |
+| Auto Scaling group | Scale set |
+| Launch template | scale set model |
+| Lambda | Functions |
+| ECS / EKS / Fargate | Container Apps / AKS / Container Apps, ACI |
+| ECR | ACR |
+| Elastic Beanstalk | App Service |
+| SQS / SNS / EventBridge | Service Bus / Event Grid |
+| Systems Manager | Run Command, Update Manager, Automation |
+| CloudWatch / CloudTrail | Azure Monitor / Activity log |
+| CloudFormation | Bicep, ARM |
+
+# Glossary
+
+| Word | Meaning |
+|---|---|
+| ARN | AWS unique resource name |
+| ASG / VMSS | AWS Auto Scaling group / Azure Virtual Machine Scale Set |
+| CIDR | notation for an address range |
+| Entra ID | Microsoft's cloud identity service |
+| Managed identity | automatic identity for an Azure resource |
+| NSG | Azure network security group |
+| OIDC | a sign-in standard used for passwordless trust between systems |
+| PIM | time-limited admin roles in Entra |
+| Private endpoint | a private IP for a service inside your network |
+| RBAC | role-based access control |
+| SCP | AWS service control policy |
+| Scope | where an Azure role applies: management group, subscription, resource group or resource |
+| VPC / VNet | your private network in AWS / Azure |
+
+# Next steps
+
+- AWS: [docs.aws.amazon.com](https://docs.aws.amazon.com/) and the Well-Architected Framework
+- Azure: [learn.microsoft.com/azure](https://learn.microsoft.com/azure/) and the Well-Architected Framework
+- Microsoft's AWS-to-Azure comparison pages: search "Azure for AWS professionals" on Microsoft Learn
+- Practise the labs in both clouds, and keep your notes in a table of "same idea, different behaviour".
+
+Build small, compare often, delete what you do not need, and review your bills every week while learning.

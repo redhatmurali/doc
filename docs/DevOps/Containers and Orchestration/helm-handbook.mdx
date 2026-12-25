@@ -1,0 +1,515 @@
+---
+title: "Helm: The Complete Learning Guide and Handbook"
+description: "Install applications on Kubernetes and write, test, publish and operate Helm charts."
+---
+
+# Helm: The Complete Learning Guide and Handbook
+
+> Written for **Helm 4**. Security support for Helm 3 is scheduled to end on **10 February 2027**, so plan your move and confirm the date on helm.sh. You should know basic Kubernetes objects.
+
+## Contents
+
+1. [Beginner](#level-1-beginner): concepts and installing charts
+2. [Releases](#level-2-managing-releases): values, upgrades, rollback
+3. [Your first chart](#level-3-write-a-chart)
+4. [Templating](#level-4-templating)
+5. [Advanced](#level-5-advanced-charts): dependencies, hooks, tests, schemas
+6. [Production](#level-6-production): OCI, CI/CD, GitOps, security
+7. [Handbook](#level-7-handbook)
+
+---
+
+# Level 1: Beginner
+
+## 1.1 What is Helm?
+
+Helm is the **package manager for Kubernetes**. It bundles YAML into a reusable, configurable package.
+
+| Term | Meaning |
+| --- | --- |
+| Chart | The package |
+| Values | Configuration for a chart |
+| Release | One installed instance of a chart |
+| Revision | A version of a release |
+| Repository / registry | Where charts are stored |
+
+```mermaid
+flowchart LR
+    C[Chart templates] --> H[Helm renders]
+    V[Values] --> H
+    H --> M[Kubernetes manifests] --> K[API server]
+    H --> R[(Release history in cluster Secrets)]
+```
+
+## 1.2 Install
+
+```bash
+brew install helm                 # macOS
+winget install Helm.Helm          # Windows
+helm version
+```
+
+See helm.sh/docs/intro/install for Linux. For practice, create a local cluster with kind or minikube:
+
+```bash
+kind create cluster
+kubectl config current-context    # always check where you are
+```
+
+## 1.3 Find and install charts
+
+```bash
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm repo update
+helm search repo prometheus
+helm search hub postgresql
+
+helm show chart oci://ghcr.io/stefanprodan/charts/podinfo
+helm install demo oci://ghcr.io/stefanprodan/charts/podinfo \
+  --namespace demo --create-namespace
+helm list -n demo
+helm status demo -n demo
+helm uninstall demo -n demo
+```
+
+Read a third-party chart before installing it.
+
+---
+
+# Level 2: Managing releases
+
+## 2.1 Values
+
+```bash
+helm show values CHART > values.yaml
+helm upgrade --install demo CHART -f values.yaml -f prod.yaml \
+  --set replicaCount=3
+```
+
+Precedence, lowest first: chart `values.yaml`, parent chart values, `-f` files from left to right, then `--set` options. Use `--set-string` to force text. Files are easier to review than long `--set` lines.
+
+## 2.2 Upgrade and roll back
+
+```bash
+helm upgrade --install demo CHART -n demo -f values.yaml \
+  --wait --timeout 5m --rollback-on-failure
+helm history demo -n demo
+helm rollback demo 2 -n demo --wait
+helm get values demo -n demo --all
+helm get manifest demo -n demo
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> Revision1: install
+    Revision1 --> Revision2: upgrade
+    Revision2 --> Revision3: rollback to 1
+```
+
+A rollback creates a **new** revision. It does not restore database contents.
+
+## 2.3 Preview first
+
+```bash
+helm template demo CHART -f values.yaml      # render locally
+helm upgrade --install demo CHART --dry-run=server
+```
+
+Dry-run output can include secrets.
+
+## 2.4 What changed in Helm 4
+
+| Topic | Helm 4 |
+| --- | --- |
+| Apply method | Server-side apply by default for new installs |
+| Existing releases | Keep their previous method unless you change it |
+| `--atomic` | Renamed `--rollback-on-failure` |
+| `--force` | Renamed `--force-replace` (not usable with server-side apply) |
+| Plugins | New plugin system, with optional WebAssembly |
+| Post-renderers | Must be plugins |
+| Registry login | Use the host name only |
+
+`--force-conflicts` takes ownership of fields managed by another tool; use it only after finding out why they conflict.
+
+---
+
+# Level 3: Write a chart
+
+```bash
+helm create mychart     # a full starter chart
+```
+
+To learn, build this small one instead.
+
+```text
+webapp/
+├── Chart.yaml
+├── values.yaml
+├── values.schema.json
+└── templates/
+    ├── _helpers.tpl
+    ├── deployment.yaml
+    ├── service.yaml
+    ├── NOTES.txt
+    └── tests/
+        └── connection.yaml
+```
+
+`Chart.yaml`:
+
+```yaml
+apiVersion: v2
+name: webapp
+description: A small web application
+type: application
+version: 0.1.0
+appVersion: "1.29"
+```
+
+`version` is the chart's version; `appVersion` describes the application.
+
+`values.yaml`:
+
+```yaml
+replicaCount: 2
+image:
+  repository: nginx
+  tag: ""
+service:
+  port: 80
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 128Mi
+extraEnv: {}
+```
+
+`templates/_helpers.tpl`:
+
+```text
+{{- define "webapp.fullname" -}}
+{{- printf "%s-%s" .Release.Name .Chart.Name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "webapp.selectorLabels" -}}
+app.kubernetes.io/name: {{ .Chart.Name }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end -}}
+
+{{- define "webapp.labels" -}}
+{{ include "webapp.selectorLabels" . }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | quote }}
+{{- end -}}
+```
+
+`templates/deployment.yaml`:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "webapp.fullname" . }}
+  labels:
+    {{- include "webapp.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "webapp.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "webapp.selectorLabels" . | nindent 8 }}
+    spec:
+      containers:
+        - name: web
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          ports:
+            - name: http
+              containerPort: 80
+          {{- with .Values.extraEnv }}
+          env:
+            {{- range $key, $value := . }}
+            - name: {{ $key }}
+              value: {{ $value | quote }}
+            {{- end }}
+          {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+```
+
+`templates/service.yaml`:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "webapp.fullname" . }}
+  labels:
+    {{- include "webapp.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "webapp.selectorLabels" . | nindent 4 }}
+  ports:
+    - port: {{ .Values.service.port }}
+      targetPort: http
+```
+
+`templates/NOTES.txt`:
+
+```text
+Test it with:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "webapp.fullname" . }} 8080:{{ .Values.service.port }}
+```
+
+```bash
+helm lint ./webapp
+helm template demo ./webapp
+helm install demo ./webapp
+```
+
+---
+
+# Level 4: Templating
+
+## 4.1 Built-in objects
+
+| Object | Holds |
+| --- | --- |
+| `.Values` | Merged values |
+| `.Release` | Name, namespace, revision, install or upgrade |
+| `.Chart` | `Chart.yaml` data |
+| `.Files` | Non-template files in the chart |
+| `.Capabilities` | Cluster and Helm information |
+| `.Template` | Current template |
+
+## 4.2 Syntax
+
+Helm uses Go templates with Sprig and Helm functions.
+
+```text
+{{ .Values.name | default "web" | quote }}
+
+{{- if .Values.ingress.enabled }}
+...
+{{- else }}
+...
+{{- end }}
+
+{{- range .Values.hosts }}
+- {{ . | quote }}
+{{- end }}
+
+{{- with .Values.nodeSelector }}
+nodeSelector:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+```
+
+- A dash, as in `{{-` or `-}}`, trims whitespace.
+- Inside `with` and `range`, the dot changes; use `$` for the root.
+- Prefer `include` to `template`, because its output can be piped.
+
+| Function | Use |
+| --- | --- |
+| `default`, `required` | Fallback or insist |
+| `quote` | Safe strings |
+| `toYaml`, `nindent` | Insert structures |
+| `tpl` | Render a string as a template |
+| `lookup` | Read a live object; empty during local rendering |
+| `b64enc`, `sha256sum` | Encode and hash |
+
+## 4.3 Restart on config change
+
+With a `configmap.yaml` template, add this pod annotation:
+
+```text
+annotations:
+  checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+```
+
+---
+
+# Level 5: Advanced charts
+
+## 5.1 Validate values
+
+`values.schema.json`:
+
+```json
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": ["replicaCount", "image"],
+  "properties": {
+    "replicaCount": { "type": "integer", "minimum": 0 },
+    "image": {
+      "type": "object",
+      "required": ["repository"],
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string" }
+      }
+    }
+  }
+}
+```
+
+## 5.2 Tests
+
+`templates/tests/connection.yaml`:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "webapp.fullname" . }}-test
+  annotations:
+    "helm.sh/hook": test
+spec:
+  restartPolicy: Never
+  containers:
+    - name: check
+      image: busybox:1.37
+      command: ["wget", "-qO-", "http://{{ include "webapp.fullname" . }}:{{ .Values.service.port }}"]
+```
+
+```bash
+helm test demo --logs
+```
+
+## 5.3 Hooks
+
+| Hook | Runs |
+| --- | --- |
+| `pre-install` / `post-install` | Around installation |
+| `pre-upgrade` / `post-upgrade` | Around upgrades |
+| `pre-rollback` / `post-rollback` | Around rollbacks |
+| `pre-delete` / `post-delete` | Around uninstall |
+| `test` | On `helm test` |
+
+Control order with `helm.sh/hook-weight` and cleanup with `helm.sh/hook-delete-policy`. Make hook jobs safe to repeat.
+
+```mermaid
+sequenceDiagram
+    participant H as Helm
+    participant K as Cluster
+    H->>K: pre-upgrade job (migration)
+    K-->>H: success
+    H->>K: apply resources
+    H->>K: post-upgrade job
+```
+
+## 5.4 Dependencies
+
+Add to `Chart.yaml` (illustrative address):
+
+```text
+dependencies:
+  - name: cache
+    version: "1.x.x"
+    repository: oci://registry.example.com/charts
+    condition: cache.enabled
+```
+
+```bash
+helm dependency update ./webapp
+helm dependency build ./webapp     # use the locked versions
+```
+
+Set subchart values under its name; `global` values are shared. **Library charts** (`type: library`) provide reusable templates only.
+
+## 5.5 CRDs
+
+Files in `crds/` are installed first, but Helm does not upgrade or delete them. Plan CRD upgrades separately.
+
+---
+
+# Level 6: Production
+
+## 6.1 Publish to an OCI registry
+
+```bash
+helm package ./webapp
+helm registry login registry.example.com
+helm push webapp-0.1.0.tgz oci://registry.example.com/charts
+helm install web oci://registry.example.com/charts/webapp --version 0.1.0
+```
+
+Sign with `helm package --sign` and check with `helm verify`, after setting up a signing key.
+
+## 6.2 Environments
+
+```text
+deploy/
+├── values-dev.yaml
+├── values-staging.yaml
+└── values-prod.yaml
+```
+
+## 6.3 CI/CD and GitOps
+
+```mermaid
+flowchart LR
+    L[Lint] --> T[Template and validate] --> I[Install in test cluster] --> P[Publish] --> D[Deploy]
+```
+
+With **Argo CD** or **Flux**, Git holds the desired state and a controller applies it. Argo CD normally renders the chart and manages the resources itself, so those may not appear in `helm list`.
+
+## 6.4 Security
+
+- Pin chart versions, and pin images by tag or digest.
+- Do not put plain secrets in values files. Use an external secrets operator, Sealed Secrets or SOPS.
+- Release data is stored in cluster Secrets; restrict access to them.
+- Give the deploying account only the permissions it needs.
+- Review rendered manifests from third-party charts.
+
+---
+
+# Level 7: Handbook
+
+## 7.1 Troubleshooting
+
+| Problem | Check |
+| --- | --- |
+| YAML parse error | `helm template --debug`; check `nindent` |
+| Nil pointer | A parent value is missing; add a default block or `with` |
+| Release name already in use | `helm list -a -n NAMESPACE` |
+| Another operation in progress | `helm history`; make sure nothing is running, then roll back |
+| Timeout | `kubectl get pods`, `describe`, `logs`, events |
+| Field immutable | Selectors and some fields cannot be updated |
+| Apply conflict | Find which tool owns the field |
+
+## 7.2 Best practices
+
+- Use `helm upgrade --install` in automation, with `--wait` and a timeout.
+- Keep templates simple and document every value.
+- Use standard labels and never change selector labels between versions.
+- Raise the chart version on every change.
+- Name your namespace and check your cluster context.
+
+## 7.3 Cheat sheet
+
+| Goal | Command |
+| --- | --- |
+| Install or update | `helm upgrade --install` |
+| List | `helm list -A` |
+| Inspect | `helm status`, `helm get all` |
+| History | `helm history` |
+| Undo | `helm rollback` |
+| Remove | `helm uninstall` |
+| Check chart | `helm lint`, `helm template` |
+| Package | `helm package`, `helm push` |
+
+## 7.4 Final challenge
+
+Add an optional Ingress and ConfigMap to `webapp`, validate new values, deploy to two namespaces, break an upgrade, watch it roll back, and publish the chart to a registry.
+
+**Reference:** helm.sh/docs.

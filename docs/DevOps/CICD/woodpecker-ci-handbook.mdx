@@ -1,0 +1,554 @@
+---
+title: "Woodpecker CI Handbook"
+description: "Install Woodpecker, write pipelines and run them safely, from beginner to expert."
+---
+
+# Woodpecker CI: The Complete Learning Guide and Handbook
+
+> Written for Woodpecker **3.x**, checked against the 3.21 documentation in December 2026.
+
+## Contents
+
+1. [Beginner](#level-1-beginner): concepts and first pipeline
+2. [Pipeline skills](#level-2-pipeline-skills): conditions, variables, secrets
+3. [Advanced](#level-3-advanced): parallel steps, matrix, services, plugins
+4. [Install and administer](#level-4-install-and-administer)
+5. [Expert](#level-5-expert): agents, security, local runs
+6. [Handbook](#level-6-handbook): full example, troubleshooting, cheat sheet
+
+---
+
+# Level 1: Beginner
+
+## 1.1 What is CI/CD?
+
+**Continuous Integration** builds and tests every change. **Continuous Delivery or Deployment** then gets it ready to release, or releases it automatically.
+
+Woodpecker is an open-source, self-hosted CI/CD engine that runs each step in a container.
+
+```mermaid
+flowchart LR
+    Dev[Developer] -- git push --> Forge["Forge<br/>GitHub, Gitea, Forgejo, GitLab..."]
+    Forge -- webhook --> Server[Woodpecker server]
+    Agent[Woodpecker agent] -- asks for work --> Server
+    Agent --> C[Step containers]
+    Server -- status --> Forge
+```
+
+## 1.2 Vocabulary
+
+| Term | Meaning |
+| --- | --- |
+| Forge | The Git hosting service |
+| Server | Web UI, API and scheduler |
+| Agent | Runs workflows |
+| Pipeline | Everything triggered by one event |
+| Workflow | One YAML file: a set of steps |
+| Step | Commands or a plugin in a container |
+| Service | Helper container, such as a database |
+
+## 1.3 Your first pipeline
+
+Enable your repository in the Woodpecker web UI, then add `.woodpecker.yaml`:
+
+```yaml
+when:
+  - event: [push, pull_request]
+
+steps:
+  - name: hello
+    image: alpine
+    commands:
+      - echo "Hello from Woodpecker"
+      - ls -la
+```
+
+Commit, push and open the pipeline page to read the log.
+
+> Some shorter examples below leave out `when` to stay focused. In real files, always add a `when` block with an `event` filter; the linter warns if it is missing.
+
+**How it runs:** Woodpecker clones your code first. Steps run **one after another** and share the workspace, so files made by one step are visible to the next. A non-zero exit code fails the workflow.
+
+## 1.4 A real test pipeline
+
+```yaml
+when:
+  - event: [push, pull_request]
+
+steps:
+  - name: install
+    image: node:24
+    commands:
+      - npm ci
+
+  - name: test
+    image: node:24
+    commands:
+      - npm test
+```
+
+### Practice 1
+Add a third step that fails with `exit 1`, read the log, then fix it.
+
+---
+
+# Level 2: Pipeline skills
+
+## 2.1 Conditions with `when`
+
+Each list item is an alternative (**OR**). Keys inside one item must all match (**AND**).
+
+```yaml
+steps:
+  - name: deploy
+    image: alpine
+    commands:
+      - echo "Deploying"
+    when:
+      - event: push
+        branch: main
+      - event: tag
+        ref: refs/tags/v*
+```
+
+| Event | Triggered by |
+| --- | --- |
+| `push` | Commits pushed to a branch |
+| `pull_request` | PR opened or updated |
+| `pull_request_closed` | PR closed or merged |
+| `tag` / `release` | New tag / release |
+| `deployment` | Deployment created |
+| `cron` | Scheduled job |
+| `manual` | Run from the UI |
+
+Other filters include `repo`, `path`, `status`, `platform`, `matrix` and `evaluate`.
+
+```yaml
+steps:
+  - name: docs
+    image: alpine
+    commands:
+      - echo "Docs changed"
+    when:
+      - event: [push, pull_request]
+        path: "docs/**"
+```
+
+Put `when` at the top level to filter the whole workflow. Add `[CI SKIP]` to a commit message to skip it.
+
+## 2.2 Run on failure
+
+```yaml
+steps:
+  - name: test
+    image: alpine
+    commands:
+      - "false"
+
+  - name: notify
+    image: alpine
+    commands:
+      - echo "Pipeline status is $CI_PIPELINE_STATUS"
+    when:
+      - status: [success, failure]
+```
+
+Use `failure: ignore` on a step that may fail without failing the workflow.
+
+## 2.3 Variables
+
+```yaml
+steps:
+  - name: info
+    image: alpine
+    environment:
+      APP_ENV: staging
+    commands:
+      - echo "$APP_ENV"
+      - echo "Branch $CI_COMMIT_BRANCH, commit $CI_COMMIT_SHA"
+      - echo "Build $CI_PIPELINE_NUMBER"
+```
+
+> **Important:** `${VAR}` is replaced **before** the pipeline starts. Write `$${VAR}` when the shell inside the container must expand it.
+
+## 2.4 Secrets
+
+Add secrets in the repository, organization or global settings. Repository secrets take priority.
+
+```yaml
+steps:
+  - name: publish
+    image: alpine
+    environment:
+      API_TOKEN:
+        from_secret: api_token
+    commands:
+      - test -n "$${API_TOKEN}"
+    when:
+      - event: tag
+```
+
+- Secrets are **not** given to pull requests by default. Keep it that way for public projects.
+- Never print a secret. Masking is a safety net, not a guarantee.
+- You can limit a secret to chosen plugin images.
+
+---
+
+# Level 3: Advanced
+
+## 3.1 Parallel steps with `depends_on`
+
+```yaml
+steps:
+  - name: install
+    image: node:24
+    commands: [npm ci]
+
+  - name: lint
+    image: node:24
+    commands: [npm run lint]
+    depends_on: [install]
+
+  - name: test
+    image: node:24
+    commands: [npm test]
+    depends_on: [install]
+
+  - name: build
+    image: node:24
+    commands: [npm run build]
+    depends_on: [lint, test]
+```
+
+```mermaid
+flowchart LR
+    I[install] --> L[lint] --> B[build]
+    I --> T[test] --> B
+```
+
+Once one step uses `depends_on`, steps without it start immediately.
+
+## 3.2 Multiple workflows
+
+```text
+.woodpecker/
+├── test.yaml
+└── deploy.yaml
+```
+
+```yaml
+# .woodpecker/deploy.yaml
+when:
+  - event: push
+    branch: main
+
+depends_on:
+  - test
+
+steps:
+  - name: deploy
+    image: alpine
+    commands:
+      - echo "Deploy"
+```
+
+Workflows run in parallel unless linked, and each has its **own workspace**. Make sure the workflow you depend on runs for the same events.
+
+## 3.3 Matrix builds
+
+```yaml
+matrix:
+  NODE_VERSION:
+    - 22
+    - 24
+
+steps:
+  - name: test
+    image: node:${NODE_VERSION}
+    commands:
+      - npm ci
+      - npm test
+```
+
+This creates one workflow for each value.
+
+## 3.4 Services
+
+```yaml
+services:
+  - name: database
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: test-only
+      POSTGRES_DB: app
+
+steps:
+  - name: wait-and-query
+    image: postgres:17
+    environment:
+      PGPASSWORD: test-only
+    commands:
+      - until pg_isready -h database -U postgres; do sleep 1; done
+      - psql -h database -U postgres -d app -c "SELECT 1"
+```
+
+The service name is its host name. A started service may not be ready yet, so wait for it.
+
+## 3.5 Plugins
+
+A plugin is a container that does one job, configured with `settings` instead of `commands`.
+
+```yaml
+steps:
+  - name: image
+    image: woodpeckerci/plugin-docker-buildx
+    settings:
+      repo: your-user/your-app
+      tags: latest
+      username:
+        from_secret: docker_username
+      password:
+        from_secret: docker_password
+    when:
+      - event: push
+        branch: main
+```
+
+This plugin needs elevated privileges, so an administrator must allow it (see `WOODPECKER_PLUGINS_PRIVILEGED`). Pin plugin versions from the plugin's page for repeatable builds.
+
+## 3.6 Reuse with YAML anchors
+
+```yaml
+variables:
+  - &node "node:24"
+
+steps:
+  - name: install
+    image: *node
+    commands: [npm ci]
+  - name: test
+    image: *node
+    commands: [npm test]
+```
+
+## 3.7 Customise the clone
+
+```yaml
+clone:
+  - name: git
+    image: woodpeckerci/plugin-git
+    settings:
+      depth: 50
+
+steps:
+  - name: history
+    image: alpine/git
+    commands:
+      - git log --oneline -5
+```
+
+Use `skip_clone: true` when no source code is needed.
+
+---
+
+# Level 4: Install and administer
+
+## 4.1 Before you start
+
+You need Docker with Compose, a forge account and a URL that the forge can reach.
+
+For GitHub, create an **OAuth app** with the callback URL `https://ci.example.com/authorize`.
+
+## 4.2 Docker Compose
+
+`docker-compose.yaml`:
+
+```yaml
+services:
+  woodpecker-server:
+    image: woodpeckerci/woodpecker-server:v3
+    restart: always
+    ports:
+      - "8000:8000"
+    volumes:
+      - woodpecker-server-data:/var/lib/woodpecker/
+    environment:
+      - WOODPECKER_HOST=${WOODPECKER_HOST}
+      - WOODPECKER_ADMIN=${WOODPECKER_ADMIN}
+      - WOODPECKER_GITHUB=true
+      - WOODPECKER_GITHUB_CLIENT=${WOODPECKER_GITHUB_CLIENT}
+      - WOODPECKER_GITHUB_SECRET=${WOODPECKER_GITHUB_SECRET}
+      - WOODPECKER_AGENT_SECRET=${WOODPECKER_AGENT_SECRET}
+
+  woodpecker-agent:
+    image: woodpeckerci/woodpecker-agent:v3
+    command: agent
+    restart: always
+    depends_on:
+      - woodpecker-server
+    volumes:
+      - woodpecker-agent-config:/etc/woodpecker
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - WOODPECKER_SERVER=woodpecker-server:9000
+      - WOODPECKER_AGENT_SECRET=${WOODPECKER_AGENT_SECRET}
+
+volumes:
+  woodpecker-server-data:
+  woodpecker-agent-config:
+```
+
+`.env` (do not commit it):
+
+```bash
+WOODPECKER_HOST=https://ci.example.com
+WOODPECKER_ADMIN=your-forge-username
+WOODPECKER_GITHUB_CLIENT=paste-client-id
+WOODPECKER_GITHUB_SECRET=paste-client-secret
+WOODPECKER_AGENT_SECRET=paste-output-of-openssl-rand-hex-32
+```
+
+```bash
+openssl rand -hex 32
+docker compose up -d
+docker compose logs -f
+```
+
+Put a TLS reverse proxy in front of port 8000. Before opening registration with `WOODPECKER_OPEN=true`, restrict who can join, for example with `WOODPECKER_ORGS`.
+
+## 4.3 Upkeep
+
+- Back up the server's data (SQLite by default; PostgreSQL and MySQL are also supported).
+- Read the migration notes before upgrading.
+- Watch disk use and clean unused images on agents.
+
+---
+
+# Level 5: Expert
+
+## 5.1 Agents and labels
+
+```mermaid
+flowchart TD
+    S[Server queue] --> A1["Agent: linux/amd64"]
+    S --> A2["Agent: linux/arm64"]
+    S --> A3["Agent: deploy=true"]
+```
+
+```yaml
+labels:
+  platform: linux/arm64
+
+steps:
+  - name: build
+    image: alpine
+    commands:
+      - uname -m
+```
+
+Set `WOODPECKER_MAX_WORKFLOWS` to control how many workflows an agent runs at once. Backends include Docker, Kubernetes and local.
+
+## 5.2 Security
+
+- Access to the Docker socket is effectively **root on the host**. Use dedicated agent machines.
+- The `local` backend runs commands directly on the machine, without isolation.
+- Mark a repository **trusted** only when you trust everyone who can change its pipelines.
+- Require approval for pipelines from forks.
+- Do not share deployment agents with untrusted projects.
+- Protect pipeline files with code review.
+
+## 5.3 Run and check locally
+
+```bash
+woodpecker-cli lint .woodpecker.yaml
+woodpecker-cli exec .woodpecker.yaml
+```
+
+`exec` needs a suitable local backend such as Docker. Server secrets and settings are not automatically available.
+
+## 5.4 Speed
+
+- Run independent steps in parallel.
+- Use small images.
+- Use `path` filters to skip unrelated work.
+- Cache dependencies with a cache plugin or a controlled volume.
+
+---
+
+# Level 6: Handbook
+
+## 6.1 Complete example
+
+```yaml
+when:
+  - event: [push, pull_request, tag]
+
+steps:
+  - name: install
+    image: node:24
+    commands: [npm ci]
+
+  - name: test
+    image: node:24
+    commands: [npm test]
+
+  - name: build
+    image: node:24
+    commands: [npm run build]
+
+  - name: release
+    image: alpine
+    commands:
+      - echo "Releasing $CI_COMMIT_TAG"
+    when:
+      - event: tag
+        ref: refs/tags/v*
+```
+
+## 6.2 Troubleshooting
+
+| Problem | Check |
+| --- | --- |
+| Push starts nothing | Repository enabled, webhook delivery, `WOODPECKER_HOST`, `when` filters, file name |
+| Pipeline stays pending | Agent online, matching labels, free capacity |
+| Agent cannot connect | Server address, port 9000, agent secret |
+| Login or OAuth error | Callback URL, client ID and secret |
+| Secret is empty | Name, event filter, plugin filter, `$$` escaping |
+| Command not found | The image lacks that tool |
+| Service connection refused | Wait until ready; use the service name, not `localhost` |
+
+## 6.3 Coming from GitHub Actions
+
+| GitHub Actions | Woodpecker |
+| --- | --- |
+| `.github/workflows/` | `.woodpecker/` |
+| `on` | `when` |
+| `runs-on` | `labels` |
+| `uses` | Plugin `image` |
+| `run` | `commands` |
+| `needs` | `depends_on` |
+| `strategy.matrix` | `matrix` |
+
+These are close equivalents, not identical features.
+
+## 6.4 Cheat sheet
+
+| Key | Purpose |
+| --- | --- |
+| `steps` | Work to do |
+| `image` | Container image |
+| `commands` | Shell commands |
+| `settings` | Plugin options |
+| `environment` | Variables |
+| `from_secret` | Read a secret |
+| `when` | Conditions |
+| `depends_on` | Order and parallelism |
+| `services` | Helper containers |
+| `matrix` | Variations |
+| `labels` | Choose an agent |
+
+## 6.5 Final challenge
+
+Install Woodpecker, then build a pipeline that tests on two versions, uses a database service, and deploys only on a version tag using a secret.
+
+**References:** woodpecker-ci.org/docs and woodpecker-ci.org/plugins.

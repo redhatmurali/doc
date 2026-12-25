@@ -1,0 +1,362 @@
+---
+title: "JSON Handbook"
+description: "Learn JSON from basic syntax to JSON Schema, querying, patching and security."
+---
+
+# JSON: Learning Guide and Handbook
+
+## Contents
+
+1. [Beginner](#level-1-beginner): syntax and data types
+2. [Intermediate](#level-2-intermediate): nesting, escaping, using JSON in code
+3. [Advanced](#level-3-advanced): APIs, jq, JSONPath, Pointer and Patch
+4. [Expert](#level-4-expert): schema, precision, security, large data
+5. [Handbook](#level-5-handbook): errors, design rules, cheat sheet
+
+---
+
+# Level 1: Beginner
+
+## 1.1 What is JSON?
+
+**JSON** (JavaScript Object Notation) is a lightweight **text format for exchanging data**. Almost every programming language can read and write it. Files end in `.json`, and the media type is `application/json`.
+
+```mermaid
+flowchart LR
+    A[Program object] -- serialize --> B[JSON text] -- send or save --> C[JSON text] -- parse --> D[Program object]
+```
+
+## 1.2 Your first JSON
+
+```json
+{
+  "name": "Asha",
+  "age": 28,
+  "isStudent": false,
+  "skills": ["Git", "Python"],
+  "address": null
+}
+```
+
+## 1.3 Six data types
+
+```mermaid
+flowchart TD
+    V[JSON value] --> S[string]
+    V --> N[number]
+    V --> B[true or false]
+    V --> Z[null]
+    V --> O["object: named values"]
+    V --> A["array: ordered list"]
+```
+
+| Type | Example | Notes |
+| --- | --- | --- |
+| String | `"hello"` | Double quotes only |
+| Number | `-3.5e2` | No leading zeros, `NaN` or `Infinity` |
+| Boolean | `true` | Lowercase |
+| Null | `null` | Deliberately empty |
+| Object | `{"a": 1}` | Keys are strings |
+| Array | `[1, 2]` | Order matters |
+
+Any of these can be the top-level value.
+
+## 1.4 Syntax rules
+
+- Keys need double quotes.
+- Separate items with commas, with **no trailing comma**.
+- No comments.
+- Keys should be unique; parsers handle duplicates differently.
+
+### Practice 1
+Describe a book with a title, authors, year, availability and publisher.
+
+---
+
+# Level 2: Intermediate
+
+## 2.1 Nesting
+
+```json
+{
+  "orderId": "A-1001",
+  "customer": { "name": "Ravi", "email": "ravi@example.com" },
+  "items": [
+    { "sku": "PEN", "qty": 2, "price": 15 },
+    { "sku": "BOOK", "qty": 1, "price": 250 }
+  ]
+}
+```
+
+```mermaid
+flowchart TD
+    O[order] --> C[customer]
+    O --> I[items]
+    I --> P["[0] PEN"]
+    I --> B["[1] BOOK"]
+```
+
+The path to the second price is `items[1].price`.
+
+## 2.2 Escaping strings
+
+| Escape | Meaning |
+| --- | --- |
+| `\"` | Double quote |
+| `\\` | Backslash |
+| `\n`, `\t`, `\r` | Newline, tab, carriage return |
+| `\b`, `\f` | Backspace, form feed |
+| `\/` | Slash (optional) |
+| `\uXXXX` | Unicode code unit |
+
+```json
+{ "path": "C:\\temp\\file.txt", "quote": "She said \"hi\"" }
+```
+
+## 2.3 JavaScript
+
+```javascript
+const text = '{"name":"Asha","age":28}';
+const user = JSON.parse(text);
+console.log(user.name);
+console.log(JSON.stringify(user, null, 2));      // pretty print
+console.log(JSON.stringify(user, ["name"]));     // only some keys
+
+try {
+  JSON.parse("{bad}");
+} catch (error) {
+  console.error("Invalid JSON:", error.message);
+}
+```
+
+`JSON.stringify` omits `undefined` and functions in objects, turns `NaN` into `null`, and writes dates as strings. It fails on circular references and `BigInt` values.
+
+## 2.4 Python
+
+```python
+import json
+
+user = json.loads('{"name": "Asha", "age": 28}')
+print(json.dumps(user, indent=2, ensure_ascii=False))
+
+with open("user.json", "w", encoding="utf-8") as f:
+    json.dump(user, f, indent=2)
+
+with open("user.json", encoding="utf-8") as f:
+    user = json.load(f)
+```
+
+---
+
+# Level 3: Advanced
+
+## 3.1 JSON in web APIs
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as Server
+    C->>S: POST /users with JSON body
+    S->>S: parse and validate
+    S-->>C: 201 Created with JSON
+```
+
+```javascript
+const res = await fetch("https://api.example.com/users", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ name: "Asha" })
+});
+if (!res.ok) throw new Error(`HTTP ${res.status}`);
+const created = await res.json();
+```
+
+## 3.2 jq on the command line
+
+Using the order from section 2.1 saved as `order.json`:
+
+```bash
+jq . order.json                                   # format
+jq '.customer.name' order.json
+jq -r '.items[].sku' order.json                   # raw text
+jq '.items[] | select(.price > 100)' order.json
+jq '[.items[] | .qty * .price] | add' order.json  # total
+jq -c . order.json                                # compact
+```
+
+## 3.3 JSONPath
+
+JSONPath (RFC 9535) selects values.
+
+| Expression | Selects |
+| --- | --- |
+| `$.customer.name` | Customer name |
+| `$.items[0]` | First item |
+| `$.items[*].sku` | Every SKU |
+| `$..price` | Every price at any depth |
+| `$.items[?@.price > 100]` | Items over 100 |
+
+## 3.4 Pointer and patching
+
+**JSON Pointer** (RFC 6901) names one location: `/items/1/price`. Write `~1` for `/` and `~0` for `~` inside a key.
+
+**JSON Patch** (RFC 6902) lists operations:
+
+```json
+[
+  { "op": "replace", "path": "/items/0/qty", "value": 5 },
+  { "op": "add", "path": "/items/-", "value": { "sku": "INK", "qty": 1, "price": 40 } },
+  { "op": "remove", "path": "/customer/email" }
+]
+```
+
+Operations are `add`, `remove`, `replace`, `move`, `copy` and `test`.
+
+**JSON Merge Patch** (RFC 7396) is simpler: send only what changes. `null` removes a member, and arrays are replaced whole.
+
+```json
+{ "customer": { "email": null, "name": "Ravi K" } }
+```
+
+---
+
+# Level 4: Expert
+
+## 4.1 JSON Schema
+
+A schema describes and validates the shape of data.
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["orderId", "items"],
+  "properties": {
+    "orderId": { "type": "string", "pattern": "^A-[0-9]+$" },
+    "customer": { "type": "object" },
+    "items": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/item" }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "item": {
+      "type": "object",
+      "required": ["sku", "qty", "price"],
+      "properties": {
+        "sku": { "type": "string" },
+        "qty": { "type": "integer", "minimum": 1 },
+        "price": { "type": "number", "minimum": 0 }
+      }
+    }
+  }
+}
+```
+
+Other useful keywords: `enum`, `const`, `oneOf`, `anyOf`, `allOf`, `format` (often not enforced unless enabled).
+
+## 4.2 Numbers and dates
+
+- JavaScript loses integer precision above `9007199254740991`. Send large IDs as **strings**.
+- For money, use integer minor units (such as paise) or decimal strings.
+- JSON has no date type. Use ISO 8601 text such as `"2026-12-22T10:30:00Z"`.
+- Binary data is usually Base64 text, about one third larger.
+
+## 4.3 Security
+
+- **Never use `eval`** to parse JSON.
+- Limit body size and nesting depth.
+- Validate all input against a schema.
+- Watch for keys such as `__proto__` when deep-merging objects in JavaScript.
+- A JWT payload is encoded, **not encrypted**; do not put secrets in it.
+- Do not log tokens or personal data.
+
+## 4.4 Large data
+
+**JSON Lines** (also called NDJSON) puts one value on each line, so files can be streamed and appended.
+
+```text
+{"id": 1, "event": "login"}
+{"id": 2, "event": "logout"}
+```
+
+```python
+import json
+
+with open("events.jsonl", encoding="utf-8") as f:
+    for line in f:
+        if line.strip():
+            print(json.loads(line)["event"])
+```
+
+For APIs, use pagination and HTTP compression.
+
+## 4.5 Relatives of JSON
+
+| Format | Difference | Common use |
+| --- | --- | --- |
+| JSONC | Allows comments | Editor settings |
+| JSON5 | Comments, trailing commas, unquoted keys | Hand-written config |
+| YAML | Indentation based | DevOps config |
+| XML | Tags and attributes | Documents, older systems |
+| Protocol Buffers | Binary with a schema | Fast service communication |
+
+A strict JSON parser rejects JSONC and JSON5 extensions.
+
+---
+
+# Level 5: Handbook
+
+## 5.1 Common errors
+
+| Wrong | Right |
+| --- | --- |
+| `{'a': 1}` | `{"a": 1}` |
+| `{a: 1}` | `{"a": 1}` |
+| `[1, 2,]` | `[1, 2]` |
+| `{"a": 01}` | `{"a": 1}` |
+| `{"a": True}` | `{"a": true}` |
+| `{"a": undefined}` | `{"a": null}` or omit it |
+
+Validate from the terminal:
+
+```bash
+jq empty file.json
+python -m json.tool file.json
+```
+
+## 5.2 API design rules
+
+- Pick one key style, such as `camelCase` or `snake_case`.
+- Keep a field's type stable.
+- Use plural names for arrays.
+- Return an object at the top level so you can add fields later.
+- Use a consistent error shape:
+
+```json
+{
+  "error": {
+    "code": "VALIDATION_FAILED",
+    "message": "Email is required",
+    "field": "email"
+  }
+}
+```
+
+## 5.3 Cheat sheet
+
+| Task | JavaScript | Python |
+| --- | --- | --- |
+| Text to data | `JSON.parse(s)` | `json.loads(s)` |
+| Data to text | `JSON.stringify(x)` | `json.dumps(x)` |
+| Read a file object | Read text, then parse | `json.load(f)` |
+| Write a file object | Stringify, then write | `json.dump(x, f)` |
+| Pretty print | `JSON.stringify(x, null, 2)` | `json.dumps(x, indent=2)` |
+
+## 5.4 Final challenge
+
+Design JSON for a library system, write its schema, query available books with jq, and update one record with a JSON Patch.
+
+**References:** json.org, RFC 8259 and json-schema.org.

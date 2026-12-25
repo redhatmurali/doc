@@ -1,0 +1,480 @@
+---
+title: "Semaphore UI: The Complete Learning Guide and Handbook"
+description: "Install Semaphore UI and run Ansible, Terraform and scripts with teams, schedules and an API."
+---
+
+# Semaphore UI: The Complete Learning Guide and Handbook
+
+> Checked against the official documentation in December 2026. Some features need the Pro or Enterprise edition, so check your version and plan.
+
+## Contents
+
+1. [Beginner](#level-1-beginner): concepts and installation
+2. [First automation](#level-2-first-automation): project to running task
+3. [Daily use](#level-3-daily-use): variables, templates, schedules
+4. [Tools](#level-4-ansible-terraform-and-scripts): Ansible, Terraform, scripts
+5. [Administration](#level-5-administration): users, database, proxy, backup
+6. [Expert](#level-6-expert): runners, API, integrations, security
+7. [Handbook](#level-7-handbook)
+
+---
+
+# Level 1: Beginner
+
+## 1.1 What is Semaphore UI?
+
+Semaphore UI is a self-hosted web interface for running **Ansible, Terraform, OpenTofu, Terragrunt, Bash, PowerShell and Python**. It adds access control, stored credentials, schedules and run history.
+
+It is **not** the same product as Semaphore CI, a separate hosted CI/CD service.
+
+| Without it | With it |
+| --- | --- |
+| Commands run from laptops | Runs from one server |
+| Keys copied around | Keys stored encrypted |
+| Little history | Logs for each task |
+
+```mermaid
+flowchart LR
+    U[User, schedule, API or webhook] --> S[Semaphore server]
+    S <--> DB[(Database)]
+    S --> G[Git repository]
+    S --> R[Local execution or runner]
+    R --> T[Servers and cloud]
+```
+
+## 1.2 Vocabulary
+
+| Term | Meaning |
+| --- | --- |
+| Project | Isolated workspace for a team or application |
+| Key Store | SSH keys and passwords |
+| Repository | Where the code is |
+| Inventory | Target hosts, or a Terraform workspace |
+| Variable Group | Variables and secrets (formerly Environment) |
+| Task Template | A saved definition of what to run |
+| Task | One run of a template |
+| Runner | A separate machine that executes tasks |
+
+## 1.3 Install with Docker Compose
+
+Generate an encryption key once and keep it safe:
+
+```bash
+head -c32 /dev/urandom | base64
+```
+
+`.env` (do not commit):
+
+```bash
+SEMAPHORE_ADMIN_PASSWORD=use-a-long-unique-password
+SEMAPHORE_ACCESS_KEY_ENCRYPTION=paste-generated-key
+```
+
+`docker-compose.yml` with SQLite:
+
+```yaml
+services:
+  semaphore:
+    image: semaphoreui/semaphore:latest   # pin a version in production
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      SEMAPHORE_DB_DIALECT: sqlite
+      SEMAPHORE_DB_PATH: /var/lib/semaphore
+      SEMAPHORE_ADMIN: admin
+      SEMAPHORE_ADMIN_NAME: Admin
+      SEMAPHORE_ADMIN_EMAIL: admin@example.com
+      SEMAPHORE_ADMIN_PASSWORD: ${SEMAPHORE_ADMIN_PASSWORD}
+      SEMAPHORE_ACCESS_KEY_ENCRYPTION: ${SEMAPHORE_ACCESS_KEY_ENCRYPTION}
+    volumes:
+      - semaphore-data:/var/lib/semaphore
+
+volumes:
+  semaphore-data:
+```
+
+```bash
+docker compose up -d
+docker compose logs -f semaphore
+```
+
+Open `http://localhost:3000` and sign in. The example listens only on the local machine; use a TLS reverse proxy for remote access.
+
+Other methods are Linux packages, a binary and Kubernetes.
+
+---
+
+# Level 2: First automation
+
+```mermaid
+flowchart LR
+    P[Project] --> K[Key] --> R[Repository] --> I[Inventory] --> V[Variable Group] --> T[Template] --> Run[Run]
+```
+
+## 2.1 Prepare a Git repository
+
+`ping.yml`:
+
+```yaml
+- name: Check connectivity
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Ping
+      ansible.builtin.ping:
+```
+
+Commit and push it.
+
+## 2.2 Configure in the UI
+
+1. **New Project**, for example `Demo`.
+2. **Key Store:** add the SSH private key for your servers. Add a Git access key too if the repository is private. A key of type **None** suits public access.
+3. **Repositories:** enter the Git URL, branch and access key.
+4. **Inventory:** choose a static type and the SSH key:
+
+```ini
+[web]
+192.0.2.11 ansible_user=deploy
+```
+
+5. **Variable Groups:** create an empty one if your version asks for it.
+6. **Task Templates → New:** choose Ansible, enter `ping.yml`, select the repository, inventory and group.
+7. Press **Run** and read the log.
+
+The addresses above are documentation examples; use your own.
+
+### Practice 1
+Run the ping, then deliberately use a wrong user and read the error.
+
+---
+
+# Level 3: Daily use
+
+## 3.1 Variables
+
+A Variable Group holds extra variables (JSON), environment variables and secrets.
+
+```json
+{
+  "app_version": "1.4.0",
+  "http_port": 8080
+}
+```
+
+Put passwords and tokens in the **secrets** area, not plain JSON. A playbook can still print a secret, so use `no_log: true`.
+
+## 3.2 Survey variables and prompts
+
+**Survey variables** ask the person running the template for values, such as a version. Templates can also allow chosen overrides, such as a branch, limit or CLI arguments. Allow only what users really need.
+
+## 3.3 Template types
+
+| Type | Purpose |
+| --- | --- |
+| Task | Run automation |
+| Build | Produce a versioned artifact |
+| Deploy | Deploy a chosen build |
+
+```mermaid
+flowchart LR
+    B["Build (version 1.0.1)"] --> D[Deploy to staging] --> P[Deploy to production]
+```
+
+Semaphore tracks the version; your playbook must still store and fetch the actual artifact. Use `semaphore_vars` to read task details such as the version.
+
+## 3.4 Schedules
+
+Schedules use cron syntax. Check the server's time zone.
+
+| Cron | Meaning |
+| --- | --- |
+| `0 2 * * *` | Daily at 02:00 |
+| `*/15 * * * *` | Every 15 minutes |
+| `0 6 * * 1` | Mondays at 06:00 |
+
+## 3.5 Notifications and workflows
+
+Alerts can go to email and chat services; configure them on the server and enable them for the project. Recent releases also add **workflows** that chain templates. Check availability in your edition.
+
+---
+
+# Level 4: Ansible, Terraform and scripts
+
+## 4.1 Ansible
+
+Keep requirements in the repository so Semaphore can install them.
+
+`collections/requirements.yml`:
+
+```yaml
+collections:
+  - name: community.general
+```
+
+Extra Python packages for the official image go in `/etc/semaphore/requirements.txt`:
+
+```yaml
+services:
+  semaphore:
+    volumes:
+      - ./requirements.txt:/etc/semaphore/requirements.txt:ro
+```
+
+This snippet is added to your Compose file. The packages are installed at container start, so for faster or offline startup, build an image:
+
+```dockerfile
+FROM semaphoreui/semaphore:latest
+COPY requirements.txt /tmp/requirements.txt
+RUN pip3 install --no-cache-dir -r /tmp/requirements.txt
+```
+
+For Vault-encrypted files, add the vault password to the Key Store and attach it to the template.
+
+## 4.2 Terraform and OpenTofu
+
+1. Commit your `.tf` files.
+2. Create a Terraform or OpenTofu inventory, which represents a **workspace**.
+3. Put cloud credentials in a Variable Group as secrets.
+4. Create a template that points to the directory.
+5. **Review the plan** before approving. Avoid auto-approve for production.
+
+Configure a **remote state backend**; do not rely on files in a temporary container.
+
+## 4.3 Scripts
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+echo "Disk usage on the execution machine:"
+df -h
+```
+
+A script runs on the Semaphore server or runner, **not** on inventory hosts.
+
+---
+
+# Level 5: Administration
+
+## 5.1 Teams and roles
+
+| Project role | Typical use |
+| --- | --- |
+| Owner | Full project control |
+| Manager | Manage project resources |
+| Task Runner | Run tasks |
+| Guest | View |
+
+Give the least privilege and separate production into its own project.
+
+Sign-in options include local accounts, LDAP, OpenID Connect and two-factor codes.
+
+```bash
+docker compose exec semaphore semaphore user add --admin \
+  --login asha --name "Asha" --email asha@example.com --password 'CHANGE_ME'
+```
+
+A password typed on the command line may be saved in shell history; change it after first sign-in.
+
+## 5.2 PostgreSQL for teams
+
+```yaml
+services:
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: semaphore
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: semaphore
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "semaphore"]
+      interval: 5s
+      retries: 10
+
+  semaphore:
+    image: semaphoreui/semaphore:latest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      SEMAPHORE_DB_DIALECT: postgres
+      SEMAPHORE_DB_HOST: db
+      SEMAPHORE_DB_PORT: "5432"
+      SEMAPHORE_DB: semaphore
+      SEMAPHORE_DB_USER: semaphore
+      SEMAPHORE_DB_PASS: ${DB_PASSWORD}
+      SEMAPHORE_ADMIN: admin
+      SEMAPHORE_ADMIN_NAME: Admin
+      SEMAPHORE_ADMIN_EMAIL: admin@example.com
+      SEMAPHORE_ADMIN_PASSWORD: ${SEMAPHORE_ADMIN_PASSWORD}
+      SEMAPHORE_ACCESS_KEY_ENCRYPTION: ${SEMAPHORE_ACCESS_KEY_ENCRYPTION}
+
+volumes:
+  pg-data:
+```
+
+Add `DB_PASSWORD` to `.env`. This starts a new database; it does not move data from SQLite.
+
+## 5.3 Reverse proxy (Nginx)
+
+Live task logs need WebSocket support.
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name semaphore.example.com;
+    ssl_certificate     /etc/ssl/certs/semaphore.pem;
+    ssl_certificate_key /etc/ssl/private/semaphore.key;
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}
+```
+
+Set `SEMAPHORE_WEB_ROOT` to the public URL.
+
+## 5.4 Backup and upgrade
+
+Back up **both** the database and `SEMAPHORE_ACCESS_KEY_ENCRYPTION`. Without the key, stored secrets cannot be decrypted. Keep the two securely.
+
+```bash
+docker compose exec -T db pg_dump -U semaphore semaphore > semaphore.sql
+```
+
+Before upgrading: read the release notes, back up, test the restore, change the pinned tag, then:
+
+```bash
+docker compose pull
+docker compose up -d
+```
+
+---
+
+# Level 6: Expert
+
+## 6.1 Runners
+
+A runner executes tasks away from the web server, for example inside a private network or to spread load.
+
+```mermaid
+flowchart TD
+    S[Semaphore server] --- R1[Runner: data centre]
+    S --- R2[Runner: cloud network]
+    R1 --> H1[Private hosts]
+    R2 --> H2[Cloud hosts]
+```
+
+Register runners as described in the Runners documentation. Use HTTPS, protect registration tokens and keep runner tools and versions consistent.
+
+## 6.2 REST API
+
+Create an API token, then start a task. Your server documents its own API, and project and template IDs appear in the UI address.
+
+```bash
+export SEMAPHORE_URL=https://semaphore.example.com
+export SEMAPHORE_TOKEN=paste-token
+
+curl -sS "$SEMAPHORE_URL/api/projects" \
+  -H "Authorization: Bearer $SEMAPHORE_TOKEN"
+
+curl -sS -X POST "$SEMAPHORE_URL/api/project/1/tasks" \
+  -H "Authorization: Bearer $SEMAPHORE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"template_id": 1}'
+```
+
+## 6.3 Integrations (webhooks)
+
+An **integration** lets an external system trigger a template. Configure authentication and match rules so that only expected requests start a task.
+
+```mermaid
+sequenceDiagram
+    participant G as Git host
+    participant S as Semaphore
+    participant T as Targets
+    G->>S: signed webhook
+    S->>S: verify and match
+    S->>T: run template
+```
+
+## 6.4 Security checklist
+
+- HTTPS only, with the port not exposed directly.
+- Strong admin password and two-factor sign-in.
+- Separate keys for each environment.
+- Restrict who can edit repositories, templates and arguments: they can run code on your systems.
+- Protect the Git branches Semaphore runs.
+- Keep SSH host key verification on where configured, and review the defaults for your install.
+- Patch the server and runners, and review logs.
+
+## 6.5 Semaphore UI or alternatives?
+
+| Tool | Strength |
+| --- | --- |
+| Semaphore UI | Lightweight, several automation tools |
+| AWX / Ansible Automation Platform | Deep Ansible ecosystem and enterprise features |
+| Jenkins / GitLab CI | General build and delivery pipelines |
+| Rundeck | General operations runbooks |
+
+---
+
+# Level 7: Handbook
+
+## 7.1 Suggested repository
+
+```text
+automation/
+├── ansible/
+│   ├── site.yml
+│   ├── collections/requirements.yml
+│   └── roles/
+├── terraform/
+└── scripts/
+```
+
+## 7.2 Troubleshooting
+
+| Problem | Check |
+| --- | --- |
+| Cannot sign in | Admin variables, account, container logs |
+| Repository clone fails | URL, branch, access key |
+| `Permission denied` over SSH | Inventory user and key |
+| Module or collection missing | Requirements files and log |
+| Python package missing | Mounted requirements or custom image |
+| Secrets fail to decrypt | Encryption key changed |
+| Logs do not update | WebSocket headers in the proxy |
+| Task stays waiting | Runner availability and concurrency limits |
+| Schedule runs at the wrong hour | Server time zone |
+
+## 7.3 Cheat sheet
+
+| Goal | Where or how |
+| --- | --- |
+| Add a credential | Key Store |
+| Add code | Repositories |
+| Add targets | Inventory |
+| Add settings | Variable Groups |
+| Define a job | Task Templates |
+| Automate timing | Schedule |
+| Trigger externally | Integrations or API |
+| Server logs | `docker compose logs semaphore` |
+
+## 7.4 Final challenge
+
+Deploy Semaphore with PostgreSQL behind HTTPS. Create a project that pings hosts, deploys a web server with a survey variable, runs nightly, and can be started through the API. Then restore it from backup on a test machine.
+
+**References:** semaphoreui.com/docs and github.com/semaphoreui/semaphore.

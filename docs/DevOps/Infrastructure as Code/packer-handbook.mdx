@@ -1,0 +1,524 @@
+---
+title: "Packer: The Complete Learning Guide and Handbook"
+description: "Build repeatable machine and container images, from a first Docker build to a golden image pipeline."
+---
+
+# Packer: The Complete Learning Guide and Handbook
+
+> Cloud builds create billable resources. Check for leftover instances, images and snapshots.
+
+## Contents
+
+1. [Beginner](#level-1-beginner): concepts and first image
+2. [Templates](#level-2-the-template-language): HCL, variables, sources, builds
+3. [Customise](#level-3-provisioners-and-post-processors)
+4. [Platforms](#level-4-real-platforms): AWS, Ansible, virtual machines
+5. [Production](#level-5-production): testing, CI/CD, registry, security
+6. [Handbook](#level-6-handbook)
+
+---
+
+# Level 1: Beginner
+
+## 1.1 What is Packer?
+
+Packer builds **identical machine images for several platforms from one source template**: cloud images, virtual machine disks and container images. A pre-built, approved base image is often called a **golden image**.
+
+```mermaid
+flowchart LR
+    T[Template] --> B[Builder starts a temporary machine]
+    B --> P[Provisioners configure it]
+    P --> C[Capture image and clean up]
+    C --> PP[Post-processors]
+```
+
+| Tool | Main job |
+| --- | --- |
+| Packer | Build images |
+| Terraform | Create infrastructure from images |
+| Ansible | Configure systems |
+| Dockerfile | Build container images in Docker's own way |
+
+| Baked image | Configure at boot |
+| --- | --- |
+| Fast, consistent start | Flexible |
+| Must rebuild to change | Slower, can fail at boot |
+
+## 1.2 Install
+
+```bash
+# macOS
+brew tap hashicorp/tap
+brew install hashicorp/tap/packer
+
+packer version
+```
+
+For Linux and Windows, follow developer.hashicorp.com/packer/install. Packer is distributed under the Business Source License.
+
+## 1.3 First image with Docker
+
+You need Docker running. Save as `docker.pkr.hcl`:
+
+```hcl
+packer {
+  required_plugins {
+    docker = {
+      source  = "github.com/hashicorp/docker"
+      version = "~> 1"
+    }
+  }
+}
+
+source "docker" "ubuntu" {
+  image  = "ubuntu:24.04"
+  commit = true
+}
+
+build {
+  name    = "first-image"
+  sources = ["source.docker.ubuntu"]
+
+  provisioner "shell" {
+    inline = ["echo 'Built by Packer' > /etc/packer-info"]
+  }
+
+  post-processor "docker-tag" {
+    repository = "my-first-image"
+    tags       = ["1.0"]
+  }
+}
+```
+
+```bash
+packer init .                  # install plugins
+packer fmt .                   # format
+packer validate .              # check
+packer build docker.pkr.hcl    # build
+docker run --rm my-first-image:1.0 cat /etc/packer-info
+```
+
+---
+
+# Level 2: The template language
+
+## 2.1 Blocks
+
+| Block | Purpose |
+| --- | --- |
+| `packer` | Version and plugin requirements |
+| `variable` | Input |
+| `locals` | Computed values |
+| `data` | Look up information |
+| `source` | Builder configuration |
+| `build` | What to build and how |
+
+Files end in `.pkr.hcl`. Passing a directory loads all of them. Older JSON templates can be converted with `packer hcl2_upgrade`; review the result.
+
+## 2.2 Variables and locals
+
+```hcl
+variable "app_version" {
+  type        = string
+  default     = "1.0.0"
+  description = "Version written into the image"
+
+  validation {
+    condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+$", var.app_version))
+    error_message = "Use a version such as 1.2.3."
+  }
+}
+
+variable "registry_token" {
+  type      = string
+  default   = ""
+  sensitive = true
+}
+
+locals {
+  timestamp = formatdate("YYYYMMDD-hhmmss", timestamp())
+  name      = "app-${var.app_version}-${local.timestamp}"
+}
+```
+
+```bash
+packer build -var 'app_version=2.0.0' .
+packer build -var-file=prod.pkrvars.hcl .
+export PKR_VAR_app_version=2.0.0
+packer inspect .
+```
+
+Files named `*.auto.pkrvars.hcl` load automatically. Command-line values override them.
+
+## 2.3 Several images from one template
+
+```hcl
+packer {
+  required_plugins {
+    docker = {
+      source  = "github.com/hashicorp/docker"
+      version = "~> 1"
+    }
+  }
+}
+
+source "docker" "ubuntu" {
+  image  = "ubuntu:24.04"
+  commit = true
+}
+
+source "docker" "debian" {
+  image  = "debian:stable-slim"
+  commit = true
+}
+
+build {
+  sources = ["source.docker.ubuntu", "source.docker.debian"]
+
+  provisioner "shell" {
+    inline = ["echo building ${source.name}"]
+  }
+
+  provisioner "shell" {
+    only   = ["docker.ubuntu"]
+    inline = ["echo Ubuntu only"]
+  }
+}
+```
+
+```mermaid
+flowchart LR
+    T[One build] --> U[Ubuntu image]
+    T --> D[Debian image]
+```
+
+Builds run in parallel by default.
+
+```bash
+packer build -only='docker.ubuntu' .
+packer build -except='docker.debian' .
+packer build -parallel-builds=1 .
+```
+
+---
+
+# Level 3: Provisioners and post-processors
+
+## 3.1 Provisioners
+
+| Provisioner | Use |
+| --- | --- |
+| `shell` | Linux commands and scripts |
+| `powershell` | Windows |
+| `file` | Upload or download files |
+| `shell-local` | Run on the Packer machine |
+| `ansible` | Run Ansible from the Packer machine |
+
+Provisioners run in order. These snippets go **inside a `build` block**:
+
+```hcl
+build {
+  sources = ["source.docker.ubuntu"]
+
+  provisioner "file" {
+    source      = "files/app.conf"
+    destination = "/tmp/app.conf"
+  }
+
+  provisioner "shell" {
+    environment_vars = ["APP_VERSION=${var.app_version}"]
+    scripts          = ["scripts/install.sh", "scripts/cleanup.sh"]
+  }
+
+  error-cleanup-provisioner "shell-local" {
+    inline = ["echo 'Build failed'"]
+  }
+}
+```
+
+`scripts/install.sh`:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+apt-get install -y nginx
+mv /tmp/app.conf /etc/nginx/conf.d/app.conf
+```
+
+On cloud VMs, you usually connect as a normal user, so upload to `/tmp` and use `sudo`. Wait for first-boot setup first:
+
+```bash
+cloud-init status --wait
+```
+
+## 3.2 Post-processors
+
+| Post-processor | Result |
+| --- | --- |
+| `manifest` | JSON record of artifacts |
+| `checksum` | File checksums |
+| `compress` | Compressed archive |
+| `docker-tag` / `docker-push` | Tag and publish |
+| `vagrant` | Vagrant box (plugin) |
+
+Use a `post-processors` block to **chain** them:
+
+```hcl
+build {
+  sources = ["source.docker.ubuntu"]
+
+  post-processors {
+    post-processor "docker-tag" {
+      repository = "registry.example.com/team/app"
+      tags       = [var.app_version]
+    }
+    post-processor "docker-push" {}
+  }
+
+  post-processor "manifest" {
+    output = "manifest.json"
+  }
+}
+```
+
+---
+
+# Level 4: Real platforms
+
+## 4.1 AWS AMI
+
+```hcl
+packer {
+  required_plugins {
+    amazon = {
+      source  = "github.com/hashicorp/amazon"
+      version = "~> 1"
+    }
+  }
+}
+
+data "amazon-ami" "ubuntu" {
+  region      = "ap-south-1"
+  owners      = ["099720109477"]
+  most_recent = true
+
+  filters = {
+    name                = "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*"
+    virtualization-type = "hvm"
+    root-device-type    = "ebs"
+  }
+}
+
+source "amazon-ebs" "web" {
+  region        = "ap-south-1"
+  source_ami    = data.amazon-ami.ubuntu.id
+  instance_type = "t3.micro"
+  ssh_username  = "ubuntu"
+  ami_name      = "web-{{timestamp}}"
+  imds_support  = "v2.0"
+
+  tags = {
+    Name      = "web"
+    ManagedBy = "Packer"
+  }
+}
+
+build {
+  sources = ["source.amazon-ebs.web"]
+
+  provisioner "shell" {
+    inline = [
+      "cloud-init status --wait",
+      "sudo apt-get update",
+      "sudo apt-get install -y nginx",
+    ]
+  }
+}
+```
+
+Credentials come from your AWS profile, environment or role. Never write keys into templates.
+
+Use the image from Terraform:
+
+```hcl
+data "aws_ami" "web" {
+  owners      = ["self"]
+  most_recent = true
+
+  filter {
+    name   = "name"
+    values = ["web-*"]
+  }
+}
+```
+
+For production, pinning an approved image ID or a registry channel is safer than taking the latest.
+
+## 4.2 With Ansible
+
+Add the Ansible plugin to `required_plugins`, and install Ansible on the Packer machine:
+
+```hcl
+packer {
+  required_plugins {
+    ansible = {
+      source  = "github.com/hashicorp/ansible"
+      version = "~> 1"
+    }
+  }
+}
+```
+
+Then inside `build`:
+
+```text
+provisioner "ansible" {
+  playbook_file = "ansible/site.yml"
+  user          = "ubuntu"
+}
+```
+
+## 4.3 Other builders
+
+| Target | Plugin |
+| --- | --- |
+| Azure | `hashicorp/azure` |
+| Google Cloud | `hashicorp/googlecompute` |
+| VMware | `vmware/vmware` or `vmware/vsphere` |
+| VirtualBox | `hashicorp/virtualbox` |
+| QEMU / KVM | `hashicorp/qemu` |
+| Proxmox | `hashicorp/proxmox` |
+
+Check the integrations page for the current source address of each. Local VM builds from an installer ISO need a `boot_command` with an unattended installation: autoinstall (Ubuntu), Kickstart (Red Hat family) or `Autounattend.xml` (Windows).
+
+```mermaid
+flowchart LR
+    I[ISO] --> V[Temporary VM] --> B[boot_command] --> U[Unattended install] --> S[SSH or WinRM] --> P[Provision] --> D[Disk image]
+```
+
+---
+
+# Level 5: Production
+
+## 5.1 Testing an image
+
+Test inside the build so a bad image is never published:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+nginx -t
+dpkg -s nginx > /dev/null
+test -f /etc/nginx/conf.d/app.conf
+```
+
+Also start a fresh machine from the finished image and check that services run. Tools such as InSpec or Goss can help.
+
+## 5.2 CI/CD
+
+```yaml
+name: Packer
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-packer@main   # pin to a release commit SHA
+      - run: packer init .
+      - run: packer fmt -check .
+      - run: packer validate .
+        env:
+          PKR_VAR_app_version: "1.0.0"
+```
+
+```mermaid
+flowchart LR
+    PR[Pull request: validate] --> M[Merge] --> B[Build] --> T[Test and scan] --> R[Publish] --> D[Deploy with Terraform]
+```
+
+Some plugins need cloud access even to validate. Use short-lived OIDC credentials.
+
+## 5.3 HCP Packer
+
+HCP Packer is a hosted **registry for image metadata**: versions, channels and revocation. It does not store the images themselves.
+
+```text
+# inside build
+hcp_packer_registry {
+  bucket_name = "web"
+  description = "Web server images"
+}
+```
+
+Set HCP service principal credentials through environment variables. Terraform can then select the version assigned to a channel such as `production`.
+
+## 5.4 Security
+
+- Start from trusted, patched base images.
+- Remove temporary keys, shell history, caches and logs before capture.
+- **Never bake secrets into images.** `sensitive` hides log output, not files you write.
+- Generalise images where required (cloud-init cleanup; Sysprep on Windows).
+- Limit the builder's cloud permissions and SSH source addresses.
+- Rebuild regularly and retire old images.
+
+---
+
+# Level 6: Handbook
+
+## 6.1 Layout
+
+```text
+packer/
+├── versions.pkr.hcl
+├── variables.pkr.hcl
+├── sources.pkr.hcl
+├── build.pkr.hcl
+├── prod.pkrvars.hcl
+├── files/
+└── scripts/
+```
+
+## 6.2 Debugging
+
+```bash
+PACKER_LOG=1 PACKER_LOG_PATH=packer.log packer build .
+packer build -on-error=ask .     # decide what to do on failure
+packer build -debug .            # pause between steps
+```
+
+Debug logs and keys can be sensitive. If you keep a failed machine, delete it afterwards.
+
+## 6.3 Troubleshooting
+
+| Problem | Check |
+| --- | --- |
+| Unknown builder | Run `packer init`; check `required_plugins` |
+| SSH timeout | Username, security rules, network, boot completion |
+| Package install fails | Wait for cloud-init; run `apt-get update` |
+| Permission denied | Use `sudo` or the right `execute_command` |
+| AMI name already used | Add a timestamp or version |
+| Docker push fails | Login and chained post-processors |
+| Script fails with strange characters | Use Unix line endings |
+
+## 6.4 Cheat sheet
+
+| Command | Purpose |
+| --- | --- |
+| `packer init` | Install plugins |
+| `packer fmt` | Format |
+| `packer validate` | Check |
+| `packer inspect` | Show template contents |
+| `packer build` | Build |
+| `packer console` | Try expressions |
+| `packer plugins installed` | List plugins |
+
+## 6.5 Final challenge
+
+Build a tested nginx image for Docker and one cloud from shared scripts, version it, record a manifest, validate it in CI and deploy it with Terraform.
+
+**References:** developer.hashicorp.com/packer, including its tutorials and integrations pages.

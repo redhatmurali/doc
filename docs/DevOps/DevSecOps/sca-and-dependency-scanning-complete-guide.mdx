@@ -1,962 +1,1232 @@
 ---
-title: SCA and Dependency Scanning
-description: Practical guide to Software Composition Analysis, dependency vulnerability scanning, license compliance, SBOMs and supply-chain security in CI/CD.
-sidebar_position: 8
+title: "SCA and Dependency Scanning: Complete Guide, Beginner to Expert"
+description: "Find, prioritise and fix risky open-source dependencies, with diagrams, tools, CI setups, labs and answers"
 ---
 
-# SCA and Dependency Scanning
+# SCA and Dependency Scanning: Complete Guide
 
-## 1. What is SCA?
+## Contents
 
-Software Composition Analysis (SCA) identifies and evaluates third-party and open-source components used by an application.
+**Level 1: Beginner** - 1. Why dependencies are a risk, 2. Key words, 3. How a scanner works
 
-Modern applications rarely contain only code written by the development team. They depend on packages, libraries, frameworks, modules, plugins and transitive dependencies maintained by external projects.
+**Level 2: Foundation** - 4. Manifests and lockfiles, 5. Your first scans (per language), 6. Reading results
 
-SCA helps teams understand:
+**Level 3: Intermediate** - 7. Fixing vulnerabilities, 8. Automatic updates, 9. Scanning in CI, 10. SBOMs
 
-- Which open-source and third-party components are present.
-- Which component versions are being used.
-- Whether known vulnerabilities affect those versions.
-- Whether dependencies have risky or incompatible licenses.
-- Whether packages come from trusted sources.
-- Whether vulnerable components are introduced or updated during development.
-- Whether the application contains outdated, abandoned or suspicious dependencies.
+**Level 4: Advanced** - 11. Prioritising with context, 12. Licence compliance, 13. Containers and operating system packages, 14. Supply chain attacks and defences
 
-**Dependency scanning** is a major part of SCA. It checks dependency manifests, lockfiles, package metadata and, depending on the tool, built artifacts or container images.
+**Level 5: Expert** - 15. Running a programme, 16. Reachability, VEX and attestations, 17. Tool landscape, 18. Incident playbook, 19. Build your own mini scanner, 20. Labs and projects
 
-SCA is different from SAST and DAST:
-
-| Practice | Main focus | Typical question |
-| --- | --- | --- |
-| SAST | Application source code | Does our code contain insecure patterns? |
-| DAST | Running application | Can the application be attacked through its exposed interfaces? |
-| SCA | Third-party components | Do our libraries or packages contain known risks? |
-| Secret scanning | Credentials and tokens | Have secrets been committed or exposed? |
-| Container scanning | Container images and OS packages | Does this image contain vulnerable components or configuration? |
-
-These practices complement each other. SCA does not replace secure code review, SAST, DAST or runtime security.
-
-## 2. How dependencies work
-
-### 2.1 Direct dependencies
-
-A direct dependency is explicitly declared by the application.
-
-Example using Node.js:
-
-```json
-{
-  "dependencies": {
-    "express": "^4.18.0",
-    "pg": "^8.11.0"
-  }
-}
-```
-
-The application directly requests Express and the PostgreSQL client library.
-
-### 2.2 Transitive dependencies
-
-A transitive dependency is installed because another dependency requires it.
-
-For example:
+**Extras** - Common mistakes, Test yourself, Quick reference (cheat sheet), Glossary, Next steps
 
 ```text
-Application
-└── express
-    ├── body-parser
-    ├── cookie
-    └── other packages
+ Beginner ---> Foundation ---> Intermediate ---> Advanced ---> Expert
+ what and why, first scans,    fix, automate,    prioritise,   programme, VEX,
+ key words     read results    CI, SBOM          licences,     attestations,
+                                                 supply chain  your own scanner
 ```
 
-The application may not explicitly list every package in its manifest. However, those packages are still part of the software supply chain and can introduce vulnerabilities.
+> **Use this guide on code you own or have permission to scan.** Examples use well-known old package versions that have public advisories, so you can practise safely. Tool options change between versions, so run `--help` on your installed version, and check the official documentation for current behaviour.
 
-### 2.3 Dependency manifests and lockfiles
+---
+
+# Level 1: Beginner
+
+## 1. Why dependencies are a risk
+
+Modern software is mostly **other people's code**. A small web app may directly use 20 libraries, and those libraries use hundreds more.
+
+```text
+  Your application code      (maybe 5% of what ships)
+  └── Direct dependencies    (you chose them)
+       └── Transitive dependencies   (they chose them, you never saw them)
+            └── ... many layers deep
+```
+
+If any one of them has a known vulnerability, **your application has it too**.
+
+### Famous examples
+
+| Year | Event | Lesson |
+|---|---|---|
+| 2017 | A data breach at a large credit bureau was linked to an unpatched flaw in the Apache Struts library (CVE-2017-5638) | a known, fixable flaw left unpatched |
+| 2018 | The npm package `event-stream` was handed to a new maintainer who added malicious code | trust in maintainers is a risk |
+| 2021 | **Log4Shell** (CVE-2021-44228) in the Java logging library Log4j allowed remote code execution | one deep dependency can affect the whole world, and teams could not tell where they used it |
+| 2024 | A backdoor was found in the `xz` compression library (CVE-2024-3094) after a long social-engineering effort against its maintainer | attackers can target the supply chain itself |
+| 2025 | A widely used GitHub Action (`tj-actions/changed-files`) was compromised and leaked secrets from pipelines | CI tools are dependencies too |
+
+### Two different problems
+
+```text
+  Problem 1: KNOWN vulnerabilities     "this version has CVE-xxxx-yyyy and a fix exists"
+             -> found by SCA / dependency scanning (this guide's main subject)
+
+  Problem 2: MALICIOUS or hijacked packages   "this package was built to harm you"
+             -> needs extra defences (chapter 14)
+```
+
+### SCA and its neighbours
+
+| Method | Looks at | Finds |
+|---|---|---|
+| **SCA** (software composition analysis) | open-source components you use | known vulnerabilities, licences, outdated parts |
+| Dependency scanning | the same, usually the simplest form of SCA from lockfiles | known vulnerabilities in dependencies |
+| SAST | your own source code | coding flaws such as injection |
+| DAST | the running application | flaws seen from outside |
+| Secret scanning | code and history | leaked keys and passwords |
+| Container scanning | images | vulnerable OS packages and libraries inside images |
+| IaC scanning | Terraform, Kubernetes files | risky cloud configuration |
+
+"SCA" is the wider name (it also covers licences and SBOMs). "Dependency scanning" is the common name for the vulnerability part. People often use them as one thing.
+
+## 2. Key words
+
+| Word | Meaning |
+|---|---|
+| **Direct dependency** | a library you list yourself |
+| **Transitive dependency** | a library pulled in by another library |
+| **CVE** | a public ID for a vulnerability, such as `CVE-2021-44228` |
+| **CWE** | a category of weakness, such as CWE-79 (cross-site scripting) |
+| **Advisory** | a write-up of a vulnerability: affected versions, fixed versions. Sources include GitHub (GHSA IDs), OSV, language databases |
+| **NVD** | the US National Vulnerability Database, which enriches CVEs |
+| **OSV** | an open, machine-friendly vulnerability database format and service |
+| **CVSS** | a 0 to 10 score for how severe a flaw is |
+| **EPSS** | a 0 to 1 score for the chance a flaw will be exploited soon |
+| **KEV** | CISA's catalogue of vulnerabilities **known to be exploited** in real attacks |
+| **SBOM** | software bill of materials: the list of components in a product |
+| **PURL** | package URL, a standard name like `pkg:npm/lodash@4.17.21` |
+| **VEX** | a statement saying whether a product is affected by a given CVE |
+| **Lockfile** | a file that pins exact versions of everything installed |
+| **Semver** | version numbers `MAJOR.MINOR.PATCH`. Major changes may break things |
+| **Typosquatting** | a malicious package named almost like a real one |
+| **Reachability** | whether your code can actually reach the vulnerable function |
+
+### CVSS severity bands
+
+| Score | Severity |
+|---|---|
+| 0.0 | None |
+| 0.1 to 3.9 | Low |
+| 4.0 to 6.9 | Medium |
+| 7.0 to 8.9 | High |
+| 9.0 to 10.0 | Critical |
+
+A CVSS score describes the flaw **in general**, not the risk **in your application**. Chapter 11 shows how to add context.
+
+## 3. How a scanner works
+
+```text
+  1. FIND            2. BUILD GRAPH         3. MATCH                 4. REPORT
+  manifests and  ->  list every package  -> compare name+version  -> findings with
+  lockfiles          and version, direct    to vulnerability         severity, fix version,
+                     and transitive         databases                and a path to the package
+```
+
+```text
+  package-lock.json  --->  lodash 4.17.15  --->  database says:        --->  "lodash 4.17.15 is
+                           (via my-lib)             affected < 4.17.21         vulnerable. Fix: 4.17.21"
+```
+
+Why scanners sometimes get it wrong:
+
+| Problem | Cause |
+|---|---|
+| **False negative** (missed) | no lockfile, versions not pinned, a vendored or copied library, a database gap |
+| **False positive** (wrong alarm) | flaw is in a function you never call, name matched to the wrong product (older scanners matched by CPE), or the OS vendor already patched it |
+| **Noise** | hundreds of low-risk findings hiding the few that matter |
+
+Good scanning is **not** "install a tool and fix everything". It is finding, ranking, fixing, and repeating.
+
+### Level 1 practice
+
+1. What is the difference between a direct and a transitive dependency?
+2. Which score tells you a flaw is being used by real attackers?
+3. Why can a vulnerable version be missed when there is no lockfile?
+4. What is the difference between SCA and SAST?
+
+<details>
+<summary>Show answers</summary>
+
+1. A direct dependency is one you list yourself. A transitive one is pulled in by another dependency.
+2. Presence in the KEV catalogue. EPSS estimates likelihood, but KEV is confirmed exploitation.
+3. Without pinned versions the scanner cannot know which exact version is installed, so it cannot match it to advisories reliably.
+4. SCA checks the open-source components you use. SAST checks the code you wrote.
+
+</details>
+
+---
+
+# Level 2: Foundation
+
+## 4. Manifests and lockfiles
+
+A **manifest** says what you **want** (often a version range). A **lockfile** records exactly what you **got**. Scanners work best from lockfiles.
 
 | Ecosystem | Manifest | Lockfile |
-| --- | --- | --- |
-| Node.js / npm | `package.json` | `package-lock.json` |
-| Node.js / Yarn | `package.json` | `yarn.lock` |
-| Node.js / pnpm | `package.json` | `pnpm-lock.yaml` |
-| Python / pip | `requirements.txt`, `pyproject.toml` | `requirements.txt` with pins or tool-specific lockfile |
-| Java / Maven | `pom.xml` | Dependency resolution is commonly represented through Maven metadata and build output |
-| Java / Gradle | `build.gradle` / `build.gradle.kts` | Gradle dependency locking files when enabled |
-| PHP / Composer | `composer.json` | `composer.lock` |
-| Ruby / Bundler | `Gemfile` | `Gemfile.lock` |
-| .NET / NuGet | project files and package references | `packages.lock.json` when enabled |
+|---|---|---|
+| JavaScript (npm) | `package.json` | `package-lock.json` |
+| JavaScript (Yarn / pnpm) | `package.json` | `yarn.lock` / `pnpm-lock.yaml` |
+| Python (pip) | `requirements.txt`, `pyproject.toml` | pinned `requirements.txt`, `poetry.lock`, `uv.lock`, `Pipfile.lock` |
+| Java (Maven) | `pom.xml` | none by default (use the resolved tree) |
+| Java / Kotlin (Gradle) | `build.gradle` | `gradle.lockfile` when enabled |
 | Go | `go.mod` | `go.sum` |
-| Rust / Cargo | `Cargo.toml` | `Cargo.lock` |
-
-Commit the appropriate lockfile for applications so builds can reproduce the resolved dependency versions. Libraries may follow ecosystem-specific conventions; confirm the policy for the project.
-
-## 3. Vulnerability fundamentals
-
-### 3.1 CVE
-
-A Common Vulnerabilities and Exposures (CVE) identifier is a public identifier assigned to a known cybersecurity vulnerability.
-
-Example format:
+| Rust | `Cargo.toml` | `Cargo.lock` |
+| .NET | `*.csproj` | `packages.lock.json` when enabled |
+| Ruby | `Gemfile` | `Gemfile.lock` |
+| PHP | `composer.json` | `composer.lock` |
 
 ```text
-CVE-YYYY-NNNNN
+  package.json says:   "lodash": "^4.17.0"          (any 4.x from 4.17.0 up)
+  lockfile says:       lodash 4.17.15                (the exact one installed)
+  scanner checks:      4.17.15  <-- this is what matters
 ```
 
-A CVE record may describe affected products and versions, references, and other vulnerability details.
+### Rules
 
-### 3.2 CVSS
+- **Commit lockfiles** to Git for applications.
+- Install from the lockfile in CI: `npm ci`, `pip install -r requirements.txt` (pinned), `poetry install`, `bundle install --frozen`, `cargo build --locked`.
+- Never `npm install` in CI, because it may change versions.
+- Scan **before** you ship and **after** you ship, because new advisories appear for old code every day.
 
-The Common Vulnerability Scoring System (CVSS) communicates vulnerability severity using a score and qualitative rating.
+### Seeing the tree
 
-| CVSS score | Typical severity |
-| ---: | --- |
-| 0.0 | None |
-| 0.1–3.9 | Low |
-| 4.0–6.9 | Medium |
-| 7.0–8.9 | High |
-| 9.0–10.0 | Critical |
+```bash
+npm ls lodash                 # who needs lodash, and which version
+npm explain lodash            # why is it installed
+pip install pipdeptree && pipdeptree -r -p requests     # who needs requests
+mvn dependency:tree
+./gradlew dependencies
+go mod graph
+cargo tree -i openssl
+```
 
-Do not use CVSS alone to decide remediation priority. A high-scoring vulnerability in an unreachable development-only package may have a different practical risk from a moderate vulnerability in an internet-facing authentication component.
+## 5. Your first scans (per language)
 
-### 3.3 Other useful vulnerability concepts
+Start with the scanner that comes with your language. Then add a general tool.
 
-- **CWE:** Common Weakness Enumeration; describes classes of software weaknesses.
-- **Advisory:** A security notice describing an issue in a package or product.
-- **Affected range:** Package versions known to be affected.
-- **Fixed version:** A version in which the vulnerability is reported as fixed.
-- **Exploitability:** Whether exploitation is practical in the application's context.
-- **Reachability:** Whether vulnerable code can be reached or invoked by the application.
-- **EPSS:** Exploit Prediction Scoring System; estimates the likelihood of exploitation activity for a vulnerability.
-- **KEV:** CISA Known Exploited Vulnerabilities catalog; lists vulnerabilities known to have been exploited in the wild.
-
-### 3.4 Why a finding needs validation
-
-A scanner may report a vulnerable package even when:
-
-- The vulnerable functionality is not used.
-- The affected code path is not reachable.
-- The package is present only in a development or test dependency.
-- The scanner has incomplete package or version information.
-- A vendor has backported a fix without changing the upstream version in the expected way.
-- The advisory's affected-version range does not match the actual package.
-- The finding is in a build stage that is not included in the production artifact.
-
-Validate findings before accepting risk or closing an issue. Do not dismiss a finding solely because exploitation is not currently known.
-
-## 4. SCA scanning approaches
-
-### 4.1 Manifest and lockfile scanning
-
-The scanner reads dependency declarations and resolved versions.
-
-Advantages:
-
-- Fast and suitable for pull requests.
-- Finds direct and transitive dependencies when lockfiles are supported.
-- Easy to automate in CI/CD.
-
-Limitations:
-
-- May not represent packages installed manually outside the package manager.
-- May miss dependencies added dynamically or outside supported manifests.
-- Does not automatically prove that vulnerable code is reachable.
-
-### 4.2 Build and artifact scanning
-
-The scanner inspects built application artifacts, package archives or deployment bundles.
-
-Useful for checking what is actually shipped, rather than only what is declared.
-
-### 4.3 Container image scanning
-
-Container scanning can identify vulnerable operating-system packages and application libraries inside an image.
-
-Use both dependency scanning and container scanning where appropriate. They answer related but different questions.
-
-### 4.4 Continuous monitoring
-
-A dependency that was safe when the application was released may become vulnerable after a new advisory is published.
-
-Use scheduled scans or a platform's continuous monitoring feature to reassess existing projects.
-
-## 5. Common SCA tools
-
-Choose tools based on supported ecosystems, repository hosting, CI/CD platform, reporting, policy controls and operational cost.
-
-| Tool | Primary use | Notes |
-| --- | --- | --- |
-| Dependabot | Dependency update alerts and pull requests | Integrated with GitHub repositories |
-| GitHub dependency review | Dependency changes in pull requests | Helps block newly introduced vulnerable dependencies |
-| Snyk Open Source | Open-source dependency security | Developer and CI workflows |
-| Mend | Open-source risk and license governance | Enterprise policy and reporting capabilities |
-| OWASP Dependency-Check | Known-vulnerability analysis | Commonly used in Java and other supported ecosystems |
-| OSV-Scanner | Vulnerability scanning using OSV data | Supports multiple ecosystems and lockfiles |
-| Trivy | Vulnerability and misconfiguration scanning | Can scan filesystems, repositories and container images |
-| Grype | Vulnerability scanning for images and filesystems | Often used with Syft-generated SBOMs |
-| Syft | Software Bill of Materials generation | Generates SBOMs from images and filesystems |
-| GitLab dependency scanning | Dependency vulnerability detection | Integrated into GitLab security workflows |
-| JFrog Xray | Artifact and dependency analysis | Integrates with JFrog artifact workflows |
-| Black Duck | Software composition and license analysis | Enterprise SCA and governance |
-
-Tool capabilities and supported ecosystems change. Check the current official documentation before selecting a tool or copying a CI configuration into production.
-
-## 6. Practical scanning examples
-
-### 6.1 Node.js with npm
-
-Install project dependencies from the lockfile:
+### JavaScript
 
 ```bash
 npm ci
+npm audit                              # all findings
+npm audit --omit=dev                   # only production dependencies
+npm audit --audit-level=high           # non-zero exit if high or critical exist
+npm audit fix                          # safe automatic upgrades
 ```
 
-Run npm's built-in audit:
+### Python
 
 ```bash
-npm audit
+python -m venv .venv && source .venv/bin/activate
+pip install pip-audit
+pip-audit -r requirements.txt          # scan a file
+pip-audit                              # scan the current environment
+pip-audit -r requirements.txt -f json  # machine-readable output
 ```
 
-Show machine-readable output:
+### Other languages
 
 ```bash
-npm audit --json
+govulncheck ./...                      # Go: checks which vulnerable functions you really call
+cargo install cargo-audit && cargo audit
+gem install bundler-audit && bundle audit check --update
+composer audit
+dotnet list package --vulnerable --include-transitive
+mvn org.owasp:dependency-check-maven:check      # OWASP Dependency-Check for Maven
 ```
 
-Review dependency tree:
+### One tool for many languages
 
 ```bash
-npm ls --all
-```
+# OSV-Scanner (uses the open OSV database)
+osv-scanner scan source --recursive .
+osv-scanner --help                     # options differ by major version
 
-Check outdated direct dependencies:
-
-```bash
-npm outdated
-```
-
-Important points:
-
-- Run `npm audit` against the lockfile used by the build.
-- Review the proposed fix before applying it.
-- `npm audit fix` can update dependency versions within permitted ranges and may change the lockfile.
-- `npm audit fix --force` can introduce breaking major-version changes; do not run it blindly in production branches.
-
-### 6.2 Python
-
-Install and use `pip-audit` in a controlled environment:
-
-```bash
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip pip-audit
-pip-audit
-```
-
-For a requirements file:
-
-```bash
-pip-audit -r requirements.txt
-```
-
-List installed packages:
-
-```bash
-python -m pip list
-```
-
-For repeatable production builds, pin and lock dependencies using a suitable Python dependency-management workflow. Scan the resolved dependency set, not just broad version declarations.
-
-### 6.3 Java with Maven
-
-Inspect the dependency tree:
-
-```bash
-mvn dependency:tree
-```
-
-Use OWASP Dependency-Check as a Maven plugin. A typical invocation is:
-
-```bash
-mvn org.owasp:dependency-check-maven:check
-```
-
-Configure the plugin and its data sources according to the current Dependency-Check documentation. In CI, cache vulnerability data where supported and manage API keys or rate limits securely.
-
-### 6.4 Go
-
-Inspect modules:
-
-```bash
-go list -m all
-go mod graph
-```
-
-Run the Go vulnerability checker:
-
-```bash
-govulncheck ./...
-```
-
-Use the official Go vulnerability database and review whether a finding applies to the packages and call paths used by the application.
-
-### 6.5 Rust
-
-Inspect dependencies:
-
-```bash
-cargo tree
-```
-
-Audit dependencies with cargo-audit:
-
-```bash
-cargo install cargo-audit
-cargo audit
-```
-
-Keep `Cargo.lock` under version control for applications and review dependency updates.
-
-### 6.6 OSV-Scanner
-
-A basic repository scan can be performed with OSV-Scanner:
-
-```bash
-osv-scanner scan source -r .
-```
-
-The exact command syntax may vary by release. Confirm the installed version's help output and official documentation.
-
-### 6.7 Trivy filesystem scan
-
-Scan a repository or filesystem:
-
-```bash
+# Trivy (files, images, and more)
 trivy fs .
-```
+trivy fs --severity HIGH,CRITICAL --exit-code 1 .
 
-Produce JSON output:
-
-```bash
-trivy fs --format json --output trivy-results.json .
-```
-
-A filesystem scan can detect vulnerabilities in supported dependency files and other supported targets. Configure severity and exit-code behavior deliberately for CI.
-
-### 6.8 Syft and Grype
-
-Generate an SBOM:
-
-```bash
-syft dir:. -o cyclonedx-json=sbom.cdx.json
-```
-
-Scan a directory or image with Grype:
-
-```bash
+# Grype (pairs with Syft, which builds SBOMs)
 grype dir:.
 ```
 
-Scan a generated SBOM:
+| Tool | Good at |
+|---|---|
+| `npm audit`, `pip-audit`, `cargo audit`, `govulncheck`, `bundler-audit` | simple, language-native checks. `govulncheck` also checks function-level reachability |
+| OSV-Scanner | many languages, open data, lockfiles |
+| Trivy | code folders, container images, licences, secrets, IaC, SBOMs in one tool |
+| Grype + Syft | fast image and folder scanning, SBOM generation |
+| OWASP Dependency-Check | long-standing Java and .NET oriented scanner |
+| Dependabot, Renovate | alerts and automatic update pull requests |
+| Dependency-Track | a platform that keeps your SBOMs and watches them continuously |
 
-```bash
-grype sbom:sbom.cdx.json
+## 6. Reading results
+
+Example output (shape only, version numbers will vary):
+
+```text
+Name      Version  ID              Fix Versions
+--------  -------  --------------  ------------
+requests  2.19.1   PYSEC-2018-28   2.20.0
+pyyaml    5.3      GHSA-8q59-q68h-6hv4   5.4
 ```
 
-Keep the SBOM associated with the exact build or release it describes.
+Each finding should answer six questions:
 
-## 7. SBOM — Software Bill of Materials
+| Question | Where to look |
+|---|---|
+| What is affected? | package name and **installed version** |
+| What is the flaw? | advisory ID (CVE, GHSA, OSV), summary, CWE |
+| How bad is it? | CVSS, and also EPSS and KEV |
+| Is there a fix? | **fixed version** (or "no fix" status) |
+| How did it get in? | the dependency path: `app > flask > werkzeug` |
+| Does it matter for us? | dev-only? reachable? exposed to the internet? |
 
-An SBOM is a structured inventory of software components and their relationships.
-
-It can include:
-
-- Component name and version.
-- Supplier or publisher information.
-- Package identifiers such as purl.
-- Checksums and references.
-- Dependency relationships.
-- License information, when available.
-
-### 7.1 Why SBOM matters
-
-- Understand the components shipped in a release.
-- Identify affected products when a new vulnerability is disclosed.
-- Support customer and regulatory supply-chain requirements.
-- Improve incident response and vendor risk reviews.
-- Track dependencies across applications and services.
-
-### 7.2 Common SBOM formats
-
-| Format | Description |
-| --- | --- |
-| SPDX | ISO-standard format for software package and license information |
-| CycloneDX | SBOM standard with software supply-chain and security use cases |
-
-### 7.3 Generate an SBOM with Syft
-
-For a directory:
-
-```bash
-syft dir:. -o cyclonedx-json=sbom.cdx.json
+```text
+  Dependency path example
+  my-app
+  └── express 4.17.1
+       └── qs 6.7.0       <-- vulnerable. You do not use qs directly,
+                               so you fix it by upgrading express or overriding qs
 ```
 
-For a container image:
+### Triage in one minute
 
-```bash
-syft nginx:latest -o spdx-json=nginx-sbom.spdx.json
+```text
+  Is it in production code or only a dev/test tool?          dev only  -> lower priority
+  Is a fix available?                                        no fix    -> mitigate or replace
+  Is it known exploited (KEV) or highly likely (EPSS)?       yes       -> urgent
+  Can untrusted input reach the vulnerable code?             no        -> may be low risk, document why
+  Otherwise                                                           -> schedule by severity
 ```
 
-Use immutable image digests for release evidence rather than relying only on mutable tags such as `latest`.
+### Level 2 practice
 
-### 7.4 SBOM operational practices
+1. Which file should a scanner read for exact versions in a Node project?
+2. What command installs exactly what the lockfile says in a Node CI job?
+3. Why is a dev-only vulnerability usually lower priority?
+4. What does `npm audit --audit-level=high` do in a pipeline?
 
-1. Generate the SBOM from the release artifact.
-2. Record the application version, build identifier and artifact digest.
-3. Store the SBOM with release evidence.
-4. Restrict access if it reveals sensitive internal architecture.
-5. Regenerate it when the shipped artifact changes.
-6. Re-scan retained SBOMs when new vulnerability intelligence becomes available.
-7. Validate SBOM completeness and accuracy; generation alone does not guarantee correctness.
+<details>
+<summary>Show answers</summary>
 
-## 8. Open-source license compliance
+1. `package-lock.json` (or the `yarn.lock` or `pnpm-lock.yaml` you use).
+2. `npm ci`.
+3. Dev tools such as test runners are not shipped to production, so attackers cannot usually reach them. It still needs fixing eventually, because developer machines and build servers can be attacked too.
+4. It returns a failing exit code when a high or critical issue exists, so the pipeline step fails.
 
-SCA is not only about vulnerabilities. It also helps identify license obligations.
+</details>
 
-Common license families include:
+---
 
-| License | General characteristics |
-| --- | --- |
-| MIT | Permissive; includes copyright and license notice conditions |
-| Apache-2.0 | Permissive; includes express patent terms and notice requirements |
-| BSD 2-Clause / 3-Clause | Permissive licenses with notice and attribution conditions |
-| GPL-2.0 / GPL-3.0 | Copyleft licenses with obligations depending on use and distribution |
-| LGPL | Weaker copyleft with conditions that depend on how the library is used |
-| AGPL | Network-use provisions can be relevant; obtain legal review |
-| MPL-2.0 | File-level copyleft model with defined conditions |
+# Level 3: Intermediate
 
-This table is an overview, not legal advice. License obligations depend on the exact license text, version, distribution model, linking or modification, and jurisdiction.
+## 7. Fixing vulnerabilities
 
-### 8.1 License review workflow
+```text
+  Finding
+     |
+     +-- fix available? ----yes----> UPGRADE to the fixed version (test it)
+     |                                   |
+     |                                   +-- breaking change? plan a bigger update
+     |
+     +-- no direct fix, but a parent library is outdated --> upgrade the PARENT
+     |
+     +-- no fix at all ------------> OVERRIDE / PATCH / REPLACE / MITIGATE / ACCEPT with a record
+```
 
-- Identify all direct and transitive component licenses.
-- Check whether license metadata is missing or ambiguous.
-- Compare licenses against the organization's approved policy.
-- Review attribution, notice and source-distribution obligations.
-- Escalate copyleft, dual-licensed and custom-license components to legal or compliance specialists.
-- Keep an approved exception record with owner, rationale and expiry date.
+| Option | When | How |
+|---|---|---|
+| **Upgrade** | a fixed version exists | change the version, run tests |
+| **Upgrade the parent** | the vulnerable package is transitive | update the library that pulls it in |
+| **Override a transitive version** | parent has not updated yet and the fix is compatible | use overrides (below), then test |
+| **Replace** | package is abandoned or has no fix | switch to a maintained alternative |
+| **Remove** | you do not really use it | delete it. The safest dependency is none |
+| **Patch** | no upstream fix, and you can safely patch | use a patch tool or a vendor fork, and record why |
+| **Mitigate** | cannot change now | block the vulnerable feature, add a WAF rule, restrict input, turn off the option |
+| **Accept** | low risk or not reachable | record the reason, owner and review date |
 
-Do not automatically classify a package as prohibited based only on its license name. Review the actual license and how the component is used.
+### Overrides in each ecosystem
 
-## 9. Dependency risk management
+```json
+{
+  "name": "my-app",
+  "version": "1.0.0",
+  "dependencies": { "express": "^4.17.1" },
+  "overrides": { "qs": "6.11.0" }
+}
+```
 
-### 9.1 Prioritize findings
+```bash
+# Yarn uses "resolutions"; pnpm uses "pnpm.overrides" in package.json
+npm install            # applies the override and updates the lockfile
+npm ls qs              # confirm only the safe version remains
+```
 
-Consider all of the following:
+```bash
+# Python: pin a safe version in a constraints file and install with it
+echo "urllib3>=2.2.2" > constraints.txt
+pip install -r requirements.txt -c constraints.txt
+```
 
-1. Severity and technical impact.
-2. Whether the vulnerability is known to be exploited.
-3. Whether a public exploit is available.
-4. Whether the vulnerable code path is reachable.
-5. Whether the dependency is used in production.
-6. Whether the component is internet-facing or handles sensitive data.
-7. Whether a fixed version exists.
-8. Whether an upgrade introduces compatibility or operational risk.
+```xml
+<!-- Maven: force a version through dependencyManagement -->
+<dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>org.apache.logging.log4j</groupId>
+      <artifactId>log4j-core</artifactId>
+      <version>2.17.1</version>
+    </dependency>
+  </dependencies>
+</dependencyManagement>
+```
 
-A practical priority model:
+### Safe upgrade routine
 
-| Priority | Example response |
-| --- | --- |
-| Critical | Immediate triage; mitigate or patch urgently |
-| High | Prioritized remediation within the organization's defined SLA |
-| Medium | Schedule remediation based on exposure and business impact |
-| Low | Track and resolve through normal maintenance |
+1. Read the changelog and note breaking changes.
+2. Create a branch and upgrade **one thing at a time** (or one group).
+3. Run unit tests and a few real checks.
+4. Re-scan to confirm the finding is gone and nothing new appeared.
+5. Merge and release. Keep a quick rollback.
 
-Set explicit remediation SLAs in organizational policy. Do not treat these illustrative categories as universal deadlines.
+Patch and minor upgrades are usually safe. Major upgrades need planning. If tests are weak, fix that first, because weak tests make every upgrade scary, and then nobody upgrades.
 
-### 9.2 Upgrade safely
+## 8. Automatic updates
 
-A safe dependency update process:
+Do not rely on remembering. Let a bot open pull requests.
 
-1. Identify the vulnerable direct or transitive package.
-2. Find the fixed version and verify the advisory.
-3. Determine which parent dependency introduces the package.
-4. Review release notes and breaking changes.
-5. Update the smallest safe dependency set.
-6. Regenerate the lockfile using the correct package manager.
-7. Run unit, integration and regression tests.
-8. Run SCA again.
-9. Build and scan the final artifact or container image.
-10. Deploy through the normal release process and monitor.
+| Tool | Notes |
+|---|---|
+| **Dependabot** | built into GitHub. Opens **security update** PRs when advisories appear, and **version update** PRs on a schedule |
+| **Renovate** | very configurable, works on GitHub, GitLab, Bitbucket and others |
 
-### 9.3 When no fix is available
+### Dependabot configuration
 
-Possible mitigations include:
-
-- Disable or avoid the affected feature.
-- Remove the dependency if it is not required.
-- Restrict access to the affected functionality.
-- Apply a vendor-recommended workaround.
-- Replace the component with a maintained alternative.
-- Record a time-bound risk exception with compensating controls.
-
-A risk exception should include the finding, affected version, business justification, owner, controls, review date and planned resolution.
-
-## 10. Dependency hygiene and supply-chain security
-
-### 10.1 Reduce dependency exposure
-
-- Avoid adding packages for trivial functionality.
-- Remove unused dependencies.
-- Prefer actively maintained projects.
-- Review release cadence and maintainer activity.
-- Check package provenance and publisher identity.
-- Pin or lock resolved versions appropriately.
-- Use trusted registries and controlled mirrors where appropriate.
-- Review install scripts and build-time execution.
-- Avoid downloading and executing arbitrary scripts during builds.
-
-### 10.2 Protect package credentials
-
-- Store registry tokens in the CI/CD secret store.
-- Use read-only tokens for dependency installation where possible.
-- Scope tokens to the minimum required packages and repositories.
-- Rotate credentials and remove unused tokens.
-- Never commit `.npmrc`, `pip.conf` or other files containing plaintext credentials.
-- Avoid printing tokens in CI logs.
-
-### 10.3 Protect against dependency confusion and typosquatting
-
-- Configure trusted internal and public registries deliberately.
-- Use package namespaces and scopes where available.
-- Reserve internal package names in public registries where appropriate.
-- Review new package names and publishers.
-- Use lockfiles and package integrity checks.
-- Monitor unexpected dependency source changes.
-
-### 10.4 Verify package integrity and provenance
-
-Where supported:
-
-- Verify package checksums and signatures.
-- Use registry provenance and attestations.
-- Validate build provenance.
-- Restrict who can publish internal packages.
-- Use immutable release artifacts.
-- Retain build and deployment evidence.
-
-## 11. CI/CD integration
-
-SCA should run automatically during development and release workflows.
-
-A useful baseline:
-
-| Pipeline stage | Security activity |
-| --- | --- |
-| Pull request | Scan changed dependencies and block newly introduced policy violations |
-| Build | Scan the resolved dependency set |
-| Package | Generate an SBOM |
-| Container build | Scan the final image |
-| Release | Attach SBOM and scan evidence to the release |
-| Scheduled | Re-scan repositories and released artifacts for newly disclosed vulnerabilities |
-
-### 11.1 GitHub Actions example — npm audit
+Save as `.github/dependabot.yml`:
 
 ```yaml
-name: Dependency Audit
+version: 2
+updates:
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]
 
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+```
+
+### Renovate configuration
+
+Save as `renovate.json`:
+
+```json
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "minimumReleaseAge": "3 days",
+  "vulnerabilityAlerts": { "labels": ["security"] },
+  "packageRules": [
+    {
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "non-major updates"
+    }
+  ]
+}
+```
+
+A small **waiting period** for brand-new releases (here three days) gives the community time to spot a hijacked release before you adopt it. Dependabot and Renovate have settings for this. Check the current option names in their documentation.
+
+### Make updates easy to accept
+
+- **Group** minor and patch updates so you review fewer pull requests.
+- Require **tests to pass** before merging.
+- Use **auto-merge** only for low-risk update types with good tests.
+- Keep the number of open PRs limited so the team is not flooded.
+
+## 9. Scanning in CI
+
+```text
+  Developer opens a pull request
+        |
+        v
+  [ Build ] -> [ Unit tests ] -> [ Dependency scan ] -> [ Licence check ] -> [ Build image ] -> [ Image scan ]
+                                        |
+                          new problem found?  --yes--> comment on PR, block merge if over the limit
+```
+
+### Choosing a gate (what blocks the build)
+
+| Stage | Suggested approach |
+|---|---|
+| Starting out | **report only**, do not block. Learn your baseline |
+| Next | block only **new** Critical or High findings added by the pull request |
+| Mature | block Critical/High with a known fix, and anything on the KEV list. Allow documented exceptions |
+
+Blocking on the whole backlog on day one makes people hate the tool. Block on **new risk** first.
+
+### GitHub Actions
+
+```yaml
+name: dependency-checks
 on:
   pull_request:
   push:
     branches: [main]
   schedule:
-    - cron: "0 4 * * 1"
+    - cron: "0 3 * * *"        # also scan daily, because new advisories appear for old code
 
 permissions:
   contents: read
 
 jobs:
-  dependency-audit:
+  review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Block risky new dependencies
+        uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high
+
+  scan:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          node-version: "20"
-          cache: npm
-
-      - name: Install locked dependencies
-        run: npm ci
-
-      - name: Run dependency audit
-        run: npm audit --audit-level=high
+          python-version: "3.12"
+      - name: Python dependency scan
+        run: |
+          pip install pip-audit
+          pip-audit -r requirements.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Node dependency scan
+        run: |
+          npm ci
+          npm audit --omit=dev --audit-level=high
 ```
 
-This is an illustrative workflow. Pin third-party actions to reviewed full commit SHAs in hardened production pipelines, and select a Node.js version supported by the application.
+**Pin third-party actions to a full commit SHA** (not a moving tag), and give the job the smallest permissions it needs. A moving tag can be changed by an attacker who gets control of the action's repository.
 
-### 11.2 GitHub Actions example — Trivy filesystem scan
-
-```yaml
-name: SCA Scan
-
-on:
-  pull_request:
-  push:
-    branches: [main]
-
-permissions:
-  contents: read
-  security-events: write
-
-jobs:
-  trivy:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Run Trivy filesystem scan
-        uses: aquasecurity/trivy-action@master
-        with:
-          scan-type: fs
-          scan-ref: .
-          severity: HIGH,CRITICAL
-          exit-code: "1"
-          format: table
-```
-
-For production, pin the action to a reviewed commit SHA, choose a deliberate severity policy, and configure reporting and exceptions.
-
-### 11.3 GitLab CI example
+### GitLab CI
 
 ```yaml
+include:
+  - template: Security/Dependency-Scanning.gitlab-ci.yml
+
 stages:
   - test
-  - security
-
-dependency-audit:
-  stage: security
-  image: node:20
-  script:
-    - npm ci
-    - npm audit --audit-level=high
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
 ```
 
-This is a simple npm example. GitLab also provides integrated dependency-scanning capabilities depending on the product tier and current template support. Check the current GitLab documentation for the recommended configuration for your version.
+GitLab's built-in templates produce a security report that shows up in merge requests. Some features depend on your licence tier.
 
-### 11.4 Jenkins pipeline example
+### Generic shell step
 
-```groovy
-pipeline {
-    agent any
+```bash
+set -euo pipefail
+trivy fs --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --ignore-unfixed .
+```
 
-    stages {
-        stage('Checkout') {
-            steps {
-                checkout scm
-            }
-        }
+`--ignore-unfixed` hides findings with no fix yet, which reduces noise. Review those separately.
 
-        stage('Install dependencies') {
-            steps {
-                sh 'npm ci'
-            }
-        }
+## 10. SBOMs
 
-        stage('Dependency audit') {
-            steps {
-                sh 'npm audit --audit-level=high'
-            }
-        }
+An **SBOM** (software bill of materials) is a list of **everything inside** your software, like the ingredients label on food.
 
-        stage('Test') {
-            steps {
-                sh 'npm test'
-            }
-        }
+```text
+  Build ---> SBOM (list of components, versions, licences, hashes)
+                 |
+                 +--> scan it today          (what is vulnerable now?)
+                 +--> scan it again next month (new advisories appear later)
+                 +--> give it to customers or auditors
+                 +--> find "who uses Log4j?" in minutes, not weeks
+```
+
+| Format | Notes |
+|---|---|
+| **CycloneDX** | security-focused, JSON or XML, supports VEX |
+| **SPDX** | originally for licences, an ISO standard, JSON or tag-value |
+
+Both are widely supported. Pick one to start, and convert later if needed.
+
+### Generate SBOMs
+
+```bash
+syft dir:. -o cyclonedx-json=sbom.cdx.json           # a folder
+syft myapp:1.0 -o spdx-json=sbom.spdx.json           # a container image
+trivy fs --format cyclonedx --output sbom.cdx.json .
+trivy image --format cyclonedx --output image.cdx.json myapp:1.0
+npx @cyclonedx/cdxgen -o sbom.cdx.json .              # many ecosystems
+```
+
+### Scan an SBOM
+
+```bash
+grype sbom:sbom.cdx.json
+trivy sbom sbom.cdx.json
+osv-scanner scan source --sbom sbom.cdx.json
+```
+
+### What an SBOM entry looks like
+
+```json
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "components": [
+    {
+      "type": "library",
+      "name": "lodash",
+      "version": "4.17.21",
+      "purl": "pkg:npm/lodash@4.17.21",
+      "licenses": [{ "license": { "id": "MIT" } }]
     }
+  ]
 }
 ```
 
-Use an isolated, maintained build agent. Do not expose production credentials to untrusted pull-request jobs.
+### SBOM good habits
 
-### 11.5 CI failure policy
+- Generate it **in the build**, from the real build output, not from a guess.
+- Store each SBOM with the **release** it describes.
+- Include **transitive** dependencies and a unique ID (PURL) for each.
+- Keep SBOMs in a platform such as Dependency-Track so new advisories trigger alerts automatically.
+- Sign or attest SBOMs for important releases (chapter 16).
 
-A useful policy should define:
+### Level 3 practice
 
-- Which severities fail a pipeline.
-- Whether only newly introduced findings fail pull requests.
-- How existing findings are tracked.
-- Who can approve exceptions.
-- How long an exception remains valid.
-- Whether development-only dependencies have a separate policy.
-- How results are retained and reported.
+1. Write the npm field that forces a safe version of a transitive package.
+2. Why scan on a schedule even if the code did not change?
+3. What should a first pipeline gate block?
+4. What is the difference between CycloneDX and SPDX in one line each?
 
-Avoid making every low-severity finding a hard failure without a triage process. Excessive noise can cause teams to ignore important alerts.
+<details>
+<summary>Show answers</summary>
 
-## 12. Centralized reporting and governance
+1. `overrides` in `package.json` (`resolutions` for Yarn, `pnpm.overrides` for pnpm).
+2. New vulnerabilities are published for old versions every day, so yesterday's clean scan can be dirty today.
+3. Nothing at first (report only), then only new Critical or High findings introduced by the change.
+4. CycloneDX is a security-focused SBOM format that also carries VEX. SPDX is an ISO standard that started with licences and now covers security too.
 
-For multiple repositories, establish a consistent process.
-
-### 12.1 Recommended inventory fields
-
-| Field | Purpose |
-| --- | --- |
-| Application / repository | Identifies the affected project |
-| Component | Package or library name |
-| Installed version | Resolved version |
-| Fixed version | Recommended safe version, when available |
-| Vulnerability ID | CVE or advisory identifier |
-| Severity | Scanner severity |
-| Environment | Development, test or production |
-| Direct / transitive | Dependency relationship |
-| Reachability | Reachability assessment, if available |
-| Owner | Team responsible for remediation |
-| Status | Open, in progress, accepted or resolved |
-| Due date | Remediation target |
-| Exception expiry | Review date for accepted risk |
-
-### 12.2 Useful metrics
-
-- Number of vulnerable dependencies by severity.
-- Number of critical and high findings in production.
-- Mean time to remediate (MTTR).
-- Percentage of repositories scanned successfully.
-- Percentage of releases with an SBOM.
-- Number of overdue findings.
-- Number of expired risk exceptions.
-- Percentage of dependencies with known licenses.
-- Number of vulnerable transitive dependencies.
-- Number of findings introduced versus resolved per release.
-
-Use trends and ownership to drive improvement. A raw vulnerability count alone is not a reliable measure of security posture.
-
-## 13. Troubleshooting
-
-### Scanner reports no dependencies
-
-Check:
-
-- Whether the correct repository path was scanned.
-- Whether manifest and lockfile formats are supported.
-- Whether generated or vendored dependencies need to be included.
-- Whether the scan command excluded directories.
-- Whether the tool can access its vulnerability database.
-
-### Scanner reports a vulnerability in an unexpected version
-
-Check:
-
-- The actual resolved version in the lockfile.
-- The installed version in the build environment.
-- Whether multiple versions exist.
-- Whether the advisory has an inaccurate or incomplete affected range.
-- Whether a vendor backport applies.
-
-### CI scan fails because of network or database errors
-
-Check:
-
-- Registry and vulnerability database connectivity.
-- Proxy and firewall configuration.
-- API rate limits and authentication.
-- Cache permissions and cache freshness.
-- Tool version and data-source compatibility.
-
-Do not silently treat a failed scan as a successful clean scan. Distinguish scanner errors from a completed scan with no findings.
-
-### Too many findings
-
-- Remove unused dependencies.
-- Prioritize production and reachable components.
-- Use supported reachability analysis where available.
-- Deduplicate findings by component and advisory.
-- Establish documented severity thresholds.
-- Assign clear ownership and review exceptions regularly.
-
-## 14. Practical labs
-
-Complete these labs in a test repository. Do not introduce intentionally vulnerable packages into production systems.
-
-### Lab 1 — Inspect Node.js dependencies
-
-1. Create or use a small Node.js application.
-2. Review `package.json`.
-3. Generate and commit `package-lock.json`.
-4. Run `npm ls --all`.
-5. Identify direct and transitive dependencies.
-6. Record the package tree.
-
-### Lab 2 — Run npm audit
-
-1. Run `npm audit`.
-2. Review the advisory details.
-3. Identify affected package and version.
-4. Find the dependency that introduced it.
-5. Check whether a fixed version exists.
-6. Apply an update in a branch.
-7. Run tests and audit again.
-
-### Lab 3 — Scan a Python project
-
-1. Create a virtual environment.
-2. Install the project's pinned requirements.
-3. Run `pip-audit`.
-4. Export or record the findings.
-5. Update a vulnerable dependency in a branch.
-6. Run tests and repeat the scan.
-
-### Lab 4 — Generate an SBOM
-
-1. Install Syft.
-2. Generate a CycloneDX SBOM for a test project.
-3. Inspect package names and versions.
-4. Identify direct and transitive components where represented.
-5. Save the SBOM as a build artifact.
-
-### Lab 5 — Scan an SBOM
-
-1. Generate an SBOM with Syft.
-2. Scan it with Grype.
-3. Review vulnerability identifiers and fixed versions.
-4. Compare results with another scanner.
-5. Document differences and limitations.
-
-### Lab 6 — Scan a container image
-
-1. Build a test application image.
-2. Scan it using Trivy.
-3. Review OS package and application dependency findings.
-4. Rebuild from an updated base image.
-5. Scan again and compare the results.
-
-### Lab 7 — Add SCA to GitHub Actions
-
-1. Create a dependency-audit workflow.
-2. Run it on pull requests.
-3. Configure a severity threshold.
-4. Confirm that a policy violation fails the job.
-5. Retain the scan output as a workflow artifact if required.
-
-### Lab 8 — License inventory
-
-1. Generate a dependency inventory.
-2. Identify the licenses of direct and transitive dependencies.
-3. Flag missing or ambiguous license metadata.
-4. Classify packages according to a sample organizational policy.
-5. Document cases requiring legal review.
-
-### Lab 9 — Create a remediation report
-
-Create a report containing:
-
-- Application and repository.
-- Vulnerable package and version.
-- Advisory identifier.
-- Severity and exposure.
-- Fixed version.
-- Remediation owner.
-- Target date.
-- Validation and closure evidence.
-
-### Lab 10 — Establish a scheduled scan
-
-1. Configure a weekly repository scan.
-2. Store results in a central location.
-3. Notify the owning team about new high-risk findings.
-4. Track remediation status.
-5. Verify that scanner failures are reported separately from clean results.
-
-## 15. Production SCA checklist
-
-### Dependency management
-
-- [ ] Manifests are maintained and reviewed.
-- [ ] Application lockfiles are committed where appropriate.
-- [ ] Direct and transitive dependencies are scanned.
-- [ ] Unused dependencies are removed.
-- [ ] Package sources and registries are controlled.
-- [ ] Dependency updates are tested before release.
-
-### Vulnerability management
-
-- [ ] SCA runs on pull requests or merge requests.
-- [ ] Scheduled scans detect newly disclosed vulnerabilities.
-- [ ] Production exposure and reachability are considered.
-- [ ] Critical and high findings have clear owners.
-- [ ] Remediation SLAs are documented.
-- [ ] Risk exceptions are approved and time-bound.
-- [ ] Scanner failures are not reported as clean results.
-
-### SBOM and licenses
-
-- [ ] SBOMs are generated for release artifacts.
-- [ ] SBOMs are associated with immutable build identifiers.
-- [ ] SBOMs are retained and accessible to incident responders.
-- [ ] License inventory is maintained.
-- [ ] Ambiguous and restricted licenses receive appropriate review.
-
-### Supply-chain security
-
-- [ ] Registry credentials are stored securely.
-- [ ] Package integrity and provenance are checked where supported.
-- [ ] Build workflows use least-privilege permissions.
-- [ ] CI actions and plugins are reviewed and pinned appropriately.
-- [ ] Dependency changes are reviewed.
-- [ ] Container images are scanned separately.
-
-## 16. Recommended learning sequence
-
-1. Understand direct and transitive dependencies.
-2. Learn manifests and lockfiles for the languages you operate.
-3. Understand CVE, CVSS, CWE, EPSS and CISA KEV.
-4. Practice npm audit and pip-audit.
-5. Learn OSV-Scanner, Trivy and OWASP Dependency-Check.
-6. Generate and inspect SBOMs using Syft.
-7. Scan SBOMs using Grype.
-8. Understand open-source license obligations.
-9. Integrate SCA into GitHub Actions, GitLab CI or Jenkins.
-10. Establish remediation, exception and reporting workflows.
-
-## 17. What you must master
-
-For a DevSecOps or platform engineering role, prioritize these capabilities:
-
-- [ ] Explain SCA and how it differs from SAST, DAST and container scanning.
-- [ ] Identify direct and transitive dependencies.
-- [ ] Read manifests and lockfiles.
-- [ ] Run dependency scans for Node.js, Python and at least one compiled ecosystem.
-- [ ] Interpret CVE and advisory information.
-- [ ] Validate affected versions and fixed versions.
-- [ ] Prioritize findings using severity and real application exposure.
-- [ ] Upgrade dependencies safely and test the application.
-- [ ] Generate and scan an SBOM.
-- [ ] Understand license inventory and escalation.
-- [ ] Integrate SCA into CI/CD.
-- [ ] Configure scheduled scans and remediation reporting.
-- [ ] Secure package registries and build credentials.
-- [ ] Document exceptions and verify remediation.
-
-## 18. Official documentation
-
-- [OWASP Software Component Verification Standard (SCVS)](https://owasp.org/www-project-software-component-verification-standard/)
-- [OWASP Dependency-Check](https://owasp.org/www-project-dependency-check/)
-- [OSV-Scanner](https://google.github.io/osv-scanner/)
-- [Trivy documentation](https://trivy.dev/latest/)
-- [Syft documentation](https://oss.anchore.com/docs/)
-- [Grype documentation](https://oss.anchore.com/docs/)
-- [GitHub Dependabot](https://docs.github.com/en/code-security/dependabot)
-- [GitHub dependency review](https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/about-dependency-review)
-- [Snyk Open Source](https://docs.snyk.io/scan-with-snyk/snyk-open-source)
-- [GitLab dependency scanning](https://docs.gitlab.com/user/application_security/dependency_scanning/)
-- [SPDX](https://spdx.dev/)
-- [CycloneDX](https://cyclonedx.org/)
-- [NIST Secure Software Development Framework (SSDF)](https://csrc.nist.gov/Projects/ssdf)
+</details>
 
 ---
 
-**Operational principle:** Scan dependencies continuously, understand what is actually shipped, prioritize findings using application context, and retain an auditable record of remediation and release components.
+# Level 4: Advanced
+
+## 11. Prioritising with context
+
+Thousands of findings are normal. Fixing by "highest CVSS first" wastes time.
+
+```text
+  Likelihood of attack                       Impact if it happens
+  ├── in KEV (known exploited)?              ├── internet-facing?
+  ├── high EPSS?                             ├── handles sensitive data?
+  ├── exploit code public?                   ├── runs with high privileges?
+  └── reachable from untrusted input?        └── how many systems use it?
+```
+
+| Signal | What it tells you | Source |
+|---|---|---|
+| **CVSS** | how bad the flaw can be in general | advisories, NVD |
+| **EPSS** | probability of exploitation in the next 30 days | FIRST.org |
+| **KEV** | confirmed exploited in the wild | CISA |
+| **Fix available** | can you act today | advisory |
+| **Reachability** | does your code call the vulnerable part | call-graph tools, `govulncheck`, commercial tools |
+| **Exposure** | internet-facing or internal | your architecture |
+| **Environment** | production, staging, dev tool | your inventory |
+
+### A simple priority table
+
+| Situation | Priority |
+|---|---|
+| In KEV, in production, reachable | **Urgent: act today** |
+| Critical, internet-facing, fix available | Very high: days |
+| High, production, reachable | High: weeks (within your SLA) |
+| High, but dev-only or not reachable | Medium: record the reason |
+| Medium or Low, no fix | Track and watch |
+| End-of-life component (no more fixes ever) | Plan a replacement even without a CVE |
+
+### VEX: say "not affected" in a standard way
+
+A **VEX** statement tells customers and tools that a CVE exists in a component but does **not** affect your product, and why. This removes false alarms.
+
+```json
+{
+  "@context": "https://openvex.dev/ns/v0.2.0",
+  "@id": "https://example.com/vex/2026-001",
+  "author": "Security Team",
+  "timestamp": "2026-12-22T00:00:00Z",
+  "version": 1,
+  "statements": [
+    {
+      "vulnerability": { "name": "CVE-2021-44228" },
+      "products": [{ "@id": "pkg:maven/com.example/app@1.0.0" }],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path"
+    }
+  ]
+}
+```
+
+Statuses include `not_affected`, `affected`, `fixed` and `under_investigation`. Only claim `not_affected` when you have evidence.
+
+## 12. Licence compliance
+
+Open-source code comes with **licences** that set rules. Breaking them can create legal and business risk. (This is general information, not legal advice. Ask a lawyer for decisions.)
+
+| Group | Examples (SPDX IDs) | Typical rule |
+|---|---|---|
+| Permissive | `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `Apache-2.0`, `ISC` | keep the notice, few other duties |
+| Weak copyleft | `LGPL-2.1`, `LGPL-3.0`, `MPL-2.0`, `EPL-2.0` | changes to **that library** must be shared. Your own code can stay private if you link correctly |
+| Strong copyleft | `GPL-2.0`, `GPL-3.0` | software that includes it may need to be released under the same licence |
+| Network copyleft | `AGPL-3.0` | the duty can apply even when users only use your software over a network |
+| Source-available (not open source) | `SSPL`, `BUSL`, some "fair source" licences | use limits, often on offering it as a service |
+| No licence | none stated | all rights reserved. Do not use without permission |
+
+```text
+  Licence policy has three lists:
+  ALLOWED  (for example MIT, Apache-2.0, BSD)
+  REVIEW   (for example LGPL, MPL, unknown) -> ask legal or a named owner
+  BANNED   (for example AGPL in a closed SaaS product, if your company decides so)
+```
+
+```bash
+trivy fs --scanners license .
+npx license-checker --summary
+pip install pip-licenses && pip-licenses --format=markdown
+```
+
+Licence duties usually include **keeping notices**. Generate a third-party notices file from your SBOM at release time. Watch for **dual licensing** and for packages whose metadata does not match their actual licence text.
+
+## 13. Containers and operating system packages
+
+A container image holds **two kinds** of risk.
+
+```text
+  Container image
+  ├── Operating system packages   (openssl, glibc, curl ...)   patched by the OS vendor
+  └── Application dependencies    (npm, pip, Maven ...)        patched by YOU
+```
+
+```bash
+trivy image myapp:1.0
+trivy image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 myapp:1.0
+grype myapp:1.0 --fail-on high
+syft myapp:1.0 -o cyclonedx-json=image.cdx.json
+```
+
+### Reduce image findings
+
+| Action | Effect |
+|---|---|
+| Use a **small base image** (slim, Alpine, distroless) | fewer packages, fewer findings |
+| Use **multi-stage builds** | build tools stay out of the final image |
+| **Pin** base images (by digest for important images) and **rebuild often** | picks up OS fixes |
+| Remove what you do not need (shells, compilers, package managers) | smaller attack surface |
+| Run as a **non-root** user, read-only file system where possible | limits damage if something is exploited |
+| Scan **registry images on a schedule** | old images keep getting new CVEs |
+
+```dockerfile
+FROM python:3.12-slim AS build
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
+
+FROM python:3.12-slim
+COPY --from=build /install /usr/local
+COPY . /app
+WORKDIR /app
+RUN useradd --system app
+USER app
+CMD ["python", "main.py"]
+```
+
+Operating system findings can show "fixed in distro version X" or "will not fix". Many are **not exploitable** in your container. Use `--ignore-unfixed` and VEX to cut noise, and rebuild images regularly rather than patching inside running containers.
+
+## 14. Supply chain attacks and defences
+
+Known-vulnerability scanning does **not** catch a package that is **malicious on purpose**. You need extra layers.
+
+| Attack | How it works |
+|---|---|
+| **Typosquatting** | `reqeusts` instead of `requests` |
+| **Dependency confusion** | your private package name also exists publicly. The build installs the public (attacker) one |
+| **Account takeover** | a maintainer's account is phished and a bad release is published |
+| **Malicious maintainer or contributor** | trust is built slowly, then abused (the `xz` case) |
+| **Install scripts** | code runs automatically when the package is installed |
+| **Compromised CI or build tool** | a pipeline action or plugin steals secrets |
+| **Abandoned package takeover** | an expired domain or deleted account is re-registered by an attacker |
+
+### Defences
+
+```text
+  BEFORE adding a package      WHILE building                 AFTER release
+  - is it popular, maintained? - lockfiles + exact installs   - SBOM + continuous scanning
+  - do I really need it?       - private registry for internal- provenance / attestations
+  - check name spelling          names, scoped names          - monitor for new advisories
+  - check licence and repo     - disable install scripts      - fast patch path
+                               - delay brand-new releases
+                               - pin CI actions by SHA
+```
+
+| Defence | How |
+|---|---|
+| Exact, reproducible installs | `npm ci`, pinned and hashed Python requirements |
+| Hash checking (Python) | `pip-compile --generate-hashes`, then `pip install --require-hashes -r requirements.txt` |
+| Turn off install scripts where you can | `npm ci --ignore-scripts` (and run only the build steps you need) |
+| Stop dependency confusion | use your own registry as the **only** source for internal names, use scoped names (`@mycompany/x`), reserve your names publicly |
+| Delay new releases | Renovate `minimumReleaseAge` and similar settings |
+| Prefer packages with **provenance** | `npm audit signatures` checks registry signatures and provenance for installed packages |
+| Check project health | OpenSSF **Scorecard**, maintainers, release history, open issues |
+| Pin build tools | GitHub Actions by commit SHA, container images by digest |
+| Least privilege in CI | read-only tokens, short-lived cloud credentials, no secrets for pull requests from forks |
+| Watch for malicious packages | tools that analyse package behaviour (several vendors and open-source projects) and package-registry malware reports |
+| Lock down publishing (if you publish) | MFA, **trusted publishing** (OIDC) instead of long-lived tokens, provenance attestations |
+
+```bash
+npm ci --ignore-scripts
+npm audit signatures
+pip install pip-tools
+pip-compile --generate-hashes requirements.in -o requirements.txt
+pip install --require-hashes -r requirements.txt
+```
+
+**Before you add a new dependency, ask:** Do I really need it? Who maintains it? Is it active? Is the name exactly right? Is the licence allowed? How many extra packages will it bring?
+
+### Level 4 practice
+
+1. Why is a CVSS 9.8 not always your top priority?
+2. Which licence group needs the most care in a closed-source network service?
+3. Give two ways to cut noise in container scan results.
+4. What attack does a private registry with scoped names help stop?
+
+<details>
+<summary>Show answers</summary>
+
+1. CVSS measures general severity, not your exposure. If the vulnerable code is unreachable or the system is internal and isolated, a lower-scored but exploited flaw in an exposed system may matter more.
+2. Network copyleft, such as AGPL-3.0, and also strong copyleft such as GPL.
+3. Use smaller base images, and use `--ignore-unfixed` or VEX statements for findings that do not apply. (Rebuilding often is another.)
+4. Dependency confusion.
+
+</details>
+
+---
+
+# Level 5: Expert
+
+## 15. Running a programme
+
+Tools find problems. A **programme** makes them get fixed.
+
+```text
+  Inventory --> Scan --> Triage --> Assign owner --> Fix or mitigate --> Verify --> Report --> (repeat)
+     |                                                   |
+     +-- all repos, images, services          exceptions only with owner, reason, expiry date
+```
+
+### Policy (example values. Set your own with your leadership)
+
+| Finding | Target to fix |
+|---|---|
+| Critical and known exploited | within days, with an emergency path |
+| High | about 30 days |
+| Medium | about 90 days |
+| Low | next normal maintenance |
+
+### Roles
+
+| Role | Job |
+|---|---|
+| Developers | own and fix dependencies in their code |
+| Security team | tools, policy, advice, help with hard cases |
+| Platform team | base images, build pipelines, templates |
+| Product owner | makes time for upgrades |
+| Legal | licence policy |
+
+### Exceptions
+
+Every exception needs: **what, why, who owns it, what controls reduce risk, and an expiry date**. An exception with no end date becomes permanent.
+
+### Measure
+
+| Metric | Why |
+|---|---|
+| Coverage: % of repos and images scanned | you cannot fix what you do not see |
+| Mean time to remediate by severity | shows if the process works |
+| Age of oldest open Critical and High | finds neglected systems |
+| % fixed within target | tracks the policy |
+| Number and age of exceptions | keeps them honest |
+| Dependency freshness (how far behind) | a leading indicator |
+| New findings per week | sets the workload |
+
+### Reduce the total workload
+
+- **Fewer dependencies** means fewer findings. Remove unused ones regularly.
+- Use **shared base images** and **shared templates** so one fix updates many services.
+- **Update often in small steps.** A team that updates weekly has easy updates. A team that updates yearly has painful ones.
+- Make the **safe path the easy path**: pre-approved libraries, ready pipeline templates, automatic update PRs.
+
+## 16. Reachability, VEX and attestations
+
+### Reachability
+
+```text
+  Your code ──calls──> libraryA ──calls──> libraryB.vulnerable_function()   REACHABLE: fix soon
+  Your code ──calls──> libraryA            (never reaches libraryB's bad function)  NOT REACHABLE: lower priority
+```
+
+| Approach | Notes |
+|---|---|
+| Language-native | `govulncheck` reports only vulnerabilities whose functions your Go code can call |
+| Static call-graph analysis | commercial tools and some open-source tools for several languages |
+| Runtime evidence | agents record which code actually loads and runs |
+| Manual review | for the important few |
+
+Reachability is helpful but **not proof of safety**. Code paths change, reflection can hide calls, and a library may become reachable after a refactor. Keep the finding visible and re-check. Treat "not reachable" as a **reason to lower urgency**, not to forget.
+
+### Provenance and attestations
+
+An **attestation** is a signed statement about how software was built or what it contains.
+
+```text
+  Source repo --> trusted build --> artifact + SIGNED provenance ("built from commit X by pipeline Y")
+                                          |
+                                  consumers verify before deploying
+```
+
+| Idea | Meaning |
+|---|---|
+| **SLSA** | a framework of levels for build integrity |
+| **Sigstore / cosign** | tools to sign and verify artifacts and attestations, often using short-lived identity-based certificates |
+| **in-toto** | a standard format for supply chain attestations |
+| **Trusted publishing** | package registries accept uploads from a verified CI identity, so no long-lived token exists to steal |
+| **Admission policy** | the cluster only runs images that are signed and attested |
+
+```bash
+cosign sign myregistry.example.com/myapp@sha256:EXAMPLEDIGEST
+cosign attest --predicate sbom.cdx.json --type cyclonedx myregistry.example.com/myapp@sha256:EXAMPLEDIGEST
+cosign verify-attestation --type cyclonedx \
+  --certificate-identity-regexp 'https://github.com/my-org/.*' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  myregistry.example.com/myapp@sha256:EXAMPLEDIGEST
+```
+
+Replace the example digest and identity with your own values. Options differ between cosign versions, so check `cosign --help`.
+
+### Rules and standards pushing this area
+
+Many customers, regulators and standards now expect an SBOM and a documented vulnerability process. Examples include US federal software guidance, the EU Cyber Resilience Act, and security frameworks such as NIST's secure software guidance, SOC 2 and ISO 27001. Check the current texts and dates that apply to you.
+
+## 17. Tool landscape
+
+| Kind | Open-source examples | Commercial examples |
+|---|---|---|
+| Native language audits | `npm audit`, `pip-audit`, `cargo audit`, `govulncheck`, `bundler-audit`, `composer audit` | built into most platforms |
+| General scanners | OSV-Scanner, Trivy, Grype, OWASP Dependency-Check | platform suites |
+| SBOM generation | Syft, `cdxgen`, Trivy, CycloneDX plugins | included in many suites |
+| SBOM management | OWASP Dependency-Track | many commercial platforms |
+| Update bots | Renovate, Dependabot | included in hosting platforms |
+| Platform-built-in | GitHub dependency graph, Dependabot alerts, dependency review | GitHub Advanced Security, GitLab Ultimate |
+| Full SCA platforms | | Snyk, Mend, Sonatype, Black Duck, Endor Labs, Checkmarx and others |
+| Malicious package detection | OpenSSF malicious-packages data, registry reports | Socket and other vendors |
+| Posture | OpenSSF Scorecard | platform dashboards |
+
+### How to choose
+
+1. List **languages, package managers and where code lives** (repos, images, artifacts).
+2. Try two or three tools on the **same real project** and compare: findings, false positives, speed, fix advice.
+3. Check **CI fit**, pull request comments, reports, and API access.
+4. Check whether it supports **reachability**, **VEX**, **SBOM import and export**, and **licence policy**.
+5. Think about **cost, support, and who will run it**.
+
+No tool finds everything. Different tools use different databases, so using two (for example a language-native one plus OSV-Scanner or Trivy) can find different issues. Always check each tool's current features and pricing.
+
+## 18. Incident playbook: a new critical vulnerability
+
+A Log4Shell-style event: a critical flaw in a very common library is announced.
+
+```text
+  HOUR 0         HOURS 1-4          DAY 1-2             DAYS 2-7               AFTER
+  Confirm   -->  Find where you  --> Mitigate      -->  Patch and verify  -->  Review and
+  the facts      use it              (WAF, config)       everywhere              improve
+```
+
+| Step | Actions |
+|---|---|
+| 1. Confirm | read the vendor advisory, affected versions, whether exploitation is happening (KEV, vendor notes) |
+| 2. Find exposure | search **SBOMs**, lockfiles, images, running containers. Include vendor products and internal tools |
+| 3. Rank | internet-facing and exploited first |
+| 4. Mitigate | vendor workaround, WAF rule, disable the feature, block outbound traffic, isolate |
+| 5. Patch | upgrade to the fixed version, rebuild images, redeploy |
+| 6. Verify | re-scan, check running versions, test |
+| 7. Look for compromise | review logs for exploitation attempts since the announcement (and before), rotate secrets if needed |
+| 8. Communicate | status updates to leaders, customers if affected |
+| 9. Learn | how long did it take to find all uses? Fix the gaps (SBOM coverage, ownership list) |
+
+```bash
+# Where do we use a package? Search a folder of SBOMs
+grep -rl "pkg:maven/org.apache.logging.log4j/log4j-core" sboms/
+
+# Or ask a lockfile
+npm ls log4js
+pip show urllib3
+```
+
+The time it takes to answer **"where do we use X?"** is the best test of your programme. If it takes weeks, invest in SBOMs and an inventory.
+
+## 19. Build your own mini scanner
+
+Building one teaches how scanners work. This one reads a pinned `requirements.txt` and asks the free **OSV** service about each package.
+
+```python
+import json
+import re
+import sys
+import urllib.request
+
+OSV_URL = "https://api.osv.dev/v1/query"
+PINNED = re.compile(r"^([A-Za-z0-9_.-]+)==([A-Za-z0-9_.+!-]+)$")
+
+
+def parse_requirements(path):
+    """Return (name, version) pairs for lines like  name==1.2.3"""
+    packages = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.split("#", 1)[0].strip()
+            match = PINNED.match(line)
+            if match:
+                packages.append((match.group(1), match.group(2)))
+    return packages
+
+
+def query_osv(name, version, ecosystem="PyPI"):
+    body = json.dumps({
+        "package": {"name": name, "ecosystem": ecosystem},
+        "version": version,
+    }).encode("utf-8")
+    request = urllib.request.Request(
+        OSV_URL, data=body, headers={"Content-Type": "application/json"}
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return json.load(response).get("vulns", [])
+
+
+def main(path):
+    found = 0
+    for name, version in parse_requirements(path):
+        for vuln in query_osv(name, version):
+            found += 1
+            print(f"{name} {version}: {vuln['id']} - {vuln.get('summary', 'no summary')}")
+    print(f"{found} finding(s)")
+    return 1 if found else 0     # non-zero exit fails a CI step
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1]))
+```
+
+Try it:
+
+```bash
+printf 'requests==2.19.1\nflask==3.0.3\n' > requirements.txt
+python mini_scan.py requirements.txt
+```
+
+What it **does not** do (and what real tools add): transitive dependencies, other file types, version-range logic done locally, batching many queries, caching, severity and fix versions, licence checks, retries, and reachability. It is for learning, so use a maintained tool for real work.
+
+## 20. Labs and projects
+
+| Level | Project | Skills |
+|---|---|---|
+| 1 | Scan a small Node or Python project with `npm audit` or `pip-audit` and explain each finding | basics |
+| 2 | Scan the same project with OSV-Scanner and Trivy and compare results | tools |
+| 2 | Find the dependency path to a vulnerable transitive package | reading results |
+| 3 | Upgrade or override to fix three findings and re-scan | fixing |
+| 3 | Add Dependabot or Renovate and review the first pull requests | automation |
+| 3 | Add a CI job that fails on new High findings | pipelines |
+| 4 | Generate a CycloneDX SBOM and scan it with Grype | SBOM |
+| 4 | Build a licence policy and check a project against it | compliance |
+| 4 | Scan a container image, then shrink it and compare | containers |
+| 5 | Load SBOMs into Dependency-Track and answer "who uses package X?" | programme |
+| 5 | Write a VEX statement for a finding that does not apply | VEX |
+| 5 | Sign an image and an SBOM with cosign and verify them | attestations |
+| 5 | Extend the mini scanner to read `package-lock.json` | engineering |
+
+### Lab: find, fix, verify (Node)
+
+```bash
+mkdir sca-lab && cd sca-lab
+npm init -y
+npm install lodash@4.17.15            # an old version with public advisories
+npm audit                              # see findings
+npm audit --json | head -n 40
+npm install lodash@latest              # upgrade
+npm audit                              # verify the finding is gone
+git init && git add . && git commit -m "Fix vulnerable lodash"
+```
+
+### Lab: find, fix, verify (Python)
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install pip-audit
+printf 'requests==2.19.1\n' > requirements.txt
+pip-audit -r requirements.txt          # see findings
+printf 'requests>=2.32.0\n' > requirements.txt
+pip install -r requirements.txt
+pip freeze > requirements.lock.txt
+pip-audit -r requirements.lock.txt     # verify
+```
+
+Remove the lab folders when you finish.
+
+---
+
+# Common mistakes
+
+| Mistake | Better way |
+|---|---|
+| scanning only once before release | scan on every change **and** on a schedule |
+| no lockfile or unpinned versions | commit lockfiles, install with `npm ci` and pinned requirements |
+| fixing by CVSS alone | add KEV, EPSS, reachability and exposure |
+| blocking the build on the whole backlog | block **new** Critical/High first |
+| ignoring transitive dependencies | scan the full tree and fix through the parent |
+| auto-merging every update without tests | good tests, grouped updates, careful auto-merge rules |
+| treating "no fix available" as "ignore" | mitigate, replace, or track with an owner and review date |
+| exceptions with no expiry | owner, reason and end date for every exception |
+| trusting a scanner completely | two tools, plus supply chain controls and reviews |
+| no inventory of where code runs | SBOMs and a service catalogue so you can answer "who uses X?" |
+| not pinning CI actions and images | pin by SHA or digest |
+| scanning images but never rebuilding them | rebuild and redeploy on a schedule |
+| scanning dev dependencies only (or production only) | scan both, prioritise production |
+| leaving old unused dependencies | remove what you do not need |
+
+# Test yourself
+
+1. What is the difference between a manifest and a lockfile?
+2. Give three things that make a vulnerability more urgent than its CVSS score suggests.
+3. Why should a pipeline run on a schedule as well as on pull requests?
+4. What does an SBOM help you answer during an incident?
+5. What is dependency confusion, and how do you prevent it?
+6. What does VEX say?
+7. Name two ways to reduce vulnerabilities in a container image.
+8. Why is "not reachable" a reason to lower urgency but not to close the finding?
+
+<details>
+<summary>Show answers</summary>
+
+1. A manifest lists what you want, often as ranges. A lockfile records the exact versions installed.
+2. It is in the KEV list, it has a high EPSS score, the system is internet-facing, the vulnerable code is reachable, or it handles sensitive data.
+3. New advisories are published for old code every day, so a clean scan can turn dirty without any code change.
+4. Where a given component and version is used, so you can find and fix every affected product quickly.
+5. A build installs a public package with the same name as your internal one. Prevent it with a private registry as the only source for internal names, scoped names, and reserving names publicly.
+6. Whether a product is affected by a specific vulnerability, with a reason when it is not affected.
+7. Use a smaller base image, use multi-stage builds, rebuild often, and remove unneeded tools.
+8. Code paths and configuration change, and analysis can miss calls, so the finding should stay recorded and be re-checked.
+
+</details>
+
+---
+
+# Quick reference (cheat sheet)
+
+## Commands by ecosystem
+
+| Ecosystem | Scan | Fix |
+|---|---|---|
+| npm | `npm audit --omit=dev --audit-level=high` | `npm audit fix`, `overrides`, `npm update pkg` |
+| Python | `pip-audit -r requirements.txt` | upgrade pin, `-c constraints.txt` |
+| Go | `govulncheck ./...` | `go get pkg@fixed && go mod tidy` |
+| Rust | `cargo audit` | `cargo update -p pkg` |
+| Ruby | `bundle audit check --update` | `bundle update gem` |
+| PHP | `composer audit` | `composer update vendor/pkg` |
+| .NET | `dotnet list package --vulnerable --include-transitive` | update `PackageReference` |
+| Java | `mvn org.owasp:dependency-check-maven:check` | `dependencyManagement`, upgrade |
+| Any | `osv-scanner scan source -r .`, `trivy fs .`, `grype dir:.` | by ecosystem |
+| Image | `trivy image IMG`, `grype IMG` | new base, rebuild |
+
+## Useful options
+
+| Goal | Trivy | Grype |
+|---|---|---|
+| fail on severity | `--severity HIGH,CRITICAL --exit-code 1` | `--fail-on high` |
+| hide unfixed | `--ignore-unfixed` | `--only-fixed` |
+| licences | `--scanners license` | not its job |
+| SBOM output | `--format cyclonedx` | scan with `sbom:file` |
+| JSON output | `--format json` | `-o json` |
+
+## Decision flow
+
+```text
+  Finding -> in production? -> exploited (KEV)? -> reachable/exposed? -> fix available?
+                no -> lower        yes -> urgent       no -> lower         yes -> upgrade
+                                                                           no  -> mitigate, replace, track
+```
+
+## Safe install habits
+
+```bash
+npm ci --ignore-scripts
+pip install --require-hashes -r requirements.txt
+cargo build --locked
+bundle install --frozen
+```
+
+# Glossary
+
+| Word | Meaning |
+|---|---|
+| Advisory | a published description of a vulnerability and its fixes |
+| Attestation | a signed statement about software, such as how it was built |
+| CPE | an older naming scheme for products. Matching by CPE can cause false positives |
+| CVE | an ID for a public vulnerability |
+| CVSS | severity score from 0 to 10 |
+| CWE | a category of software weakness |
+| EPSS | probability that a vulnerability will be exploited soon |
+| KEV | CISA's list of known exploited vulnerabilities |
+| Lockfile | file recording exact installed versions |
+| OSV | open vulnerability database and format |
+| Provenance | proof of where and how software was built |
+| PURL | standard package name format |
+| Reachability | whether your code can reach the vulnerable function |
+| SBOM | list of components in software |
+| SCA | software composition analysis |
+| SLSA | framework of build security levels |
+| Transitive dependency | a dependency of a dependency |
+| VEX | statement of whether a product is affected by a CVE |
+
+# Next steps
+
+- Vulnerability data: [OSV](https://osv.dev/), [GitHub Advisory Database](https://github.com/advisories), [CISA KEV catalogue](https://www.cisa.gov/known-exploited-vulnerabilities-catalog), [EPSS at FIRST](https://www.first.org/epss/)
+- Standards: [CycloneDX](https://cyclonedx.org/), [SPDX](https://spdx.dev/), [OpenVEX](https://openvex.dev/), [SLSA](https://slsa.dev/), [OpenSSF Scorecard](https://scorecard.dev/)
+- Tools: [OSV-Scanner](https://google.github.io/osv-scanner/), [Trivy](https://trivy.dev/), [Grype and Syft](https://github.com/anchore/grype), [Dependency-Track](https://dependencytrack.org/), [Renovate](https://docs.renovatebot.com/)
+- Guidance: the OWASP Dependency-Check project and the OWASP Software Component Verification Standard (SCVS)
+
+Start small: scan one project this week, fix the top three findings, and turn on automatic update pull requests.

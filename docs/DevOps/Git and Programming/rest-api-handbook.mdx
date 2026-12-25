@@ -1,0 +1,432 @@
+---
+title: "REST APIs Handbook"
+description: "Learn HTTP, REST design, building, securing, testing and running APIs."
+---
+
+# REST APIs: Learning Guide and Handbook
+
+## Contents
+
+1. [Beginner](#level-1-beginner): APIs, HTTP, methods, status codes
+2. [Design](#level-2-design): resources, URLs, pagination, errors
+3. [Build](#level-3-build-an-api): a working server
+4. [Security](#level-4-security)
+5. [Expert](#level-5-expert): caching, idempotency, versioning, operations
+6. [Handbook](#level-6-handbook): testing, checklist, cheat sheet
+
+---
+
+# Level 1: Beginner
+
+## 1.1 What is an API?
+
+An **API** lets programs talk to each other. A **web API** does it over HTTP. Think of a waiter: you order (request), the kitchen prepares it (server), and the waiter returns the food (response).
+
+```mermaid
+sequenceDiagram
+    participant C as Client (app or browser)
+    participant S as API server
+    participant D as Database
+    C->>S: GET /books/1
+    S->>D: find book 1
+    D-->>S: record
+    S-->>C: 200 OK with JSON
+```
+
+## 1.2 What is REST?
+
+**REST** (Representational State Transfer) is an architectural style with these constraints:
+
+| Constraint | Meaning |
+| --- | --- |
+| Client and server | Concerns are separated |
+| Stateless | Each request carries what the server needs to handle it |
+| Cacheable | Responses say whether they can be reused |
+| Uniform interface | Resources have identifiers and are handled in a standard way |
+| Layered system | Proxies and gateways can sit in between |
+| Code on demand | Optional: the server may send code |
+
+## 1.3 Anatomy of a request and response
+
+```text
+https://api.example.com/v1/books/42?fields=title
+└scheme└──── host ────┘└─ path ──┘└─ query ──┘
+```
+
+```http
+POST /v1/books HTTP/1.1
+Host: api.example.com
+Content-Type: application/json
+Authorization: Bearer YOUR_TOKEN
+
+{"title": "Dune"}
+```
+
+```http
+HTTP/1.1 201 Created
+Content-Type: application/json
+Location: /v1/books/43
+
+{"id": 43, "title": "Dune"}
+```
+
+## 1.4 Methods
+
+| Method | Purpose | Safe | Idempotent |
+| --- | --- | --- | --- |
+| GET | Read | Yes | Yes |
+| HEAD | Headers only | Yes | Yes |
+| OPTIONS | Ask what is allowed | Yes | Yes |
+| POST | Create or trigger an action | No | No |
+| PUT | Replace (or create at a known URL) | No | Yes |
+| PATCH | Partial update | No | Not guaranteed |
+| DELETE | Remove | No | Yes |
+
+**Safe** means it is not meant to change data. **Idempotent** means repeating it has the same intended effect as doing it once.
+
+## 1.5 Status codes
+
+| Code | Meaning | Typical use |
+| --- | --- | --- |
+| 200 | OK | Successful read or update |
+| 201 | Created | New resource |
+| 202 | Accepted | Work will finish later |
+| 204 | No Content | Successful delete |
+| 301 / 308 | Permanent redirect | 308 keeps the method |
+| 304 | Not Modified | Cached copy is valid |
+| 400 | Bad Request | Malformed request |
+| 401 | Unauthorized | Not authenticated |
+| 403 | Forbidden | Authenticated but not allowed |
+| 404 | Not Found | No such resource |
+| 405 | Method Not Allowed | Wrong method |
+| 409 | Conflict | Duplicate or state clash |
+| 412 | Precondition Failed | Outdated version |
+| 415 | Unsupported Media Type | Wrong content type |
+| 422 | Unprocessable Content | Validation failed |
+| 429 | Too Many Requests | Rate limited |
+| 500 | Internal Server Error | Unexpected failure |
+| 502 / 503 / 504 | Gateway or availability | Upstream down, overload, timeout |
+
+## 1.6 First calls with curl
+
+JSONPlaceholder is a free practice API. Its writes are simulated.
+
+```bash
+curl https://jsonplaceholder.typicode.com/posts/1
+curl -i https://jsonplaceholder.typicode.com/posts/1    # show headers
+curl -X POST https://jsonplaceholder.typicode.com/posts \
+  -H "Content-Type: application/json" \
+  -d '{"title":"Hello","body":"World","userId":1}'
+```
+
+---
+
+# Level 2: Design
+
+## 2.1 Resources and URLs
+
+Use **nouns** for resources and let the method express the action.
+
+| Avoid | Prefer |
+| --- | --- |
+| `GET /getBooks` | `GET /books` |
+| `POST /createBook` | `POST /books` |
+| `POST /books/1/delete` | `DELETE /books/1` |
+
+- Use plural names and lowercase with hyphens.
+- Keep nesting shallow: `/authors/7/books`.
+- Actions that do not fit can be modelled as resources: `POST /orders/9/cancellations`.
+
+```mermaid
+flowchart TD
+    A["/authors"] --> B["/authors/{id}"]
+    B --> C["/authors/{id}/books"]
+    D["/books"] --> E["/books/{id}"]
+```
+
+## 2.2 Filtering, sorting and pagination
+
+```text
+GET /books?author=herbert&sort=-year&limit=20&cursor=eyJpZCI6NDJ9
+```
+
+| Pagination | Pros | Cons |
+| --- | --- | --- |
+| Offset (`?page=3&limit=20`) | Simple, can jump pages | Slow when deep; items can shift |
+| Cursor (`?cursor=abc`) | Stable and fast with an index | No random page jumps |
+
+```json
+{
+  "data": [{ "id": 43, "title": "Dune" }],
+  "next_cursor": "eyJpZCI6NDN9",
+  "has_more": true
+}
+```
+
+Always set a maximum `limit`.
+
+## 2.3 Consistent errors
+
+**Problem Details** (RFC 9457) is a standard error format, sent as `application/problem+json`.
+
+```json
+{
+  "type": "https://api.example.com/problems/validation",
+  "title": "Validation failed",
+  "status": 422,
+  "detail": "Title is required.",
+  "instance": "/v1/books"
+}
+```
+
+---
+
+# Level 3: Build an API
+
+## 3.1 Express server (Node.js)
+
+```bash
+mkdir books-api && cd books-api
+npm init -y
+npm install express
+```
+
+Save as `server.mjs`:
+
+```javascript
+import express from "express";
+
+const app = express();
+app.use(express.json({ limit: "100kb" }));
+
+let nextId = 2;
+const books = new Map([[1, { id: 1, title: "Emma" }]]);
+
+const problem = (res, status, title) =>
+  res.status(status).type("application/problem+json").json({ title, status });
+
+const validTitle = (t) => typeof t === "string" && t.trim().length > 0;
+
+app.get("/books", (req, res) => res.json({ data: [...books.values()] }));
+
+app.get("/books/:id", (req, res) => {
+  const book = books.get(Number(req.params.id));
+  return book ? res.json(book) : problem(res, 404, "Book not found");
+});
+
+app.post("/books", (req, res) => {
+  const { title } = req.body ?? {};
+  if (!validTitle(title)) return problem(res, 422, "Title is required");
+  const book = { id: nextId++, title: title.trim() };
+  books.set(book.id, book);
+  res.status(201).location(`/books/${book.id}`).json(book);
+});
+
+app.patch("/books/:id", (req, res) => {
+  const book = books.get(Number(req.params.id));
+  if (!book) return problem(res, 404, "Book not found");
+  const { title } = req.body ?? {};
+  if (!validTitle(title)) return problem(res, 422, "Title is required");
+  book.title = title.trim();
+  res.json(book);
+});
+
+app.delete("/books/:id", (req, res) => {
+  if (!books.delete(Number(req.params.id))) return problem(res, 404, "Book not found");
+  res.status(204).end();
+});
+
+app.use((err, req, res, next) => {
+  const status = err.status ?? 500;
+  if (status >= 500) console.error(err);
+  problem(res, status, status >= 500 ? "Server error" : "Bad request");
+});
+
+app.listen(3000, () => console.log("http://localhost:3000"));
+```
+
+```bash
+node server.mjs
+curl -i -X POST localhost:3000/books -H "Content-Type: application/json" -d '{"title":"Dune"}'
+```
+
+This stores data in memory, so it resets on restart.
+
+## 3.2 Layers for a real project
+
+```mermaid
+flowchart LR
+    R[Route] --> V[Validation] --> S[Service: business rules] --> P[Repository] --> D[(Database)]
+```
+
+Use parameterised queries, never string-built SQL.
+
+---
+
+# Level 4: Security
+
+## 4.1 Authentication and authorisation
+
+**Authentication** asks who you are. **Authorisation** asks what you may do.
+
+| Method | Good for | Note |
+| --- | --- | --- |
+| API key | Identifying a calling application | Rotate and restrict it |
+| Session cookie | Browser apps | Add `HttpOnly`, `Secure`, `SameSite` and CSRF protection |
+| Bearer token (often JWT) | APIs and services | Keep it short-lived |
+| OAuth 2.0 | Delegated access | Use authorization code with PKCE for user sign-in |
+| OpenID Connect | Login identity on top of OAuth | Provides an ID token |
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant A as App
+    participant Z as Auth server
+    participant API
+    U->>A: Sign in
+    A->>Z: redirect with code challenge
+    U->>Z: log in and consent
+    Z-->>A: authorization code
+    A->>Z: code and code verifier
+    Z-->>A: access token
+    A->>API: request with token
+```
+
+## 4.2 Protect your API
+
+- Use HTTPS everywhere.
+- **Check ownership on every object.** Changing `/orders/1` to `/orders/2` must not expose another user's data.
+- Allow only known input fields.
+- Rate limit and cap payload sizes.
+- Verify JWT signature, algorithm, issuer, audience and expiry.
+- Keep secrets and tokens out of URLs and logs.
+- Validate any URL your server is asked to fetch (SSRF).
+- **CORS** controls which web pages can read responses in browsers. It is not authentication.
+- Review the OWASP API Security Top 10.
+
+---
+
+# Level 5: Expert
+
+## 5.1 Caching and concurrency
+
+```http
+HTTP/1.1 200 OK
+Cache-Control: private, max-age=60
+ETag: "v7"
+```
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as Server
+    C->>S: GET with If-None-Match v7
+    S-->>C: 304 Not Modified
+    C->>S: PUT with If-Match v7
+    S-->>C: 412 if someone changed it first
+```
+
+## 5.2 Idempotency and retries
+
+A network failure can hide a successful POST. For payments and orders, accept an `Idempotency-Key` header: store the key with the result and return that result for repeats. It is a widely used convention.
+
+Clients should set timeouts and retry only when safe, using **exponential backoff with random jitter**, and respect `Retry-After`.
+
+## 5.3 Long-running work
+
+```http
+HTTP/1.1 202 Accepted
+Location: /jobs/abc123
+```
+
+The client polls the job, or the server calls a **webhook**. Sign webhooks and expect duplicates.
+
+## 5.4 Versioning
+
+| Style | Example |
+| --- | --- |
+| Path | `/v1/books` |
+| Header | `Accept: application/vnd.example.v2+json` |
+
+Adding optional fields is usually safe. Removing or renaming fields, or changing types, breaks clients. Announce retirement with documentation and the `Deprecation` and `Sunset` headers.
+
+## 5.5 Document with OpenAPI
+
+```yaml
+openapi: 3.1.0
+info:
+  title: Books API
+  version: 1.0.0
+paths:
+  /books/{id}:
+    get:
+      summary: Get a book
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: The book }
+        "404": { description: Not found }
+```
+
+## 5.6 Operations
+
+```mermaid
+flowchart LR
+    C[Clients] --> G[API gateway] --> L[Load balancer] --> A[App instances] --> Q[(Cache and database)]
+```
+
+Watch latency percentiles, traffic, error rate and saturation. Use structured logs with a request ID, tracing, and health checks.
+
+## 5.7 REST and alternatives
+
+| Style | Strength | Consider when |
+| --- | --- | --- |
+| REST | Simple, cacheable, widely supported | Public and general APIs |
+| GraphQL | Client chooses fields | Many different screens |
+| gRPC | Fast, typed contracts, streaming | Service-to-service |
+| WebSocket | Two-way live connection | Chat, live updates |
+
+**HATEOAS**, where responses include links to next actions, is part of the strict REST uniform interface. Many practical "REST APIs" leave it out.
+
+---
+
+# Level 6: Handbook
+
+## 6.1 Testing
+
+| Level | Checks |
+| --- | --- |
+| Unit | Business rules |
+| Integration | Routes with a real database |
+| Contract | Responses match the OpenAPI description |
+| Load | Behaviour under traffic |
+| Security | Access control and bad input |
+
+Test failures as well as success: missing token, another user's ID, bad JSON, huge body.
+
+## 6.2 Release checklist
+
+- [ ] Correct methods and status codes
+- [ ] Input validation and consistent errors
+- [ ] Authentication and per-object authorisation
+- [ ] Pagination and rate limits
+- [ ] Timeouts, logs and monitoring
+- [ ] Up-to-date OpenAPI document
+
+## 6.3 Cheat sheet
+
+| Action | Request | Success |
+| --- | --- | --- |
+| List | `GET /books` | 200 |
+| Read | `GET /books/1` | 200 |
+| Create | `POST /books` | 201 |
+| Replace | `PUT /books/1` | 200 or 204 |
+| Update | `PATCH /books/1` | 200 or 204 |
+| Delete | `DELETE /books/1` | 204 |
+
+## 6.4 Final challenge
+
+Extend the books API with a database, validation, cursor pagination, authentication, tests and an OpenAPI document.

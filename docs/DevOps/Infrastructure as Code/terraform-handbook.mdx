@@ -1,0 +1,759 @@
+---
+title: "Terraform: The Complete Learning Guide and Handbook"
+description: "Infrastructure as code from the first resource to modules, state, testing and production pipelines."
+---
+
+# Terraform: The Complete Learning Guide and Handbook
+
+> Written for Terraform **1.x** (1.16 was released in August 2026). Newer features list the version they need. Cloud examples can cost money, so destroy test resources.
+
+## Contents
+
+| Part | Topics |
+| --- | --- |
+| [1. Foundations](#part-1-foundations) | Concepts, installation, workflow, first lab |
+| [2. Language](#part-2-the-language) | Blocks, types, variables, expressions, functions |
+| [3. Resources](#part-3-resources-and-providers) | Providers, dependencies, repetition, lifecycle |
+| [4. State](#part-4-state) | Backends, locking, workspaces |
+| [5. Modules](#part-5-modules) | Reuse, versions, project layout |
+| [6. Changing safely](#part-6-changing-infrastructure-safely) | Import, move, remove, drift |
+| [7. Quality](#part-7-testing-and-quality) | Validation, tests, scanning |
+| [8. Production](#part-8-production) | Secrets, CI/CD, scale |
+| [9. Handbook](#part-9-handbook) | Troubleshooting, commands, glossary |
+
+---
+
+# Part 1: Foundations
+
+## 1.1 What is Terraform?
+
+Terraform is an **Infrastructure as Code (IaC)** tool. You **declare** the infrastructure you want in HCL (HashiCorp Configuration Language), and Terraform works out how to create, change or delete it.
+
+```mermaid
+flowchart LR
+    C[Configuration .tf] --> T[Terraform core]
+    S[State: what it manages] <--> T
+    T --> P[Provider plugins]
+    P --> A[Cloud and service APIs]
+```
+
+| Declarative (Terraform) | Imperative (scripts) |
+| --- | --- |
+| Describe the end state | Describe each step |
+| Shows a plan first | Changes happen as commands run |
+
+Terraform is distributed under the Business Source License. **OpenTofu** is an open-source fork with a very similar language, though the two have diverged in some features.
+
+## 1.2 Install
+
+Follow developer.hashicorp.com/terraform/install for your system. On macOS:
+
+```bash
+brew tap hashicorp/tap
+brew install hashicorp/tap/terraform
+terraform version
+terraform -install-autocomplete
+```
+
+## 1.3 Core workflow
+
+```mermaid
+flowchart LR
+    W[Write] --> I[init] --> V[validate] --> P[plan] --> R{Review} --> A[apply]
+    A -. when no longer needed .-> D[destroy]
+```
+
+```bash
+terraform init                  # download providers and modules
+terraform fmt -recursive        # format
+terraform validate              # check consistency
+terraform plan -out=tfplan      # preview and save
+terraform apply tfplan          # apply exactly that plan
+terraform destroy               # delete managed resources
+```
+
+A saved plan can contain sensitive values. Protect it and do not commit it.
+
+| Plan symbol | Meaning |
+| --- | --- |
+| `+` | Create |
+| `~` | Update in place |
+| `-` | Destroy |
+| `-/+` | Destroy, then create |
+| `+/-` | Create, then destroy |
+
+## 1.4 First lab (no cloud account)
+
+`main.tf`:
+
+```hcl
+terraform {
+  required_version = ">= 1.6"
+}
+
+variable "name" {
+  type    = string
+  default = "learner"
+}
+
+resource "terraform_data" "greeting" {
+  input = "Hello, ${var.name}"
+}
+
+output "message" {
+  value = terraform_data.greeting.output
+}
+```
+
+```bash
+terraform init
+terraform apply
+terraform apply -var="name=Asha"
+terraform state list
+terraform destroy
+```
+
+## 1.5 First cloud resource
+
+```hcl
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 6.0"
+    }
+  }
+}
+
+provider "aws" {
+  region = "ap-south-1"
+}
+
+resource "aws_s3_bucket" "demo" {
+  bucket_prefix = "tf-demo-"
+
+  tags = {
+    ManagedBy = "Terraform"
+  }
+}
+```
+
+Supply credentials through your cloud CLI, environment or workload identity. **Never** write access keys in `.tf` files.
+
+---
+
+# Part 2: The language
+
+## 2.1 Files and blocks
+
+Terraform reads all `.tf` files in one directory as a single module. A common layout is `versions.tf`, `providers.tf`, `main.tf`, `variables.tf`, `outputs.tf`.
+
+```text
+block_type "label" "label" {
+  argument = expression
+}
+```
+
+| Block | Purpose |
+| --- | --- |
+| `terraform` | Versions and backend |
+| `provider` | Configure a provider |
+| `resource` | Managed object |
+| `data` | Read existing information |
+| `variable` | Input |
+| `output` | Result |
+| `locals` | Named expressions |
+| `module` | Call reusable code |
+
+## 2.2 Types
+
+| Type | Example |
+| --- | --- |
+| `string`, `number`, `bool` | `"a"`, `5`, `true` |
+| `list(string)` | `["a", "b"]` |
+| `set(string)` | Unique, unordered |
+| `map(number)` | `{ a = 1 }` |
+| `object({...})` | Named attributes of given types |
+| `tuple([...])` | Fixed positions |
+
+## 2.3 Variables, locals and outputs
+
+```hcl
+variable "environment" {
+  type        = string
+  description = "Deployment environment"
+  default     = "dev"
+
+  validation {
+    condition     = contains(["dev", "staging", "prod"], var.environment)
+    error_message = "Use dev, staging or prod."
+  }
+}
+
+variable "settings" {
+  type = object({
+    size = number
+    tags = optional(map(string), {})
+  })
+  default = { size = 1 }
+}
+
+locals {
+  prefix = "shop-${var.environment}"
+}
+
+output "prefix" {
+  description = "Name prefix"
+  value       = local.prefix
+}
+```
+
+Ways to set variables, where **later ones win**:
+
+1. `default` in the block
+2. `TF_VAR_name` environment variables
+3. `terraform.tfvars`, then `terraform.tfvars.json`
+4. `*.auto.tfvars` files, in name order
+5. `-var` and `-var-file`, in command-line order
+
+`sensitive = true` hides a value in CLI output, but it can still be stored in state.
+
+## 2.4 Expressions
+
+```hcl
+locals {
+  users = {
+    asha = { admin = true }
+    ravi = { admin = false }
+  }
+
+  replicas = terraform.workspace == "prod" ? 3 : 1
+  admins   = [for name, u in local.users : name if u.admin]
+  upper    = { for name, u in local.users : upper(name) => u.admin }
+
+  banner = <<-EOT
+    %{for name, u in local.users~}
+    user: ${name}
+    %{endfor~}
+  EOT
+}
+
+output "result" {
+  value = [local.replicas, local.admins, local.upper, local.banner]
+}
+```
+
+The splat expression `aws_instance.web[*].id` collects an attribute from instances created with `count`.
+
+## 2.5 Functions
+
+| Group | Examples |
+| --- | --- |
+| Strings | `format`, `join`, `split`, `replace`, `trimspace` |
+| Collections | `length`, `merge`, `lookup`, `flatten`, `distinct`, `toset` |
+| Numbers | `min`, `max`, `ceil` |
+| Encoding | `jsonencode`, `yamldecode`, `base64encode` |
+| Files | `file`, `templatefile`, `fileset` |
+| Network | `cidrsubnet`, `cidrhost` |
+| Safety | `try`, `can`, `coalesce` |
+
+```bash
+terraform console
+# > cidrsubnet("10.0.0.0/16", 8, 1)
+# "10.0.1.0/24"
+```
+
+---
+
+# Part 3: Resources and providers
+
+## 3.1 Providers and the lock file
+
+```hcl
+provider "aws" {
+  region = "ap-south-1"
+}
+
+provider "aws" {
+  alias  = "us"
+  region = "us-east-1"
+}
+
+resource "aws_s3_bucket" "replica" {
+  provider      = aws.us
+  bucket_prefix = "replica-"
+}
+```
+
+Commit `.terraform.lock.hcl` so everyone uses the same provider selections. `terraform init -upgrade` selects newer allowed versions.
+
+| Constraint | Allows |
+| --- | --- |
+| `= 1.2.3` | Exactly that |
+| `>= 1.2` | That or newer |
+| `~> 1.2` | 1.2 up to, not including, 2.0 |
+| `~> 1.2.3` | 1.2.3 up to, not including, 1.3.0 |
+
+## 3.2 Data sources and dependencies
+
+```hcl
+data "aws_caller_identity" "current" {}
+
+resource "aws_s3_bucket" "logs" {
+  bucket = "logs-${data.aws_caller_identity.current.account_id}"
+}
+
+resource "aws_s3_bucket_versioning" "logs" {
+  bucket = aws_s3_bucket.logs.id
+
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+```
+
+Referring to `aws_s3_bucket.logs.id` creates an **implicit dependency**. Use `depends_on` only when a dependency is not visible in the arguments.
+
+```mermaid
+flowchart LR
+    D[caller identity] --> B[bucket] --> V[versioning]
+```
+
+## 3.3 `count` and `for_each`
+
+```hcl
+resource "terraform_data" "by_count" {
+  count = 2
+  input = "server-${count.index}"
+}
+
+resource "terraform_data" "by_key" {
+  for_each = toset(["web", "api"])
+  input    = each.key
+}
+```
+
+Prefer `for_each` for distinct objects. With `count`, removing an item from the middle of a list shifts the indexes and can replace resources. Keys must be known at plan time.
+
+## 3.4 Dynamic blocks
+
+```hcl
+variable "ports" {
+  type    = set(number)
+  default = [80, 443]
+}
+
+resource "aws_security_group" "web" {
+  name_prefix = "web-"
+
+  dynamic "ingress" {
+    for_each = var.ports
+    content {
+      from_port   = ingress.value
+      to_port     = ingress.value
+      protocol    = "tcp"
+      cidr_blocks = ["0.0.0.0/0"]
+    }
+  }
+}
+```
+
+This opens web ports to the internet; restrict sources as your design requires.
+
+## 3.5 Lifecycle
+
+```hcl
+resource "terraform_data" "release" {
+  input            = "v1"
+  triggers_replace = ["build-1"]
+
+  lifecycle {
+    create_before_destroy = true
+    ignore_changes        = [input]
+
+    postcondition {
+      condition     = self.output != ""
+      error_message = "Output must not be empty."
+    }
+  }
+}
+```
+
+| Setting | Effect |
+| --- | --- |
+| `create_before_destroy` | Build the replacement first |
+| `prevent_destroy` | Reject plans that would destroy it, while the block remains |
+| `ignore_changes` | Ignore changes to listed attributes |
+| `replace_triggered_by` | Replace when a referenced resource changes |
+
+## 3.6 Provisioners and actions
+
+Provisioners (`local-exec`, `remote-exec`, `file`) are a **last resort**. Prefer cloud-init, prebuilt images or a configuration tool such as Ansible. Terraform 1.14 added provider-defined **actions** for operations outside create, update and delete.
+
+---
+
+# Part 4: State
+
+## 4.1 What state is
+
+State maps your configuration to real objects. By default it is the local file `terraform.tfstate`.
+
+- It can contain **secrets** in plain text.
+- Never commit it to Git or edit it by hand.
+- Teams need a **remote backend** with locking, encryption, access control and versioning.
+
+## 4.2 Remote state on S3
+
+```hcl
+terraform {
+  required_version = ">= 1.11"
+
+  backend "s3" {
+    bucket       = "example-company-tfstate"
+    key          = "shop/prod/terraform.tfstate"
+    region       = "ap-south-1"
+    encrypt      = true
+    use_lockfile = true
+  }
+}
+```
+
+Create the bucket first and turn on versioning. `use_lockfile` replaces the deprecated DynamoDB locking.
+
+```mermaid
+sequenceDiagram
+    participant U as User A
+    participant B as Backend
+    participant V as User B
+    U->>B: acquire lock
+    V->>B: acquire lock
+    B-->>V: refused
+    U->>B: write state, release lock
+```
+
+```bash
+terraform init -migrate-state        # move existing state
+terraform init -reconfigure          # accept new settings without migrating
+terraform state list
+terraform state show ADDRESS
+terraform state pull > backup.tfstate
+terraform force-unlock LOCK_ID       # only if no run is still active
+```
+
+Other backends include Azure (`azurerm`), Google (`gcs`) and HCP Terraform (the `cloud` block).
+
+## 4.3 Sharing data and workspaces
+
+Read another configuration's outputs with the `terraform_remote_state` data source, but note that it requires access to the whole state. Publishing specific values to a parameter store is often safer.
+
+```bash
+terraform workspace new dev
+terraform workspace select dev
+terraform workspace list
+```
+
+CLI workspaces give separate state for one configuration. For strong isolation of production, use separate directories, backends and cloud accounts.
+
+---
+
+# Part 5: Modules
+
+## 5.1 Create and call a module
+
+Every configuration is a **root module**; anything it calls is a **child module**.
+
+`modules/greeting/main.tf`:
+
+```hcl
+variable "name" {
+  type = string
+}
+
+resource "terraform_data" "this" {
+  input = "Hello, ${var.name}"
+}
+
+output "message" {
+  value = terraform_data.this.output
+}
+```
+
+Root `main.tf`:
+
+```hcl
+module "greeting" {
+  source   = "./modules/greeting"
+  for_each = toset(["asha", "ravi"])
+  name     = each.key
+}
+
+output "messages" {
+  value = { for k, m in module.greeting : k => m.message }
+}
+```
+
+## 5.2 Sources and versions
+
+```hcl
+module "vpc" {
+  source  = "terraform-aws-modules/vpc/aws"
+  version = "~> 6.0"
+
+  name = "main"
+  cidr = "10.0.0.0/16"
+}
+
+module "internal" {
+  source = "git::https://github.com/my-org/modules.git//network?ref=v1.2.0"
+}
+```
+
+These are illustrative; check each module's inputs. Review third-party modules and pin versions.
+
+## 5.3 Design and layout
+
+```text
+infra/
+├── modules/
+│   ├── network/
+│   └── app/
+└── live/
+    ├── dev/
+    │   ├── backend.tf
+    │   └── main.tf
+    └── prod/
+        ├── backend.tf
+        └── main.tf
+```
+
+- Give a module one clear purpose with few, well-described inputs.
+- Configure providers in the root and pass them in.
+- Keep state files small to limit the damage of a mistake.
+
+---
+
+# Part 6: Changing infrastructure safely
+
+## 6.1 Import existing resources
+
+```hcl
+import {
+  to = aws_s3_bucket.legacy
+  id = "my-existing-bucket"
+}
+
+resource "aws_s3_bucket" "legacy" {
+  bucket = "my-existing-bucket"
+}
+```
+
+```bash
+terraform plan -generate-config-out=generated.tf   # when no resource block exists yet
+```
+
+## 6.2 Rename and forget
+
+```hcl
+moved {
+  from = aws_s3_bucket.old_name
+  to   = aws_s3_bucket.new_name
+}
+
+removed {
+  from = aws_s3_bucket.handed_over
+
+  lifecycle {
+    destroy = false
+  }
+}
+```
+
+`moved` prevents a destroy and recreate. This `removed` block stops managing an object without deleting it.
+
+## 6.3 Drift, replace and target
+
+```bash
+terraform plan -refresh-only       # see changes made outside Terraform
+terraform apply -refresh-only      # accept them into state
+terraform plan -replace=ADDRESS    # force replacement
+terraform plan -target=ADDRESS     # exceptional recovery only
+```
+
+---
+
+# Part 7: Testing and quality
+
+## 7.1 Layers
+
+```mermaid
+flowchart LR
+    F[fmt] --> V[validate] --> L[lint and security scan] --> T[terraform test] --> P[plan review]
+```
+
+| Feature | Checks |
+| --- | --- |
+| Variable `validation` | Inputs |
+| `precondition` / `postcondition` | Assumptions and results |
+| `check` block | Health, reported as warnings |
+| `terraform test` | Module behaviour |
+
+```hcl
+check "greeting_present" {
+  assert {
+    condition     = length("hello") > 0
+    error_message = "Greeting is empty."
+  }
+}
+```
+
+## 7.2 Native tests
+
+`tests/greeting.tftest.hcl`, next to the first lab:
+
+```hcl
+run "uses_the_name" {
+  command = apply
+
+  variables {
+    name = "Asha"
+  }
+
+  assert {
+    condition     = output.message == "Hello, Asha"
+    error_message = "Unexpected greeting."
+  }
+}
+```
+
+```bash
+terraform test
+```
+
+Tests with `apply` create real resources for real providers. Mocks (1.7+) can avoid this.
+
+## 7.3 Other tools
+
+`tflint` for linting; Trivy or Checkov for security scanning; Infracost for cost estimates; Sentinel or OPA for policy.
+
+---
+
+# Part 8: Production
+
+## 8.1 Secrets
+
+- Read secrets from a secret manager or let the service generate them.
+- Use short-lived credentials (OIDC) in CI.
+- **Ephemeral** values and resources (1.10+) are not saved to plan or state.
+- **Write-only arguments** (1.11+) send a value to a provider without storing it, where the resource supports them.
+
+```hcl
+variable "api_token" {
+  type      = string
+  sensitive = true
+  ephemeral = true
+  default   = null
+}
+```
+
+## 8.2 CI/CD
+
+```mermaid
+flowchart LR
+    PR[Pull request] --> C[fmt, validate, test] --> P[plan] --> R[Review] --> M[Merge] --> A[Approved apply]
+```
+
+```yaml
+name: Terraform checks
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v3
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false
+      - run: terraform validate
+```
+
+Check the setup action's releases for its newest major version. Planning needs backend and cloud access, so give pull request jobs read-only rights and never expose them to untrusted forks.
+
+## 8.3 Scaling
+
+- Split state by environment, team and lifecycle.
+- Publish versioned modules to a registry.
+- Consider HCP Terraform, Terraform Enterprise or another automation platform; **Stacks** in HCP Terraform coordinate many deployments.
+- Tag resources and schedule drift detection.
+
+---
+
+# Part 9: Handbook
+
+## 9.1 `.gitignore`
+
+```gitignore
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+crash.log
+*.tfvars
+```
+
+Ignore `*.tfvars` if they hold private values. Commit a safe example file and `.terraform.lock.hcl`.
+
+## 9.2 Troubleshooting
+
+| Problem | Check |
+| --- | --- |
+| Provider not found or version conflict | `source`, constraints, `init -upgrade` |
+| State locked | Is another run active? Only then consider `force-unlock` |
+| Unexpected replacement | The plan's "forces replacement" line |
+| Cycle error | Resources referring to each other |
+| `for_each` value unknown | Use keys known before apply |
+| Resource already exists | Import it |
+| Access denied | Identity, role and region |
+| Need more detail | `TF_LOG=DEBUG` (logs may hold secrets) |
+
+## 9.3 Commands
+
+| Command | Purpose |
+| --- | --- |
+| `init` | Prepare |
+| `fmt` / `validate` | Check |
+| `plan` / `apply` / `destroy` | Change |
+| `output` / `show` | Inspect |
+| `state` | Work with state |
+| `import` | Import by command |
+| `providers` | Show requirements |
+| `graph` | Dependency graph |
+| `console` | Try expressions |
+| `test` | Run tests |
+
+## 9.4 Glossary
+
+| Term | Meaning |
+| --- | --- |
+| HCL | Configuration language |
+| Provider | Plugin that talks to an API |
+| Resource | Object Terraform manages |
+| State | Record of managed objects |
+| Backend | Where state lives |
+| Plan | Proposed changes |
+| Drift | Reality differs from state |
+| Idempotent | Applying again changes nothing if nothing differs |
+
+## 9.5 Practice path
+
+1. Run the first lab and read every plan.
+2. Add variables, validation and outputs.
+3. Turn it into a module with `for_each`.
+4. Write a test.
+5. Build a small cloud network and move state to a remote backend.
+6. Import one existing resource.
+7. Add a reviewed CI pipeline.
+
+**References:** developer.hashicorp.com/terraform and registry.terraform.io.

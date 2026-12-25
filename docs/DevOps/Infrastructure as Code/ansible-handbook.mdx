@@ -1,0 +1,957 @@
+---
+title: "Ansible: The Complete Learning Guide and Handbook"
+description: "A detailed path from the first ad hoc command to roles, testing, performance and automation at scale."
+---
+
+# Ansible: The Complete Learning Guide and Handbook
+
+> Checked in December 2026: the **ansible** package 15 uses **ansible-core 2.22**. It needs Python 3.13 to 3.15 on the control node and 3.9 to 3.15 on Linux managed nodes. Older releases support older Python versions.
+
+## Contents
+
+| Part | Topics |
+| --- | --- |
+| [1. Foundations](#part-1-foundations) | Architecture, installation, SSH, configuration |
+| [2. Inventory](#part-2-inventory) | Hosts, groups, variables, patterns, dynamic inventory |
+| [3. Ad hoc commands](#part-3-ad-hoc-commands) | Quick tasks |
+| [4. Playbooks](#part-4-playbooks) | Plays, tasks, modules, handlers, idempotency |
+| [5. Variables and templates](#part-5-variables-and-templates) | Precedence, facts, Jinja, lookups |
+| [6. Flow control](#part-6-flow-control) | Conditions, loops, blocks, tags, errors |
+| [7. Execution](#part-7-controlling-execution) | Privilege, delegation, rolling updates, async |
+| [8. Reuse](#part-8-reuse) | Includes, roles, collections |
+| [9. Secrets](#part-9-secrets-with-vault) | Ansible Vault |
+| [10. Quality](#part-10-testing-and-debugging) | Debugging, linting, Molecule, CI |
+| [11. Expert](#part-11-expert-topics) | Performance, custom plugins, Windows, networks, platforms |
+| [12. Handbook](#part-12-handbook) | Project, troubleshooting, cheat sheet, glossary |
+
+---
+
+# Part 1: Foundations
+
+## 1.1 What is Ansible?
+
+Ansible automates **configuration management**, **application deployment**, **provisioning** and **orchestration**. You describe the state you want in YAML.
+
+- **Agentless:** nothing Ansible-specific runs permanently on managed nodes.
+- **Push based:** the control node connects to targets (`ansible-pull` offers the reverse).
+- **Idempotent modules:** running again changes nothing if the state is already right. Not every module or command is idempotent.
+
+```mermaid
+flowchart LR
+    C["Control node<br/>playbooks and inventory"] -- SSH --> L1[Linux node]
+    C -- SSH --> L2[Linux node]
+    C -- "WinRM, PSRP or SSH" --> W[Windows node]
+    C -- "network_cli or API" --> N[Network device]
+```
+
+| Term | Meaning |
+| --- | --- |
+| Control node | Where Ansible runs (Linux, macOS or WSL) |
+| Managed node | A target |
+| Inventory | List of targets |
+| Module | Code that performs a task |
+| Task | One module call |
+| Play | Tasks mapped to hosts |
+| Playbook | A file of plays |
+| Role | A reusable structure |
+| Collection | A distribution of roles, modules and plugins |
+| Plugin | Extends Ansible itself |
+
+## 1.2 Install
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install ansible              # core plus community collections
+# pip install ansible-core       # minimal alternative
+ansible --version
+```
+
+`pipx install --include-deps ansible` is another isolated option.
+
+## 1.3 Set up SSH
+
+```bash
+ssh-keygen -t ed25519
+ssh-copy-id deploy@192.0.2.10
+ssh deploy@192.0.2.10          # verify and check the host key
+```
+
+Keep host key checking on. Targets normally need Python for Linux modules.
+
+## 1.4 Configuration
+
+Ansible uses the **first** configuration found: the `ANSIBLE_CONFIG` variable, `./ansible.cfg`, `~/.ansible.cfg`, then `/etc/ansible/ansible.cfg`. It ignores `ansible.cfg` in a world-writable directory.
+
+```ini
+[defaults]
+inventory = inventory/hosts.yml
+remote_user = deploy
+forks = 20
+roles_path = roles
+interpreter_python = auto_silent
+
+[ssh_connection]
+pipelining = True
+```
+
+```bash
+ansible-config dump --only-changed
+ansible-config init --disabled > example.cfg
+ansible-doc ansible.builtin.copy      # built-in documentation
+ansible-doc -l                        # list modules
+```
+
+---
+
+# Part 2: Inventory
+
+## 2.1 INI and YAML
+
+```ini
+[web]
+web1 ansible_host=192.0.2.11
+web2 ansible_host=192.0.2.12
+
+[db]
+db1 ansible_host=192.0.2.21
+
+[prod:children]
+web
+db
+
+[prod:vars]
+ansible_user=deploy
+```
+
+The same in YAML:
+
+```yaml
+all:
+  children:
+    prod:
+      vars:
+        ansible_user: deploy
+      children:
+        web:
+          hosts:
+            web1: { ansible_host: 192.0.2.11 }
+            web2: { ansible_host: 192.0.2.12 }
+        db:
+          hosts:
+            db1: { ansible_host: 192.0.2.21 }
+```
+
+`all` and `ungrouped` exist automatically. Ranges such as `web[01:10].example.com` are allowed.
+
+## 2.2 Variable directories
+
+```text
+inventory/
+├── hosts.yml
+├── group_vars/
+│   ├── all.yml
+│   └── web.yml
+└── host_vars/
+    └── web1.yml
+```
+
+Common connection variables: `ansible_host`, `ansible_port`, `ansible_user`, `ansible_connection`, `ansible_ssh_private_key_file`, `ansible_python_interpreter`.
+
+## 2.3 Patterns
+
+| Pattern | Targets |
+| --- | --- |
+| `all` | Every inventory host |
+| `web:db` | Either group |
+| `web:&prod` | In both |
+| `prod:!db` | prod except db |
+| `web*` | Wildcard |
+| `web[0]` | First host in the group |
+
+Quote patterns in the shell. Use `--limit` to narrow a run.
+
+## 2.4 Inspect and dynamic inventory
+
+```bash
+ansible-inventory --graph
+ansible-inventory --list
+```
+
+Cloud environments change, so **inventory plugins** query them. Example `aws_ec2.yml` (needs the `amazon.aws` collection and credentials):
+
+```yaml
+plugin: amazon.aws.aws_ec2
+regions:
+  - ap-south-1
+filters:
+  instance-state-name: running
+keyed_groups:
+  - key: tags.Role
+    prefix: role
+```
+
+---
+
+# Part 3: Ad hoc commands
+
+```bash
+ansible all -m ansible.builtin.ping
+ansible web -m ansible.builtin.command -a "uptime"
+ansible web -m ansible.builtin.setup -a "filter=ansible_distribution*"
+ansible web -b -m ansible.builtin.package -a "name=nginx state=present"
+ansible web -b -m ansible.builtin.service -a "name=nginx state=started enabled=true"
+ansible web -m ansible.builtin.copy -a "src=motd dest=/tmp/motd mode=0644"
+ansible db -b -K -m ansible.builtin.reboot
+```
+
+`-b` means become (usually sudo) and `-K` asks for its password. `ping` tests Ansible connectivity and Python, not ICMP.
+
+---
+
+# Part 4: Playbooks
+
+## 4.1 First playbook
+
+`site.yml`:
+
+```yaml
+- name: Configure web servers
+  hosts: web
+  become: true
+
+  vars:
+    http_port: 80
+
+  tasks:
+    - name: Install nginx
+      ansible.builtin.package:
+        name: nginx
+        state: present
+
+    - name: Deploy configuration
+      ansible.builtin.template:
+        src: templates/site.conf.j2
+        dest: /etc/nginx/conf.d/site.conf
+        mode: "0644"
+      notify: Reload nginx
+
+    - name: Start and enable nginx
+      ansible.builtin.service:
+        name: nginx
+        state: started
+        enabled: true
+
+  handlers:
+    - name: Reload nginx
+      ansible.builtin.service:
+        name: nginx
+        state: reloaded
+```
+
+`templates/site.conf.j2`:
+
+```text
+server {
+    listen {{ http_port }};
+    server_name {{ inventory_hostname }};
+    root /usr/share/nginx/html;
+}
+```
+
+This assumes nginx includes `conf.d` and no other default site conflicts.
+
+```bash
+ansible-playbook site.yml --syntax-check
+ansible-playbook site.yml --list-hosts --list-tasks
+ansible-playbook site.yml --check --diff     # preview
+ansible-playbook site.yml
+ansible-playbook site.yml -l web1 -v
+```
+
+Check mode is a simulation; some tasks cannot predict changes.
+
+## 4.2 How a play runs
+
+```mermaid
+flowchart TD
+    A[Gather facts] --> B[pre_tasks] --> H1[flush handlers]
+    H1 --> C[roles] --> D[tasks] --> H2[flush handlers]
+    H2 --> E[post_tasks] --> H3[flush handlers]
+```
+
+By default, each task finishes on all hosts (in batches of `forks`) before the next starts. A failed host leaves the rest of the run.
+
+## 4.3 Handlers
+
+Handlers run only when notified by a **changed** task, once per flush, in the order they are defined. Use `listen` to group them, and `ansible.builtin.meta: flush_handlers` to run them early. A later failure can prevent pending handlers; `--force-handlers` changes that.
+
+## 4.4 Essential modules
+
+| Purpose | Modules in `ansible.builtin` |
+| --- | --- |
+| Packages | `package`, `apt`, `dnf`, `pip` |
+| Services | `service`, `systemd_service` |
+| Files | `file`, `copy`, `template`, `lineinfile`, `blockinfile`, `replace`, `fetch`, `stat`, `find` |
+| Transfer and web | `get_url`, `unarchive`, `uri` |
+| Users | `user`, `group` |
+| Commands | `command`, `shell`, `script`, `raw` |
+| Control | `debug`, `assert`, `fail`, `set_fact`, `wait_for`, `reboot`, `meta` |
+| Source and schedule | `git`, `cron` |
+
+Modules for SSH keys, firewalls and mounts live in collections such as `ansible.posix`.
+
+## 4.5 Idempotency
+
+Prefer a real module to `shell`. `command` does not use a shell, so pipes and redirection need `shell`.
+
+```yaml
+- name: Idempotent command examples
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Create a marker once
+      ansible.builtin.command:
+        cmd: touch /tmp/ansible-demo-marker
+        creates: /tmp/ansible-demo-marker
+
+    - name: Read the Python version
+      ansible.builtin.command: python3 --version
+      register: py
+      changed_when: false
+
+    - name: Show it
+      ansible.builtin.debug:
+        msg: "{{ py.stdout }}"
+```
+
+---
+
+# Part 5: Variables and templates
+
+## 5.1 Where variables come from
+
+A simplified precedence list, lowest first:
+
+1. Role `defaults`
+2. Inventory and `group_vars` (all, then more specific groups)
+3. `host_vars`
+4. Host facts
+5. Play `vars`, `vars_prompt`, `vars_files`
+6. Role `vars`
+7. Block and task `vars`
+8. `set_fact` and registered variables
+9. Extra variables (`-e`), which always win
+
+The official documentation lists every level. Define each value in one obvious place.
+
+```bash
+ansible-playbook site.yml -e "http_port=8080"
+ansible-playbook site.yml -e "@vars/prod.yml"
+```
+
+## 5.2 Facts and magic variables
+
+```yaml
+- name: Show facts
+  hosts: localhost
+  tasks:
+    - name: Operating system and group information
+      ansible.builtin.debug:
+        msg:
+          - "{{ ansible_facts['distribution'] }} {{ ansible_facts['os_family'] }}"
+          - "Host {{ inventory_hostname }}"
+          - "All hosts {{ groups['all'] }}"
+```
+
+Magic variables include `hostvars`, `groups`, `group_names`, `inventory_hostname` and `ansible_play_hosts`. Custom facts can be placed in `/etc/ansible/facts.d/*.fact` and read from `ansible_facts['ansible_local']`. Use `gather_facts: false` when facts are not needed.
+
+## 5.3 Jinja templates and filters
+
+```yaml
+- name: Filters
+  hosts: localhost
+  gather_facts: false
+  vars:
+    users:
+      - { name: asha, admin: true }
+      - { name: ravi, admin: false }
+  tasks:
+    - name: Transform data
+      ansible.builtin.debug:
+        msg:
+          admins: "{{ users | selectattr('admin') | map(attribute='name') | list }}"
+          port: "{{ custom_port | default(8080) }}"
+          upper: "{{ 'web' | upper }}"
+          json: "{{ users | to_json }}"
+          home: "{{ lookup('ansible.builtin.env', 'HOME') }}"
+```
+
+| Filter or test | Use |
+| --- | --- |
+| `default`, `mandatory` | Fallback or require |
+| `join`, `split`, `unique`, `flatten` | Lists and strings |
+| `combine`, `dict2items` | Dictionaries |
+| `regex_replace` | Pattern replacement |
+| `bool`, `int` | Conversion |
+| `is defined`, `is match`, `is succeeded` | Tests |
+
+In a template file:
+
+```text
+{% for host in groups['web'] %}
+server {{ hostvars[host]['ansible_host'] }};
+{% endfor %}
+```
+
+**Lookups and most templating run on the control node**, not the target. Use `ansible.builtin.slurp` to read a remote file.
+
+---
+
+# Part 6: Flow control
+
+## 6.1 Conditions
+
+A condition must give a true or false result. Recent versions reject loose values, so write an explicit comparison or use `| bool`. Do not wrap `when` in braces.
+
+```yaml
+- name: Conditions
+  hosts: localhost
+  vars:
+    packages: [git]
+  tasks:
+    - name: Debian family only
+      ansible.builtin.debug:
+        msg: Debian-based
+      when: ansible_facts['os_family'] == 'Debian'
+
+    - name: List is not empty
+      ansible.builtin.debug:
+        msg: There is work to do
+      when:
+        - packages is defined
+        - packages | length > 0
+```
+
+## 6.2 Loops and retries
+
+```yaml
+- name: Loops
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Create directories
+      ansible.builtin.file:
+        path: "/tmp/demo/{{ item.name }}"
+        state: directory
+        mode: "{{ item.mode }}"
+      loop:
+        - { name: logs, mode: "0755" }
+        - { name: private, mode: "0700" }
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Retry until the directory exists
+      ansible.builtin.stat:
+        path: /tmp/demo/logs
+      register: result
+      until: result.stat.exists
+      retries: 5
+      delay: 2
+```
+
+For package modules, pass a list to `name` instead of looping.
+
+## 6.3 Blocks and error handling
+
+```yaml
+- name: Safe change
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Deploy with recovery
+      block:
+        - name: Simulate a failure
+          ansible.builtin.command: /bin/false
+          changed_when: false
+      rescue:
+        - name: Recover
+          ansible.builtin.debug:
+            msg: "Failed task: {{ ansible_failed_task.name }}"
+      always:
+        - name: Clean up
+          ansible.builtin.debug:
+            msg: Always runs
+```
+
+| Keyword | Effect |
+| --- | --- |
+| `failed_when` | Define failure |
+| `changed_when` | Define change |
+| `ignore_errors` | Continue after a task failure |
+| `ignore_unreachable` | Continue when unreachable |
+| `any_errors_fatal` | Stop the play for all hosts |
+| `max_fail_percentage` | Abort a batch above a limit |
+
+## 6.4 Tags
+
+```yaml
+- name: Tags
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Configure
+      ansible.builtin.debug:
+        msg: configure
+      tags: [config]
+    - name: Only when asked
+      ansible.builtin.debug:
+        msg: maintenance
+      tags: [never, maintenance]
+```
+
+```bash
+ansible-playbook tags.yml --tags config
+ansible-playbook tags.yml --tags maintenance
+ansible-playbook tags.yml --skip-tags config
+```
+
+`always` runs unless skipped explicitly; `never` runs only when requested.
+
+---
+
+# Part 7: Controlling execution
+
+## 7.1 Privilege escalation
+
+Use `become: true`, `become_user` and `become_method` on a play, block or task. Apply it only where needed.
+
+## 7.2 Delegation and one-time tasks
+
+```yaml
+- name: Delegation
+  hosts: web
+  tasks:
+    - name: Record each host on the control node
+      ansible.builtin.debug:
+        msg: "Removing {{ inventory_hostname }} from the load balancer"
+      delegate_to: localhost
+
+    - name: Run once
+      ansible.builtin.debug:
+        msg: Database migration goes here
+      run_once: true
+```
+
+With `serial`, `run_once` runs once **per batch**.
+
+## 7.3 Rolling updates
+
+```yaml
+- name: Rolling update
+  hosts: web
+  serial:
+    - 1
+    - "25%"
+  max_fail_percentage: 0
+  tasks:
+    - name: Update the application
+      ansible.builtin.debug:
+        msg: "Updating {{ inventory_hostname }}"
+```
+
+```mermaid
+flowchart LR
+    R[Remove from load balancer] --> U[Update] --> H[Health check] --> A[Add back] --> N[Next batch]
+```
+
+## 7.4 Strategies and async
+
+`linear` is the default strategy. `free` lets each host proceed independently. `throttle` limits one task.
+
+```yaml
+- name: Long task
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Start in background
+      ansible.builtin.command: sleep 5
+      async: 60
+      poll: 0
+      register: job
+      changed_when: false
+
+    - name: Wait for it
+      ansible.builtin.async_status:
+        jid: "{{ job.ansible_job_id }}"
+      register: status
+      until: status is finished
+      retries: 10
+      delay: 2
+```
+
+---
+
+# Part 8: Reuse
+
+## 8.1 Import and include
+
+| | `import_*` (static) | `include_*` (dynamic) |
+| --- | --- | --- |
+| Processed | When the playbook is parsed | When reached |
+| Loops | No | Yes |
+| Tags and conditions | Applied to imported tasks | Apply to the include itself |
+
+`import_playbook` combines playbooks. `include_tasks`, `import_tasks`, `include_role` and `import_role` reuse tasks and roles.
+
+## 8.2 Roles
+
+```bash
+ansible-galaxy role init roles/webserver
+```
+
+```text
+roles/webserver/
+├── defaults/main.yml    # easily overridden values
+├── vars/main.yml        # higher precedence values
+├── tasks/main.yml
+├── handlers/main.yml
+├── templates/
+├── files/
+├── meta/main.yml        # metadata and dependencies
+└── meta/argument_specs.yml
+```
+
+`defaults/main.yml`:
+
+```yaml
+webserver_port: 80
+```
+
+`meta/argument_specs.yml` validates inputs:
+
+```yaml
+argument_specs:
+  main:
+    options:
+      webserver_port:
+        type: int
+        default: 80
+```
+
+Use the role:
+
+```yaml
+- name: Web tier
+  hosts: web
+  become: true
+  roles:
+    - role: webserver
+      vars:
+        webserver_port: 8080
+```
+
+Prefix role variables with the role name to avoid clashes.
+
+## 8.3 Collections and Galaxy
+
+Use **fully qualified collection names** such as `ansible.builtin.copy`.
+
+`requirements.yml`:
+
+```yaml
+collections:
+  - name: ansible.posix
+  - name: community.general
+roles:
+  - name: geerlingguy.docker
+```
+
+```bash
+ansible-galaxy install -r requirements.yml
+ansible-galaxy collection list
+ansible-galaxy collection init mycompany.tools
+ansible-galaxy collection build
+```
+
+Pin tested versions in real projects and review third-party content before running it.
+
+---
+
+# Part 9: Secrets with Vault
+
+```bash
+ansible-vault create group_vars/prod/vault.yml
+ansible-vault edit group_vars/prod/vault.yml
+ansible-vault view group_vars/prod/vault.yml
+ansible-vault encrypt secrets.yml
+ansible-vault decrypt secrets.yml
+ansible-vault rekey secrets.yml
+ansible-vault encrypt_string --stdin-name db_password
+ansible-playbook site.yml --ask-vault-pass
+ansible-playbook site.yml --vault-id prod@prompt
+```
+
+A clear pattern keeps names searchable:
+
+```yaml
+# group_vars/prod/vars.yml
+db_password: "{{ vault_db_password }}"
+```
+
+Add `no_log: true` to tasks that handle secrets. Vault protects data **at rest**, not from logs or from people with the password. Never commit the password file.
+
+---
+
+# Part 10: Testing and debugging
+
+## 10.1 Debugging
+
+```bash
+ansible-playbook site.yml -vvv
+ansible-playbook site.yml --step
+ansible-playbook site.yml --start-at-task "Deploy configuration"
+ansible-inventory --host web1
+```
+
+Use `ansible.builtin.debug`, the task keyword `debugger: on_failed`, and `ansible.builtin.assert`:
+
+```yaml
+- name: Validate input
+  hosts: localhost
+  gather_facts: false
+  vars:
+    app_env: dev
+  tasks:
+    - name: Check the environment name
+      ansible.builtin.assert:
+        that:
+          - app_env in ['dev', 'staging', 'prod']
+        fail_msg: Unknown environment
+```
+
+## 10.2 Lint and test
+
+```bash
+pip install ansible-lint molecule
+ansible-lint
+molecule init scenario
+molecule test
+```
+
+**Molecule** creates test instances, applies your role, checks idempotency and verifies results. Configure the driver or create and destroy playbooks for your platform.
+
+## 10.3 CI pipeline
+
+```yaml
+name: Ansible checks
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: pipx install --include-deps ansible
+      - run: pipx install ansible-lint
+      - run: ansible-playbook site.yml --syntax-check
+      - run: ansible-lint
+```
+
+```mermaid
+flowchart LR
+    A[Commit] --> B[YAML and lint] --> C[Syntax check] --> D[Molecule] --> E[Staging] --> F[Approval] --> G[Production]
+```
+
+---
+
+# Part 11: Expert topics
+
+## 11.1 Performance
+
+- Raise `forks` to suit the control node.
+- Turn on SSH pipelining (check sudo `requiretty` settings).
+- Skip or limit fact gathering, or cache facts.
+- Avoid slow loops; pass lists to modules.
+- Find slow tasks with the `ansible.posix.profile_tasks` callback.
+
+```ini
+[defaults]
+gathering = smart
+fact_caching = ansible.builtin.jsonfile
+fact_caching_connection = .facts
+fact_caching_timeout = 3600
+callbacks_enabled = ansible.posix.profile_tasks
+```
+
+## 11.2 A custom module
+
+`library/greet.py`:
+
+```python
+#!/usr/bin/python
+from ansible.module_utils.basic import AnsibleModule
+
+
+def main():
+    module = AnsibleModule(
+        argument_spec={"name": {"type": "str", "required": True}},
+        supports_check_mode=True,
+    )
+    module.exit_json(changed=False, greeting=f"Hello, {module.params['name']}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+## 11.3 A custom filter
+
+`filter_plugins/text.py`:
+
+```python
+def slug(value):
+    return "-".join(str(value).lower().split())
+
+
+class FilterModule:
+    def filters(self):
+        return {"slug": slug}
+```
+
+Use them:
+
+```yaml
+- name: Custom code
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Run the module
+      greet:
+        name: Asha
+      register: hello
+
+    - name: Use the filter
+      ansible.builtin.debug:
+        msg: "{{ hello.greeting | slug }}"
+```
+
+Plugin types also include lookup, inventory, callback, connection, strategy and action.
+
+## 11.4 Windows
+
+Use `ansible.windows` modules. Connect with WinRM, PSRP or SSH.
+
+```yaml
+- name: Windows example
+  hosts: windows
+  tasks:
+    - name: Install IIS
+      ansible.windows.win_feature:
+        name: Web-Server
+        state: present
+```
+
+## 11.5 Network devices and cloud
+
+Network automation uses vendor collections and `ansible.netcommon`, usually over `network_cli`, `netconf` or `httpapi`. Back up before changing a device. Cloud collections such as `amazon.aws`, `azure.azcollection` and `google.cloud` manage resources through APIs; `kubernetes.core` manages Kubernetes.
+
+## 11.6 Running at scale
+
+| Tool | Purpose |
+| --- | --- |
+| Execution environments | Container images with Ansible and dependencies |
+| `ansible-builder` | Build those images |
+| `ansible-navigator` | Run and explore them |
+| AWX | Upstream web UI and API |
+| Red Hat Ansible Automation Platform | Supported commercial platform |
+| Event-Driven Ansible | Rulebooks that react to events |
+| `ansible-pull` | Nodes fetch and run a repository |
+
+Ansible compared with Terraform: Terraform focuses on provisioning infrastructure with tracked state; Ansible is especially strong at configuring and orchestrating it. Many teams use both.
+
+---
+
+# Part 12: Handbook
+
+## 12.1 Project layout
+
+```text
+project/
+├── ansible.cfg
+├── requirements.yml
+├── site.yml
+├── inventories/
+│   ├── dev/
+│   │   ├── hosts.yml
+│   │   └── group_vars/
+│   └── prod/
+│       ├── hosts.yml
+│       └── group_vars/
+├── roles/
+├── library/
+└── filter_plugins/
+```
+
+## 12.2 Best practices
+
+- Name every play and task.
+- Use fully qualified module names and explicit `state`.
+- Quote file modes, such as `"0644"`.
+- Read facts through `ansible_facts`.
+- Keep secrets in Vault or an external secret store.
+- Test in staging, limit the first production run and update in batches.
+- Keep everything in Git and pin dependencies.
+
+## 12.3 Troubleshooting
+
+| Problem | Check |
+| --- | --- |
+| `UNREACHABLE` | Address, user, SSH key, firewall, host key |
+| Missing sudo password | Use `-K` or correct the sudo policy |
+| Python not found | `ansible_python_interpreter`, or bootstrap with `raw` |
+| Undefined variable | Spelling, scope, precedence |
+| Conditional result is not boolean | Compare explicitly or use `bool` |
+| Module not found | Install the collection, check the full name |
+| Always reports changed | Use a module, `creates` or `changed_when` |
+| Handler did not run | Task unchanged, name mismatch or earlier failure |
+| YAML error | Indentation, quoting of braces and colons |
+
+## 12.4 Cheat sheet
+
+| Command | Purpose |
+| --- | --- |
+| `ansible` | Ad hoc task |
+| `ansible-playbook` | Run playbooks |
+| `ansible-inventory` | Inspect inventory |
+| `ansible-doc` | Documentation |
+| `ansible-config` | Configuration |
+| `ansible-galaxy` | Roles and collections |
+| `ansible-vault` | Encryption |
+| `ansible-console` | Interactive shell |
+| `ansible-pull` | Pull mode |
+| `ansible-lint` | Quality checks (separate install) |
+
+## 12.5 Glossary
+
+| Term | Meaning |
+| --- | --- |
+| FQCN | Fully qualified collection name |
+| Fact | Information discovered about a host |
+| Handler | Task triggered by a change |
+| Idempotent | Safe to repeat without further change |
+| Play recap | Final result summary per host |
+| Fork | A worker process for parallel execution |
+
+## 12.6 Practice path
+
+1. Ping two hosts and collect facts.
+2. Write a web server playbook and run it twice; the second run should show no changes.
+3. Add a template and handler.
+4. Convert it into a role with validated inputs.
+5. Encrypt a password with Vault.
+6. Test with Molecule and lint in CI.
+7. Perform a rolling update with health checks.
+
+**Reference:** docs.ansible.com.

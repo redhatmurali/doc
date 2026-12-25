@@ -1,183 +1,248 @@
 ---
-title: Kubernetes Security
-description: Practical Kubernetes security guide covering cluster hardening, workload protection, identity, network controls, supply-chain security, monitoring and incident response.
-sidebar_position: 1
+title: "Kubernetes Security: Complete Guide, Beginner to Expert"
+description: "Secure Kubernetes clusters and workloads with diagrams, hardened examples, RBAC, network policy, admission control, runtime detection, incident playbooks, labs and answers"
 ---
 
-# Kubernetes Security
+# Kubernetes Security: Complete Guide
 
-Kubernetes security is the practice of protecting the cluster control plane, worker nodes, workloads, APIs, data and software supply chain. Security must be applied throughout the workload lifecycle: build, deploy, run, monitor and respond.
+## Contents
 
-This guide focuses on the controls a Kubernetes administrator and DevSecOps engineer should understand and apply in real environments.
+**Level 1: Beginner** - 1. Kubernetes in ten minutes, 2. The security model, 3. Threat model: how clusters get attacked
 
-## 1. Security model and priorities
+**Level 2: Foundation** - 4. Authentication, authorization and admission, 5. RBAC, 6. Pod security, 7. Your first scans
 
-Kubernetes security is a shared responsibility across the infrastructure, cluster platform, application and operations teams.
+**Level 3: Intermediate** - 8. Service accounts and workload identity, 9. Network security, 10. Secrets, 11. Images and supply chain
 
-| Area | What must be protected | Primary controls |
-| --- | --- | --- |
-| Control plane | API server, etcd, scheduler and controller manager | API access control, TLS, private endpoints, audit logs, etcd encryption |
-| Worker nodes | Host OS, kubelet, container runtime | OS hardening, patching, restricted access, runtime configuration |
-| Cluster identity | Users, service accounts and workloads | Authentication, RBAC, short-lived credentials |
-| Workloads | Pods, containers and images | Pod Security Standards, security contexts, image verification |
-| Network | Pod, node and control-plane communication | NetworkPolicy, firewall rules, segmentation |
-| Data | Secrets, persistent volumes and backups | Encryption, access restrictions, key management |
-| Supply chain | Source, dependencies, images and manifests | SAST, SCA, image scanning, signing and provenance |
-| Operations | Events, logs and security incidents | Audit, runtime detection, alerting and response |
+**Level 4: Advanced** - 12. Admission policy as code, 13. Node and runtime security, 14. Control plane and API server, 15. Logging and detection
 
-### Essential security principles
+**Level 5: Expert** - 16. Multi-tenancy, 17. Attack paths and defences, 18. Benchmarks and compliance, 19. Incident playbooks, 20. Build your own RBAC auditor, 21. Labs and projects
 
-- Least privilege: grant only the permissions required.
-- Defence in depth: use multiple independent controls.
-- Secure defaults: deny unnecessary access and capabilities.
-- Separation of duties: separate cluster administration from application deployment.
-- Immutable and reproducible workloads: deploy known, reviewed artifacts.
-- Continuous verification: scan, monitor and review controls regularly.
+**Extras** - Hardening checklist, Common mistakes, Test yourself, Quick reference (cheat sheet), Glossary, Next steps
 
-## 2. Secure cluster architecture
+```text
+ Beginner ---> Foundation ---> Intermediate ---> Advanced ---> Expert
+ how K8s works, RBAC, pod       service accounts, admission,     tenancy, attack paths,
+ and how it is  security,       network, secrets, node, control  incidents, your own
+ attacked       first scans     images           plane, detection auditor
+```
 
-### 2.1 Control-plane protection
+> **Use this guide only on clusters you own or are allowed to test.** Practise on a local cluster such as `kind` or `minikube`, or a throw-away cloud cluster. Kubernetes changes quickly: features move from alpha to beta to stable, and some are removed. Check the official documentation for your version before relying on a setting. Examples use placeholders such as `registry.example.com` and `payments` (a sample namespace).
 
-The Kubernetes API server is the primary management entry point.
+---
 
-Recommended practices:
+# Level 1: Beginner
 
-- Restrict API server access to trusted networks, VPNs or approved administrative endpoints.
-- Use strong identity-provider authentication where supported.
-- Avoid shared administrator credentials.
-- Enable and retain API audit logs.
-- Use TLS for API communication.
-- Restrict access to control-plane hosts and management ports.
-- Keep Kubernetes components on supported, patched releases.
-- Separate production and non-production clusters when risk or operational requirements justify it.
+## 1. Kubernetes in ten minutes
 
-### 2.2 etcd protection
+**Kubernetes (K8s)** runs containers across many machines and keeps them in the state you ask for.
 
-etcd stores cluster state, including sensitive configuration and Secret objects.
+```text
+  CONTROL PLANE (the brain)                          NODES (the workers)
+  ┌─────────────────────────────────┐               ┌──────────────────────────────┐
+  │ API server  <--- everything     │               │ kubelet   (starts pods)      │
+  │   talks to this                 │   <-------->  │ container runtime            │
+  │ etcd        (the database)      │               │ kube-proxy / network plugin  │
+  │ scheduler   (picks a node)      │               │ [Pod][Pod][Pod]              │
+  │ controller manager (fixes drift)│               └──────────────────────────────┘
+  └─────────────────────────────────┘
+         ^
+   kubectl, CI/CD, operators, dashboards
+```
 
-- Do not expose etcd to application or public networks.
-- Require client authentication and TLS for etcd connections.
-- Restrict host and filesystem access to etcd data.
-- Enable encryption at rest for Kubernetes Secrets.
-- Back up etcd securely and test restoration.
-- Encrypt and tightly control access to backup files.
+| Part | Job | Security note |
+|---|---|---|
+| **API server** | the front door. Every action goes through it | most important thing to protect |
+| **etcd** | stores all cluster data, including Secrets | whoever reads etcd reads everything |
+| Scheduler, controller manager | place pods, keep the desired state | limited, but part of the trusted core |
+| **kubelet** | agent on each node that runs pods | has its own API, which must be locked down |
+| Container runtime | runs the containers (containerd, CRI-O) | the isolation layer |
+| CNI plugin | pod networking (Calico, Cilium, others) | decides whether NetworkPolicy works |
 
-Example: inspect encryption configuration on a self-managed control plane:
+### The objects you will meet
+
+| Object | Meaning |
+|---|---|
+| **Pod** | one or more containers that run together. The smallest unit |
+| **Deployment** | keeps N copies of a pod running and handles updates |
+| **Service** | a stable name and address for a set of pods |
+| **Ingress / Gateway** | HTTP entry from outside the cluster |
+| **Namespace** | a named section of the cluster to group and separate things |
+| **ConfigMap** | settings. **Secret**: sensitive values |
+| **ServiceAccount** | an identity for a pod |
+| **Role, ClusterRole, bindings** | RBAC permissions |
+| **NetworkPolicy** | firewall rules between pods |
+| **Node** | a worker machine |
 
 ```bash
-sudo grep -n "encryption-provider-config" /etc/kubernetes/manifests/kube-apiserver.yaml
+kubectl get pods -A                       # all pods in all namespaces
+kubectl describe pod web-1 -n payments    # details
+kubectl get deploy,svc -n payments
+kubectl logs deploy/web -n payments
+kubectl get pod web-1 -n payments -o yaml # the full manifest
 ```
 
-The exact path and configuration depend on the cluster distribution.
+## 2. The security model
 
-### 2.3 Managed Kubernetes
+Kubernetes security is a **layered** job. A popular picture is the **4 Cs**:
 
-For managed services such as Amazon EKS, Azure AKS and Google GKE, understand which controls are managed by the provider and which remain your responsibility.
-
-Check:
-
-- Private or restricted API endpoint options.
-- Control-plane and audit logging settings.
-- Node image and Kubernetes version lifecycle.
-- Cloud IAM integration.
-- Workload identity options.
-- Encryption and key-management configuration.
-- Network integration and firewall boundaries.
-
-Do not assume that a managed control plane makes workloads secure automatically.
-
-## 3. Authentication and identity
-
-Authentication establishes who or what is connecting to the Kubernetes API.
-
-Common identity types:
-
-- Human users authenticated through an external identity provider.
-- Platform administrators.
-- CI/CD deployment identities.
-- Kubernetes service accounts used by workloads.
-- Cloud workload identities used to access cloud services.
-
-Recommended practices:
-
-- Integrate human access with a central identity provider where possible.
-- Require MFA at the identity-provider layer.
-- Prefer short-lived credentials.
-- Avoid long-lived service-account token secrets.
-- Disable automatic service-account token mounting for Pods that do not need API access.
-- Separate identities by application, environment and purpose.
-- Review inactive and unused identities.
-
-### 3.1 Service-account token mounting
-
-Disable automatic token mounting when the Pod does not need to call the Kubernetes API:
-
-```yaml
-apiVersion: v1
-kind: Pod
-metadata:
-  name: app
-spec:
-  automountServiceAccountToken: false
-  containers:
-    - name: app
-      image: nginx:stable
+```text
+  ┌─────────────────────────────────────────────────┐
+  │ CLOUD / DATA CENTRE   accounts, network, nodes' │
+  │  ┌───────────────────────────────────────────┐  │
+  │  │ CLUSTER   API server, RBAC, etcd, policy  │  │
+  │  │  ┌─────────────────────────────────────┐  │  │
+  │  │  │ CONTAINER   image, runtime, limits  │  │  │
+  │  │  │  ┌───────────────────────────────┐  │  │  │
+  │  │  │  │ CODE   your app and its       │  │  │  │
+  │  │  │  │        dependencies           │  │  │  │
+  │  │  │  └───────────────────────────────┘  │  │  │
+  │  │  └─────────────────────────────────────┘  │  │
+  │  └───────────────────────────────────────────┘  │
+  └─────────────────────────────────────────────────┘
+  A weakness in an outer layer weakens every layer inside it.
 ```
 
-If the workload needs API access, create a dedicated service account and grant only the required RBAC permissions.
+### Managed or self-managed
 
-## 4. RBAC: Role-Based Access Control
+| | Self-managed (kubeadm, on-premises) | Managed (EKS, AKS, GKE) |
+|---|---|---|
+| Control plane patching and etcd | **you** | provider |
+| Control plane hardening | **you** | provider (you choose settings such as private access) |
+| Node OS and patching | **you** | **you** (or use auto-upgrade and managed node pools) |
+| RBAC, policies, network policy | **you** | **you** |
+| Workloads, images, secrets | **you** | **you** |
+| Cloud identity and network | you | you |
 
-RBAC controls which authenticated identities can perform which actions on Kubernetes resources.
+Managed Kubernetes removes the control-plane chores, but **most breaches happen in the parts you still own**: RBAC, workloads, images, secrets, network and the cloud account around the cluster.
 
-Core objects:
+### Four goals
 
-- `Role`: permissions within one namespace.
-- `ClusterRole`: permissions that can apply cluster-wide or be reused by bindings.
-- `RoleBinding`: grants a Role or ClusterRole within a namespace.
-- `ClusterRoleBinding`: grants a ClusterRole at cluster scope.
+1. **Prevent**: secure defaults, least privilege, policy that blocks bad workloads.
+2. **Limit the blast radius**: network policies, namespaces, small roles, short-lived credentials.
+3. **Detect**: audit logs, runtime detection, alerts.
+4. **Respond and recover**: a practised playbook, backups, the ability to rebuild.
 
-### 4.1 Inspect permissions
+## 3. Threat model: how clusters get attacked
+
+```text
+  Entry                          Foothold                  Spread                       Goal
+  exposed API / dashboard   -->  run code in a pod   -->   steal service account   -->   cluster admin
+  vulnerable app (RCE)           (shell in container)      token, cloud credentials      steal data
+  stolen kubeconfig                                        reach other pods, nodes       cryptomining
+  poisoned image or chart                                  escape the container          ransomware / destroy
+```
+
+| Attack path | Example | Main defence |
+|---|---|---|
+| **Exposed control surfaces** | API server, kubelet (port 10250), etcd, dashboard open to the internet | private endpoints, firewall, authentication on everything |
+| **Vulnerable application** | a web flaw gives the attacker a shell in a pod | secure code, non-root, read-only filesystem, runtime detection |
+| **Stolen credentials** | leaked kubeconfig, CI token, service account token | short-lived credentials, OIDC, least privilege |
+| **Over-broad RBAC** | a pod's service account can read all Secrets or create pods | narrow roles, audit RBAC |
+| **Container escape** | privileged pod, `hostPath`, mounted container runtime socket, kernel flaw | Pod Security restricted, sandboxed runtimes, patching |
+| **Flat network** | any pod can reach any pod, the API, and the cloud metadata service | default-deny NetworkPolicy, block metadata |
+| **Secrets exposure** | Secrets in Git, env vars, unencrypted etcd | encryption at rest, external secrets, RBAC |
+| **Supply chain** | malicious or vulnerable image, Helm chart or operator | scan, sign, verify, allow-list registries |
+| **Weak admission** | nothing stops a bad manifest from being applied | policy at admission |
+| **No visibility** | nobody notices the attack for weeks | audit logs and runtime detection |
+
+Common real-world result: attackers run **cryptocurrency miners**, steal **cloud credentials** through the node's metadata address, or use the cluster as a base to reach other systems. In 2025, a serious flaw in the popular `ingress-nginx` controller's admission feature (CVE-2025-1974, nicknamed "IngressNightmare") showed that even add-ons inside the cluster can be an entry point, so keep them patched and limit what they can reach.
+
+### Level 1 practice
+
+1. Which component stores all cluster data, including Secrets?
+2. Name two parts of the security picture that you still own on managed Kubernetes.
+3. Why is a flat pod network a risk?
+
+<details>
+<summary>Show answers</summary>
+
+1. etcd.
+2. For example: RBAC, workload settings, images, secrets, network policies, node patching (for node pools you manage), and the cloud account around the cluster.
+3. If one pod is compromised, the attacker can reach every other pod, internal services, and possibly the cloud metadata service. Network policies limit that spread.
+
+</details>
+
+---
+
+# Level 2: Foundation
+
+## 4. Authentication, authorization and admission
+
+Every request to the API server passes **three gates**.
+
+```text
+  Request (kubectl, pod, CI) 
+        |
+   1. AUTHENTICATION   "Who are you?"        certificates, OIDC tokens, service account tokens
+        |
+   2. AUTHORIZATION    "Are you allowed?"    RBAC (also Node authorizer, webhooks)
+        |
+   3. ADMISSION        "Is this request acceptable?"
+        |                 mutating  (can change the object, add defaults)
+        |                 validating (accept or reject)
+        v
+   Saved in etcd, then the controllers act on it
+```
+
+### Who can authenticate
+
+| Method | Used by | Notes |
+|---|---|---|
+| Client certificates | admins, components | hard to revoke. Avoid for people on shared clusters |
+| **OIDC tokens** | people, CI (through your identity provider) | **preferred**: short-lived, MFA, group claims |
+| Service account tokens | pods, controllers | short-lived and bound in modern clusters |
+| Cloud IAM integration | EKS, AKS, GKE | maps cloud identities to Kubernetes users and groups |
+| **Anonymous** | nobody | keep disabled, except tightly scoped health endpoints |
+| Static tokens or basic auth files | old setups | do not use |
+
+**The `system:masters` group** bypasses RBAC completely. Do not use it for daily work, and do not give it to people. Keep one emergency (break-glass) path with strong controls.
 
 ```bash
-kubectl auth can-i get pods -n production
-kubectl auth can-i create deployments -n production
-kubectl auth can-i --list -n production
-kubectl get roles,rolebindings -n production
-kubectl get clusterroles,clusterrolebindings
+kubectl auth whoami                     # recent versions: who am I?
+kubectl auth can-i create pods -n dev   # can I do this?
+kubectl auth can-i --list -n dev        # everything I can do here
 ```
 
-Test a specific identity:
+## 5. RBAC
 
-```bash
-kubectl auth can-i get secrets \
-  --namespace production \
-  --as system:serviceaccount:production:app
+**RBAC** (role-based access control) decides what each identity may do.
+
+```text
+   WHO (subject)  +  WHAT (role: verbs on resources)  =  binding  (in a namespace or cluster-wide)
+   user, group,       get, list, create, delete ...      RoleBinding         -> inside one namespace
+   service account    on pods, secrets, deployments ...  ClusterRoleBinding  -> across the whole cluster
 ```
 
-Use impersonation only where the caller is authorized to do so.
+| Object | Scope |
+|---|---|
+| **Role** | permissions inside one namespace |
+| **ClusterRole** | cluster-wide permissions, or reusable rules (also for non-namespaced resources such as nodes) |
+| **RoleBinding** | gives a Role (or a ClusterRole) to subjects **in one namespace** |
+| **ClusterRoleBinding** | gives a ClusterRole to subjects **everywhere** |
 
-### 4.2 Example: namespace-scoped read-only access
+RBAC only **allows**. There are no deny rules. Anything not allowed is denied.
+
+### A safe, narrow example
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: pod-reader
-  namespace: production
+  namespace: dev
 rules:
   - apiGroups: [""]
-    resources: ["pods"]
+    resources: ["pods", "pods/log"]
     verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: pod-reader-binding
-  namespace: production
+  name: dev-team-pod-reader
+  namespace: dev
 subjects:
-  - kind: User
-    name: engineer@example.com
+  - kind: Group
+    name: dev-team
     apiGroup: rbac.authorization.k8s.io
 roleRef:
   kind: Role
@@ -185,184 +250,284 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
 ```
 
-Apply and verify:
+### A dangerous example (do not do this)
 
-```bash
-kubectl apply -f pod-reader.yaml
-kubectl auth can-i list pods -n production \
-  --as engineer@example.com
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: everyone-is-admin
+subjects:
+  - kind: Group
+    name: system:authenticated        # every logged-in identity
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole
+  name: cluster-admin
+  apiGroup: rbac.authorization.k8s.io
 ```
 
-### 4.3 RBAC rules to remember
+### Permissions that are more powerful than they look
 
-- Avoid binding users to `cluster-admin` for routine work.
-- Avoid wildcard resources and verbs unless essential.
-- Restrict access to Secrets.
-- Restrict creation of Pods and workload controllers because these can indirectly expose mounted Secrets or node resources.
-- Treat permission to create or modify RBAC bindings as highly privileged.
-- Review permissions after role or team changes.
+| Permission | Why it is dangerous |
+|---|---|
+| `*` on `*` | full control |
+| `get`, `list`, `watch` on **secrets** | reads every secret in scope (even `list` returns the contents) |
+| `create` on **pods** (or Deployments, Jobs, CronJobs, DaemonSets) | can run a pod with another service account's token, or a privileged pod if policy allows |
+| `pods/exec`, `pods/attach`, `pods/portforward` | get a shell inside any pod |
+| `escalate`, `bind` on roles | can grant themselves more permissions |
+| `impersonate` on users, groups, service accounts | can act as someone else |
+| `create` on `serviceaccounts/token` | can mint tokens for other service accounts |
+| `nodes/proxy`, `nodes/*` | can reach kubelets and pods on nodes |
+| `update` or `patch` on RBAC objects, webhooks | can change the rules of the cluster |
+| `get` on `configmaps` with credentials inside | secrets stored in the wrong place |
 
-## 5. Namespace isolation and tenancy
+### Good RBAC habits
 
-Namespaces provide resource organisation and a useful boundary for namespaced RBAC and policy. They are not, by themselves, a complete security boundary.
-
-Recommended practices:
-
-- Separate workloads by application, team or environment.
-- Apply ResourceQuota and LimitRange where appropriate.
-- Use namespace-specific service accounts.
-- Apply default-deny network policies, then allow required traffic.
-- Enforce Pod Security Standards.
-- Restrict who can create privileged workloads.
-- Keep production workloads separate from untrusted development workloads.
-
-Example:
-
-```bash
-kubectl create namespace production
-kubectl label namespace production \
-  pod-security.kubernetes.io/enforce=restricted \
-  pod-security.kubernetes.io/audit=restricted \
-  pod-security.kubernetes.io/warn=restricted
-```
-
-Review the impact before enabling enforcement on an existing namespace. Some workloads may need changes to comply.
-
-## 6. Pod Security Standards
-
-Kubernetes defines three Pod Security Standards profiles:
-
-| Profile | Purpose |
-| --- | --- |
-| Privileged | Unrestricted policy; intended for trusted system-level workloads |
-| Baseline | Prevents known privilege-escalation configurations while allowing common workloads |
-| Restricted | Strongly restricted settings and a good target for ordinary application workloads |
-
-Pod Security Admission can enforce these profiles at namespace level.
-
-Example labels:
+- Grant to **groups** from your identity provider, not to single users.
+- Use **Roles and RoleBindings** (namespace) in preference to cluster-wide bindings.
+- Name the **exact resources and verbs**. Avoid `*`.
+- Give workloads **their own service account** with only what they need, and most pods **need no API access at all**.
+- Review bindings regularly. Remove stale ones. Watch for **`cluster-admin` bindings**.
+- Treat "can create pods" as close to "can do almost anything in that namespace".
 
 ```bash
-kubectl label namespace production \
-  pod-security.kubernetes.io/enforce=restricted \
-  pod-security.kubernetes.io/enforce-version=latest
+kubectl auth can-i get secrets -n kube-system --as=system:serviceaccount:dev:default
+kubectl auth can-i --list --as=system:serviceaccount:dev:default -n dev
+kubectl get clusterrolebindings -o wide | grep cluster-admin
+kubectl get rolebindings,clusterrolebindings -A -o wide
+kubectl who-can get secrets -n kube-system        # needs the "who-can" kubectl plugin
 ```
 
-For production, consider pinning the policy version to the Kubernetes minor version after testing, rather than automatically following `latest`.
+## 6. Pod security
 
-### 6.1 Common restricted-profile requirements
+Pod settings decide how much power a container has on the node.
 
-Workloads commonly need to:
+### Pod Security Standards (PSS)
 
-- Run as a non-root user.
-- Avoid privileged mode.
-- Drop Linux capabilities.
-- Use an appropriate seccomp profile.
-- Avoid host namespaces and hostPath volumes.
-- Set `allowPrivilegeEscalation: false`.
-- Use a read-only root filesystem where the application supports it.
+| Level | Meaning |
+|---|---|
+| **privileged** | no restrictions. Only for trusted system components |
+| **baseline** | blocks known dangerous settings (privileged, host namespaces, hostPath and more) |
+| **restricted** | current hardening best practice (non-root, no privilege escalation, dropped capabilities, seccomp) |
 
-## 7. Container and Pod security contexts
-
-Security contexts configure security-related settings for a Pod or container.
-
-Example:
+**Pod Security Admission (PSA)** is built in and applies a level per **namespace** through labels. (The older PodSecurityPolicy was removed in Kubernetes 1.25.)
 
 ```yaml
 apiVersion: v1
-kind: Pod
+kind: Namespace
 metadata:
-  name: secure-web
-  namespace: production
-spec:
-  securityContext:
-    runAsNonRoot: true
-    runAsUser: 10001
-    runAsGroup: 10001
-    fsGroup: 10001
-    seccompProfile:
-      type: RuntimeDefault
-  containers:
-    - name: web
-      image: nginxinc/nginx-unprivileged:stable
-      ports:
-        - containerPort: 8080
-      securityContext:
-        allowPrivilegeEscalation: false
-        readOnlyRootFilesystem: true
-        capabilities:
-          drop:
-            - ALL
+  name: payments
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
 ```
 
-Validate the image and application first. Some applications require writable directories, additional capabilities or a different user configuration.
+| Mode | Effect |
+|---|---|
+| `enforce` | rejects pods that break the level |
+| `audit` | allows, but records a violation in the audit log |
+| `warn` | allows, but shows a warning to the user |
 
-### 7.1 Settings to understand
+Roll out safely: set `warn` and `audit` first, fix workloads, then switch on `enforce`.
 
-| Setting | Security purpose |
-| --- | --- |
-| `runAsNonRoot` | Prevents the container from running as root |
-| `runAsUser` / `runAsGroup` | Sets process user and group IDs |
-| `allowPrivilegeEscalation: false` | Prevents processes from gaining more privilege |
-| `readOnlyRootFilesystem: true` | Makes the container root filesystem read-only |
-| `capabilities.drop: ["ALL"]` | Removes Linux capabilities |
-| `seccompProfile` | Restricts available system calls |
-| `privileged: false` | Avoids privileged container mode |
+### A hardened pod
 
-Avoid `privileged: true`, host PID/IPC/network namespaces and hostPath mounts unless there is a reviewed, documented requirement.
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: payments
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web
+          image: registry.example.com/web@sha256:EXAMPLEDIGEST
+          ports:
+            - containerPort: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+```
 
-## 8. Linux node and container-runtime hardening
+If the app needs to write files, give it a writable `emptyDir` (as `/tmp` above) rather than turning off the read-only root filesystem.
 
-Kubernetes security depends on the operating system and container runtime.
+| Setting | What it protects against |
+|---|---|
+| `runAsNonRoot` and a numeric user | a root process inside the container |
+| `allowPrivilegeEscalation: false` | gaining more rights than the process started with |
+| `readOnlyRootFilesystem: true` | attackers writing tools or changing files |
+| `capabilities: drop ["ALL"]` | Linux powers the app does not need |
+| `seccompProfile: RuntimeDefault` | blocks many dangerous system calls |
+| `automountServiceAccountToken: false` | handing the pod an API token it does not need |
+| resource limits | one pod starving the node (and cryptominers burning your bill) |
+| **never** `privileged`, `hostPath`, `hostNetwork`, `hostPID`, `hostIPC` | direct access to the node |
 
-### 8.1 Node hardening checklist
-
-- Use a supported, minimal operating-system image.
-- Apply security updates regularly.
-- Restrict SSH and administrative access.
-- Use SSH keys or central access management; disable unnecessary password access.
-- Enable host firewall rules.
-- Remove unnecessary packages and services.
-- Protect kubelet and runtime endpoints.
-- Use disk encryption where required.
-- Configure time synchronisation.
-- Monitor file integrity and privileged changes.
-- Keep container runtime and node components patched.
-
-### 8.2 Kubelet security
-
-- Protect the kubelet API from unauthorised access.
-- Use authenticated and authorised kubelet requests.
-- Disable anonymous authentication.
-- Avoid read-only kubelet ports.
-- Restrict node management access.
-- Keep kubelet configuration consistent with the cluster's supported security baseline.
-
-Inspect node details:
+## 7. Your first scans
 
 ```bash
-kubectl get nodes -o wide
-kubectl describe node <node-name>
+# Is the cluster configured to a benchmark? (CIS Kubernetes Benchmark)
+kube-bench run
+
+# Broad posture scanners
+kubescape scan framework nsa              # compare with the NSA/CISA guidance
+kubescape scan                            # default frameworks
+trivy k8s --report summary cluster        # misconfigurations, vulnerabilities, secrets (command forms vary by version)
+kubeaudit all                             # audit a cluster or manifests
+polaris audit --audit-path ./k8s          # best-practice checks on manifests
+
+# Manifest checks before deployment (no cluster needed)
+kube-linter lint ./k8s
+trivy config ./k8s
+checkov -d ./k8s --framework kubernetes
+kubeconform -strict ./k8s
+kubectl apply --dry-run=server -f k8s/
 ```
 
-Node-level configuration paths vary by distribution and provisioning method.
+| Tool | Looks at | Good for |
+|---|---|---|
+| **kube-bench** | the nodes and control plane settings | CIS benchmark checks. For managed clusters it checks the parts you control |
+| **Kubescape** | manifests and live clusters | frameworks (NSA, CIS, MITRE), RBAC and misconfig |
+| **Trivy** | images, manifests, cluster, secrets | one tool for many checks |
+| **kube-linter, Polaris, kubeaudit** | manifests and clusters | quick best-practice checks |
+| **kubeconform** | manifests | schema validity |
+| **kubectl auth can-i** and `who-can` | RBAC | "who can do what" questions |
+
+### A one-hour review of a new cluster
+
+1. Is the **API server** reachable from the internet? Can you restrict it?
+2. Who has **cluster-admin**? Is any `system:authenticated` or default service account bound to powerful roles?
+3. Which namespaces **enforce Pod Security**?
+4. Are there **NetworkPolicies**, and does the CNI enforce them?
+5. Are **Secrets encrypted at rest**, and who can read them?
+6. Are there **privileged pods** or `hostPath` mounts? (`kubectl get pods -A -o json` plus a check, or a scanner)
+7. Are **audit logs** turned on and stored away from the cluster?
+8. How old are the Kubernetes version and node images?
+
+### Level 2 practice
+
+1. In what order does the API server check a request?
+2. Why is "can create pods" a powerful permission?
+3. What do `enforce`, `audit` and `warn` do in Pod Security Admission?
+4. Write the setting that stops a container gaining extra privileges.
+
+<details>
+<summary>Show answers</summary>
+
+1. Authentication, then authorization (RBAC), then admission (mutating, then validating), then it is stored.
+2. A pod can mount other service account tokens or secrets (depending on policy), run privileged or with host access if nothing blocks it, and so can often reach more than the creator's own role intended.
+3. `enforce` rejects violating pods, `audit` records them in the audit log, and `warn` shows a warning to the user while still allowing them.
+4. `allowPrivilegeEscalation: false`.
+
+</details>
+
+---
+
+# Level 3: Intermediate
+
+## 8. Service accounts and workload identity
+
+Every pod runs as a **service account**. If the pod needs the Kubernetes API or cloud services, it uses that identity.
+
+```text
+  Pod --(projected, short-lived, audience-bound token)--> API server    "I am system:serviceaccount:payments:web"
+  Pod --(workload identity)--> cloud IAM                               "give me temporary cloud credentials"
+```
+
+| Point | Detail |
+|---|---|
+| Default service account | every namespace has `default`. **Do not give it extra permissions** |
+| Token mounting | pods get a token unless you set `automountServiceAccountToken: false` |
+| **Bound tokens** | modern clusters issue short-lived, audience-bound tokens through a projected volume. Long-lived token Secrets are no longer created automatically (since Kubernetes 1.24) |
+| Long-lived token Secrets | if you find them, replace them. They never expire |
+| One service account per workload | so permissions are narrow and auditable |
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: web
+  namespace: payments
+automountServiceAccountToken: false
+```
+
+```bash
+kubectl create token web -n payments --duration=10m      # a short-lived token for testing
+kubectl get secrets -A --field-selector type=kubernetes.io/service-account-token   # find old long-lived tokens
+```
+
+### Cloud workload identity (no cloud keys in pods)
+
+| Cloud | Feature |
+|---|---|
+| AWS EKS | **EKS Pod Identity**, or IAM Roles for Service Accounts (IRSA) |
+| Azure AKS | **Microsoft Entra Workload ID** |
+| Google GKE | **Workload Identity Federation for GKE** |
+
+```text
+  Never:  cloud access key stored in a Secret and mounted into the pod
+  Do:     service account  ---mapped--->  cloud role with only the needed permissions
+```
+
+Also **stop pods from reaching the node's cloud metadata address** (`169.254.169.254`), because otherwise a compromised pod can steal the node's cloud credentials. Use workload identity, block it with a network policy, and on AWS require IMDSv2 with a hop limit of 1 on nodes.
 
 ## 9. Network security
 
-Network security limits communication between Pods, namespaces, nodes and external systems.
+By default, **every pod can talk to every other pod**. A **NetworkPolicy** is a firewall rule for pods.
 
-### 9.1 NetworkPolicy
+```text
+  Without policy:   [web] <--> [api] <--> [db] <--> [anything else]     everything can reach everything
+  With policies:    [web] --> [api] --> [db]                            only the listed paths exist
+```
 
-NetworkPolicy is enforced by the cluster network plugin. Confirm that the installed CNI supports NetworkPolicy; creating policy objects alone does not guarantee enforcement.
+Facts to remember:
 
-Example: default deny ingress and egress in a namespace:
+- NetworkPolicy works **only if your CNI plugin enforces it** (Calico, Cilium and several others do). With a plugin that does not, the policy objects exist but do nothing.
+- Policies are **additive allow-lists**. Once any policy selects a pod for a direction, only the allowed traffic works for that direction. There is no deny rule, and several policies add together.
+- Policies are **per namespace**.
+
+### Step 1: default deny
 
 ```yaml
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: default-deny
-  namespace: production
+  name: default-deny-all
+  namespace: payments
 spec:
   podSelector: {}
   policyTypes:
@@ -370,584 +535,830 @@ spec:
     - Egress
 ```
 
-This blocks selected traffic unless other policies allow it. Plan DNS, monitoring, ingress-controller and application dependencies before applying it.
-
-### 9.2 Allow application traffic
-
-Example: allow frontend Pods to connect to backend Pods on TCP port 8080:
+### Step 2: allow only what is needed
 
 ```yaml
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: allow-frontend-to-backend
-  namespace: production
+  name: allow-dns-egress
+  namespace: payments
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: web-to-api
+  namespace: payments
 spec:
   podSelector:
     matchLabels:
-      app: backend
-  policyTypes:
-    - Ingress
+      app: api
+  policyTypes: [Ingress]
   ingress:
     - from:
         - podSelector:
             matchLabels:
-              app: frontend
+              app: web
       ports:
         - protocol: TCP
           port: 8080
 ```
 
-Both selectors are evaluated in the policy's namespace because no `namespaceSelector` is specified.
+### More network controls
 
-### 9.3 Network security checklist
+| Control | Purpose |
+|---|---|
+| **Egress control** | stop pods calling out to the internet unless needed (blocks data theft and command-and-control). Use allow-lists, an egress gateway or proxy, or FQDN policies in Cilium and similar |
+| **Private API server** | no public endpoint, or restrict by allowed IP ranges and use a VPN or bastion |
+| **Kubelet and etcd ports** | never reachable from pods or the internet (kubelet 10250, etcd 2379 and 2380) |
+| **Ingress with TLS** | encrypted traffic from users. Keep ingress controllers patched and limited |
+| **Service mesh** (Istio, Linkerd, Cilium) | automatic **mutual TLS** between pods, identity-based policy |
+| **Separate node pools or clusters** | for sensitive workloads |
+| **Block cloud metadata** | see chapter 8 |
 
-- Use default-deny policies where feasible.
-- Allow only required application flows.
-- Restrict egress to approved services and destinations.
-- Protect the API server and etcd network paths.
-- Restrict NodePort and LoadBalancer exposure.
-- Use ingress-controller or Gateway controls for north-south traffic.
-- Apply TLS for service communication where required.
-- Review DNS, metadata-service and cloud-control-plane access.
-- Validate policy behaviour with real connectivity tests.
+Do not expose services with `type: LoadBalancer` or `NodePort` (ports 30000 to 32767) by accident. Review every Service that is reachable from outside.
 
-## 10. Secrets and encryption
+## 10. Secrets
 
-Kubernetes Secret objects are not automatically a complete secrets-management solution. Base64 encoding is not encryption.
-
-### 10.1 Protect Kubernetes Secrets
-
-- Enable encryption at rest for Secrets in etcd.
-- Restrict `get`, `list` and `watch` permissions on Secrets.
-- Avoid putting credentials in Git repositories or container images.
-- Avoid exposing Secret values in logs, command output or CI logs.
-- Rotate credentials and revoke unused credentials.
-- Restrict access to etcd backups.
-- Use an external secrets manager when appropriate.
-
-Inspect Secret metadata without printing values:
+A Kubernetes **Secret** is **not encrypted by default**. It is only base64-encoded, which is formatting, not protection.
 
 ```bash
-kubectl get secrets -n production
-kubectl describe secret app-db -n production
+echo 'cGFzc3dvcmQxMjM=' | base64 -d       # anyone who can read the Secret can do this
 ```
 
-Avoid commands that print decoded Secret values in shared terminals or logs.
-
-### 10.2 External secret stores
-
-Common approaches include:
-
-- HashiCorp Vault.
-- AWS Secrets Manager.
-- Azure Key Vault.
-- Google Secret Manager.
-- External Secrets Operator.
-- Secrets Store CSI Driver.
-
-Use workload identity or another short-lived authentication mechanism where supported. Define ownership, rotation, failure behaviour and access policies before rollout.
-
-## 11. Image and software supply-chain security
-
-A secure cluster can still run vulnerable or malicious images. Secure the path from source code to deployed workload.
-
-### 11.1 Image security practices
-
-- Use trusted registries and approved base images.
-- Pin production images by immutable digest.
-- Avoid floating tags such as `latest` in production.
-- Scan images for operating-system and application dependencies.
-- Remove unnecessary packages and build tools.
-- Build images using reproducible, controlled pipelines.
-- Sign images and verify signatures at admission where supported.
-- Maintain an SBOM for important production artifacts.
-- Rebuild and redeploy when base images or dependencies need security updates.
-
-Example: scan an image using Trivy:
-
-```bash
-trivy image --severity HIGH,CRITICAL nginx:stable
+```text
+  Secret risks:  stored in etcd (readable if unencrypted)   |  visible to anyone with "get secrets"
+                 committed to Git as YAML                    |  exposed through env vars in logs and crash dumps
 ```
 
-For production decisions, scan the exact image digest intended for deployment.
+### What to do
 
-### 11.2 Image signing and provenance
-
-Understand:
-
-- Image digest and immutability.
-- Software Bill of Materials (SBOM).
-- Image signing with Sigstore Cosign.
-- Build provenance and SLSA concepts.
-- Registry access control.
-- Admission policies that verify approved signatures and attestations.
-
-Example command pattern for verifying an image signature:
-
-```bash
-cosign verify \
-  --key cosign.pub \
-  registry.example.com/team/app@sha256:<digest>
-```
-
-Use the verification mode and identity constraints appropriate to the signing workflow. A successful signature check is meaningful only when the public key or signer identity is trusted.
-
-## 12. Admission control and policy enforcement
-
-Admission controls validate or mutate API requests before objects are persisted.
-
-Understand these Kubernetes mechanisms:
-
-- Pod Security Admission.
-- ValidatingAdmissionPolicy and CEL.
-- Validating and mutating admission webhooks.
-- Image policy and signature verification integrations.
-- Policy engines such as Kyverno and OPA Gatekeeper.
-
-Example policy requirements to enforce:
-
-- Disallow privileged containers.
-- Require non-root execution.
-- Require resource requests and limits.
-- Block hostPath mounts unless explicitly approved.
-- Require approved registries.
-- Require image digests for production.
-- Require labels and ownership metadata.
-
-Policy rollout approach:
-
-1. Start with audit or report mode where available.
-2. Identify existing violations.
-3. Fix application manifests and deployment templates.
-4. Introduce enforcement in non-production.
-5. Roll out to production with an exception process.
-6. Review policy violations continuously.
-
-## 13. API server audit logging
-
-Audit logs record API activity and help investigate who performed an action, what resource was affected and when.
-
-Important audit considerations:
-
-- Enable an appropriate audit policy.
-- Capture security-relevant write operations.
-- Record access to Secrets carefully without logging Secret contents.
-- Protect log storage from modification.
-- Forward logs to a central platform.
-- Define retention based on compliance and incident-response needs.
-- Alert on suspicious privileged operations and RBAC changes.
-
-Useful events to monitor include:
-
-- Creation of privileged Pods.
-- Changes to ClusterRoleBindings.
-- Secret access by unexpected identities.
-- Changes to admission configuration.
-- Creation of hostPath or host-network workloads.
-- Unexpected access to sensitive namespaces.
-
-Audit policy configuration is cluster-distribution specific. Validate the resulting events and ensure sensitive request bodies are not unnecessarily recorded.
-
-## 14. Runtime security and threat detection
-
-Build visibility into what containers and nodes do after deployment.
-
-### 14.1 Runtime signals
-
-Monitor for:
-
-- Shells started inside production containers unexpectedly.
-- Execution of suspicious binaries.
-- Unexpected outbound network connections.
-- Writes to sensitive system paths.
-- Privilege escalation attempts.
-- Container processes running as root.
-- Unexpected process or file activity.
-- Changes to critical Kubernetes resources.
-
-### 14.2 Common tools
-
-| Tool | Main use |
-| --- | --- |
-| Falco | Runtime threat detection using rules and events |
-| Tetragon | eBPF-based observability and runtime enforcement capabilities |
-| Trivy | Vulnerability, configuration and image scanning |
-| kube-bench | Checks against Kubernetes CIS benchmark controls |
-| kubeaudit | Audits Kubernetes resource security settings |
-| Kyverno | Kubernetes policy management |
-| OPA Gatekeeper | Policy enforcement using OPA constraints |
-| Prometheus | Metrics collection and alerting foundation |
-| Grafana | Dashboards and visualisation |
-
-Tool capabilities and integrations vary by release. Review current project documentation before selecting versions or deployment methods.
-
-## 15. Logging, monitoring and alerting
-
-Collect security-relevant signals from the cluster, nodes, workloads and cloud platform.
-
-### 15.1 Monitor these areas
-
-- API server availability, errors and audit events.
-- Authentication failures and unusual identity activity.
-- RBAC and admission-policy changes.
-- Node health, kubelet and runtime events.
-- Pod restarts and unexpected workload changes.
-- Network-policy drops and unusual egress.
-- Image vulnerabilities and policy violations.
-- Certificate expiry and TLS failures.
-- Resource pressure that could affect availability.
-
-### 15.2 Example operational commands
-
-```bash
-kubectl get events -A --sort-by=.metadata.creationTimestamp
-kubectl get pods -A
-kubectl get pods -A --field-selector=status.phase=Failed
-kubectl get nodes
-kubectl get networkpolicies -A
-kubectl get rolebindings,clusterrolebindings -A
-```
-
-Do not treat Kubernetes Events as a durable security audit trail. Forward required events and logs to central storage.
-
-## 16. TLS and certificate management
-
-TLS protects communication between Kubernetes components and applications.
-
-Learn to manage:
-
-- API server certificates.
-- Kubelet and control-plane certificates.
-- Ingress or Gateway TLS certificates.
-- Service-to-service TLS.
-- Certificate authorities and trust chains.
-- Certificate renewal and expiry monitoring.
-- Private-key protection.
-
-For clusters using kubeadm, inspect certificate status with:
-
-```bash
-sudo kubeadm certs check-expiration
-```
-
-This command is specific to kubeadm-managed clusters. Other distributions provide their own certificate lifecycle tools.
-
-Avoid manually replacing control-plane certificates without understanding the distribution's renewal and restart procedure.
-
-## 17. Workload availability and resource protection
-
-Security includes protecting availability and preventing resource exhaustion.
-
-Use:
-
-- CPU and memory requests and limits.
-- ResourceQuota and LimitRange.
-- PodDisruptionBudgets for appropriate workloads.
-- Readiness, liveness and startup probes.
-- Horizontal and vertical scaling where suitable.
-- Node capacity planning.
-- PriorityClasses carefully.
-- Separate resource pools for critical workloads when justified.
-
-Example resource configuration:
+| Control | How |
+|---|---|
+| **Encrypt at rest** | enable API server encryption for Secrets, ideally with a **KMS provider** (managed services offer an option to use your cloud key) |
+| **Restrict RBAC** | few identities may `get`, `list` or `watch` secrets. Remember `list` shows contents |
+| **Use files, not environment variables** | mounted volumes are less likely to leak into process listings, logs and debug output |
+| **Use an external secrets system** | External Secrets Operator, Secrets Store CSI Driver, HashiCorp Vault, cloud secret managers |
+| **Keep secrets out of Git** | sealed secrets or SOPS-encrypted files if you must store them in Git |
+| **Rotate** | shorter lifetimes, automatic rotation, dynamic secrets |
+| **Mark immutable** | `immutable: true` for Secrets that should not change |
 
 ```yaml
+# Encryption at rest on a self-managed API server (EncryptionConfiguration)
+apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
 resources:
-  requests:
-    cpu: "100m"
-    memory: "128Mi"
-  limits:
-    cpu: "500m"
-    memory: "512Mi"
+  - resources: ["secrets"]
+    providers:
+      - kms:
+          apiVersion: v2
+          name: my-kms
+          endpoint: unix:///var/run/kmsplugin/socket.sock
+          timeout: 3s
+      - identity: {}        # last, so old unencrypted data can still be read during migration
 ```
 
-Choose values based on measured application behaviour. Arbitrary limits can cause throttling, OOM kills or availability problems.
+```yaml
+# Mount a secret as a read-only file
+spec:
+  containers:
+    - name: api
+      image: registry.example.com/api@sha256:EXAMPLEDIGEST
+      volumeMounts:
+        - name: db-creds
+          mountPath: /etc/secrets
+          readOnly: true
+  volumes:
+    - name: db-creds
+      secret:
+        secretName: db-creds
+        defaultMode: 0400
+```
 
-## 18. Backup, recovery and disaster readiness
+On managed services, check the provider's setting (for example envelope encryption with your own key) and turn it on. After enabling encryption, **rewrite existing secrets** so they are stored encrypted: `kubectl get secrets -A -o json | kubectl replace -f -`.
 
-Backups are security controls because they support recovery from ransomware, destructive changes and infrastructure failures.
+## 11. Images and supply chain
 
-Protect:
+Your cluster runs **whatever images you tell it to**.
 
-- etcd snapshots for self-managed clusters.
-- Persistent volume data.
-- Application databases.
-- Cluster configuration and manifests.
-- Encryption keys and secret-store recovery material.
-- Backup credentials and storage locations.
+```text
+  Source --> Build --> Scan --> Sign --> Registry --> ADMISSION CHECK (signed? allowed registry? scanned?) --> Run
+```
 
-Best practices:
-
-- Keep backups encrypted.
-- Use separate credentials and access boundaries.
-- Keep protected or immutable copies where possible.
-- Define recovery point and recovery time objectives.
-- Test restoration regularly.
-- Document the order of recovery for dependencies.
-
-For a kubeadm cluster, an etcd snapshot can be created with `etcdctl` using the correct endpoint and certificate options for that cluster. Do not copy a generic command into production without matching the cluster's etcd configuration.
-
-## 19. CI/CD and GitOps security
-
-Deployment pipelines are privileged paths into the cluster.
-
-Recommended controls:
-
-- Use dedicated deployment identities.
-- Prefer short-lived federation or OIDC over static credentials.
-- Restrict pipeline permissions and runner access.
-- Protect production branches and require reviews.
-- Scan source code, dependencies, IaC and container images.
-- Sign build artifacts and retain provenance.
-- Separate build and deployment responsibilities where appropriate.
-- Store secrets in an approved secrets manager.
-- Require approval for high-risk production changes.
-- Audit GitOps controller permissions and repository access.
-
-A pipeline should deploy only approved artifacts and manifests. Avoid giving every pipeline unrestricted cluster-admin access.
-
-## 20. Security assessment and compliance
-
-Use recognised benchmarks and frameworks to structure security reviews.
-
-Important references:
-
-- CIS Kubernetes Benchmark.
-- Kubernetes Security Checklist.
-- NSA/CISA Kubernetes Hardening Guidance.
-- NIST guidance relevant to container and cloud-native security.
-- OWASP Kubernetes Top Ten.
-
-Assessment tools to know:
+| Control | Detail |
+|---|---|
+| **Small, maintained base images** | slim or distroless, fewer packages, fewer flaws |
+| **Scan images** | Trivy, Grype or your registry's scanner, in CI and on a schedule |
+| **Non-root user** in the image | together with pod settings |
+| **Pin by digest** | `image@sha256:...` instead of a movable tag |
+| **No `latest` tags** | you cannot tell what is running |
+| **Private registry, allow-listed registries** | block images from unknown places |
+| **Sign and verify** | sign with cosign (Sigstore), verify at admission with Kyverno, Sigstore policy-controller or Ratify |
+| **SBOMs and attestations** | know what is inside and how it was built |
+| **Scan Helm charts and operators** | they run with high privilege |
+| **`imagePullPolicy`** | use `IfNotPresent` with digests, or `Always` with tags you trust |
+| **Image pull secrets** | scoped, rotated, per namespace |
+| **Rebuild and redeploy regularly** | to pick up patched base images |
 
 ```bash
-# CIS benchmark checks; run with the appropriate permissions and configuration
-kube-bench run
-
-# Scan Kubernetes manifests and configuration with Trivy
-trivy config ./kubernetes/
-
-# Inspect cluster resources
-kubectl get all -A
+trivy image registry.example.com/web:1.4.2
+cosign verify --certificate-identity-regexp 'https://github.com/my-org/.*' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  registry.example.com/web@sha256:EXAMPLEDIGEST
 ```
 
-Run assessment tools in a controlled environment and review findings. A tool's pass/fail result is not proof that the cluster is secure.
+The **SCA and dependency scanning** guide covers scanning dependencies and SBOMs in depth, and the **IaC security** guide covers Dockerfiles and manifest scanning in pipelines.
 
-## 21. Kubernetes security troubleshooting
+### Level 3 practice
 
-### 21.1 Pod rejected by Pod Security Admission
+1. Why is base64 not protection for a Secret?
+2. What does a default-deny NetworkPolicy need next so that pods can still resolve names?
+3. Why does a NetworkPolicy sometimes do nothing at all?
+4. Name two ways to give a pod cloud access without storing a key in a Secret.
 
-Check namespace labels and the Pod security context:
+<details>
+<summary>Show answers</summary>
 
-```bash
-kubectl get namespace production --show-labels
-kubectl describe pod <pod-name> -n production
-kubectl get events -n production --sort-by=.metadata.creationTimestamp
-```
+1. It is only an encoding that anyone can reverse with one command. Protection needs encryption at rest, tight RBAC and an external secrets system.
+2. An egress rule allowing DNS (port 53, UDP and TCP) to the cluster DNS pods.
+3. The network plugin (CNI) does not enforce NetworkPolicy, so the objects are accepted but ignored.
+4. EKS Pod Identity or IRSA, Microsoft Entra Workload ID, or GKE Workload Identity Federation.
 
-Fix the workload to meet the required profile rather than weakening the policy without review.
-
-### 21.2 RBAC permission denied
-
-```bash
-kubectl auth can-i <verb> <resource> -n <namespace>
-kubectl auth can-i --list -n <namespace>
-kubectl get role,rolebinding -n <namespace>
-```
-
-Confirm the authenticated identity, namespace, resource API group and required verb.
-
-### 21.3 NetworkPolicy blocks traffic
-
-- Confirm the CNI enforces NetworkPolicy.
-- Inspect all policies selecting the source and destination Pods.
-- Check namespace and Pod labels.
-- Verify DNS and required egress paths.
-- Test from a controlled diagnostic Pod.
-- Review CNI logs and flow telemetry.
-
-### 21.4 Image pull or signature verification failure
-
-- Confirm registry reachability and credentials.
-- Verify image name and digest.
-- Check registry permissions.
-- Confirm the signature identity or public key.
-- Review admission-controller logs and policy conditions.
-
-### 21.5 Secret access or mount failure
-
-- Verify Secret name and namespace.
-- Check Pod service account and RBAC only if API access is required.
-- Check volume or environment references.
-- Review external-secret controller status and provider permissions.
-- Never paste Secret values into tickets or logs.
-
-## 22. Practical security labs
-
-Use a disposable Kubernetes cluster for these exercises. Do not test disruptive controls in production first.
-
-### Lab 1: RBAC least privilege
-
-1. Create a `production` namespace.
-2. Create a Role allowing read-only Pod access.
-3. Bind it to a test identity or service account.
-4. Test allowed and denied actions with `kubectl auth can-i`.
-5. Record the permissions.
-
-### Lab 2: Pod Security Standards
-
-1. Create a test namespace.
-2. Apply `baseline` labels.
-3. Deploy a standard application Pod.
-4. Attempt a deliberately non-compliant test manifest in the lab.
-5. Apply `restricted` and update the workload to comply.
-
-### Lab 3: Secure container context
-
-1. Deploy a test container as non-root.
-2. Drop all Linux capabilities.
-3. Disable privilege escalation.
-4. Set a read-only root filesystem.
-5. Identify writable paths the application requires.
-
-### Lab 4: Network isolation
-
-1. Deploy frontend and backend test Pods.
-2. Verify initial connectivity.
-3. Apply default-deny ingress and egress.
-4. Add a narrowly scoped allow policy.
-5. Verify allowed and blocked traffic.
-
-### Lab 5: Secret protection
-
-1. Create a test Secret with non-production data.
-2. Create a service account with no Secret permissions.
-3. Test API access using `kubectl auth can-i`.
-4. Review encryption-at-rest configuration.
-5. Document rotation and recovery steps.
-
-### Lab 6: Image scanning
-
-1. Select a test image.
-2. Scan it with Trivy.
-3. Review critical and high findings.
-4. Rebuild using an updated base image.
-5. Scan the exact rebuilt digest.
-
-### Lab 7: Admission policy
-
-1. Deploy Kyverno or Gatekeeper in a lab cluster.
-2. Create a policy that blocks privileged containers.
-3. Test compliant and non-compliant Pods.
-4. Review audit or admission results.
-5. Document an exception workflow.
-
-### Lab 8: Audit and runtime monitoring
-
-1. Enable or inspect API audit logging.
-2. Create a test workload and modify a test RoleBinding.
-3. Find the related audit events.
-4. Deploy a runtime detection tool in a lab.
-5. Trigger a safe test rule and inspect the alert.
-
-### Lab 9: Cluster security assessment
-
-1. Run kube-bench using the correct deployment method.
-2. Run Trivy config against your manifests.
-3. Prioritise findings by risk and exposure.
-4. Remediate a small set of findings.
-5. Record evidence and exceptions.
-
-### Lab 10: Incident-response exercise
-
-1. Simulate a suspicious test workload in an isolated namespace.
-2. Identify the Pod, service account, node and image.
-3. Review audit, runtime and network evidence.
-4. Isolate the workload using an approved procedure.
-5. Preserve evidence and document recovery.
-
-## 23. Production Kubernetes security checklist
-
-### Cluster and control plane
-
-- [ ] API endpoint is private or appropriately restricted.
-- [ ] Supported Kubernetes version and security patches are maintained.
-- [ ] Control-plane access is limited and audited.
-- [ ] etcd is not publicly reachable.
-- [ ] etcd backups are encrypted and restore-tested.
-- [ ] Secrets encryption at rest is configured.
-
-### Identity and access
-
-- [ ] Human access uses managed identities and MFA where available.
-- [ ] RBAC follows least privilege.
-- [ ] `cluster-admin` is tightly restricted.
-- [ ] Service accounts are dedicated to workloads.
-- [ ] Unneeded token automounting is disabled.
-- [ ] Secret access is limited and reviewed.
-
-### Workloads and nodes
-
-- [ ] Workloads run as non-root where possible.
-- [ ] Privileged containers are prohibited unless approved.
-- [ ] Linux capabilities are dropped unless needed.
-- [ ] Seccomp is configured.
-- [ ] Host namespaces and hostPath mounts are restricted.
-- [ ] Images are scanned and pinned by digest.
-- [ ] Nodes are patched and hardened.
-
-### Network and data
-
-- [ ] NetworkPolicies are enforced by the CNI.
-- [ ] Default-deny and explicit allow rules are used where appropriate.
-- [ ] Ingress and egress are restricted.
-- [ ] TLS is used for sensitive communication.
-- [ ] Secrets and backups are protected.
-- [ ] Storage access is scoped to the required workloads.
-
-### Supply chain and operations
-
-- [ ] Source and dependencies are scanned.
-- [ ] Images are signed or otherwise verified according to policy.
-- [ ] Admission policies enforce workload standards.
-- [ ] Audit logs are centralised and retained.
-- [ ] Runtime monitoring and alerts are configured.
-- [ ] Incident-response and recovery procedures are tested.
-- [ ] Security exceptions have owners and expiry dates.
-
-## 24. Recommended learning sequence
-
-| Order | Topic | Required outcome |
-| ---: | --- | --- |
-| 1 | Kubernetes architecture and API security | Understand trust boundaries and control-plane exposure |
-| 2 | Authentication and RBAC | Design least-privilege human and workload access |
-| 3 | Pod Security Standards and security contexts | Deploy hardened workloads |
-| 4 | Linux node and runtime security | Secure worker nodes and container execution |
-| 5 | NetworkPolicy and network segmentation | Restrict workload communication |
-| 6 | Secrets and encryption | Protect credentials and sensitive data |
-| 7 | Image scanning, signing and SBOM | Secure the container supply chain |
-| 8 | Admission control and policy as code | Enforce security rules automatically |
-| 9 | Audit logging and runtime detection | Detect suspicious activity |
-| 10 | Backup, recovery and incident response | Restore service and investigate incidents |
-
-## 25. Official documentation and references
-
-- [Kubernetes Security](https://kubernetes.io/docs/concepts/security/)
-- [Kubernetes Security Checklist](https://kubernetes.io/docs/concepts/security/security-checklist/)
-- [Pod Security Standards](https://kubernetes.io/docs/concepts/security/pod-security-standards/)
-- [Pod Security Admission](https://kubernetes.io/docs/concepts/security/pod-security-admission/)
-- [RBAC Authorization](https://kubernetes.io/docs/reference/access-authn-authz/rbac/)
-- [Network Policies](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
-- [Secrets](https://kubernetes.io/docs/concepts/configuration/secret/)
-- [Auditing](https://kubernetes.io/docs/tasks/debug/debug-cluster/audit/)
-- [CIS Kubernetes Benchmark](https://www.cisecurity.org/benchmark/kubernetes)
-- [NSA/CISA Kubernetes Hardening Guidance](https://www.cisa.gov/resources-tools/resources/kubernetes-hardening-guidance)
-- [Trivy](https://trivy.dev/)
-- [Falco](https://falco.org/docs/)
-- [Kyverno](https://kyverno.io/docs/)
-- [OPA Gatekeeper](https://open-policy-agent.github.io/gatekeeper/website/docs/)
+</details>
 
 ---
 
-**Learning objective:** Be able to assess a Kubernetes cluster, identify security gaps, implement least-privilege access and workload controls, enforce network and admission policies, secure images and secrets, and operate audit, monitoring, backup and incident-response processes.
+# Level 4: Advanced
+
+## 12. Admission policy as code
+
+Admission control is your **last chance to stop a bad object** before it is saved. Write rules once, and enforce them in every namespace.
+
+| Tool | Notes |
+|---|---|
+| **Pod Security Admission** | built in, three fixed levels |
+| **ValidatingAdmissionPolicy** | built in (stable since Kubernetes 1.30). Rules written in **CEL** (Common Expression Language), with no extra software |
+| **Kyverno** | policies as Kubernetes YAML. Validate, mutate, generate, verify images |
+| **OPA Gatekeeper** | policies in Rego with constraint templates |
+| Sigstore policy-controller, Ratify | image signature checks |
+
+### Built-in policy example: no `latest` image tags
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: disallow-latest-tag
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments"]
+  validations:
+    - expression: "object.spec.template.spec.containers.all(c, !c.image.endsWith(':latest'))"
+      message: "Images must not use the latest tag"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: disallow-latest-tag-binding
+spec:
+  policyName: disallow-latest-tag
+  validationActions: ["Deny"]
+```
+
+Use `validationActions: ["Warn", "Audit"]` first to see what would break, then change to `["Deny"]`.
+
+### Good first policies for any cluster
+
+| Rule | Why |
+|---|---|
+| Block privileged containers, host namespaces and `hostPath` | stops node access |
+| Require non-root and `allowPrivilegeEscalation: false` | limits damage |
+| Require resource requests and limits | stability and cost |
+| Allow only approved image registries, and no `latest` | supply chain |
+| Require signed images for production | integrity |
+| Require labels (owner, team) | accountability |
+| Block `type: NodePort` and unplanned `LoadBalancer` | accidental exposure |
+| Block creation of ClusterRoleBindings to `cluster-admin` outside a break-glass path | RBAC safety |
+
+**Be careful with webhooks.** A broken admission webhook can block the whole cluster (with `failurePolicy: Fail`) or let everything through (with `Ignore`). Exclude critical system namespaces, run the policy engine with several replicas, and test upgrades. A webhook's service account is a powerful identity too.
+
+## 13. Node and runtime security
+
+If an attacker escapes a container, they land on the **node**, so harden it.
+
+```text
+  Container  ---escape--->  Node (kubelet credentials, other pods' tokens, cloud metadata)  ---> cluster
+```
+
+### Node hardening
+
+| Control | Detail |
+|---|---|
+| **Minimal, container-focused OS** | Bottlerocket, Flatcar, Talos or the provider's container image. Fewer packages, read-only root |
+| **Automatic patching** | managed node auto-upgrade, or regular node replacement ("cattle, not pets") |
+| **No SSH** | use debug tooling, not permanent shell access |
+| **Least access to cloud** | node role with minimal cloud permissions |
+| **Separate node pools** | sensitive workloads on their own nodes |
+| **Remove inbound exposure** | nodes in private subnets |
+
+### Kubelet settings (self-managed nodes)
+
+```yaml
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+authentication:
+  anonymous:
+    enabled: false
+  webhook:
+    enabled: true
+authorization:
+  mode: Webhook
+readOnlyPort: 0
+protectKernelDefaults: true
+```
+
+### Runtime isolation
+
+| Control | Purpose |
+|---|---|
+| **seccomp** `RuntimeDefault` | restricts system calls |
+| **AppArmor or SELinux** | mandatory access control profiles |
+| **User namespaces** (`hostUsers: false`, where supported) | "root" in the container is not root on the node |
+| **Sandboxed runtimes** (gVisor, Kata Containers) with a **RuntimeClass** | stronger isolation for untrusted code |
+| **Read-only root and dropped capabilities** | from pod settings |
+
+```yaml
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor
+handler: runsc
+---
+# In a pod spec:  runtimeClassName: gvisor
+```
+
+Run **untrusted or multi-tenant code** (customer scripts, CI jobs) in sandboxed runtimes or separate clusters, because normal containers share the node's kernel.
+
+## 14. Control plane and API server
+
+On **managed** services you set options. On **self-managed** clusters you set the flags yourself.
+
+| Area | Good practice |
+|---|---|
+| Public access | private endpoint, or restrict to allowed IP ranges |
+| Anonymous access | off (`--anonymous-auth=false`) |
+| Authorization | `--authorization-mode=Node,RBAC` (never `AlwaysAllow`) |
+| Admission | keep Pod Security Admission and `NodeRestriction` on |
+| TLS | on for all components, including etcd client and peer links |
+| Secrets encryption | enabled (chapter 10) |
+| Audit logging | enabled, shipped off the cluster (below) |
+| **etcd** | no public access, mutual TLS, access only from the API server, encrypted and tested backups |
+| Versions | stay on a supported release (roughly the latest three minor versions get fixes: check the release page), and upgrade often |
+| Add-ons | patch ingress controllers, CNI, CSI drivers and operators |
+| kubeconfig files | treat as passwords. Prefer short-lived OIDC logins |
+
+### Audit policy
+
+```yaml
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages:
+  - RequestReceived
+rules:
+  - level: None
+    users: ["system:kube-proxy"]
+    verbs: ["watch"]
+    resources:
+      - group: ""
+        resources: ["endpoints", "services"]
+  - level: Metadata              # for Secrets, log who and when, but never the contents
+    resources:
+      - group: ""
+        resources: ["secrets", "configmaps"]
+  - level: RequestResponse       # for RBAC changes, log the full change
+    resources:
+      - group: "rbac.authorization.k8s.io"
+  - level: Metadata
+```
+
+Never log **Secret contents** at `Request` or `RequestResponse` level. Enable the audit logs your managed service offers (EKS control plane logs, AKS diagnostic settings, GKE audit logs), and send them to a protected store.
+
+## 15. Logging and detection
+
+| Source | What it shows |
+|---|---|
+| **Kubernetes audit log** | who called the API, what they changed |
+| Container and application logs | application errors, attacks seen by the app |
+| **Runtime detection** (Falco, Tetragon, Tracee, cloud tools) | suspicious behaviour inside containers and nodes, using system calls and eBPF |
+| Network flow logs | unexpected connections |
+| Cloud audit logs | use of cloud credentials stolen from the cluster |
+| Cloud-native services | GuardDuty EKS protection, Microsoft Defender for Containers, GKE security posture features |
+
+### Things worth alerting on
+
+```text
+  - A shell opened inside a running container (kubectl exec)
+  - A new ClusterRoleBinding to cluster-admin, or any change to RBAC
+  - A privileged pod, hostPath mount, or hostNetwork pod created
+  - Listing or reading many Secrets, or Secrets read by an unusual identity
+  - Anonymous or failed authentication bursts
+  - Images pulled from an unknown registry
+  - A pod talking to the cloud metadata address or to unusual internet hosts (mining pools)
+  - Sudden CPU spikes in one namespace
+  - A change to admission webhooks or Pod Security labels
+  - Kubelet API calls from outside the control plane
+```
+
+A simplified Falco-style rule (check the rule syntax for your Falco version):
+
+```yaml
+- rule: Terminal shell in container
+  desc: A shell was started with a terminal inside a container
+  condition: spawned_process and container and shell_procs and proc.tty != 0
+  output: >
+    Shell in container (user=%user.name container=%container.name
+    image=%container.image.repository cmd=%proc.cmdline)
+  priority: WARNING
+  tags: [container, shell]
+```
+
+Send alerts to a place people actually watch, and **write the response steps before you need them** (chapter 19).
+
+### Level 4 practice
+
+1. What does `validationActions: ["Warn", "Audit"]` let you do before `Deny`?
+2. Name two kubelet settings that reduce exposure.
+3. Why are sandboxed runtimes used for untrusted code?
+4. Which audit level should Secrets use, and why?
+
+<details>
+<summary>Show answers</summary>
+
+1. See which existing or new objects would break the rule, without blocking them yet.
+2. For example: disable anonymous authentication, use webhook authorization, set `readOnlyPort: 0`.
+3. Normal containers share the node's kernel, so a kernel flaw or misconfiguration can let code escape. Sandboxes add another isolation layer.
+4. `Metadata`, so you record who accessed a Secret and when, without writing the secret value into the logs.
+
+</details>
+
+---
+
+# Level 5: Expert
+
+## 16. Multi-tenancy
+
+Many teams or customers on one cluster means **isolation** matters.
+
+| Model | Description | Isolation |
+|---|---|---|
+| **Soft** (trusted teams) | namespaces, RBAC, quotas, network policy | moderate. Shared kernel and control plane |
+| **Hard** (untrusted tenants) | separate node pools, sandboxed runtimes, or **separate clusters per tenant** | stronger |
+
+```text
+  Namespace per team  +  RBAC  +  ResourceQuota  +  default-deny NetworkPolicy  +  Pod Security "restricted"
+                         +  dedicated node pools (taints and tolerations) for sensitive teams
+```
+
+```yaml
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: team-quota
+  namespace: payments
+spec:
+  hard:
+    requests.cpu: "4"
+    requests.memory: 8Gi
+    limits.cpu: "8"
+    limits.memory: 16Gi
+    pods: "50"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: defaults
+  namespace: payments
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: 500m
+        memory: 256Mi
+      defaultRequest:
+        cpu: 100m
+        memory: 128Mi
+```
+
+Remember what namespaces do **not** isolate: the kernel, cluster-wide resources (CRDs, ClusterRoles, nodes), admission webhooks, and noisy neighbours. For real adversaries, use separate clusters or strong sandboxing. Tools such as virtual clusters (vCluster) give each tenant their own API server on shared nodes.
+
+## 17. Attack paths and defences
+
+Knowing how attackers move helps you place controls. (This is a defender's view. Test only in systems you own.)
+
+```text
+  Pod compromised
+     |-- reads its service account token -----------> can the SA call the API? -> RBAC minimal, no automount
+     |-- queries cloud metadata ---------------------> node/cloud credentials   -> block it, workload identity
+     |-- scans the network ---------------------------> reaches other pods, DBs  -> default-deny policies
+     |-- tries to escape to the node -----------------> privileged / hostPath     -> PSS restricted, sandbox
+     |-- reads mounted secrets, env vars -------------> credentials for other systems -> external secrets, rotate
+     |-- uses cluster permissions to create a pod ----> runs as a stronger identity -> restrict "create pods"
+     +-- talks out to the internet -------------------> downloads tools, exfiltrates -> egress control
+```
+
+| Technique | What helps |
+|---|---|
+| Container escape through a privileged pod, `hostPath`, or a mounted runtime socket (`docker.sock`) | block at admission, Pod Security restricted |
+| Runtime and kernel flaws (for example runc CVE-2019-5736, runc "Leaky Vessels" CVE-2024-21626) | patch nodes and runtimes quickly, sandboxed runtimes, seccomp |
+| RBAC privilege escalation (create pods, `exec`, `escalate`, `bind`, `impersonate`) | audit RBAC, least privilege, alert on RBAC changes |
+| Stolen service account or kubeconfig | short-lived tokens, OIDC, no long-lived token Secrets |
+| Exposed kubelet or API | private networking, authentication on, firewalls |
+| Malicious or vulnerable image, chart or operator | scanning, signing, admission, registry allow-lists |
+| Ingress controller or webhook flaws (for example CVE-2025-1974) | patch fast, limit network reach, restrict who can create Ingress objects |
+| etcd access | private network, mutual TLS, encryption |
+| Cryptomining and resource abuse | quotas, limits, egress control, runtime detection |
+| Cloud pivot (metadata, over-broad node role) | workload identity, minimal node roles, IMDSv2 |
+
+**Defence in depth** means each row has more than one control, so one failure is not a breach.
+
+## 18. Benchmarks and compliance
+
+| Source | Use |
+|---|---|
+| **CIS Kubernetes Benchmark** (and cloud-specific versions for EKS, AKS, GKE) | detailed, testable settings. Use `kube-bench` or Kubescape |
+| **NSA and CISA Kubernetes Hardening Guide** | practical hardening advice |
+| **NIST SP 800-190** | container security guidance |
+| Kubernetes documentation security checklist | the official checklist |
+| **OWASP Kubernetes Top Ten** | common risks |
+| **MITRE ATT&CK for Containers** and related threat matrices | map detections to attacker techniques |
+| SOC 2, ISO 27001, PCI DSS, HIPAA and similar | map your controls and keep evidence |
+
+```bash
+kube-bench run --json > kube-bench.json
+kubescape scan framework cis --format json --output kubescape.json
+```
+
+Keep evidence: scan reports, audit log retention, change history, policy files in Git. Automate the checks so compliance is a by-product of normal work.
+
+## 19. Incident playbooks
+
+### A. A pod looks compromised (for example a miner, or an unexpected shell)
+
+```text
+  1. CONFIRM    what is running, who started it, what does it talk to
+  2. CONTAIN    cut its network, stop it spreading, do not delete yet
+  3. PRESERVE   save evidence (manifest, logs, filesystem, memory if possible)
+  4. ERADICATE  find how it got in, revoke credentials it could reach
+  5. RECOVER    redeploy from a clean, patched image
+  6. LEARN      fix the cause, add a detection
+```
+
+```bash
+kubectl get pod suspicious -n payments -o yaml > pod.yaml
+kubectl logs suspicious -n payments --all-containers > pod.log
+kubectl describe pod suspicious -n payments > pod-describe.txt
+kubectl get events -n payments --sort-by=.lastTimestamp > events.txt
+kubectl get pod suspicious -n payments -o wide        # which node?
+kubectl cordon NODE_NAME                              # stop new pods landing on that node
+```
+
+**Quarantine with a NetworkPolicy** (NetworkPolicies add together, so first make the pod stop matching the allow policies, for example by changing its labels, and add a quarantine label):
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: quarantine
+  namespace: payments
+spec:
+  podSelector:
+    matchLabels:
+      quarantine: "true"
+  policyTypes:
+    - Ingress
+    - Egress
+```
+
+```bash
+kubectl label pod suspicious -n payments quarantine=true app- --overwrite
+```
+
+Removing the `app` label detaches the pod from its Deployment's selector, so a replacement starts while the suspect pod stays for investigation. Then revoke what the pod could reach: its service account permissions, mounted secrets, and any cloud role.
+
+### B. A kubeconfig, token or CI credential leaked
+
+1. **Revoke** it (remove the binding, rotate the CI token, disable the identity, end sessions).
+2. Search **audit logs** for everything that identity did since it was exposed.
+3. Rotate secrets it could read.
+4. Replace long-lived credentials with short-lived OIDC access.
+
+### C. A new critical Kubernetes or add-on vulnerability
+
+1. Find where the component runs (clusters, versions, namespaces).
+2. Apply the vendor mitigation, then **patch and roll nodes or add-ons**.
+3. Check logs for exploitation before and after the announcement.
+4. Rotate credentials that the component could access.
+
+### D. Cluster admin access suspected
+
+1. Treat the whole cluster as untrusted. Preserve audit logs off-cluster.
+2. List all ClusterRoleBindings, webhooks, CronJobs, DaemonSets and recently created workloads for anything you did not create.
+3. Rotate all secrets and credentials, then **rebuild the cluster from code** where possible.
+
+## 20. Build your own RBAC auditor
+
+A short Python tool that reads your RBAC and flags risky grants. It shows how RBAC scanners work.
+
+```bash
+kubectl get roles,clusterroles,rolebindings,clusterrolebindings -A -o json > rbac.json
+python rbac_audit.py rbac.json
+```
+
+```python
+import json
+import sys
+
+DANGEROUS_VERBS = {"escalate", "bind", "impersonate"}
+READ_VERBS = {"get", "list", "watch", "*"}
+
+
+def load_items(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f).get("items", [])
+
+
+def index_roles(items):
+    """Map (kind, namespace, name) to the rules of each Role and ClusterRole."""
+    roles = {}
+    for item in items:
+        if item.get("kind") in ("Role", "ClusterRole"):
+            meta = item["metadata"]
+            roles[(item["kind"], meta.get("namespace"), meta["name"])] = item.get("rules") or []
+    return roles
+
+
+def rule_issues(rule):
+    verbs = set(rule.get("verbs") or [])
+    resources = set(rule.get("resources") or [])
+    issues = set()
+    if "*" in verbs and "*" in resources:
+        issues.add("full wildcard access")
+    elif "*" in verbs:
+        issues.add(f"all verbs on {sorted(resources)}")
+    elif "*" in resources:
+        issues.add(f"{sorted(verbs)} on all resources")
+    if ("secrets" in resources or "*" in resources) and verbs & READ_VERBS:
+        issues.add("can read secrets")
+    if resources & {"pods/exec", "pods/attach"} and verbs & {"create", "get", "*"}:
+        issues.add("can open a shell in pods")
+    if verbs & DANGEROUS_VERBS:
+        issues.add(f"can use {sorted(verbs & DANGEROUS_VERBS)} (privilege escalation)")
+    if resources & {"pods", "deployments", "daemonsets", "jobs", "cronjobs"} and verbs & {"create", "*"}:
+        issues.add("can create workloads")
+    if resources & {"nodes/proxy"}:
+        issues.add("can reach kubelets through nodes/proxy")
+    return issues
+
+
+def subject_name(subject):
+    namespace = subject.get("namespace")
+    prefix = f"{namespace}/" if namespace else ""
+    return f"{subject['kind']}:{prefix}{subject['name']}"
+
+
+def audit(items):
+    roles = index_roles(items)
+    findings = []
+    for item in items:
+        if item.get("kind") not in ("RoleBinding", "ClusterRoleBinding"):
+            continue
+        meta = item["metadata"]
+        if meta["name"].startswith("system:"):
+            continue                                  # built-in bindings
+        ref = item["roleRef"]
+        namespace = meta.get("namespace") if ref["kind"] == "Role" else None
+        rules = roles.get((ref["kind"], namespace, ref["name"]), [])
+        subjects = [s for s in (item.get("subjects") or []) if not s["name"].startswith("system:")]
+        where = f"{item['kind']} {meta.get('namespace', '(cluster)')}/{meta['name']}"
+
+        for subject in subjects:
+            who = subject_name(subject)
+            if ref["name"] == "cluster-admin":
+                findings.append(f"{where}: {who} has cluster-admin")
+            if subject["kind"] == "ServiceAccount" and subject["name"] == "default":
+                findings.append(f"{where}: default service account has role {ref['name']}")
+            for rule in rules:
+                for issue in sorted(rule_issues(rule)):
+                    findings.append(f"{where}: {who} via {ref['name']}: {issue}")
+    return sorted(set(findings))
+
+
+def main(path):
+    findings = audit(load_items(path))
+    for line in findings:
+        print("WARN", line)
+    print(f"{len(findings)} finding(s)")
+    return 1 if findings else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1]))
+```
+
+What real tools add: aggregated ClusterRoles, group membership lookups, namespaces-wide impact, escalation path graphs, risk scoring, and understanding of which workloads use each service account. Use this tool for learning, and use maintained tools (Kubescape, KubiScan, rbac-police and others) for real reviews.
+
+## 21. Labs and projects
+
+| Level | Project | Skills |
+|---|---|---|
+| 1 | Start a local cluster, deploy an app, and explore with `kubectl` | basics |
+| 2 | Create a namespace with the `restricted` Pod Security level and watch a privileged pod get rejected | pod security |
+| 2 | Write a Role and RoleBinding, and test with `kubectl auth can-i --as` | RBAC |
+| 3 | Add default-deny and allow rules, then prove that blocked traffic fails | network policy |
+| 3 | Store a secret through an external secrets tool instead of a manifest | secrets |
+| 4 | Write an admission policy that blocks `latest` tags, test in warn mode, then deny | policy as code |
+| 4 | Run kube-bench and Kubescape and fix three findings | benchmarks |
+| 4 | Install Falco or Tetragon and trigger a "shell in container" alert | detection |
+| 5 | Run the RBAC auditor on a test cluster and fix what it finds | auditing |
+| 5 | Run an incident drill: contain a "compromised" pod and revoke its access | response |
+| 5 | Rebuild the cluster from code and compare it with the original | recovery |
+
+### Lab: Pod Security in a local cluster
+
+```bash
+kind create cluster --name sec-lab
+kubectl create namespace lab
+kubectl label namespace lab pod-security.kubernetes.io/enforce=restricted
+
+cat <<'EOF' | kubectl apply -n lab -f -
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bad
+spec:
+  containers:
+    - name: bad
+      image: nginx
+      securityContext:
+        privileged: true
+EOF
+# Expect an error that the pod violates the "restricted" policy.
+# Fix the pod (non-root, drop capabilities, seccomp, no privilege escalation) until it is accepted.
+kind delete cluster --name sec-lab
+```
+
+For network policy labs, use a CNI that enforces policy (install Calico or Cilium in the cluster, and check your `kind` version's documentation for the network plugin options). Delete lab clusters when you finish.
+
+---
+
+# Hardening checklist
+
+| Layer | Check |
+|---|---|
+| **Cloud and account** | private API endpoint or allowed ranges, MFA on cloud admins, minimal node roles, IMDSv2, audit logs on |
+| **Cluster access** | OIDC login, no shared admin kubeconfig, `system:masters` unused, anonymous auth off |
+| **RBAC** | groups, namespaced Roles, no wildcards, few `cluster-admin`, default service accounts powerless |
+| **Admission** | Pod Security `restricted` (or baseline with exceptions), policies for registries, tags, signatures |
+| **Workloads** | non-root, no privilege escalation, read-only root, drop all capabilities, seccomp, limits |
+| **Network** | CNI that enforces policy, default deny, egress control, metadata blocked, mTLS where useful |
+| **Secrets** | encrypted at rest, external secrets, no env var secrets, short lifetimes, nothing in Git |
+| **Images** | minimal, scanned, pinned by digest, signed and verified, private registry |
+| **Nodes** | minimal OS, auto-patched, kubelet locked down, sandboxed runtime for untrusted code |
+| **Control plane** | supported version, etcd protected, add-ons patched |
+| **Detection and response** | audit logs, runtime detection, alerts, playbook practised, backups, rebuild from code |
+
+# Common mistakes
+
+| Mistake | Better way |
+|---|---|
+| everyone is `cluster-admin` | namespaced, narrow roles for groups |
+| treating Secrets as encrypted | enable encryption at rest and use an external secrets system |
+| NetworkPolicy objects on a CNI that ignores them | choose and test an enforcing CNI |
+| `privileged: true` "to make it work" | find the exact capability needed, or use a sandbox |
+| default service account with extra rights | one account per workload, no auto-mounted token unless needed |
+| pods from `latest` tags and unknown registries | digests, allow-listed registries, signatures |
+| public API server with weak access control | private endpoint and OIDC |
+| turning on enforce without testing | `warn` and `audit` first, then enforce |
+| no audit logs, or logs stored only in the cluster | ship to a protected external store |
+| patching never happens | auto-upgrades, regular node replacement, supported versions |
+| webhooks with `failurePolicy: Fail` and one replica | high availability, exclusions for system namespaces |
+| one big shared cluster for untrusted tenants | separate clusters or strong sandboxing |
+
+# Test yourself
+
+1. What are the three stages every API request passes through?
+2. Why can a user who can only `list` secrets still steal them?
+3. What are the three Pod Security Standards levels?
+4. Which setting stops a pod being given an API token it does not need?
+5. What happens if your CNI does not enforce NetworkPolicy?
+6. Why block the cloud metadata address from pods?
+7. Name two things a ValidatingAdmissionPolicy can enforce.
+8. In a suspected pod compromise, why not delete the pod straight away?
+
+<details>
+<summary>Show answers</summary>
+
+1. Authentication, authorization, admission.
+2. `list` returns the full objects, including the secret data.
+3. Privileged, baseline, restricted.
+4. `automountServiceAccountToken: false`.
+5. The policies are accepted but have no effect, so all traffic stays allowed.
+6. A compromised pod could fetch the node's cloud credentials and move into the cloud account.
+7. For example: no `latest` image tags, required labels, resource limits, no privileged containers, allowed registries.
+8. Deleting destroys evidence. First contain it (network quarantine), save its manifest, logs and files, then remove it.
+
+</details>
+
+---
+
+# Quick reference (cheat sheet)
+
+## Commands
+
+| Task | Command |
+|---|---|
+| who am I, can I? | `kubectl auth whoami`, `kubectl auth can-i VERB RESOURCE -n NS` |
+| test another identity | `kubectl auth can-i --list --as=system:serviceaccount:NS:SA -n NS` |
+| cluster-admin bindings | `kubectl get clusterrolebindings -o wide \| grep cluster-admin` |
+| privileged pods | `kubectl get pods -A -o json` and check `securityContext` |
+| short-lived token | `kubectl create token SA -n NS --duration=10m` |
+| network policies | `kubectl get networkpolicy -A` |
+| benchmark | `kube-bench run` |
+| posture | `kubescape scan`, `trivy k8s --report summary cluster` |
+| manifests | `kube-linter lint DIR`, `trivy config DIR`, `kubeconform -strict DIR` |
+| image scan | `trivy image IMAGE` |
+| node isolation | `kubectl cordon NODE`, `kubectl drain NODE` |
+| evidence | `kubectl get pod P -o yaml`, `kubectl logs P --all-containers` |
+
+## Ports to protect
+
+| Port | Component |
+|---|---|
+| 6443 | API server |
+| 2379 and 2380 | etcd client and peer |
+| 10250 | kubelet API |
+| 10255 | old read-only kubelet port (keep disabled) |
+| 10257 and 10259 | controller manager and scheduler |
+| 30000 to 32767 | NodePort range |
+
+## Safe pod snippet
+
+```yaml
+securityContext:
+  runAsNonRoot: true
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+  seccompProfile:
+    type: RuntimeDefault
+```
+
+# Glossary
+
+| Word | Meaning |
+|---|---|
+| Admission controller | code that accepts, changes or rejects a request before it is saved |
+| CEL | Common Expression Language, used in ValidatingAdmissionPolicy |
+| CNI | container network interface: the plugin that provides pod networking |
+| etcd | the key-value database holding cluster state |
+| kubelet | the agent on each node |
+| Namespace | a named section of the cluster |
+| NetworkPolicy | allow-list rules for pod traffic |
+| Pod Security Admission | built-in enforcement of the Pod Security Standards |
+| RBAC | role-based access control |
+| RuntimeClass | chooses the container runtime or sandbox for a pod |
+| seccomp | a filter on system calls a process may make |
+| Service account | an identity for a pod |
+| Workload identity | mapping a service account to a cloud role with no stored keys |
+
+# Next steps
+
+- Official: [Kubernetes security documentation](https://kubernetes.io/docs/concepts/security/) and the Kubernetes security checklist
+- Benchmarks: [CIS Kubernetes Benchmark](https://www.cisecurity.org/benchmark/kubernetes), the NSA and CISA Kubernetes Hardening Guide, NIST SP 800-190
+- Tools: [kube-bench](https://github.com/aquasecurity/kube-bench), [Kubescape](https://kubescape.io/), [Trivy](https://trivy.dev/), [Falco](https://falco.org/), [Kyverno](https://kyverno.io/), [OPA Gatekeeper](https://open-policy-agent.github.io/gatekeeper/), [Cilium](https://cilium.io/), [Calico](https://www.tigera.io/project-calico/)
+- Certifications to consider: Certified Kubernetes Security Specialist (CKS), after CKA. Check the current exam details on the CNCF and Linux Foundation sites
+- Related guides: IaC security, SCA and dependency scanning, and the AWS and Azure administration guides
+
+Start small: turn on Pod Security `warn` for one namespace, add a default-deny network policy to a test namespace, list who has `cluster-admin`, and make sure audit logs are on.

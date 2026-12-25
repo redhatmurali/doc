@@ -1,0 +1,500 @@
+---
+title: "GitLab Handbook"
+description: "Projects, merge requests, CI/CD, runners and security, from beginner to expert."
+---
+
+# GitLab: The Complete Learning Guide and Handbook
+
+> Written with GitLab 19.x in mind. Some features depend on your plan (Free, Premium or Ultimate) and version, so check docs.gitlab.com.
+
+## Contents
+
+1. [Beginner](#level-1-beginner): projects and first push
+2. [Collaboration](#level-2-collaboration): issues and merge requests
+3. [CI/CD basics](#level-3-cicd-basics)
+4. [Advanced CI/CD](#level-4-advanced-cicd)
+5. [Runners, delivery and security](#level-5-runners-delivery-and-security)
+6. [Handbook](#level-6-handbook)
+
+---
+
+# Level 1: Beginner
+
+## 1.1 What is GitLab?
+
+GitLab is a DevSecOps platform: Git hosting, planning, code review, CI/CD, registries and security tools in one place. Use **GitLab.com** or run it yourself (**GitLab Self-Managed**).
+
+```mermaid
+flowchart LR
+    P[Plan: issues] --> C[Code: repository] --> R[Review: merge request] --> B[Build and test: CI] --> D[Deploy] --> M[Monitor] --> P
+```
+
+## 1.2 Structure
+
+```mermaid
+flowchart TD
+    G[Group] --> SG[Subgroup]
+    G --> P1[Project]
+    SG --> P2[Project]
+    P2 --> R[Repository, issues, pipelines, registry]
+```
+
+| Visibility | Who can see it |
+| --- | --- |
+| Private | Members |
+| Internal | Signed-in users (not external users); mainly Self-Managed |
+| Public | Anyone |
+
+## 1.3 Set up
+
+1. Create an account and turn on two-factor authentication.
+2. Add an SSH key under **Preferences → SSH Keys**.
+
+```bash
+ssh-keygen -t ed25519 -C "you@example.com"
+cat ~/.ssh/id_ed25519.pub     # add this public key to GitLab
+ssh -T git@gitlab.com
+```
+
+## 1.4 First project
+
+Create a blank project without a README, then connect your code:
+
+```bash
+git remote add origin git@gitlab.com:USER/PROJECT.git
+git branch -M main
+git push -u origin main
+```
+
+---
+
+# Level 2: Collaboration
+
+## 2.1 Planning
+
+| Tool | Use |
+| --- | --- |
+| Issues | Tasks and bugs |
+| Labels | Categories |
+| Milestones | Time-boxed goals |
+| Boards | Kanban view |
+| Epics | Larger goals (paid plans) |
+
+## 2.2 Merge requests (MRs)
+
+```bash
+git switch -c feature/search
+git commit -am "Add search"
+git push -u origin feature/search
+```
+
+```mermaid
+flowchart LR
+    A[Branch] --> B[Open MR] --> C{Pipeline and review OK?}
+    C -- No --> D[Push fixes] --> C
+    C -- Yes --> E[Merge] --> F[Delete branch]
+```
+
+- Write `Closes #12` in the description to close the issue when merged into the default branch.
+- Mark unfinished work as **Draft**.
+- Choose merge commit, semi-linear history or fast-forward in the project settings; squash is optional.
+
+## 2.3 Roles and protection
+
+Common roles, from least to most access: **Guest, Reporter, Developer, Maintainer, Owner**. Newer versions may offer more.
+
+Protect `main` under **Settings → Repository**, and require a successful pipeline under **Settings → Merge requests**. A `CODEOWNERS` file names reviewers (paid plans).
+
+---
+
+# Level 3: CI/CD basics
+
+## 3.1 How it works
+
+```mermaid
+flowchart LR
+    Y[.gitlab-ci.yml] --> P[Pipeline]
+    P --> S1[stage: build] --> S2[stage: test] --> S3[stage: deploy]
+    R[Runner] -- picks up jobs --> P
+```
+
+Jobs in the same stage run in parallel. The next stage starts when the earlier one succeeds.
+
+## 3.2 First pipeline
+
+Add `.gitlab-ci.yml` at the repository root:
+
+```yaml
+stages:
+  - build
+  - test
+
+default:
+  image: node:24
+
+build-job:
+  stage: build
+  script:
+    - npm ci
+    - npm run build
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 1 week
+
+test-job:
+  stage: test
+  script:
+    - npm ci
+    - npm test
+```
+
+## 3.3 Variables
+
+```yaml
+variables:
+  APP_ENV: staging
+
+info:
+  script:
+    - echo "$APP_ENV"
+    - echo "$CI_COMMIT_BRANCH $CI_COMMIT_SHORT_SHA $CI_PIPELINE_ID"
+```
+
+Put secrets in **Settings → CI/CD → Variables**, never in YAML. Use **masked** (or hidden) to keep them out of logs and **protected** to limit them to protected branches and tags.
+
+## 3.4 Rules
+
+`rules` are checked in order, and the first match wins. Prefer them to the older `only` and `except`.
+
+```yaml
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+deploy:
+  script: ./deploy.sh
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+```
+
+`workflow:rules` decides whether a pipeline is created at all. This example avoids duplicate branch and MR pipelines.
+
+## 3.5 Cache and artifacts
+
+| | Cache | Artifacts |
+| --- | --- | --- |
+| Purpose | Speed up, such as downloads | Pass or keep results |
+| Guaranteed | No | Yes, until they expire |
+
+```yaml
+test:
+  image: node:24
+  cache:
+    key:
+      files:
+        - package-lock.json
+    paths:
+      - .npm/
+  script:
+    - npm ci --cache .npm --prefer-offline
+    - npm test
+  artifacts:
+    when: always
+    reports:
+      junit: report.xml
+```
+
+Your test tool must be configured to write `report.xml`.
+
+---
+
+# Level 4: Advanced CI/CD
+
+## 4.1 `needs`: run as soon as possible
+
+```yaml
+stages: [build, test]
+
+build-web:
+  stage: build
+  script: echo web
+
+build-api:
+  stage: build
+  script: echo api
+
+test-web:
+  stage: test
+  needs: [build-web]
+  script: echo test web
+```
+
+```mermaid
+flowchart LR
+    W[build-web] --> T[test-web]
+    A[build-api]
+```
+
+## 4.2 Matrix
+
+```yaml
+test:
+  image: node:${NODE_VERSION}
+  parallel:
+    matrix:
+      - NODE_VERSION: ["22", "24"]
+  script:
+    - npm ci
+    - npm test
+```
+
+## 4.3 Services
+
+```yaml
+db-test:
+  image: postgres:17
+  services:
+    - name: postgres:17
+      alias: db
+  variables:
+    POSTGRES_PASSWORD: test-only
+    PGPASSWORD: test-only
+  script:
+    - until pg_isready -h db -U postgres; do sleep 1; done
+    - psql -h db -U postgres -c "SELECT 1"
+```
+
+## 4.4 Reuse
+
+```yaml
+.node:
+  image: node:24
+  before_script:
+    - npm ci
+
+lint:
+  extends: .node
+  script: npm run lint
+
+unit:
+  extends: .node
+  script: npm test
+```
+
+```yaml
+include:
+  - local: ci/test.yml
+  - project: my-group/ci-templates
+    ref: v1.0.0
+    file: /security.yml
+```
+
+## 4.5 Components and inputs
+
+Components are versioned, reusable configuration that can be published in the **CI/CD Catalog**. In `templates/greet.yml`:
+
+```yaml
+spec:
+  inputs:
+    stage:
+      default: test
+    name:
+      type: string
+      default: world
+---
+greet:
+  stage: $[[ inputs.stage ]]
+  script: echo "Hello $[[ inputs.name ]]"
+```
+
+Use it from another project:
+
+```yaml
+include:
+  - component: $CI_SERVER_FQDN/my-group/components/greet@1.0.0
+    inputs:
+      name: team
+```
+
+## 4.6 Other pipeline types
+
+```yaml
+trigger-docs:
+  trigger:
+    project: my-group/docs
+    branch: main
+
+frontend:
+  trigger:
+    include: frontend/.gitlab-ci.yml
+    strategy: depend
+  rules:
+    - changes:
+        - frontend/**/*
+```
+
+The first is a **multi-project** pipeline; the second a **child** pipeline. **Schedules** run pipelines at set times.
+
+---
+
+# Level 5: Runners, delivery and security
+
+## 5.1 Runners
+
+A runner executes jobs. It can be shared (instance), group or project level, and uses an **executor** such as Docker, Kubernetes or shell.
+
+Create the runner in the GitLab UI to get an authentication token, then:
+
+```bash
+gitlab-runner register \
+  --url https://gitlab.com \
+  --token "$RUNNER_TOKEN" \
+  --executor docker \
+  --docker-image alpine:latest
+```
+
+```yaml
+gpu-job:
+  tags: [gpu]
+  script: nvidia-smi
+```
+
+Privileged and shell runners are powerful; do not share them with untrusted projects.
+
+## 5.2 Container images
+
+```yaml
+image-build:
+  image: docker:28
+  services:
+    - docker:28-dind
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  script:
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    - docker build -t "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA" .
+    - docker push "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
+```
+
+Docker-in-Docker needs a suitably configured, usually privileged, runner.
+
+## 5.3 Environments and cloud access
+
+```yaml
+deploy-prod:
+  script: ./deploy.sh
+  environment:
+    name: production
+    url: https://example.com
+  resource_group: production
+  id_tokens:
+    CLOUD_ID_TOKEN:
+      aud: https://cloud.example.com
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+```
+
+`id_tokens` provides an OIDC token so your script can get short-lived cloud credentials instead of storing keys. `resource_group` prevents overlapping deployments.
+
+## 5.4 Releases and Pages
+
+```yaml
+release:
+  image: registry.gitlab.com/gitlab-org/cli:latest
+  script: echo "Creating release"
+  release:
+    tag_name: $CI_COMMIT_TAG
+    description: "Release $CI_COMMIT_TAG"
+  rules:
+    - if: $CI_COMMIT_TAG
+```
+
+```yaml
+pages:
+  script: echo "Publishing the public folder"
+  pages: true
+  artifacts:
+    paths:
+      - public
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+```
+
+## 5.5 Security scanning
+
+```yaml
+include:
+  - template: Jobs/SAST.gitlab-ci.yml
+  - template: Jobs/Secret-Detection.gitlab-ci.yml
+```
+
+Scanning features and how results are shown vary by plan. Also use least-privilege roles, expiring access tokens, restricted job token access and protected environments where available.
+
+---
+
+# Level 6: Handbook
+
+## 6.1 The `glab` CLI
+
+```bash
+glab auth login
+glab repo clone GROUP/PROJECT
+glab issue create
+glab mr create --fill
+glab mr list
+glab mr checkout 42
+glab ci status
+glab ci lint
+```
+
+## 6.2 Coming from GitHub
+
+| GitHub | GitLab |
+| --- | --- |
+| Pull request | Merge request |
+| Organization | Group |
+| Actions | CI/CD |
+| `.github/workflows/` | `.gitlab-ci.yml` |
+| Runner | Runner |
+| Reusable actions | CI/CD components |
+| Gists | Snippets |
+
+## 6.3 Troubleshooting
+
+| Problem | Check |
+| --- | --- |
+| No pipeline | File name, YAML validity, `workflow:rules` |
+| Job stuck or pending | Runner online, matching tags, protected runner settings |
+| Variable empty | Protected variable on an unprotected branch, scope, spelling |
+| Duplicate pipelines | Add `workflow:rules` |
+| Artifact missing | Path, expiry, `needs` configuration |
+| Cannot reach Docker daemon | Runner privileges and `dind` service |
+| Push rejected | Protected branch: open an MR |
+
+Use **Build → Pipeline editor** to validate configuration. Turn on `CI_DEBUG_TRACE` only briefly and carefully, because it can expose secrets.
+
+## 6.4 Cheat sheet
+
+| Keyword | Purpose |
+| --- | --- |
+| `stages` / `stage` | Order |
+| `script` | Commands |
+| `image` | Container |
+| `rules` | When a job runs |
+| `needs` | Job dependencies |
+| `artifacts` / `cache` | Results / speed |
+| `services` | Helper containers |
+| `extends` / `include` | Reuse |
+| `environment` | Deployment target |
+| `tags` | Choose a runner |
+
+## 6.5 Final challenge
+
+Create a project with a protected `main`, an MR pipeline that builds and tests two versions, a container image pushed to the registry and a manual production deployment.
+
+**References:** docs.gitlab.com and about.gitlab.com.

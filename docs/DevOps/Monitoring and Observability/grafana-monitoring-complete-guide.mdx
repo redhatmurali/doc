@@ -1,1416 +1,429 @@
 ---
-title: Grafana Monitoring and Visualization
-description: Practical Grafana guide for dashboards, alerting, data sources, administration and production observability
-sidebar_position: 2
+title: "Grafana Monitoring: Complete Guide"
+description: "Dashboards, data sources, logs, traces, alerting, provisioning and operations."
 ---
 
-# Grafana Monitoring and Visualization
+# Grafana Monitoring: Complete Guide
 
-Grafana is an observability and visualization platform used to query, display, explore and alert on data from metrics, logs, traces and other sources.
+> Written for **Grafana 13**. Menu names and some features differ by version and edition.
 
-This guide focuses on the Grafana skills needed to build and operate dashboards for Linux servers, Prometheus, databases, applications, networks and Kubernetes.
+## Contents
 
-## 1. What you must understand
+1. [Beginner](#level-1-beginner): concepts, setup, first dashboard
+2. [Dashboards](#level-2-dashboard-skills): panels, variables, transformations
+3. [Logs and traces](#level-3-logs-and-traces): Loki, Tempo, Alloy
+4. [Alerting](#level-4-alerting)
+5. [As code](#level-5-grafana-as-code): provisioning and automation
+6. [Administration](#level-6-administration)
+7. [Handbook](#level-7-handbook)
 
-By the end of this guide, you should be able to:
+---
 
-- Explain Grafana architecture and its main components.
-- Install and administer Grafana on Linux.
-- Connect Prometheus and other data sources.
-- Build useful dashboards and panels.
-- Write and use PromQL in Grafana.
-- Configure variables, templates and dashboard navigation.
-- Configure Grafana alerting and notification policies.
-- Manage users, teams, roles and permissions.
-- Provision data sources and dashboards as code.
-- Back up, restore, secure and troubleshoot Grafana.
-- Operate Grafana in a production monitoring environment.
+# Level 1: Beginner
 
-## 2. Grafana architecture and concepts
+## 1.1 What is Grafana?
 
-### Main components
+Grafana **queries, visualises and alerts on** data held elsewhere. It is not your metrics or log database.
 
-| Component | Purpose |
+```mermaid
+flowchart LR
+    AL[Alloy collector] --> P[(Prometheus: metrics)]
+    AL --> L[(Loki: logs)]
+    AL --> T[(Tempo: traces)]
+    P --> G[Grafana]
+    L --> G
+    T --> G
+    G --> U[People and alerts]
+```
+
+| Term | Meaning |
 | --- | --- |
-| Grafana server | Web application and backend services |
-| Data source | External system Grafana queries |
-| Dashboard | Collection of panels and visualizations |
-| Panel | Individual visualization, table or data display |
-| Query | Request sent to a data source |
-| Transformation | Processing applied to query results |
-| Variable | Dynamic value used in dashboard queries and links |
-| Annotation | Event displayed over a dashboard time series |
-| Alert rule | Condition evaluated to detect an issue |
-| Contact point | Destination for alert notifications |
-| Notification policy | Rules that route alerts to contact points |
-| Folder | Organizes dashboards and permissions |
-| Organization | Logical tenant boundary within a Grafana instance |
-| Provisioning | Configuration managed from files or automation |
+| Data source | A connection to a backend |
+| Dashboard | A page of panels |
+| Panel | One visualisation |
+| Variable | A selectable value |
+| Folder | Organises and controls access |
+| Explore | Ad hoc investigation |
 
-### Typical architecture
+## 1.2 Run Grafana and Prometheus
 
-```text
-Linux / Applications / Databases / Network / Kubernetes
-                         |
-                  Exporters / APIs
-                         |
-                    Prometheus
-                         |
-                  Grafana Data Source
-                         |
-                  Grafana Dashboards
-                         |
-                 Users / Teams / NOC
+`compose.yaml`:
+
+```yaml
+services:
+  grafana:
+    image: grafana/grafana:latest       # pin versions in production
+    ports: ["127.0.0.1:3000:3000"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?set GRAFANA_PASSWORD}
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./provisioning:/etc/grafana/provisioning:ro
+      - ./dashboards:/var/lib/grafana/dashboards:ro
+
+  prometheus:
+    image: prom/prometheus:latest
+    ports: ["127.0.0.1:9090:9090"]
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+volumes:
+  grafana-data:
 ```
 
-Grafana queries the data source. It is not normally the system that collects and stores Prometheus metrics.
+`prometheus.yml`:
 
-### Grafana and Prometheus responsibilities
-
-| Prometheus | Grafana |
-| --- | --- |
-| Scrapes metrics | Queries and visualizes metrics |
-| Stores time-series data | Stores dashboard and application configuration |
-| Uses PromQL | Uses data-source query editors and transformations |
-| Evaluates Prometheus alerting rules | Provides Grafana-managed alerting |
-| Sends alerts to Alertmanager | Routes notifications through its alerting system |
-
-You can use Prometheus alerting, Grafana-managed alerting, or both. Decide which system owns each alert to avoid duplicate notifications.
-
-## 3. Install Grafana on Ubuntu
-
-Use the official Grafana APT repository and follow the current official installation instructions for the release you intend to deploy.
-
-### Install prerequisites
-
-```bash
-sudo apt-get update
-sudo apt-get install -y apt-transport-https software-properties-common wget
+```yaml
+global:
+  scrape_interval: 15s
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+  - job_name: grafana
+    static_configs:
+      - targets: ["grafana:3000"]
 ```
 
-Add the official Grafana package repository and signing key using the current instructions at:
-
-[Grafana installation documentation](https://grafana.com/docs/grafana/latest/setup-grafana/installation/debian/)
-
-Then install Grafana:
-
-```bash
-sudo apt-get update
-sudo apt-get install -y grafana
-```
-
-### Start and enable Grafana
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now grafana-server
-sudo systemctl status grafana-server
-```
-
-View logs:
-
-```bash
-sudo journalctl -u grafana-server -f
-```
-
-Default HTTP port is commonly `3000`.
-
-Open the web interface using the server address and port:
-
-```text
-http://SERVER_IP:3000
-```
-
-Complete the initial administrator password setup immediately. Do not leave default credentials in a production environment.
-
-### Important paths
-
-| Path | Purpose |
-| --- | --- |
-| `/etc/grafana/grafana.ini` | Main Grafana configuration |
-| `/etc/grafana/provisioning/` | Provisioning configuration |
-| `/var/lib/grafana/` | Application data, including the default SQLite database |
-| `/var/log/grafana/` | Log files when file logging is configured |
-| `/usr/share/grafana/` | Application files and bundled assets |
-
-Paths can vary by package, operating system and deployment method. Confirm them in your installation.
-
-## 4. Initial configuration
-
-The main configuration file is commonly:
-
-```text
-/etc/grafana/grafana.ini
-```
-
-Create a secure backup before modifying it:
-
-```bash
-sudo cp -a /etc/grafana/grafana.ini \
-  /etc/grafana/grafana.ini.backup
-```
-
-### Server settings
-
-Example:
-
-```ini
-[server]
-protocol = http
-http_addr = 127.0.0.1
-http_port = 3000
-domain = grafana.example.com
-root_url = https://grafana.example.com/
-```
-
-Binding to localhost is useful when Grafana is accessed through a reverse proxy on the same host. If the proxy is on another host, use a private interface and firewall rules.
-
-### Security settings
-
-Review settings such as:
-
-```ini
-[security]
-admin_user = admin
-cookie_secure = true
-cookie_samesite = lax
-disable_gravatar = true
-```
-
-Set the administrator password through the supported administration workflow or CLI. Do not place plaintext passwords in a configuration file or source repository.
-
-### Logging
-
-```ini
-[log]
-mode = console
-level = info
-```
-
-Use debug logging temporarily during troubleshooting. Return to a normal log level afterward.
-
-Restart after configuration changes:
-
-```bash
-sudo systemctl restart grafana-server
-sudo systemctl status grafana-server
-```
-
-## 5. Connect Prometheus as a data source
-
-Prometheus is a common data source for infrastructure monitoring.
-
-### Add Prometheus through the UI
-
-1. Sign in to Grafana.
-2. Open **Connections → Data sources**.
-3. Select **Add data source**.
-4. Choose **Prometheus**.
-5. Enter the Prometheus server URL.
-6. Configure authentication and TLS if required.
-7. Select **Save & test**.
-
-If Grafana and Prometheus run on the same machine, a local URL may be suitable. If they run on different hosts, use the private network address reachable from the Grafana server.
-
-### Common connection problems
-
-- Prometheus is not running.
-- The configured URL is wrong.
-- Firewall rules block the connection.
-- Grafana cannot resolve the Prometheus hostname.
-- TLS certificates are invalid or untrusted.
-- Authentication settings do not match.
-- A container or VM is using an unexpected network namespace.
-
-Test connectivity from the Grafana host:
-
-```bash
-curl -v http://PROMETHEUS_HOST:9090/-/ready
-```
-
-The readiness endpoint should return a successful response when Prometheus is ready.
-
-## 6. Other data sources
-
-Grafana supports many data sources through built-in integrations and plugins.
-
-| Data source | Typical use |
-| --- | --- |
-| Prometheus | Metrics and time-series monitoring |
-| Loki | Logs |
-| Tempo | Distributed traces |
-| Elasticsearch / OpenSearch | Logs and search analytics |
-| InfluxDB | Time-series data |
-| PostgreSQL | Relational data and operational reporting |
-| MySQL | Relational data and reporting |
-| Microsoft SQL Server | Enterprise database reporting |
-| CloudWatch | AWS monitoring |
-| Azure Monitor | Azure monitoring |
-| Google Cloud Monitoring | Google Cloud monitoring |
-| Jaeger | Distributed tracing |
-| Graphite | Time-series metrics |
-
-Use the supported data-source plugin and version for your Grafana deployment. Review plugin provenance, maintenance status and permissions before installing third-party plugins.
-
-### Data-source design principles
-
-- Use read-only credentials wherever possible.
-- Restrict database network access to Grafana.
-- Use TLS for remote connections.
-- Avoid embedding secrets in dashboard JSON.
-- Set query timeouts and limits where supported.
-- Use separate data sources for different environments when this improves access control.
-- Document the owner and purpose of each data source.
-
-## 7. Build your first dashboard
-
-### Create a dashboard
-
-1. Open **Dashboards**.
-2. Select **New → New dashboard**.
-3. Add a visualization.
-4. Select the Prometheus data source.
-5. Enter a PromQL query.
-6. Choose a visualization.
-7. Configure the title, units, legend and thresholds.
-8. Save the dashboard in an appropriate folder.
-
-### Example: CPU utilization
-
-```promql
-100 * (
-  1 -
-  avg by (instance) (
-    rate(node_cpu_seconds_total{mode="idle"}[5m])
-  )
-)
-```
-
-Set the unit to **Percent (0-100)**.
-
-### Example: Memory utilization
-
-```promql
-100 * (
-  1 -
-  node_memory_MemAvailable_bytes
-  /
-  node_memory_MemTotal_bytes
-)
-```
-
-### Example: Filesystem usage
-
-```promql
-100 * (
-  1 -
-  node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"}
-  /
-  node_filesystem_size_bytes{fstype!~"tmpfs|overlay"}
-)
-```
-
-Filter out filesystems that are not relevant to your environment.
-
-### Example: Network receive throughput
-
-```promql
-sum by (instance, device) (
-  rate(node_network_receive_bytes_total{device!="lo"}[5m])
-)
-```
-
-Set the unit to bytes per second.
-
-### Example: Host availability
-
-```promql
-up{job="node"}
-```
-
-Use a state timeline, stat or table visualization depending on the number of hosts.
-
-## 8. Visualization types
-
-Choose the visualization based on the question the panel should answer.
-
-| Visualization | Best use |
-| --- | --- |
-| Time series | CPU, memory, throughput, request rates |
-| Stat | Current availability or a single key value |
-| Gauge | A value compared with a defined range |
-| Bar chart | Comparing services, hosts or categories |
-| Table | Detailed values and inventory |
-| State timeline | State changes over time |
-| Status history | Availability history |
-| Heatmap | Distribution of values, often latency |
-| Pie chart | Simple part-to-whole breakdowns |
-| Logs | Log entries from supported data sources |
-| Node graph | Relationships between components when supported by the data |
-
-Avoid choosing a visualization only because it looks attractive. Make sure it communicates an operationally useful fact.
-
-### Panel configuration
-
-Understand these panel settings:
-
-- Title and description.
-- Data source and query.
-- Query legend and display name.
-- Unit and decimal precision.
-- Minimum and maximum values.
-- Thresholds.
-- Field overrides.
-- Color and display options.
-- Tooltip behavior.
-- Links and data links.
-- Panel transformations.
-- Repeating panels and rows.
-
-### Units matter
-
-Examples:
-
-- CPU and memory utilization: percent.
-- Memory and disk capacity: bytes.
-- Network throughput: bytes per second or bits per second.
-- Request duration: seconds or milliseconds.
-- Request rate: requests per second.
-- Temperature: degrees Celsius.
-- Counts: short or integer.
-
-Do not multiply or divide values just to make a panel look correct. Confirm the unit of the underlying metric first.
-
-## 9. Dashboard variables
-
-Variables allow a dashboard to be reused across instances, services, clusters and environments.
-
-### Create an instance variable
-
-1. Open dashboard settings.
-2. Select **Variables**.
-3. Add a variable.
-4. Choose **Query**.
-5. Select the Prometheus data source.
-6. Use a label-values query for the `instance` label.
-7. Enable multi-value or an All option if required.
-8. Save the variable.
-
-Example PromQL variable query:
-
-```promql
-label_values(up{job="node"}, instance)
-```
-
-The exact query editor support can vary by Grafana version and data-source plugin.
-
-### Use the variable in a panel
-
-```promql
-node_load1{instance=~"$instance"}
-```
-
-For a multi-value variable, use regex matching (`=~`) rather than exact matching (`=`).
-
-### Useful variables
-
-- `$environment`
-- `$cluster`
-- `$job`
-- `$instance`
-- `$service`
-- `$namespace`
-- `$pod`
-
-Keep variable queries efficient. Large or high-cardinality label sets can make dashboards slow.
-
-## 10. Dashboard transformations
-
-Transformations process query results inside Grafana before visualization.
-
-Common transformations include:
-
-- Join by field.
-- Merge series or tables.
-- Organize fields.
-- Rename fields.
-- Filter fields by name or value.
-- Add calculated fields.
-- Group by.
-- Sort by.
-- Reduce to a single value.
-- Convert field types.
-
-Use transformations for presentation and combining results where appropriate. Prefer clear PromQL or source-side queries for calculations that should be reusable, tested and understood outside a single dashboard.
-
-## 11. Dashboard design and organization
-
-### Recommended dashboard hierarchy
-
-```text
-Infrastructure
-  ├── Executive Overview
-  ├── Linux Servers
-  ├── Network
-  ├── Storage
-  └── Virtualization
-
-Databases
-  ├── PostgreSQL
-  ├── MySQL
-  └── Redis
-
-Applications
-  ├── Web Services
-  ├── APIs
-  └── Background Jobs
-
-Platform
-  ├── Prometheus
-  ├── Grafana
-  └── Kubernetes
-```
-
-### Recommended Linux dashboard layout
-
-| Row | Panels |
-| --- | --- |
-| Overview | Host up, uptime, CPU, memory |
-| CPU | Utilization by mode, load average |
-| Memory | Available, used, swap |
-| Storage | Filesystem capacity, disk throughput |
-| Network | Receive/transmit, errors and drops |
-| Health | Exporter status and important alerts |
-
-### Dashboard design rules
-
-- Use a consistent naming convention.
-- Put the most important service-health panels first.
-- Use readable titles and descriptions.
-- Avoid unnecessary decorative panels.
-- Keep units and thresholds consistent.
-- Add dashboard variables for useful filters.
-- Use links to related dashboards and runbooks.
-- Do not place secrets or sensitive information in panel titles or labels.
-- Avoid excessively dense dashboards that are difficult to read on an operations screen.
-
-## 12. Grafana alerting
-
-Grafana Alerting can evaluate alert rules and route notifications.
-
-### Main concepts
-
-| Concept | Meaning |
-| --- | --- |
-| Alert rule | Query and condition that determines alert state |
-| Evaluation group | Rules evaluated together on a schedule |
-| Contact point | Notification destination |
-| Notification policy | Routing rules for alerts |
-| Notification template | Controls notification message formatting |
-| Silence | Temporarily suppresses matching notifications |
-| Mute timing | Scheduled period when notifications are muted |
-| Alert instance | A specific label set associated with an alert rule |
-
-### Create an alert rule
-
-1. Open **Alerting → Alert rules**.
-2. Create a new alert rule.
-3. Select the Prometheus data source.
-4. Enter a query.
-5. Configure the condition or expression.
-6. Set the evaluation behavior and pending period.
-7. Add labels and annotations.
-8. Select the folder and evaluation group.
-9. Save and test the rule.
-
-### Example: High CPU alert query
-
-```promql
-100 * (
-  1 -
-  avg by (instance) (
-    rate(node_cpu_seconds_total{mode="idle"}[5m])
-  )
-)
-```
-
-Set the alert condition to above 90 for a sustained period appropriate to the workload.
-
-### Example: Host unavailable
-
-```promql
-up{job="node"} == 0
-```
-
-Use a pending period to avoid reacting to a single transient scrape failure.
-
-### Alert labels
-
-Example:
-
-```text
-severity = warning
-team = infrastructure
-environment = production
-```
-
-### Alert annotations
-
-Example:
-
-```text
-summary = High CPU utilization on {{ $labels.instance }}
-description = CPU utilization has remained above the configured threshold.
-```
-
-Make alerts actionable. Include the affected service, environment, instance and a runbook link where possible.
-
-## 13. Contact points and notification policies
-
-### Contact points
-
-Common notification integrations include:
-
-- Email.
-- Webhook.
-- Slack.
-- Microsoft Teams, using supported integration methods.
-- PagerDuty.
-- Incident-management platforms.
-
-Available integrations can vary by Grafana edition and version. Use the current supported integration documentation.
-
-### Notification policies
-
-Policies determine where alerts are sent.
-
-Example routing design:
-
-```text
-All alerts
-  ├── severity = critical
-  │     └── On-call contact point
-  ├── severity = warning
-  │     └── Operations contact point
-  └── team = database
-        └── Database team contact point
-```
-
-Use labels consistently across alert rules. Test notification delivery before depending on it for incident response.
-
-### Reduce alert noise
-
-- Group alerts by service or environment.
-- Set sensible repeat intervals.
-- Use inhibition for dependent symptoms.
-- Silence alerts during approved maintenance.
-- Remove duplicate rules.
-- Alert on sustained symptoms.
-- Review alert usefulness after incidents.
-
-## 14. Grafana users, teams and permissions
-
-### Important concepts
-
-- Users authenticate to Grafana.
-- Teams group users for access management.
-- Organizations provide logical separation.
-- Folders organize dashboards and can have permissions.
-- Roles define the actions a user can perform.
-- Data-source permissions can restrict query access where supported.
-
-### Recommended access model
-
-| Role | Typical access |
-| --- | --- |
-| Grafana administrator | Instance configuration and administration |
-| Platform administrator | Platform dashboards and approved data sources |
-| Operations team | View dashboards and manage assigned operational resources |
-| Database team | Access database dashboards |
-| Application team | Access application dashboards |
-| Viewer | Read-only dashboard access |
-
-Use least privilege. Do not give every user Grafana administrator access.
-
-### Authentication options
-
-Depending on edition and deployment, Grafana supports authentication integrations such as:
-
-- Local user accounts.
-- LDAP.
-- OAuth.
-- OpenID Connect.
-- SAML in supported editions.
-- Proxy authentication.
-
-Use centralized identity and MFA where available. Review current edition-specific capabilities before designing enterprise authentication.
-
-## 15. Provisioning dashboards and data sources
-
-Provisioning allows configuration to be managed as code and deployed consistently.
-
-### Data-source provisioning
-
-Create a file such as:
-
-```text
-/etc/grafana/provisioning/datasources/prometheus.yml
-```
-
-Example:
+`provisioning/datasources/datasources.yaml`:
 
 ```yaml
 apiVersion: 1
-
 datasources:
   - name: Prometheus
+    uid: prometheus
     type: prometheus
     access: proxy
-    url: http://127.0.0.1:9090
+    url: http://prometheus:9090
     isDefault: true
-    editable: false
 ```
-
-For remote data sources, configure TLS and authentication securely. Do not commit secret values to Git.
-
-### Dashboard provisioning
-
-Create:
-
-```text
-/etc/grafana/provisioning/dashboards/provider.yml
-```
-
-Example:
-
-```yaml
-apiVersion: 1
-
-providers:
-  - name: infrastructure
-    orgId: 1
-    folder: Infrastructure
-    type: file
-    disableDeletion: true
-    editable: false
-    options:
-      path: /var/lib/grafana/dashboards/infrastructure
-```
-
-Place dashboard JSON files in the configured directory and ensure Grafana can read them.
-
-### Provisioning best practices
-
-- Store dashboard JSON and provisioning files in Git.
-- Review dashboard changes through pull requests.
-- Separate development and production configurations.
-- Avoid embedding credentials in dashboard files.
-- Use stable dashboard UIDs where appropriate.
-- Document data-source dependencies.
-- Test provisioning after Grafana upgrades.
-
-## 16. Dashboard as code and automation
-
-For repeatable operations, manage dashboards and configuration through source control and automation.
-
-Useful approaches include:
-
-- Grafana provisioning files.
-- Grafana HTTP API.
-- Terraform Grafana provider.
-- Ansible.
-- Git-based deployment pipelines.
-- Supported dashboard management tools.
-
-### Example workflow
-
-```text
-Engineer updates dashboard JSON
-            |
-       Git repository
-            |
-       Pull request
-            |
-      Review and test
-            |
-       CI validation
-            |
-      Deploy to Grafana
-            |
-       Verify dashboard
-```
-
-Treat dashboard changes like application configuration. Review query cost, permissions, labels and alert behavior before production deployment.
-
-## 17. Grafana HTTP API
-
-Grafana provides HTTP APIs for automation and integration.
-
-Common API tasks include:
-
-- Search dashboards.
-- Read dashboard definitions.
-- Create or update dashboards.
-- Manage folders.
-- Inspect data sources.
-- Manage alerting resources, depending on API and version.
-
-Use service accounts and scoped tokens where supported. Do not put tokens directly in shell history, source code or public CI logs.
-
-Example dashboard search request:
 
 ```bash
-curl -H "Authorization: Bearer $GRAFANA_TOKEN" \
-  "https://grafana.example.com/api/search?type=dash-db"
+mkdir -p provisioning/datasources provisioning/dashboards dashboards
+# create the files above, then:
+export GRAFANA_PASSWORD='choose-a-long-password'
+docker compose up -d
 ```
 
-Example API health check:
+Open `http://localhost:3000` and sign in as `admin`.
 
-```bash
-curl -fsS https://grafana.example.com/api/health
-```
+## 1.3 First dashboard
 
-Use the official API documentation for the endpoint and schema matching your Grafana version.
+1. **Dashboards → New dashboard**, then add a panel.
+2. Choose the Prometheus data source.
+3. Enter `up`.
+4. Choose **Stat**, set a title and save.
 
-## 18. Grafana with Prometheus: practical dashboards
+---
 
-The following queries assume Node Exporter metrics are available. Adapt labels to your environment.
+# Level 2: Dashboard skills
 
-### CPU utilization by host
+## 2.1 Choose a visualisation
+
+| Data | Visualisation |
+| --- | --- |
+| Change over time | Time series |
+| One current value | Stat |
+| Value against limits | Gauge or bar gauge |
+| Many records | Table |
+| Distribution over time | Heatmap |
+| State changes | State timeline |
+| Log lines | Logs |
+
+## 2.2 Useful queries
 
 ```promql
-100 * (
-  1 -
-  avg by (instance) (
-    rate(node_cpu_seconds_total{mode="idle"}[5m])
-  )
-)
+# Targets that are up
+sum(up)
+
+# Grafana request rate
+sum by (status_code) (rate(grafana_http_request_duration_seconds_count[$__rate_interval]))
+
+# 95th percentile latency
+histogram_quantile(0.95,
+  sum by (le) (rate(grafana_http_request_duration_seconds_bucket[$__rate_interval])))
 ```
 
-### Memory utilization by host
+`$__rate_interval` picks a safe window for `rate`.
+
+## 2.3 Variables
+
+Add under **Dashboard settings → Variables**.
+
+| Type | Example |
+| --- | --- |
+| Query | `label_values(up, job)` |
+| Custom | `dev,staging,prod` |
+| Data source | Switch backends |
+| Interval | `1m,5m,1h` |
 
 ```promql
-100 * (
-  1 -
-  node_memory_MemAvailable_bytes
-  /
-  node_memory_MemTotal_bytes
-)
+up{job=~"$job"}
 ```
 
-### Load average
+Use `=~` when multi-select or **All** is enabled.
 
-```promql
-node_load1
+## 2.4 Make panels readable
+
+- Set **units** (seconds, bytes, percent).
+- Use **thresholds** for meaning, not decoration.
+- Use **overrides** for particular series.
+- Add descriptions, legends such as `{{job}}`, and links to runbooks.
+
+**Transformations** join, filter, rename and calculate results after the query. **Annotations** mark events such as deployments.
+
+## 2.5 Layout
+
+Grafana 13 offers rows, tabs and flexible layouts. Put health at the top, causes below.
+
+```mermaid
+flowchart TD
+    A[Overview: rate, errors, latency] --> B[Per service] --> C[Instances and resources] --> D[Logs and traces]
 ```
 
-### Filesystem usage
+---
 
-```promql
-100 * (
-  1 -
-  node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"}
-  /
-  node_filesystem_size_bytes{fstype!~"tmpfs|overlay"}
-)
+# Level 3: Logs and traces
+
+## 3.1 Loki and LogQL
+
+Loki indexes **labels**, not the full log text. Keep labels low in cardinality.
+
+```logql
+{app="api"}
+{app="api"} |= "error"
+{app="api"} != "healthcheck"
+{app="api"} | json | status >= 500
+sum by (app) (rate({env="prod"} |= "error" [5m]))
 ```
 
-### Disk read and write throughput
+## 3.2 Tempo and TraceQL
 
-```promql
-sum by (instance, device) (
-  rate(node_disk_read_bytes_total[5m])
-)
+```text
+{ resource.service.name = "api" }
+{ span.http.response.status_code >= 500 }
+{ duration > 1s }
 ```
 
-```promql
-sum by (instance, device) (
-  rate(node_disk_written_bytes_total[5m])
-)
-```
-
-### Network traffic
-
-```promql
-sum by (instance, device) (
-  rate(node_network_receive_bytes_total{device!="lo"}[5m])
-)
-```
-
-```promql
-sum by (instance, device) (
-  rate(node_network_transmit_bytes_total{device!="lo"}[5m])
-)
-```
-
-### Exporter availability
-
-```promql
-up{job="node"}
-```
-
-### Prometheus target count
-
-```promql
-count(up)
-```
-
-### HTTP request rate
-
-```promql
-sum by (service) (
-  rate(http_requests_total[5m])
-)
-```
-
-### HTTP 5xx percentage
-
-```promql
-100 *
-sum by (service) (
-  rate(http_requests_total{status=~"5.."}[5m])
-)
-/
-sum by (service) (
-  rate(http_requests_total[5m])
-)
-```
-
-Use the metric names and labels actually exposed by your application.
-
-## 19. Database dashboards
-
-### PostgreSQL dashboard
-
-Useful panels:
-
-- PostgreSQL availability.
-- Active and idle connections.
-- Transactions per second.
-- Commits and rollbacks.
-- Cache hit ratio.
-- Database size.
-- Locks and deadlocks.
-- Replication status and lag.
-- Long-running transactions.
-- WAL and archiving indicators.
-
-Use a PostgreSQL exporter with a dedicated monitoring account. Metric names vary between exporter versions and custom query configurations.
-
-### MySQL dashboard
-
-Useful panels:
-
-- MySQL availability.
-- Current connections.
-- Connection errors.
-- Queries per second.
-- InnoDB buffer pool.
-- Locks and deadlocks.
-- Replication state and lag.
-- Database size.
-- Slow query indicators.
-
-### Redis dashboard
-
-Useful panels:
-
-- Redis availability.
-- Used memory.
-- Connected clients.
-- Commands per second.
-- Keyspace hits and misses.
-- Evicted keys.
-- Blocked clients.
-- Replication status.
-- Persistence status.
-
-Build dashboards around operational questions and known service limits, not just the number of available metrics.
-
-## 20. Network and web infrastructure dashboards
-
-### Network dashboard
-
-Monitor:
-
-- Interface receive and transmit rates.
-- Interface errors and discards.
-- Device availability.
-- CPU and memory on network equipment.
-- VPN or tunnel status where exported.
-- DNS query and response metrics.
-
-SNMP Exporter is commonly used for network devices. Secure SNMP access and use SNMPv3 where supported.
-
-### HAProxy dashboard
-
-Monitor:
-
-- Frontend and backend state.
-- Active sessions.
-- Queued requests.
-- Request rates.
-- HTTP errors.
-- Connection errors and retries.
-- Server health.
-
-### Web server dashboard
-
-For Nginx or LiteSpeed, monitor the metrics available through the supported exporter or integration:
-
-- Request rate.
-- Response status distribution.
-- Active connections.
-- Request latency where available.
-- Worker or process health.
-- Backend availability.
-- Error rates.
-
-Keep web-server administrative endpoints private.
-
-## 21. Kubernetes dashboards
-
-Grafana is widely used for Kubernetes cluster visualization.
-
-Recommended dashboard areas:
-
-- Cluster overview.
-- Node health and resource usage.
-- Namespace resource consumption.
-- Pod status and restarts.
-- Deployment availability.
-- Container CPU and memory.
-- Persistent volume usage.
-- API server performance.
-- Ingress traffic and errors.
-- Kubernetes events and logs when connected to a suitable source.
-
-Common metric sources include:
-
-- Prometheus.
-- kube-state-metrics.
-- Node Exporter.
-- kubelet and cAdvisor.
-- Application metrics.
-
-Use dashboard variables for cluster, namespace, workload and pod. Avoid loading every pod and container across a large cluster into every panel by default.
-
-## 22. Logs and traces
-
-Grafana can provide a common interface for metrics, logs and traces when suitable data sources are connected.
-
-### Metrics and logs
-
-Use Prometheus for metrics and a log system such as Loki or an appropriately configured Elasticsearch/OpenSearch source for logs.
-
-Correlate using shared labels such as:
-
-- `service`
-- `environment`
-- `cluster`
-- `namespace`
-- `instance`
-
-Avoid putting sensitive or high-cardinality values into labels.
-
-### Distributed tracing
-
-Connect a tracing data source such as Tempo or Jaeger where appropriate.
-
-Useful observability workflow:
-
-1. Identify a service-level metric anomaly.
-2. Open related logs.
-3. Follow a trace for a slow or failed request.
-4. Identify the affected service or dependency.
-5. Link the finding to a runbook or incident.
-
-Use consistent service naming and trace context propagation across applications.
-
-## 23. Performance optimization
-
-Slow dashboards can affect operators and increase load on data sources.
-
-### Common causes
-
-- Too many panels issuing queries at once.
-- Very broad time ranges.
-- High-cardinality variables.
-- Expensive PromQL expressions.
-- Large table results.
-- Inefficient joins or transformations.
-- Overly frequent refresh intervals.
-- Slow data sources.
-- Too many concurrent users.
-
-### Optimization practices
-
-- Use recording rules for expensive repeated PromQL expressions.
-- Reduce unnecessary panels and queries.
-- Use an appropriate dashboard time range.
-- Avoid very short auto-refresh intervals unless needed.
-- Filter by job, service, environment or instance.
-- Limit table results.
-- Use query inspector to understand query behavior.
-- Check data-source and Grafana logs.
-- Review dashboard usage and remove unused dashboards.
-- Use caching where supported and appropriate.
-
-Do not hide slow queries by making dashboards refresh less often without investigating the underlying cause.
-
-## 24. High availability and scaling
-
-For a production Grafana deployment, consider:
-
-- Multiple Grafana application instances behind a load balancer.
-- A supported shared database such as PostgreSQL or MySQL.
-- Shared and consistent configuration across instances.
-- Externalized session handling where required by the deployment.
-- Persistent storage for plugins and required files.
-- Centralized authentication.
-- Health checks and monitoring.
-- Tested backup and recovery.
-
-The default SQLite database is suitable for simple deployments, but a shared external database is generally more appropriate for multi-instance production deployments.
-
-### Scaling checklist
-
-- Monitor Grafana CPU, memory and request latency.
-- Monitor database health and connection pool usage.
-- Review dashboard query load.
-- Keep plugin versions consistent across instances.
-- Use deployment automation.
-- Test upgrades and rollback procedures.
-- Test failover and restore processes.
-
-## 25. Reverse proxy and TLS
-
-A reverse proxy such as Nginx can terminate TLS and forward requests to Grafana.
-
-Example Nginx server block:
-
-```nginx
-server {
-    listen 443 ssl http2;
-    server_name grafana.example.com;
-
-    ssl_certificate     /etc/letsencrypt/live/grafana.example.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/grafana.example.com/privkey.pem;
-
-    location / {
-        proxy_pass http://127.0.0.1:3000;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
+## 3.3 Collect with Alloy
+
+Promtail reached end of life in March 2026, and Grafana Agent before it. Use **Grafana Alloy**.
+
+`config.alloy`:
+
+```alloy
+local.file_match "app" {
+  path_targets = [{"__path__" = "/var/log/app/*.log", "app" = "api"}]
+}
+
+loki.source.file "app" {
+  targets    = local.file_match.app.targets
+  forward_to = [loki.write.default.receiver]
+}
+
+loki.write "default" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}
+
+otelcol.receiver.otlp "default" {
+  grpc {}
+  http {}
+
+  output {
+    traces = [otelcol.exporter.otlp.tempo.input]
+  }
+}
+
+otelcol.exporter.otlp "tempo" {
+  client {
+    endpoint = "tempo:4317"
+
+    tls {
+      insecure = true
     }
+  }
 }
 ```
 
-Validate the configuration and reload Nginx:
+This assumes Loki and Tempo are running and reachable, and that Alloy can read the log folder. `insecure` is for a private lab.
+
+For Promtail migration:
 
 ```bash
-sudo nginx -t
-sudo systemctl reload nginx
+alloy convert --source-format=promtail --output=config.alloy promtail.yaml
 ```
 
-Set Grafana's `root_url` to the external HTTPS URL. Follow Grafana's reverse-proxy documentation for subpath deployments, WebSocket behavior and forwarded-header configuration.
+## 3.4 Connect the signals
 
-Do not expose the backend port publicly if the reverse proxy is intended to be the only entry point.
-
-## 26. Backup and restore
-
-Back up Grafana configuration and its database. If dashboards are provisioned from Git, back up the repository and deployment configuration as well.
-
-### Backup items
-
-- `grafana.ini`.
-- Provisioning files.
-- Dashboard JSON or source repository.
-- Grafana database.
-- Plugin inventory and compatible versions.
-- TLS and authentication integration configuration.
-- Service and reverse-proxy configuration.
-
-### SQLite deployment
-
-For a default SQLite deployment, use Grafana's documented backup procedure and stop Grafana or use a consistent database backup method before copying the database file.
-
-The database is commonly located at:
-
-```text
-/var/lib/grafana/grafana.db
+```mermaid
+flowchart LR
+    M[Metric spike] -- exemplar --> T[Trace] -- trace ID --> L[Logs] -- derived field --> T
 ```
 
-Confirm the actual path in your configuration.
-
-### External database deployment
-
-Use the database's supported backup and restore tools. Include Grafana schema and application data in the backup plan.
-
-### Recovery checklist
-
-1. Install a compatible Grafana version.
-2. Restore configuration and provisioning files.
-3. Restore the database using the supported procedure.
-4. Restore plugins at compatible versions.
-5. Verify ownership and permissions.
-6. Start Grafana.
-7. Test login and permissions.
-8. Verify data sources.
-9. Verify dashboards and alert rules.
-10. Test notification delivery.
-
-## 27. Monitoring Grafana itself
-
-Grafana should be monitored like any other production service.
-
-Monitor:
-
-- Process availability.
-- HTTP request rate and errors.
-- Request latency.
-- CPU and memory.
-- Database connectivity and latency.
-- Data-source query errors.
-- Dashboard loading performance.
-- Alert evaluation and notification errors.
-- Plugin failures.
-- Disk capacity where local storage is used.
-
-Grafana exposes operational metrics through its metrics endpoint when enabled and configured. Confirm the endpoint and metric names for your installed version.
-
-Also use:
-
-```bash
-sudo systemctl status grafana-server
-sudo journalctl -u grafana-server -n 100 --no-pager
-curl -fsS http://127.0.0.1:3000/api/health
-```
-
-Restrict access to health and metrics endpoints according to your network and security requirements.
-
-## 28. Troubleshooting
-
-### Grafana service will not start
-
-```bash
-sudo systemctl status grafana-server
-sudo journalctl -u grafana-server -n 200 --no-pager
-```
-
-Check:
-
-- Configuration syntax.
-- Port conflicts.
-- Database connectivity.
-- File permissions.
-- Disk space.
-- Plugin startup errors.
-
-### Dashboard shows No data
-
-- Confirm the data source is working.
-- Run the query in Explore.
-- Check the selected time range.
-- Check label filters and variable values.
-- Confirm the metric exists in the source.
-- Check whether the metric is emitted only after activity.
-- Inspect query inspector and data-source errors.
-
-### Data source connection failed
-
-- Test network connectivity from the Grafana host.
-- Verify the URL and port.
-- Check firewall and routing.
-- Validate TLS certificates.
-- Check authentication and permissions.
-- Review Grafana logs.
-
-### Dashboard is slow
-
-- Inspect individual panel queries.
-- Reduce the time range.
-- Reduce query result cardinality.
-- Review variable queries.
-- Reduce panel count and refresh frequency.
-- Check data-source performance.
-- Use recording rules for repeated expensive calculations.
-
-### Alerts are not firing
-
-- Verify the rule query returns the expected series.
-- Check the evaluation group.
-- Check pending period and condition.
-- Inspect alert state and evaluation errors.
-- Verify contact point and notification policy.
-- Check silences and mute timings.
-- Review Grafana alerting logs.
-
-### Login or permission problems
-
-- Check authentication provider configuration.
-- Confirm user and team membership.
-- Review folder and dashboard permissions.
-- Check organization selection.
-- Verify reverse-proxy headers when proxy authentication is used.
-
-## 29. Practical hands-on labs
-
-Complete these labs in a test environment before making changes to production.
-
-### Lab 1 — Install Grafana
-
-- Install Grafana on Ubuntu.
-- Enable the systemd service.
-- Set an administrator password.
-- Review configuration and log locations.
-- Confirm the health endpoint.
-
-### Lab 2 — Connect Prometheus
-
-- Add Prometheus as a data source.
-- Test connectivity.
-- Open Explore.
-- Query `up`.
-- Save the data source.
-
-### Lab 3 — Build a Linux dashboard
-
-- Create CPU, memory, load and uptime panels.
-- Add filesystem capacity.
-- Add network throughput.
-- Configure correct units and legends.
-- Save the dashboard in an Infrastructure folder.
-
-### Lab 4 — Use dashboard variables
-
-- Create an instance variable.
-- Create a job variable.
-- Add dashboard filters.
-- Test single-value and multi-value selections.
-- Add a link to another dashboard.
-
-### Lab 5 — Build a database dashboard
-
-- Connect PostgreSQL exporter metrics.
-- Create panels for connections and transactions.
-- Add replication and storage panels where metrics are available.
-- Document metric definitions.
-
-### Lab 6 — Configure Grafana alerting
-
-- Create a host-down alert.
-- Create a high-CPU alert.
-- Add severity labels.
-- Configure a test contact point.
-- Trigger and verify a test notification.
-
-### Lab 7 — Provision dashboards
-
-- Export a dashboard as JSON.
-- Store it in Git.
-- Configure file-based provisioning.
-- Restart Grafana and verify dashboard loading.
-- Make and deploy a controlled change.
-
-### Lab 8 — Configure reverse proxy and TLS
-
-- Configure Nginx.
-- Set Grafana `root_url`.
-- Install a valid TLS certificate.
-- Restrict direct access to port 3000.
-- Verify login and dashboard operation through HTTPS.
-
-### Lab 9 — Monitor Kubernetes
-
-- Connect a Prometheus data source containing Kubernetes metrics.
-- Create cluster, node and namespace dashboards.
-- Add pod and deployment health panels.
-- Use variables to filter namespaces.
-
-### Lab 10 — Back up and restore
-
-- Back up Grafana configuration.
-- Back up the database using a consistent method.
-- Restore into a test environment.
-- Verify users, dashboards, data sources and alerting.
-
-### Lab 11 — Automate with the API
-
-- Create a scoped service account token.
-- Query the dashboard search API.
-- Export a dashboard definition.
-- Update a test dashboard through the API.
-- Keep the token out of Git and logs.
-
-### Lab 12 — Production operations
-
-- Monitor Grafana's own health.
-- Investigate a slow dashboard.
-- Review user and folder permissions.
-- Test data-source failure behavior.
-- Document upgrade, rollback and recovery procedures.
-
-## 30. What to learn first
-
-Prioritize the following sequence:
-
-1. Grafana architecture and UI navigation.
-2. Linux installation and service administration.
-3. Prometheus data-source integration.
-4. Explore and PromQL query basics.
-5. Dashboard and panel creation.
-6. Units, thresholds, legends and visualization choices.
-7. Dashboard variables and transformations.
-8. Alert rules, contact points and notification policies.
-9. Users, teams, folders and permissions.
-10. Provisioning dashboards and data sources.
-11. API and Git-based automation.
-12. Logs, traces and multi-source observability.
-13. Performance, backup, restore and high availability.
-
-For infrastructure work, master Prometheus integration, Linux dashboards, database dashboards and alerting before moving to advanced plugins and complex enterprise deployments.
-
-## 31. Production readiness checklist
-
-- [ ] Grafana is installed from a trusted official package source.
-- [ ] The administrator password has been changed.
-- [ ] HTTPS is configured for remote access.
-- [ ] Direct backend access is restricted.
-- [ ] Authentication and MFA are configured where available.
-- [ ] Users and teams follow least-privilege access.
-- [ ] Data sources use read-only or minimum-privilege credentials.
-- [ ] Data-source credentials are not stored in Git.
-- [ ] Dashboards have clear names, descriptions and owners.
-- [ ] Dashboard units and thresholds are correct.
-- [ ] Variables are efficient and do not create excessive query load.
-- [ ] Alert rules and notification routes have been tested.
-- [ ] Dashboard and provisioning files are version-controlled.
-- [ ] Grafana itself is monitored.
-- [ ] Configuration and database backups are scheduled.
-- [ ] Restore procedures have been tested.
-- [ ] Plugins are reviewed and maintained.
-- [ ] Upgrade and rollback procedures are documented.
-
-## 32. Official documentation
-
-- [Grafana documentation](https://grafana.com/docs/grafana/latest/)
-- [Install Grafana](https://grafana.com/docs/grafana/latest/setup-grafana/installation/)
-- [Configure Grafana](https://grafana.com/docs/grafana/latest/setup-grafana/configure-grafana/)
-- [Data sources](https://grafana.com/docs/grafana/latest/datasources/)
-- [Dashboards](https://grafana.com/docs/grafana/latest/dashboards/)
-- [Explore](https://grafana.com/docs/grafana/latest/explore/)
-- [Variables](https://grafana.com/docs/grafana/latest/dashboards/variables/)
-- [Transformations](https://grafana.com/docs/grafana/latest/visualizations/panels-visualizations/query-transform-data/transform-data/)
-- [Grafana Alerting](https://grafana.com/docs/grafana/latest/alerting/)
-- [Provisioning](https://grafana.com/docs/grafana/latest/administration/provisioning/)
-- [HTTP API](https://grafana.com/docs/grafana/latest/developer-resources/api-reference/)
-- [Authentication](https://grafana.com/docs/grafana/latest/setup-grafana/configure-security/)
-- [Prometheus data source](https://grafana.com/docs/grafana/latest/datasources/prometheus/)
+Configure derived fields in the Loki data source and trace-to-logs in the Tempo data source. It works only if logs carry trace IDs and labels line up.
 
 ---
 
-## Final learning outcome
+# Level 4: Alerting
 
-You should be able to install and administer Grafana, connect Prometheus and other data sources, build clear infrastructure and database dashboards, configure useful alerts, manage access, automate dashboard deployment and troubleshoot Grafana in production.
+## 4.1 Parts
+
+| Part | Job |
+| --- | --- |
+| Alert rule | Query plus condition |
+| Evaluation group | How often |
+| Pending period | How long before firing |
+| Contact point | Where to send |
+| Notification policy | Route by labels |
+| Silence | Temporarily mute |
+| Mute timing | Recurring quiet period |
+
+```mermaid
+flowchart LR
+    R[Rule] --> S{Condition true?}
+    S -- long enough --> F[Firing] --> P[Policy] --> C[Contact point]
+```
+
+## 4.2 Create one
+
+1. **Alerting → Alert rules → New**.
+2. Query `up` and set the condition to below 1.
+3. Choose a folder, group and pending period.
+4. Add labels such as `severity=critical` and a runbook link.
+5. Choose or route to a contact point, then **test it**.
+
+Decide deliberately what happens on **no data** and on **query errors**.
+
+## 4.3 Good practice
+
+Alert on user impact, give every alert an owner and action, group related alerts and review noisy rules.
+
+---
+
+# Level 5: Grafana as code
+
+## 5.1 Provision dashboards
+
+`provisioning/dashboards/dashboards.yaml`:
+
+```yaml
+apiVersion: 1
+providers:
+  - name: default
+    folder: Platform
+    type: file
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards
+```
+
+`dashboards/overview.json`:
+
+```json
+{
+  "uid": "overview",
+  "title": "Service overview",
+  "schemaVersion": 39,
+  "time": { "from": "now-1h", "to": "now" },
+  "refresh": "30s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Targets up",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "x": 0, "y": 0, "w": 8, "h": 6 },
+      "targets": [{ "refId": "A", "expr": "sum(up)" }]
+    }
+  ]
+}
+```
+
+This uses the classic dashboard format. Grafana 13 has a newer v2 schema and converts older dashboards when loading them.
+
+## 5.2 API
+
+Create a **service account** with the least role needed, and give it a token.
+
+```bash
+curl -sS http://localhost:3000/api/health
+curl -sS -H "Authorization: Bearer $GRAFANA_TOKEN" \
+  "http://localhost:3000/api/search?type=dash-db"
+```
+
+## 5.3 Other tools
+
+The **Terraform provider**, **Git Sync** and generators such as the Grafana Foundation SDK manage dashboards through version control. Review exported JSON for secrets and fixed data source IDs.
+
+---
+
+# Level 6: Administration
+
+## 6.1 Access
+
+| Basic role | Typically can |
+| --- | --- |
+| Viewer | View |
+| Editor | Edit dashboards |
+| Admin | Administer the organisation |
+
+Use teams and folder permissions. Connect SSO through OAuth, SAML (edition dependent) or LDAP. Data source permissions may require a paid edition, so do not assume folder permissions restrict raw queries.
+
+## 6.2 Security
+
+- Serve over HTTPS and set `root_url`.
+- Change default credentials; disable anonymous access unless intended.
+- Use read-only database users for SQL data sources.
+- Protect the database and secret key; be careful with public dashboards.
+- Keep Grafana and plugins updated.
+
+## 6.3 Production
+
+```mermaid
+flowchart TD
+    U[Users] --> LB[Load balancer] --> G1[Grafana 1] & G2[Grafana 2]
+    G1 & G2 --> DB[(PostgreSQL or MySQL)]
+```
+
+The default SQLite database suits a single instance. For several instances use an external database, share configuration and set up alerting high availability.
+
+Back up the database, configuration, secret key, plugins list and provisioning files. Test restores before upgrades.
+
+## 6.4 Performance
+
+Shorten default time ranges, avoid very frequent refresh, precompute expensive queries with recording rules and reduce panels per view.
+
+---
+
+# Level 7: Handbook
+
+## 7.1 Dashboard methods
+
+| Method | Panels |
+| --- | --- |
+| RED | Rate, errors, duration |
+| USE | Utilisation, saturation, errors |
+| Golden signals | Latency, traffic, errors, saturation |
+
+## 7.2 Troubleshooting
+
+| Problem | Check |
+| --- | --- |
+| No data | Time range, data source, query, labels |
+| Connection refused | Use the service name, not `localhost`, between containers |
+| Provisioned item missing | Mount path, YAML, logs |
+| Cannot save dashboard | Provisioned read-only or permissions |
+| Alert not sent | Rule state, policy, contact test, silence |
+| Slow dashboard | Query inspector and cardinality |
+
+```bash
+docker compose logs -f grafana
+```
+
+## 7.3 Final challenge
+
+Provision data sources and a RED dashboard with variables, add logs and traces, create a routed alert with a runbook, then rebuild the whole stack from Git.
+
+**Reference:** grafana.com/docs.

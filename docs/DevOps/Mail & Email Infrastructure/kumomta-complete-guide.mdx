@@ -1,0 +1,473 @@
+---
+title: "KumoMTA: Complete Guide to the Mail Transfer Agent"
+description: "Install, configure, secure, shape, monitor and scale KumoMTA."
+---
+
+# KumoMTA: Complete Guide
+
+> Tested with release **2026.12.14**. KumoMTA changes often, so read the changelog before upgrading. Send only mail that recipients asked for.
+
+## Contents
+
+1. [Beginner](#level-1-beginner): email basics and architecture
+2. [Install](#level-2-install)
+3. [Configure](#level-3-configuration): a working lab
+4. [Authentication](#level-4-email-authentication-and-dns)
+5. [Sending](#level-5-injection-queues-and-shaping)
+6. [Operate](#level-6-operations)
+7. [Expert](#level-7-expert): automation, clustering, performance
+8. [Handbook](#level-8-handbook)
+
+---
+
+# Level 1: Beginner
+
+## 1.1 What is an MTA?
+
+A **Mail Transfer Agent** accepts messages and delivers them to other mail servers using SMTP. **KumoMTA** is an open-source MTA built in Rust for high-volume **outbound** mail, configured in **Lua**.
+
+It is not a mailbox server: it does not provide POP3 or IMAP.
+
+```mermaid
+flowchart LR
+    A[Application] -- SMTP or HTTP --> K[KumoMTA]
+    K --> S[(Spool)]
+    K -- MX lookup --> D[DNS]
+    K -- SMTP with TLS --> R[Recipient server]
+    K --> L[Logs and webhooks]
+```
+
+## 1.2 Vocabulary
+
+| Term | Meaning |
+| --- | --- |
+| Injection | Handing a message to the MTA |
+| Spool | Durable storage of queued messages |
+| Scheduled queue | Messages waiting by campaign, tenant and domain |
+| Ready queue | Messages ready for a source and destination |
+| Egress source | A sending IP or proxy path |
+| Egress pool | A weighted group of sources |
+| Traffic shaping | Limits per destination provider |
+| Tenant / campaign | Labels to separate mail streams |
+
+```mermaid
+flowchart LR
+    I[Receive] --> SP[Spool] --> SQ[Scheduled queue] --> RQ[Ready queue] --> C[Connection] --> O{Result}
+    O -- 2xx --> Done[Delivered]
+    O -- 4xx --> SQ
+    O -- 5xx --> B[Bounce]
+```
+
+---
+
+# Level 2: Install
+
+## 2.1 Plan
+
+- A supported 64-bit Linux (Rocky or Alma, Ubuntu LTS, Amazon Linux). Check the current list.
+- Fast disks for the spool, and plenty of RAM for volume.
+- A static IP with **reverse DNS**, and outbound **port 25** allowed. Many clouds block it.
+- A local caching DNS resolver.
+- No other MTA listening on the same port.
+
+## 2.2 Packages
+
+Follow **docs.kumomta.com → Installation** to add the official repository, then:
+
+```bash
+# Ubuntu
+sudo apt-get update && sudo apt-get install -y kumomta
+
+# Rocky, Alma or RHEL
+sudo dnf install -y kumomta
+```
+
+A Docker image is also documented. Programs live in `/opt/kumomta/sbin`, policy in `/opt/kumomta/etc/policy`.
+
+---
+
+# Level 3: Configuration
+
+## 3.1 How policy works
+
+Lua **event handlers** run at each step. Ready-made **policy helpers** read TOML files, so you write little code.
+
+| Event | When |
+| --- | --- |
+| `init` | Server start: listeners, spool, logs |
+| `get_listener_domain` | Which domains to accept or relay |
+| `smtp_server_message_received` | A message arrives by SMTP |
+| `http_message_generated` | A message arrives by HTTP |
+| `get_queue_config` | Queue behaviour |
+| `get_egress_path_config` | Delivery limits |
+
+## 3.2 Lab policy
+
+This lab listens only on localhost and writes mail for `example.net` to a local folder, so **nothing leaves your machine** for that domain.
+
+`init.lua`:
+
+```lua
+local kumo = require 'kumo'
+package.path = '/opt/kumomta/share/?.lua;' .. package.path
+
+local shaping = require 'policy-extras.shaping'
+local listener_domains = require 'policy-extras.listener_domains'
+local queue_module = require 'policy-extras.queue'
+local sources = require 'policy-extras.sources'
+local dkim_sign = require 'policy-extras.dkim_sign'
+
+local POLICY = '/opt/kumomta/etc/policy'
+
+kumo.on(
+  'get_listener_domain',
+  listener_domains:setup { POLICY .. '/listener_domains.toml' }
+)
+sources:setup { POLICY .. '/sources.toml' }
+-- shaping must be registered before the queue helper, which goes last
+kumo.on('get_egress_path_config', shaping:setup())
+local queue_helper = queue_module:setup { POLICY .. '/queues.toml' }
+local dkim_signer = dkim_sign:setup { POLICY .. '/dkim_data.toml' }
+
+kumo.on('init', function()
+  kumo.define_spool {
+    name = 'data',
+    path = '/var/spool/kumomta/data',
+    kind = 'RocksDB',
+  }
+  kumo.define_spool {
+    name = 'meta',
+    path = '/var/spool/kumomta/meta',
+    kind = 'RocksDB',
+  }
+
+  kumo.configure_local_logs {
+    log_dir = '/var/log/kumomta',
+    max_segment_duration = '5s',
+  }
+
+  kumo.start_esmtp_listener {
+    listen = '127.0.0.1:2025',
+    relay_hosts = { '127.0.0.1' },
+  }
+
+  kumo.start_http_listener {
+    listen = '127.0.0.1:8000',
+    trusted_hosts = { '127.0.0.1' },
+  }
+end)
+
+local function handle(msg)
+  queue_helper:apply(msg)
+  dkim_signer(msg)
+end
+
+kumo.on('smtp_server_message_received', handle)
+kumo.on('http_message_generated', handle)
+```
+
+The queue helper's `setup` must come **after** shaping and log hooks, or validation fails. In `handle`, signing comes **last**, so later changes do not break the signature.
+
+## 3.3 Helper files
+
+`listener_domains.toml` (domains you accept bounces and feedback for):
+
+```toml
+["bounce.example.com"]
+relay_to = false
+log_oob = true
+log_arf = true
+```
+
+`sources.toml`:
+
+```toml
+[source."source1"]
+ehlo_domain = "mta1.example.com"
+
+[pool."main"]
+[pool."main"."source1"]
+weight = 1
+```
+
+In production add `source_address = "YOUR_IP"` to each source.
+
+`queues.toml`:
+
+```toml
+tenant_header = "X-Tenant"
+remove_tenant_header = true
+
+[queue.default]
+egress_pool = "main"
+retry_interval = "20m"
+max_age = "3d"
+
+[tenant."transactional"]
+egress_pool = "main"
+
+[queue."example.net".protocol]
+maildir_path = "/var/tmp/kumo-maildir"
+```
+
+Remove the last section outside the lab.
+
+`dkim_data.toml`:
+
+```toml
+[base]
+selector = "s1"
+headers = ["From", "To", "Subject", "Date", "Message-ID"]
+
+[domain."example.com"]
+policy = "Always"
+filename = "/opt/kumomta/etc/dkim/example.com/s1.key"
+```
+
+## 3.4 Start it
+
+```bash
+sudo mkdir -p /opt/kumomta/etc/dkim/example.com /var/tmp/kumo-maildir
+sudo openssl genrsa -out /opt/kumomta/etc/dkim/example.com/s1.key 2048
+sudo chown -R kumod:kumod /opt/kumomta/etc/dkim /var/tmp/kumo-maildir
+sudo chmod 600 /opt/kumomta/etc/dkim/example.com/s1.key
+
+sudo /opt/kumomta/sbin/kumod --policy /opt/kumomta/etc/policy/init.lua --validate
+sudo systemctl enable --now kumomta
+sudo journalctl -u kumomta -f
+```
+
+## 3.5 Send a test
+
+```bash
+printf 'From: app@example.com\nTo: user@example.net\nSubject: SMTP test\n\nHello\n' > msg.eml
+curl --url smtp://127.0.0.1:2025 --mail-from app@example.com \
+  --mail-rcpt user@example.net --upload-file msg.eml --crlf
+
+ls -R /var/tmp/kumo-maildir
+```
+
+---
+
+# Level 4: Email authentication and DNS
+
+```mermaid
+flowchart LR
+    M[Message] --> SPF[SPF: is this IP allowed?]
+    M --> DKIM[DKIM: is the signature valid?]
+    SPF --> DMARC[DMARC: aligned with From?]
+    DKIM --> DMARC --> P[Receiver applies policy]
+```
+
+```text
+mta1.example.com.            A     203.0.113.10
+10.113.0.203.in-addr.arpa.   PTR   mta1.example.com.
+example.com.                 TXT   "v=spf1 ip4:203.0.113.10 -all"
+s1._domainkey.example.com.   TXT   "v=DKIM1; k=rsa; p=PUBLIC_KEY"
+_dmarc.example.com.          TXT   "v=DMARC1; p=none; rua=mailto:dmarc@example.com"
+```
+
+Addresses are documentation examples. Publish **one** SPF record per name. Start DMARC at `p=none`, read the reports, then tighten.
+
+```bash
+openssl rsa -in s1.key -pubout -outform DER | base64 -w0
+```
+
+Large mailbox providers also expect, for bulk mail: TLS, aligned authentication, low complaint rates and **one-click unsubscribe** (`List-Unsubscribe` and `List-Unsubscribe-Post`).
+
+---
+
+# Level 5: Injection, queues and shaping
+
+## 5.1 HTTP injection
+
+`inject.json`:
+
+```json
+{
+  "envelope_sender": "app@example.com",
+  "content": "From: app@example.com\nSubject: Hello {{ name }}\n\nHi {{ name }}",
+  "recipients": [
+    { "email": "user@example.net", "substitutions": { "name": "Asha" } }
+  ]
+}
+```
+
+```bash
+curl -sS http://127.0.0.1:8000/api/inject/v1 \
+  -H "Content-Type: application/json" -d @inject.json
+```
+
+## 5.2 SMTP authentication
+
+Never run an open relay. To accept mail from beyond trusted hosts, require TLS and authentication:
+
+```lua
+kumo.on('smtp_server_auth_plain', function(authz, authc, password, conn_meta)
+  local expected = os.getenv 'SMTP_PASSWORD'
+  return expected ~= nil and authc == 'app' and password == expected
+end)
+```
+
+This is a teaching example; use a secret store and allow the authenticated user to relay through `relay_from_authz`.
+
+## 5.3 Tenants and campaigns
+
+Add `X-Tenant: transactional` to a message to choose that tenant. Separate transactional and marketing streams, with their own pools, so a campaign problem does not delay password resets.
+
+## 5.4 Traffic shaping
+
+`shaping:setup()` loads the community defaults. Add your own file for overrides:
+
+```toml
+["example.org"]
+connection_limit = 3
+max_deliveries_per_connection = 20
+max_message_rate = "100/h"
+```
+
+Save as `shaping.toml`. Then replace the `shaping:setup()` line in `init.lua`, keeping it **above** the queue helper, and list the defaults first:
+
+```lua
+kumo.on('get_egress_path_config', shaping:setup {
+  '/opt/kumomta/share/policy-extras/shaping.toml',
+  '/opt/kumomta/etc/policy/shaping.toml',
+})
+```
+
+```bash
+/opt/kumomta/sbin/resolve-shaping-domain gmail.com
+/opt/kumomta/sbin/validate-shaping /opt/kumomta/etc/policy/shaping.toml
+```
+
+## 5.5 Warm up new IPs
+
+Start with a small daily volume to engaged recipients and raise it gradually. Slow down on deferrals or complaints.
+
+---
+
+# Level 6: Operations
+
+## 6.1 Logs
+
+Local logs are compressed JSON lines.
+
+```bash
+sudo sh -c 'zstdcat /var/log/kumomta/*' | jq .
+```
+
+| Record type | Meaning |
+| --- | --- |
+| Reception | Accepted |
+| Delivery | Delivered |
+| TransientFailure | Will retry |
+| Bounce | Permanent failure |
+| Expiration | Too old |
+| OOB / Feedback | Later bounce / complaint |
+
+Feed bounces and complaints into a **suppression list** in your application.
+
+## 6.2 Webhooks
+
+Add this **before** the queue helper's setup:
+
+```lua
+local log_hooks = require 'policy-extras.log_hooks'
+log_hooks:new_json {
+  name = 'webhook',
+  url = 'http://127.0.0.1:5001/events',
+}
+```
+
+Give the webhook queue its own shaping limits, and make the receiver safe to call twice.
+
+## 6.3 Command line
+
+```bash
+/opt/kumomta/sbin/kcli queue-summary
+/opt/kumomta/sbin/kcli top
+/opt/kumomta/sbin/kcli suspend --domain example.org --reason "Investigating"
+/opt/kumomta/sbin/kcli suspend-list
+/opt/kumomta/sbin/kcli bounce --help
+```
+
+`bounce` **permanently removes** matching queued mail. Check the scope before running it.
+
+## 6.4 Metrics
+
+```bash
+curl -s http://127.0.0.1:8000/metrics
+```
+
+Scrape with Prometheus and watch queue size, delivery, deferral and bounce rates, connections, memory and spool disk space.
+
+---
+
+# Level 7: Expert
+
+## 7.1 Traffic Shaping Automation
+
+The **TSA daemon** reads delivery events and adjusts limits or suspends queues when providers push back. It uses `tsa_init.lua` and `shaping:setup_with_automation`.
+
+```mermaid
+flowchart LR
+    K[KumoMTA] -- events --> T[TSA daemon] -- updated limits --> K
+```
+
+## 7.2 Clustering
+
+```mermaid
+flowchart TD
+    LB[Load balancer] --> N1[Node 1] & N2[Node 2] & N3[Node 3]
+    N1 & N2 & N3 --> R[(Redis: shared throttles)]
+    N1 & N2 & N3 --> T[TSA]
+    N1 & N2 & N3 --> L[(Central logs and metrics)]
+```
+
+Each node keeps its **own spool**, so plan how to drain a node and protect its disk. KumoProxy can provide sending IPs across a cluster.
+
+## 7.3 Performance
+
+Use fast storage, a good DNS cache, tuned kernel limits, connection reuse and cached lookups with `kumo.memoize`. Test with a sink, never with real recipients.
+
+## 7.4 Security
+
+- Bind management HTTP to private addresses; trusted hosts can control the server.
+- Restrict `relay_hosts` and use TLS with authentication.
+- Protect DKIM keys and rotate them with a new selector.
+- Logs hold personal data: limit access and retention.
+
+---
+
+# Level 8: Handbook
+
+## 8.1 Migrating
+
+From Postfix, PowerMTA or Momentum: inventory IPs, domains, limits and bounce handling; map them to sources, pools and shaping; then move traffic gradually.
+
+## 8.2 Troubleshooting
+
+| Problem | Check |
+| --- | --- |
+| Will not start | `--validate`, file permissions, port in use |
+| Relaying denied | `relay_hosts`, authentication, listener domains |
+| Queue growing | `queue-summary`, logs, shaping, DNS |
+| Cannot connect outward | Port 25, firewall, source address |
+| Many `421` or `451` | Lower rates; review reputation |
+| DKIM fails | DNS record, selector, key permissions |
+| Change not applied | Policy caching; restart for `init` changes |
+
+## 8.3 Production checklist
+
+- [ ] PTR, SPF, DKIM and DMARC verified
+- [ ] No open relay
+- [ ] Bounce and complaint processing
+- [ ] One-click unsubscribe for bulk mail
+- [ ] Monitoring and disk alerts
+- [ ] Warm-up plan
+
+## 8.4 Final challenge
+
+Run the lab, add a second tenant, send by SMTP and HTTP, verify the DKIM header, ship logs to a webhook and watch metrics in Grafana.
+
+**Reference:** docs.kumomta.com.

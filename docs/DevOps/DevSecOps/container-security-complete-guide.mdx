@@ -1,1262 +1,416 @@
 ---
-title: Container Security
-description: Practical guide to securing Docker and OCI containers, images, registries, runtime workloads and container delivery pipelines.
-sidebar_position: 9
+title: "Container Security: Complete Guide"
+description: "Secure images, builds, registries, runtimes and Kubernetes, then detect and respond."
 ---
 
-# Container Security
+# Container Security: Complete Guide
 
-## 1. What is container security?
+## Contents
 
-Container security is the practice of protecting container images, build pipelines, registries, hosts, runtime workloads, networks, secrets and orchestration platforms throughout the container lifecycle.
+1. [Foundations](#level-1-foundations): risks and isolation
+2. [Images](#level-2-secure-images): Dockerfiles and secrets
+3. [Supply chain](#level-3-supply-chain): scanning, SBOMs, signing
+4. [Runtime](#level-4-runtime-hardening): privileges and limits
+5. [Kubernetes](#level-5-kubernetes-security)
+6. [Detect and respond](#level-6-detection-and-response)
+7. [Handbook](#level-7-handbook)
 
-A container is not a complete security boundary by itself. Containers share the host kernel, and a poorly configured container can expose host resources, credentials, application data or other workloads.
+---
 
-Container security should cover:
+# Level 1: Foundations
 
-- Image creation and provenance.
-- Base image selection and maintenance.
-- Vulnerability and malware scanning.
-- Image signing and verification.
-- Registry access and retention.
-- Container privileges and Linux capabilities.
-- Namespaces, cgroups and seccomp.
-- Secrets and configuration.
-- Network isolation and traffic control.
-- Runtime detection and response.
-- Host operating-system hardening.
-- Kubernetes and container-platform security.
-- CI/CD pipeline security and deployment policy.
+## 1.1 The key fact
 
-## 2. Container security architecture
+A container is an isolated **process** sharing the host kernel. It is not a virtual machine. A kernel flaw or a risky setting can let an attacker reach the host.
 
-A useful way to organize container security is by lifecycle stage.
-
-| Stage | Security focus | Examples |
-| --- | --- | --- |
-| Source | Code and dependency integrity | SAST, SCA, secret scanning |
-| Build | Reproducible and trusted builds | Minimal Dockerfiles, isolated builders |
-| Image | Vulnerabilities and configuration | Trivy, Grype, image review |
-| Registry | Storage and access control | Private registry, RBAC, retention |
-| Deployment | Admission and workload policy | Signed image verification, policy checks |
-| Runtime | Workload behavior | Least privilege, seccomp, runtime detection |
-| Host | Kernel and container engine | Patching, SSH restriction, audit |
-| Operations | Monitoring and response | Logs, alerts, incident runbooks |
-
-Container security is a shared responsibility between developers, platform teams, security teams and infrastructure administrators.
-
-## 3. Threats and attack surfaces
-
-### 3.1 Vulnerable images
-
-An image may contain outdated operating-system packages, language libraries or application dependencies with known vulnerabilities.
-
-### 3.2 Excessive privileges
-
-A container running as root with broad Linux capabilities or privileged mode can increase the impact of a compromise.
-
-### 3.3 Exposed secrets
-
-Credentials can leak through:
-
-- Dockerfile `ENV` or `ARG` instructions.
-- Image layers and build history.
-- Source repositories.
-- CI logs.
-- Environment variables and process inspection.
-- Unprotected mounted files.
-- Debug endpoints and application logs.
-
-### 3.4 Container escape
-
-A container escape is an attack that crosses the intended isolation boundary and affects the host or other workloads. Risk can arise from kernel vulnerabilities, dangerous capabilities, privileged containers, exposed sockets or unsafe mounts.
-
-### 3.5 Docker socket exposure
-
-Access to the Docker daemon socket commonly grants powerful control over the host's containers and can lead to host-level compromise.
-
-Avoid mounting `/var/run/docker.sock` into application containers unless there is a carefully reviewed and strongly controlled requirement.
-
-### 3.6 Supply-chain attacks
-
-Risks include malicious packages, compromised base images, poisoned build dependencies, untrusted images and unauthorized registry publishing.
-
-### 3.7 Runtime attacks
-
-Examples include unexpected processes, reverse shells, crypto-mining, unauthorized file changes, suspicious outbound connections and attempts to access host resources.
-
-## 4. Secure the container host
-
-The host is a critical part of the container security boundary.
-
-### 4.1 Host operating-system practices
-
-- Use a supported Linux distribution.
-- Apply security updates regularly.
-- Remove unnecessary packages and services.
-- Restrict administrative access.
-- Use SSH keys and disable password authentication where appropriate.
-- Enforce host firewall rules.
-- Protect the container engine socket.
-- Enable time synchronization and centralized logging.
-- Monitor kernel and container runtime advisories.
-- Maintain tested host backups and recovery procedures.
-
-### 4.2 Docker daemon security
-
-Check Docker service status:
-
-```bash
-systemctl status docker
+```mermaid
+flowchart LR
+    C[Code] --> B[Build] --> R[Registry] --> D[Deploy] --> Run[Runtime] --> M[Monitor and respond]
 ```
 
-Review daemon configuration:
+| Stage | Main risks |
+| --- | --- |
+| Code | Vulnerable dependencies, leaked secrets |
+| Build | Tampered tools, poisoned base image |
+| Registry | Unauthorised push, replaced tags |
+| Deploy | Privileged or over-permitted workloads |
+| Runtime | Exploitation, escape, lateral movement |
 
-```bash
-cat /etc/docker/daemon.json
-```
+## 1.2 Isolation features
 
-Example daemon configuration:
+| Feature | Limits |
+| --- | --- |
+| Namespaces | What a process can see |
+| cgroups | Resources it can use |
+| Capabilities | Parts of root power |
+| seccomp | System calls |
+| AppArmor / SELinux | Access to files and resources |
+| User namespaces | Maps container root to an unprivileged host user |
 
-```json
-{
-  "icc": false,
-  "live-restore": true,
-  "log-driver": "local",
-  "log-opts": {
-    "max-size": "10m",
-    "max-file": "5"
-  }
-}
-```
+**Stronger isolation** for untrusted workloads: gVisor, Kata Containers or separate nodes and VMs.
 
-Validate configuration compatibility with the installed Docker Engine version before applying it. Restarting the daemon may affect workloads depending on configuration and runtime behavior.
+---
 
-### 4.3 Docker socket permissions
+# Level 2: Secure images
 
-Inspect the socket:
-
-```bash
-ls -l /var/run/docker.sock
-```
-
-Membership in the Docker group generally grants root-equivalent control of the host. Do not treat Docker group membership as an ordinary low-privilege permission.
-
-Prefer tightly controlled administrative access and avoid exposing the daemon over an unauthenticated TCP endpoint.
-
-## 5. Secure Dockerfiles and image builds
-
-### 5.1 Use trusted base images
-
-Prefer:
-
-- Official images or verified publisher images.
-- Supported and maintained base images.
-- Minimal images that contain only required components.
-- Images pinned to a specific version or immutable digest.
-- Regularly rebuilt images to include security updates.
-
-Avoid using `latest` as the only production version reference because it is mutable and makes builds less predictable.
-
-### 5.2 Use multi-stage builds
-
-Build tools and compilers do not normally need to be included in the final runtime image.
-
-Example:
-
-```dockerfile
-FROM node:22-alpine AS build
-WORKDIR /app
-
-COPY package*.json ./
-RUN npm ci
-
-COPY . .
-RUN npm run build
-
-FROM node:22-alpine AS runtime
-WORKDIR /app
-
-ENV NODE_ENV=production
-
-COPY package*.json ./
-RUN npm ci --omit=dev && npm cache clean --force
-
-COPY --from=build /app/dist ./dist
-
-USER node
-EXPOSE 3000
-
-CMD ["node", "dist/server.js"]
-```
-
-Adapt paths, build commands and runtime dependencies to the actual application. Confirm that the runtime image contains everything required and nothing unnecessary.
-
-### 5.3 Run as a non-root user
-
-Example:
-
-```dockerfile
-RUN addgroup -S appgroup && adduser -S appuser -G appgroup
-USER appuser
-```
-
-Use the base image's supported user-management commands. Ensure application directories are writable only where required.
-
-### 5.4 Avoid secrets in Dockerfiles
-
-Unsafe example:
-
-```dockerfile
-ARG DATABASE_PASSWORD
-ENV DATABASE_PASSWORD=$DATABASE_PASSWORD
-```
-
-Build arguments and environment variables are not suitable for protecting secrets. Values may be exposed through image metadata, build history, logs or runtime inspection.
-
-Use BuildKit secret mounts for build-time secrets:
+## 2.1 A hardened Dockerfile
 
 ```dockerfile
 # syntax=docker/dockerfile:1
-FROM alpine:3.20
-
-RUN --mount=type=secret,id=repo_token \
-    TOKEN="$(cat /run/secrets/repo_token)" && \
-    ./download-private-artifact.sh
+FROM python:3.13-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY app.py .
+USER 10001:10001
+EXPOSE 8000
+CMD ["python", "app.py"]
 ```
 
-Build with a secret:
-
-```bash
-docker build \
-  --secret id=repo_token,src=./repo-token.txt \
-  -t example-app:build .
-```
-
-Do not copy the secret file into the image. Remove local secret files securely and use a managed secret store for production credentials.
-
-### 5.5 Add a `.dockerignore`
-
-Example:
+`.dockerignore`:
 
 ```text
 .git
-.github
 .env
-.env.*
 *.pem
 *.key
-id_rsa
-node_modules
-.venv
 __pycache__
-coverage
-dist
 ```
 
-Adjust the list to the application. Do not exclude files required by the build. Keep secrets outside the build context whenever possible.
-
-### 5.6 Pin and update dependencies
-
-- Use lockfiles.
-- Use reproducible package-manager commands.
-- Review dependency changes.
-- Scan direct and transitive dependencies.
-- Rebuild images after base-image updates.
-- Test security updates before release.
-
-## 6. Image vulnerability scanning
-
-Image scanning identifies known vulnerabilities in operating-system packages and supported application dependencies.
-
-### 6.1 Trivy
-
-Scan an image:
-
-```bash
-trivy image nginx:1.27
-```
-
-Scan high and critical vulnerabilities:
-
-```bash
-trivy image --severity HIGH,CRITICAL nginx:1.27
-```
-
-Fail a pipeline when selected findings are present:
-
-```bash
-trivy image \
-  --severity HIGH,CRITICAL \
-  --exit-code 1 \
-  my-registry.example.com/team/app:1.0.0
-```
-
-Generate JSON output:
-
-```bash
-trivy image --format json --output image-scan.json my-app:1.0.0
-```
-
-### 6.2 Grype
-
-Scan an image:
-
-```bash
-grype my-app:1.0.0
-```
-
-Scan an SBOM:
-
-```bash
-grype sbom:sbom.cdx.json
-```
-
-### 6.3 Docker Scout
-
-Docker Scout can analyze image contents and provide vulnerability and recommendation information.
-
-Example commands:
-
-```bash
-docker scout quickview my-app:1.0.0
-docker scout cves my-app:1.0.0
-```
-
-Check current Docker Scout documentation for authentication, command behavior and available features.
-
-### 6.4 Scan at multiple points
-
-Recommended scanning points:
-
-1. During pull request or merge request validation.
-2. After the image is built.
-3. Before publishing to a production registry.
-4. Before deployment.
-5. Periodically for images already in use.
-
-A clean scan is only a statement about the scanner's available data and the scanned artifact at that time. It is not proof that an image is free of all vulnerabilities.
-
-## 7. Image signing, provenance and SBOM
-
-### 7.1 Why image signing matters
-
-Signing provides a way to verify that an image or artifact was produced or approved by an expected identity and has not been altered since signing.
-
-Signing does not prove that an image is vulnerability-free or that its source code is safe.
-
-### 7.2 Cosign
-
-Cosign is part of the Sigstore ecosystem and can sign and verify container images.
-
-Example signing workflow:
-
-```bash
-cosign sign --key cosign.key registry.example.com/team/app:1.0.0
-```
-
-Verify:
-
-```bash
-cosign verify \
-  --key cosign.pub \
-  registry.example.com/team/app:1.0.0
-```
-
-Protect private signing keys. For production, consider keyless signing with an appropriate identity and trust policy, or managed key storage. Verify signatures against the expected identity and issuer, not merely the existence of a signature.
-
-### 7.3 Generate an SBOM
-
-Use Syft:
-
-```bash
-syft my-app:1.0.0 -o cyclonedx-json=sbom.cdx.json
-```
-
-Scan the SBOM:
-
-```bash
-grype sbom:sbom.cdx.json
-```
-
-Associate the SBOM with the exact image digest and release identifier.
-
-### 7.4 Build provenance
-
-Build provenance records how an artifact was produced, including information about the source, builder and build process.
-
-Use provenance and attestations where supported by the build platform. Define which identities and build environments are trusted before allowing deployment.
-
-## 8. Registry security
-
-A container registry stores and distributes images. It should be treated as a critical software supply-chain service.
-
-### 8.1 Registry controls
-
-- Require authentication.
-- Apply least-privilege repository permissions.
-- Separate pull and push permissions.
-- Restrict production publishing.
-- Protect service-account credentials.
-- Enable audit logs.
-- Scan images on push where supported.
-- Apply retention and cleanup policies.
-- Protect release tags from unauthorized mutation.
-- Use TLS.
-- Back up registry metadata and storage according to recovery requirements.
-
-### 8.2 Private registry login
-
-Example:
-
-```bash
-docker login registry.example.com
-```
-
-Prefer an interactive prompt or credential helper. Avoid passing passwords directly on the command line.
-
-For CI, use short-lived or narrowly scoped credentials where supported.
-
-### 8.3 Registry access model
-
-| Identity | Typical permission |
+| Practice | Why |
 | --- | --- |
-| Developer | Push to development repositories, pull approved images |
-| CI build identity | Push only to designated build repositories |
-| Deployment identity | Pull approved release images |
-| Security scanner | Read images and publish scan results |
-| Registry administrator | Manage registry configuration and access |
+| Small, trusted base | Less to attack and patch |
+| Pin by digest | Same content every build |
+| Multi-stage build | No compilers in the result |
+| Numeric non-root user | Enforceable by the platform |
+| Regular rebuilds | Pick up fixes |
 
-Use separate identities for build, deploy and administration.
-
-## 9. Runtime container hardening
-
-### 9.1 Run as non-root
-
-Example:
+To pin, use `FROM image:tag@sha256:DIGEST`, and have a bot update it. A pinned digest never patches itself.
 
 ```bash
-docker run --rm \
+docker buildx imagetools inspect python:3.13-slim
+```
+
+## 2.2 Secrets
+
+Never put secrets in `ENV`, `ARG`, copied files or image layers. Deleting a file in a later layer does not remove it.
+
+```dockerfile
+# syntax=docker/dockerfile:1
+FROM alpine:3
+RUN --mount=type=secret,id=token test -s /run/secrets/token
+```
+
+```bash
+docker build --secret id=token,src=./token.txt .
+```
+
+At runtime, use a secret manager or mounted secrets, and prefer short-lived credentials. **If a secret leaks, revoke it.**
+
+---
+
+# Level 3: Supply chain
+
+## 3.1 Your tools are part of the risk
+
+In **March 2026**, attackers compromised the Trivy scanner's releases and GitHub Actions (CVE-2026-33634), moving version tags to credential-stealing code.
+
+- Pin actions to a **full commit SHA** and images to a **digest**.
+- Verify signatures or checksums of tools you download.
+- Give pipelines minimal permissions and short-lived credentials.
+- If an affected version ran in your pipeline, **rotate the secrets it could reach**.
+
+## 3.2 Scan
+
+```bash
+hadolint Dockerfile
+trivy image --severity HIGH,CRITICAL --exit-code 1 my-app:1.0
+trivy config .
+trivy fs --scanners vuln,secret .
+grype my-app:1.0
+```
+
+**Triage:** is it reachable and exposed, is a fix available, and is it being exploited? Record accepted risks with an owner and expiry date. Rescan stored images, since new flaws appear later.
+
+## 3.3 SBOM
+
+A **Software Bill of Materials** lists what is inside.
+
+```bash
+syft my-app:1.0 -o cyclonedx-json > sbom.json
+grype sbom:sbom.json
+docker buildx build --sbom=true --provenance=mode=max \
+  -t registry.example.com/my-app:1.0 --push .
+```
+
+## 3.4 Sign and verify
+
+Sign the **digest**, not a tag.
+
+```bash
+export IMAGE=registry.example.com/my-app@sha256:DIGEST
+cosign sign "$IMAGE"
+cosign verify "$IMAGE" \
+  --certificate-identity-regexp '^https://github.com/my-org/my-repo/' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Keyless signing records identity information in a public transparency log, so check that this is acceptable. A signature proves **who signed**, not that the image is safe. Verification must be **enforced** at deployment.
+
+```mermaid
+flowchart LR
+    B[Build] --> S[Scan] --> P[Push] --> SG[Sign and attest] --> A[Admission verifies] --> D[Deploy]
+```
+
+## 3.5 Pipeline example
+
+```yaml
+name: Image security
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t app:ci .
+      # Replace FULL_COMMIT_SHA with a reviewed release commit
+      - uses: aquasecurity/trivy-action@FULL_COMMIT_SHA
+        with:
+          image-ref: app:ci
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+```
+
+## 3.6 Registry
+
+Require authentication, use least privilege, make release tags immutable, scan continuously and remove old images.
+
+---
+
+# Level 4: Runtime hardening
+
+## 4.1 Docker
+
+```bash
+docker run -d --name app \
   --user 10001:10001 \
-  my-app:1.0.0
-```
-
-Ensure mounted files and application directories have appropriate ownership and permissions.
-
-### 9.2 Drop Linux capabilities
-
-Linux capabilities split traditional root privileges into smaller units.
-
-Example:
-
-```bash
-docker run --rm \
+  --read-only --tmpfs /tmp \
   --cap-drop ALL \
-  --cap-add NET_BIND_SERVICE \
-  my-app:1.0.0
+  --security-opt no-new-privileges \
+  --memory 256m --cpus 0.5 --pids-limit 100 \
+  -p 127.0.0.1:8000:8000 \
+  my-app:1.0
 ```
 
-Add back only capabilities that the application demonstrably needs.
-
-### 9.3 Read-only root filesystem
-
-```bash
-docker run --rm \
-  --read-only \
-  --tmpfs /tmp:rw,noexec,nosuid,size=64m \
-  my-app:1.0.0
-```
-
-Identify all application paths that need write access and mount narrowly scoped writable volumes or temporary filesystems.
-
-### 9.4 Prevent privilege escalation
-
-```bash
-docker run --rm \
-  --security-opt no-new-privileges:true \
-  my-app:1.0.0
-```
-
-This helps prevent processes from gaining additional privileges through mechanisms such as setuid executables.
-
-### 9.5 Apply resource limits
-
-```bash
-docker run -d \
-  --memory 512m \
-  --cpus 1.0 \
-  --pids-limit 200 \
-  --name app \
-  my-app:1.0.0
-```
-
-Resource limits reduce the risk of a workload exhausting host resources. Set realistic values based on measurements and application requirements.
-
-### 9.6 Avoid privileged mode
-
-Do not use:
-
-```bash
-docker run --privileged ...
-```
-
-unless there is a clearly justified infrastructure requirement and a security review. Privileged mode substantially weakens isolation.
-
-### 9.7 Avoid host namespace sharing
-
-Avoid unnecessary use of:
-
-- `--network host`
-- `--pid host`
-- `--ipc host`
-- Host device mappings
-- Broad host filesystem mounts
-
-These settings can expose host resources and weaken workload isolation.
-
-### 9.8 Use security profiles
-
-Docker supports security controls such as seccomp, AppArmor and SELinux depending on the host platform and configuration.
-
-Inspect available profiles and host enforcement:
-
-```bash
-docker info
-```
-
-Use the default seccomp profile unless a reviewed application requirement needs a tailored profile. Do not disable security profiles just to make an application start.
-
-## 10. Docker Compose security
-
-Example hardened Compose service:
+Compose:
 
 ```yaml
 services:
   app:
-    image: registry.example.com/team/app:1.0.0
+    image: my-app:1.0
     user: "10001:10001"
     read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    tmpfs:
-      - /tmp:rw,noexec,nosuid,size=64m
-    mem_limit: 512m
-    cpus: 1.0
-    pids_limit: 200
-    restart: unless-stopped
+    tmpfs: ["/tmp"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 100
+    ports: ["127.0.0.1:8000:8000"]
 ```
 
-Validate the configuration against the Compose version and runtime in use. The application may need specific writable paths, capabilities or health checks; grant only what is required.
+## 4.2 Dangerous settings
 
-Avoid putting secrets directly into the Compose file. Use a supported secret-management approach and understand the security characteristics of the deployment environment.
+| Setting | Risk |
+| --- | --- |
+| `--privileged` | Removes most isolation |
+| Mounting the Docker socket | Control of the host |
+| Mounting `/` or sensitive host paths | Read or change the host |
+| `--network host`, `--pid host` | Shares host namespaces |
+| Adding `SYS_ADMIN` | Very broad power |
+| Disabling seccomp or AppArmor | Larger kernel attack surface |
 
-## 11. Container networking security
+## 4.3 Host
 
-### 11.1 Isolate application networks
+Keep the kernel, runtime and `runc` patched, use a minimal host OS, consider **rootless mode** or user namespaces, protect the daemon API and limit who is in the `docker` group.
 
-Create a user-defined network:
+---
 
-```bash
-docker network create app-network
-```
+# Level 5: Kubernetes security
 
-Attach services only to networks they need:
-
-```bash
-docker run -d \
-  --name backend \
-  --network app-network \
-  my-backend:1.0.0
-```
-
-### 11.2 Separate frontend and backend
-
-A common layout:
-
-```text
-Internet
-   |
-Reverse Proxy / Load Balancer
-   |
-Frontend Network
-   |
-Application Service
-   |
-Backend Network
-   |
-Database
-```
-
-Do not publish database ports to the public interface unless explicitly required and protected.
-
-### 11.3 Publish ports carefully
-
-Example:
-
-```bash
-docker run -d \
-  -p 127.0.0.1:8080:8080 \
-  my-app:1.0.0
-```
-
-Binding to loopback limits access to the host itself. Use a reverse proxy or load balancer to expose the service appropriately.
-
-### 11.4 Network policy and egress
-
-- Allow only required inbound traffic.
-- Restrict outbound connections where practical.
-- Separate application, database and management networks.
-- Avoid exposing container-management APIs.
-- Monitor unexpected outbound connections.
-- Use host firewall rules with an understanding of Docker's firewall integration.
-
-Docker networking and firewall behavior can vary by platform and configuration. Test firewall rules after changes and confirm that intended isolation is actually enforced.
-
-## 12. Container secrets management
-
-### 12.1 Never bake secrets into images
-
-Do not store passwords, API keys, certificates or private keys in:
-
-- Dockerfiles.
-- Image layers.
-- Source repositories.
-- Build arguments.
-- Public build logs.
-- Unprotected configuration files.
-
-### 12.2 Runtime secret delivery
-
-Use a suitable secret manager such as:
-
-- HashiCorp Vault.
-- AWS Secrets Manager.
-- Azure Key Vault.
-- Google Secret Manager.
-- Kubernetes Secrets with encryption at rest and strict RBAC.
-- Docker Swarm secrets for supported Swarm deployments.
-
-The choice depends on platform and operational requirements.
-
-### 12.3 Secret lifecycle
-
-- Grant access only to the required workload.
-- Rotate credentials.
-- Prefer short-lived credentials.
-- Audit secret access.
-- Prevent secrets from entering logs.
-- Remove obsolete credentials.
-- Have a revocation and incident-response process.
-
-Environment variables can be visible to privileged users and may appear in diagnostics. Prefer mounted secret files or workload identity mechanisms where supported and appropriate.
-
-## 13. Kubernetes container security
-
-Kubernetes adds orchestration-level controls. Apply container hardening in addition to cluster security.
-
-### 13.1 Pod security context
-
-Example:
+## 5.1 Enforce Pod Security
 
 ```yaml
 apiVersion: v1
-kind: Pod
+kind: Namespace
 metadata:
-  name: secure-app
+  name: shop
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+```
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app
+  namespace: shop
 spec:
-  securityContext:
-    runAsNonRoot: true
-    runAsUser: 10001
-    runAsGroup: 10001
-    seccompProfile:
-      type: RuntimeDefault
-  containers:
-    - name: app
-      image: registry.example.com/team/app:1.0.0
+  replicas: 2
+  selector:
+    matchLabels: { app: app }
+  template:
+    metadata:
+      labels: { app: app }
+    spec:
+      automountServiceAccountToken: false
+      hostUsers: false
       securityContext:
-        allowPrivilegeEscalation: false
-        readOnlyRootFilesystem: true
-        capabilities:
-          drop:
-            - ALL
-      resources:
-        requests:
-          cpu: 100m
-          memory: 128Mi
-        limits:
-          cpu: "1"
-          memory: 512Mi
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: app
+          image: registry.example.com/my-app:1.0
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { memory: 256Mi }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: tmp
+          emptyDir: {}
 ```
 
-Ensure the image supports the specified user and read-only filesystem. Add only necessary writable volumes and permissions.
+`hostUsers: false` needs runtime and node support; remove it if yours lacks it.
 
-### 13.2 Pod Security Standards
+## 5.2 Restrict image sources
 
-Kubernetes Pod Security Standards define three profiles:
-
-- **Privileged:** Unrestricted policy intended for trusted system-level workloads.
-- **Baseline:** Prevents known privilege escalations while supporting common workloads.
-- **Restricted:** Strongly restricted policy aligned with current hardening best practices.
-
-Use the Restricted profile for application namespaces where workloads can meet its requirements. Some system components may need different controls.
-
-### 13.3 Enforce Pod Security Admission
-
-Example namespace labels:
-
-```bash
-kubectl label namespace production \
-  pod-security.kubernetes.io/enforce=restricted \
-  pod-security.kubernetes.io/audit=restricted \
-  pod-security.kubernetes.io/warn=restricted
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: trusted-registry
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: >-
+        object.spec.containers.all(c, c.image.startsWith('registry.example.com/')) &&
+        (!has(object.spec.initContainers) ||
+        object.spec.initContainers.all(c, c.image.startsWith('registry.example.com/')))
+      message: Images must come from the trusted registry.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: trusted-registry
+spec:
+  policyName: trusted-registry
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: shop
 ```
 
-Test in a non-production namespace first. Review workloads that may be rejected before enforcing a policy on an existing production namespace.
+This checks regular and init containers, not ephemeral debug containers, and does not verify signatures. Use a policy engine such as Kyverno or the Sigstore policy controller for signature checks.
 
-### 13.4 NetworkPolicy
-
-Example default-deny ingress policy:
+## 5.3 Access and network
 
 ```yaml
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: default-deny-ingress
-  namespace: production
+  name: default-deny
+  namespace: shop
 spec:
   podSelector: {}
-  policyTypes:
-    - Ingress
+  policyTypes: [Ingress, Egress]
 ```
 
-NetworkPolicy enforcement depends on a compatible CNI plugin. A policy object alone does not guarantee traffic isolation.
-
-### 13.5 RBAC and service accounts
-
-- Use a dedicated service account for each workload where practical.
-- Disable automatic service-account token mounting when not needed.
-- Grant only required Kubernetes API permissions.
-- Avoid binding application service accounts to cluster-admin.
-- Audit RoleBindings and ClusterRoleBindings.
-- Rotate or revoke credentials when workloads are decommissioned.
-
-Example:
-
-```yaml
-apiVersion: v1
-kind: Pod
-metadata:
-  name: app
-  namespace: production
-spec:
-  automountServiceAccountToken: false
-  containers:
-    - name: app
-      image: registry.example.com/team/app:1.0.0
-```
-
-### 13.6 Admission controls
-
-Use admission policy to enforce requirements such as:
-
-- Approved registries only.
-- Images must use immutable digests.
-- Images must have valid signatures.
-- Privileged containers are prohibited.
-- Containers must not run as root.
-- Required resource limits must be present.
-- HostPath mounts are restricted.
-- Required labels and metadata are present.
-
-Possible technologies include Kubernetes Validating Admission Policy, Kyverno and OPA Gatekeeper. Select one policy approach that fits the platform and maintain it as code.
-
-## 14. Runtime security and detection
-
-Runtime security looks for suspicious behavior after containers start.
-
-### 14.1 Runtime events to monitor
-
-- Unexpected shell or package-manager execution.
-- Processes launched from unusual directories.
-- Writes to sensitive paths.
-- Unexpected privilege changes.
-- Access to host namespaces or devices.
-- Unexpected outbound network connections.
-- Changes to executable binaries.
-- Unusual process trees.
-- Access to sensitive mounted secrets.
-
-### 14.2 Runtime security tools
-
-| Tool | Primary focus |
-| --- | --- |
-| Falco | Runtime threat detection using system events |
-| Tetragon | eBPF-based security observability and enforcement |
-| Tracee | Runtime security and event tracing |
-| Sysdig Secure | Container and Kubernetes security platform |
-| Aqua Security | Cloud-native workload protection |
-| Prisma Cloud | Cloud-native security and posture management |
-| NeuVector | Container and Kubernetes security |
-| Wazuh | Host and workload security monitoring integrations |
-
-Review current product capabilities, deployment requirements and support status before selecting a tool.
-
-### 14.3 Falco example
-
-Falco can detect suspicious container and host activity using rules.
-
-Example rule concept:
-
-```yaml
-- rule: Shell Spawned in Container
-  desc: Detect a shell process starting inside a container
-  condition: >
-    container and proc.name in (bash, sh, zsh)
-  output: >
-    Shell spawned in container
-    (user=%user.name command=%proc.cmdline container=%container.name)
-  priority: WARNING
-  tags: [container, process]
-```
-
-This is an illustrative rule. Validate syntax and tune exceptions for the installed Falco version and workload. Shell execution may be legitimate for some operational tasks; detection needs context.
-
-## 15. Logging and monitoring
-
-Collect and monitor:
-
-- Container stdout and stderr.
-- Container lifecycle events.
-- Runtime security events.
-- Image scan results.
-- Registry access and audit logs.
-- Host kernel and system logs.
-- Kubernetes audit logs.
-- Admission policy violations.
-- Resource usage and restarts.
-- Network flow information where available.
-
-Common monitoring platforms include Prometheus, Grafana, Loki, OpenSearch and Elastic Stack.
-
-Avoid logging secrets, authentication tokens, database passwords or sensitive user data.
-
-## 16. CI/CD container security pipeline
-
-A mature pipeline should validate source, dependencies, image construction, artifact integrity and deployment policy.
-
-Recommended stages:
-
-1. Source checks: SAST, secret scanning and code review.
-2. Dependency checks: SCA and lockfile validation.
-3. Build: trusted builder and reviewed Dockerfile.
-4. Image scan: OS and application package vulnerability scan.
-5. SBOM: generate and retain an inventory.
-6. Signing: sign the immutable image digest.
-7. Publish: push to an access-controlled registry.
-8. Verify: confirm signature, provenance and policy before deployment.
-9. Runtime: apply least privilege and monitor behavior.
-
-### 16.1 GitHub Actions example
-
-Illustrative workflow:
-
-```yaml
-name: Container Security
-
-on:
-  pull_request:
-  push:
-    branches: [main]
-
-permissions:
-  contents: read
-
-jobs:
-  build-and-scan:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Build image
-        run: docker build -t local/app:${{ github.sha }} .
-
-      - name: Scan image
-        uses: aquasecurity/trivy-action@master
-        with:
-          image-ref: local/app:${{ github.sha }}
-          severity: HIGH,CRITICAL
-          exit-code: "1"
-          format: table
-```
-
-For production, pin actions to reviewed full commit SHAs, use maintained versions, and define how scan results and exceptions are retained. Add SBOM generation, signing and registry publishing only after defining the required trust and identity model.
-
-### 16.2 Jenkins example
-
-```groovy
-pipeline {
-    agent any
-
-    environment {
-        IMAGE = "local/app:${BUILD_NUMBER}"
-    }
-
-    stages {
-        stage('Checkout') {
-            steps {
-                checkout scm
-            }
-        }
-
-        stage('Build') {
-            steps {
-                sh 'docker build -t "$IMAGE" .'
-            }
-        }
-
-        stage('Scan') {
-            steps {
-                sh 'trivy image --severity HIGH,CRITICAL --exit-code 1 "$IMAGE"'
-            }
-        }
-
-        stage('Test') {
-            steps {
-                sh 'echo "Run application and integration tests here"'
-            }
-        }
-    }
-
-    post {
-        always {
-            sh 'docker image rm -f "$IMAGE" || true'
-        }
-    }
-}
-```
-
-Run builds on isolated agents and do not expose privileged Docker access to untrusted jobs. A Docker daemon available to a build job can grant extensive host control.
-
-### 16.3 Pipeline security gates
-
-Define gates for:
-
-- Critical and high vulnerabilities.
-- Untrusted base images.
-- Missing or invalid signatures.
-- Missing SBOM or provenance where required.
-- Prohibited licenses.
-- Privileged container configuration.
-- Unapproved registries.
-- Secret leakage.
-- Policy violations.
-
-Avoid a policy that silently ignores scanner errors. A scan that could not complete must be reported as an error, not as a clean result.
-
-## 17. Container security benchmarks and standards
-
-### 17.1 CIS Docker Benchmark
-
-The CIS Docker Benchmark provides recommendations for securing Docker Engine and its host environment.
-
-Areas include:
-
-- Host configuration.
-- Docker daemon configuration.
-- Container images and build files.
-- Container runtime.
-- Docker security operations.
-
-### 17.2 CIS Kubernetes Benchmark
-
-The CIS Kubernetes Benchmark provides security configuration recommendations for Kubernetes components and cluster settings.
-
-### 17.3 NIST guidance
-
-NIST SP 800-190 provides guidance on application container security risks and mitigation.
-
-### 17.4 OWASP guidance
-
-OWASP resources help teams understand application and supply-chain security risks that also affect containerized systems.
-
-Benchmarks are guidance, not a substitute for threat modeling. Tailor controls to the platform and document justified deviations.
-
-## 18. Incident response for compromised containers
-
-When a container is suspected to be compromised:
-
-1. Notify the incident-response and platform teams.
-2. Identify the affected workload, image digest, node and namespace.
-3. Preserve relevant logs, runtime events and registry audit records.
-4. Isolate the workload or restrict network access according to the incident plan.
-5. Avoid destroying evidence before it is collected.
-6. Identify exposed secrets and revoke or rotate them.
-7. Check for related workloads using the same image or credentials.
-8. Investigate the image, source revision, build process and dependency changes.
-9. Rebuild from a trusted source after remediation.
-10. Deploy a verified image and monitor for recurrence.
-11. Document the root cause and preventive actions.
-
-Do not assume that restarting a container removes the compromise. A compromised image or credential may affect replacement containers as well.
-
-## 19. Troubleshooting
-
-### Container fails after enabling non-root execution
-
-Check:
-
-```bash
-docker logs app
-docker inspect app
-```
-
-Verify file ownership, writable directories, listening ports and access to mounted files.
-
-### Container fails with a read-only filesystem
-
-Identify the path requiring writes. Provide a narrowly scoped volume or tmpfs rather than making the entire root filesystem writable.
-
-### Application fails after dropping capabilities
-
-Identify the exact operation requiring the capability. Add only the required capability after review.
-
-### NetworkPolicy does not block traffic
-
-Check:
-
-- Whether the CNI supports NetworkPolicy.
-- Whether the policy selects the intended Pods.
-- Whether namespace and Pod labels match.
-- Whether another policy allows the traffic.
-- Whether the test path is actually covered by the policy.
-
-### Image scan reports too many findings
-
-- Confirm the exact image digest and tag.
-- Review affected package versions.
-- Update base images and application dependencies.
-- Remove unnecessary packages.
-- Rebuild and retest.
-- Prioritize production exposure and exploitability.
-- Record time-bound exceptions where remediation is not immediately possible.
-
-## 20. Practical labs
-
-Use a disposable Linux VM or isolated lab environment. Do not test container escapes or destructive security scenarios on production systems.
-
-### Lab 1 — Inspect container security settings
-
-1. Run a test container.
-2. Inspect its user, capabilities, mounts and namespaces.
-3. Use `docker inspect`.
-4. Identify writable paths and exposed ports.
-5. Document the default security posture.
-
-### Lab 2 — Build a non-root image
-
-1. Create a small application Dockerfile.
-2. Add a dedicated non-root user.
-3. Build and run the image.
-4. Verify the runtime user.
-5. Fix file ownership issues without running as root.
-
-### Lab 3 — Create a hardened runtime
-
-1. Run the container with all capabilities dropped.
-2. Enable `no-new-privileges`.
-3. Make the root filesystem read-only.
-4. Add a small tmpfs for temporary data.
-5. Apply CPU, memory and PID limits.
-6. Test application behavior.
-
-### Lab 4 — Scan a container image
-
-1. Build a test image.
-2. Scan it with Trivy.
-3. Review high and critical findings.
-4. Update the base image and dependencies.
-5. Rebuild and compare scan results.
-
-### Lab 5 — Generate an SBOM
-
-1. Install Syft.
-2. Generate a CycloneDX SBOM from an image.
-3. Inspect the component list.
-4. Record the image digest.
-5. Store the SBOM as release evidence.
-
-### Lab 6 — Sign and verify an image
-
-1. Create a test signing identity or key.
-2. Sign a test image digest using Cosign.
-3. Verify the signature.
-4. Change the image reference and understand digest behavior.
-5. Document the trust identity used for verification.
-
-### Lab 7 — Secure a private registry
-
-1. Configure a test private registry.
-2. Create separate push and pull identities.
-3. Test access boundaries.
-4. Enable audit logging if supported.
-5. Document credential rotation and retention.
-
-### Lab 8 — Secure Docker Compose
-
-1. Deploy a test application and database.
-2. Separate frontend and backend networks.
-3. Remove unnecessary published ports.
-4. Run the application as non-root.
-5. Drop unnecessary capabilities.
-6. Apply resource limits and read-only filesystem settings.
-
-### Lab 9 — Kubernetes Pod hardening
-
-1. Deploy a test Pod.
-2. Set `runAsNonRoot`.
-3. Disable privilege escalation.
-4. Drop all capabilities.
-5. Set `RuntimeDefault` seccomp.
-6. Apply resource requests and limits.
-7. Validate behavior under the Restricted Pod Security Standard.
-
-### Lab 10 — Kubernetes network isolation
-
-1. Create a test namespace.
-2. Deploy frontend, API and database Pods.
-3. Apply a default-deny NetworkPolicy.
-4. Allow only required traffic.
-5. Test allowed and denied paths.
-6. Confirm the CNI enforces the policy.
-
-### Lab 11 — Runtime detection
-
-1. Install Falco in a disposable environment.
-2. Review default rules.
-3. Trigger a harmless shell process in a test container.
-4. Inspect the resulting event.
-5. Tune a rule and document false positives.
-
-### Lab 12 — Build a container security pipeline
-
-1. Build an application image in CI.
-2. Scan it with Trivy.
-3. Generate an SBOM.
-4. Fail the pipeline for policy-defined findings.
-5. Publish only approved images.
-6. Add image signing and verification.
-7. Retain scan and build evidence.
-
-## 21. Production container security checklist
-
-### Host and engine
-
-- [ ] Supported and patched host operating system.
-- [ ] Docker or container runtime kept updated.
-- [ ] Container daemon access restricted.
-- [ ] Docker socket not exposed to application containers.
-- [ ] Host firewall and SSH access hardened.
-- [ ] Security logs and audit events collected.
-
-### Images and supply chain
-
-- [ ] Trusted and maintained base images.
-- [ ] Immutable image digests used for release deployment.
-- [ ] Multi-stage builds used where suitable.
-- [ ] Images run as non-root.
-- [ ] No secrets embedded in images.
-- [ ] `.dockerignore` reviewed.
-- [ ] Dependencies and images scanned.
-- [ ] SBOM generated for release artifacts.
-- [ ] Image signatures and provenance verified where required.
-- [ ] Registry publishing permissions restricted.
-
-### Runtime
-
-- [ ] Privileged mode avoided.
-- [ ] Unneeded Linux capabilities dropped.
-- [ ] Privilege escalation disabled.
-- [ ] Read-only root filesystem used where practical.
-- [ ] Seccomp and AppArmor or SELinux controls enabled as appropriate.
-- [ ] Host namespaces and host mounts avoided.
-- [ ] CPU, memory and process limits defined.
-- [ ] Secrets delivered securely.
-- [ ] Ingress and egress restricted.
-
-### Kubernetes
-
-- [ ] Pod Security Standards enforced.
-- [ ] RBAC uses least privilege.
-- [ ] Dedicated service accounts used.
-- [ ] Unneeded service-account token mounting disabled.
-- [ ] NetworkPolicies enforced by a compatible CNI.
-- [ ] Admission policies validate image and workload requirements.
-- [ ] Kubernetes audit logs enabled and monitored.
-
-### Operations
-
-- [ ] Runtime monitoring and alerting enabled.
-- [ ] Vulnerability remediation ownership defined.
-- [ ] Image and registry retention policies defined.
-- [ ] Incident-response runbook tested.
-- [ ] Secret rotation and revocation process documented.
-- [ ] Security exceptions are approved and time-bound.
-
-## 22. Recommended learning sequence
-
-1. Understand Linux namespaces, cgroups and container isolation.
-2. Learn Docker Engine and image architecture.
-3. Secure Dockerfiles and build processes.
-4. Practice non-root containers and capability reduction.
-5. Learn seccomp, AppArmor and SELinux fundamentals.
-6. Scan images using Trivy and Grype.
-7. Generate SBOMs using Syft.
-8. Learn image signing and verification using Cosign.
-9. Secure registries and CI/CD build identities.
-10. Learn Docker networking and runtime secrets.
-11. Apply Kubernetes Pod Security Standards and NetworkPolicies.
-12. Learn runtime detection using Falco or an equivalent tool.
-13. Build and operate an end-to-end container security pipeline.
-
-## 23. What you must master
-
-- [ ] Explain container isolation and its limits.
-- [ ] Secure Linux hosts and container engines.
-- [ ] Build minimal, reproducible images.
-- [ ] Run containers as non-root.
-- [ ] Drop unnecessary Linux capabilities.
-- [ ] Configure seccomp and host MAC controls.
-- [ ] Prevent secrets from entering images and logs.
-- [ ] Scan images and interpret vulnerability results.
-- [ ] Generate and retain SBOMs.
-- [ ] Sign and verify image artifacts.
-- [ ] Secure registries and CI/CD identities.
-- [ ] Restrict container networking and egress.
-- [ ] Apply Kubernetes workload security controls.
-- [ ] Monitor suspicious runtime behavior.
-- [ ] Respond to container compromise.
-- [ ] Maintain an auditable production security process.
-
-## 24. Official documentation
-
-- [Docker security](https://docs.docker.com/engine/security/)
-- [Docker build best practices](https://docs.docker.com/build/building/best-practices/)
-- [Docker Build secrets](https://docs.docker.com/build/building/secrets/)
-- [Docker Scout](https://docs.docker.com/scout/)
-- [Trivy documentation](https://trivy.dev/latest/)
-- [Syft and Grype documentation](https://oss.anchore.com/docs/)
-- [Sigstore Cosign](https://docs.sigstore.dev/cosign/)
-- [Kubernetes security concepts](https://kubernetes.io/docs/concepts/security/)
-- [Kubernetes Pod Security Standards](https://kubernetes.io/docs/concepts/security/pod-security-standards/)
-- [Kubernetes NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
-- [Falco documentation](https://falco.org/docs/)
-- [CIS Benchmarks](https://www.cisecurity.org/cis-benchmarks)
-- [NIST SP 800-190: Application Container Security Guide](https://csrc.nist.gov/pubs/sp/800/190/final)
-- [OWASP Docker Security Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Docker_Security_Cheat_Sheet.html)
+Then allow only required traffic, including DNS. Your network plugin must enforce policies.
+
+- Least-privilege RBAC; watch who can create Pods, read Secrets or bind roles.
+- Encrypt Secrets at rest.
+- Block Pods from cloud metadata unless needed; use workload identity.
+- Turn on audit logs and keep nodes patched.
+- Check against the CIS benchmarks.
 
 ---
 
-**Operational principle:** Secure the entire container lifecycle—from source and build to registry, deployment, runtime and incident response. An image scan alone is not a complete container security program.
+# Level 6: Detection and response
+
+## 6.1 Runtime detection
+
+Tools such as **Falco** and **Tetragon** watch behaviour.
+
+```yaml
+- rule: Shell in application container
+  desc: A shell started inside a container
+  condition: evt.type in (execve, execveat) and container.id != host and proc.name in (sh, bash)
+  output: "Shell in container (name=%container.name command=%proc.cmdline)"
+  priority: WARNING
+```
+
+This is a teaching rule; tune it to your Falco version and expected behaviour.
+
+Watch for unexpected shells, new outbound connections, writes to binaries, access to service account tokens and crypto-mining.
+
+## 6.2 Incident steps
+
+```mermaid
+flowchart LR
+    D[Detect] --> C[Contain] --> E[Preserve evidence] --> R[Remove and rebuild] --> K[Rotate credentials] --> L[Learn]
+```
+
+1. Isolate the workload or node from the network.
+2. Capture logs, the image digest and container state **before deleting**.
+3. Do not patch a compromised container in place; rebuild from a trusted source.
+4. Rotate every credential it could access.
+5. Check for spread and persistence.
+
+---
+
+# Level 7: Handbook
+
+## 7.1 Checklist
+
+- [ ] Minimal, pinned, rebuilt base images
+- [ ] No secrets in images
+- [ ] Scanning and SBOM in CI
+- [ ] Signed images, verified at admission
+- [ ] Non-root, no extra capabilities, read-only root
+- [ ] Resource limits
+- [ ] RBAC and network policies
+- [ ] Runtime detection and a rehearsed response
+
+## 7.2 Troubleshooting hardened containers
+
+| Error | Likely fix |
+| --- | --- |
+| Read-only file system | Mount a writable volume only where needed |
+| Permission denied | Fix file ownership for the numeric user |
+| Cannot bind port 80 | Listen on a high port |
+| `runAsNonRoot` failure | Set a numeric non-zero user |
+| Operation not permitted | Identify the needed capability; add only that |
+
+## 7.3 Frameworks
+
+NIST SP 800-190, CIS Docker and Kubernetes Benchmarks, SLSA and the OWASP Docker and Kubernetes cheat sheets.
+
+## 7.4 Final challenge
+
+Harden an app image, scan it, produce an SBOM, sign it, deploy it under `restricted`, deny all but required traffic and trigger a test detection.
