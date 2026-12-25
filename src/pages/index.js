@@ -24,18 +24,18 @@ function HomepageHeader() {
             <h2><h2>Database Administrator (DBA) | PostgreSQL | MySQL | ClickHouse</h2></h2>
 
             <p>
-  Database Administrator (DBA) with 8 years of database
-  administration experience and 20+ years of overall IT experience.
-  Specialising in PostgreSQL, MySQL and ClickHouse, with expertise
-  in database architecture, performance tuning, replication,
-  high availability, backup and recovery.
-</p>
+              Database Administrator (DBA) with 8 years of database
+              administration experience and 20+ years of overall IT experience.
+              Specialising in PostgreSQL, MySQL and ClickHouse, with expertise
+              in database architecture, performance tuning, replication,
+              high availability, backup and recovery.
+            </p>
 
-<p>
-  Additional experience in Linux system administration,
-  DevOps, infrastructure automation, monitoring and
-  enterprise technology operations.
-</p>
+            <p>
+              Additional experience in Linux system administration,
+              DevOps, infrastructure automation, monitoring and
+              enterprise technology operations.
+            </p>
           </div>
 
         </div>

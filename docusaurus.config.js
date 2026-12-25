@@ -65,10 +65,7 @@ const config = {
       },
     ],
   ],
-// PlantUML Plugin
-plugins: [
-  '@matfsw/docusaurus-plantuml-plugin',
-],
+
   // Themes and plugins
   themes: [
     '@docusaurus/theme-mermaid',
@@ -95,11 +92,6 @@ plugins: [
     navbar: {
       title: 'About Me',
 
-      // logo: {
-      //   alt: 'My Site Logo',
-      //   src: 'img/logo.svg',
-      // },
-
       items: [
         {
           type: 'docSidebar',
@@ -107,14 +99,6 @@ plugins: [
           position: 'left',
           label: 'Databases',
         },
-/*
-        {
-          type: 'docSidebar',
-          sidebarId: 'devopsSidebar',
-          position: 'left',
-          label: 'DevOps',
-        },
-*/
         {
           to: '/blog',
           label: 'Blog',
@@ -150,10 +134,6 @@ plugins: [
             {
               label: 'Databases',
               to: '/docs/Databases/intro',
-            },
-            {
-              label: 'DevOps',
-              to: '/docs/DevOps/intro',
             },
           ],
         },
@@ -195,7 +175,7 @@ plugins: [
         },
       ],
 
-      copyright: `Copyright © ${new Date().getFullYear()} My Project, Inc. Built with Docusaurus.`,
+      copyright: `Copyright © ${new Date().getFullYear()} Murali Krishna. Built with Docusaurus.`,
     },
 
     // Code Highlighting
