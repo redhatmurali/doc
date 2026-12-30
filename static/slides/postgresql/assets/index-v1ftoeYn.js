@@ -1,0 +1,1 @@
+import{t as e}from"./postgresql-DDT1pnl2.js";e();

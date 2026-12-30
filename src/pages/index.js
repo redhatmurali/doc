@@ -21,7 +21,9 @@ function HomepageHeader() {
           <div className={styles.profileContent}>
             <h1>Murali Krishna K</h1>
 
-            <h2><h2>Database Administrator (DBA) | PostgreSQL | MySQL | ClickHouse</h2></h2>
+            <h2>
+              Database Administrator (DBA) | PostgreSQL | MySQL | ClickHouse
+            </h2>
 
             <p>
               Database Administrator (DBA) with 8 years of database
@@ -50,7 +52,6 @@ export default function Home() {
       title="Home"
       description="Murali Krishna K - Database Engineer specialising in PostgreSQL, MySQL and ClickHouse, with 20+ years of IT experience."
     >
-
       <HomepageHeader />
 
       <main>
@@ -58,7 +59,6 @@ export default function Home() {
       </main>
 
       <SocialFooter />
-
     </Layout>
   );
 }

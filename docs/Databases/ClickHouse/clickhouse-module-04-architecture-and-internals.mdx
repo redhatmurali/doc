@@ -1,0 +1,852 @@
+---
+title: "Module 04: ClickHouse Architecture and Internals"
+description: "A Beginner to Expert guide to how ClickHouse stores data and runs queries"
+module: 4
+updated: "2026-12-29"
+---
+
+# Module 04: ClickHouse Architecture and Internals
+
+**How to read this guide**
+
+| Mark | Level | What you get |
+|---|---|---|
+| 🟢 | Beginner | The idea in plain words |
+| 🟡 | Practice | SQL you can run, with real output |
+| 🔴 | Expert | What happens inside |
+
+The sample outputs come from a **ClickHouse 26.8 LTS** test server. Your timings, sizes and thread counts may differ.
+
+## Contents
+
+1. Architecture Overview
+2. Client-Server Architecture
+3. Query Processing Architecture
+4. Query Parsing and Analysis
+5. Query Planning and Execution
+6. Vectorized Query Execution
+7. Columnar Storage Architecture
+8. Data Parts and Partitions
+9. MergeTree Architecture
+10. Primary Index Architecture
+11. Sparse Indexing
+12. Granules and Marks
+13. Compression Architecture
+14. Background Merge Processes
+15. Mutation Architecture
+16. Memory Management
+17. Query Execution Pipeline
+18. System Databases and System Tables
+
+---
+
+## Lab setup (run once)
+
+Every section uses this table of **1 million** sweet shop orders.
+
+```sql
+CREATE DATABASE shop;
+
+CREATE TABLE shop.orders
+(
+    order_id   UInt64,
+    order_time DateTime,
+    city       LowCardinality(String),
+    sweet      LowCardinality(String),
+    qty        UInt16,
+    amount     Decimal(10,2)
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(order_time)
+ORDER BY (city, order_time)
+SETTINGS min_bytes_for_wide_part = 0;
+
+INSERT INTO shop.orders
+SELECT number,
+       toDateTime('2026-10-01 00:00:00') + number * 7,
+       ['Chennai','Hyderabad','Pune','Vijayawada'][number % 4 + 1],
+       ['Laddu','Jalebi','Barfi'][number % 3 + 1],
+       number % 5 + 1,
+       (number % 5 + 1) * 20
+FROM numbers(1000000);
+```
+
+`min_bytes_for_wide_part = 0` is only for learning. It lets us see each column's size.
+
+---
+
+## 1. Architecture Overview
+
+### 🟢 The idea
+
+Think of a big sweet factory: an **order counter** takes requests, a **planner** decides the steps, **many workers** work in parallel, and a **store room** keeps ingredients sorted.
+
+```text
+              Clients
+                 │
+ ┌───────────────▼────────────────┐
+ │ Interfaces: TCP, HTTP, others  │
+ ├────────────────────────────────┤
+ │ Parser → Analyzer → Planner    │
+ ├────────────────────────────────┤
+ │ Execution pipeline (threads)   │
+ ├────────────────────────────────┤
+ │ Storage engines (MergeTree)    │ ◀── background merges and mutations
+ ├────────────────────────────────┤
+ │ Disks / object storage         │
+ └────────────────────────────────┘
+      Keeper (coordinates replicas in a cluster)
+```
+
+---
+
+## 2. Client-Server Architecture
+
+### 🟢 The idea
+
+The client **asks**, the server **works**, and results come back in **blocks** (batches of rows).
+
+```text
+ client ── connect + login ──▶ server
+ client ── SQL ─────────────▶ server
+ client ◀── progress ──────── server
+ client ◀── data blocks ───── server
+```
+
+| Interface | Port | Typical user |
+|---|---|---|
+| Native TCP | 9000 | `clickhouse-client` |
+| HTTP | 8123 | Applications, `curl` |
+
+### 🟡 Who is connected and what is running
+
+```sql
+SELECT user, interface, elapsed, query
+FROM system.processes;
+```
+
+### 🔴 Distributed queries
+
+In a cluster, the server you connect to becomes the **initiator**. It sends the query to shards, each does its part, and the initiator combines the results.
+
+---
+
+## 3. Query Processing Architecture
+
+### 🟢 The journey of one query
+
+```text
+ SQL text
+   │ 1. Parse      → tree of the sentence (AST)
+   │ 2. Analyze    → check names and types
+   │ 3. Optimize   → rewrite to do less work
+   │ 4. Plan       → list of steps
+   │ 5. Pipeline   → processors on threads
+   ▼ 6. Execute    → read, filter, group, sort
+ Result
+```
+
+Like a recipe: **read** it, **check** you have the ingredients, **plan**, then **cook**.
+
+### 🔴 Logical order of clauses
+
+`FROM → PREWHERE → WHERE → GROUP BY → HAVING → SELECT → ORDER BY → LIMIT`
+
+---
+
+## 4. Query Parsing and Analysis
+
+### 🟢 The idea
+
+**Parsing** checks grammar. **Analysis** checks meaning.
+
+| Mistake | Caught by | Example |
+|---|---|---|
+| Wrong grammar | Parser | `SELEC 1` |
+| Unknown column | Analyzer | `SELECT colour FROM shop.orders` |
+
+### 🟡 See the syntax tree
+
+```sql
+EXPLAIN AST
+SELECT city, sum(amount) FROM shop.orders WHERE city='Pune' GROUP BY city;
+```
+
+Part of the output:
+
+```text
+SelectWithUnionQuery
+ ExpressionList
+  SelectQuery
+   ExpressionList
+    Identifier city
+    Function sum
+ ...
+```
+
+### 🔴 The analyzer
+
+Recent versions use a newer query analyzer, on by default (`enable_analyzer = 1`).
+
+---
+
+## 5. Query Planning and Execution
+
+### 🟢 The idea
+
+The **planner** picks the cheapest reasonable route, like a map app choosing roads.
+
+### 🟡 See the plan
+
+```sql
+EXPLAIN PLAN
+SELECT city, sum(amount) FROM shop.orders WHERE city='Pune' GROUP BY city;
+```
+
+Shortened output:
+
+```text
+Aggregating          Keys: city, Aggregates: sum(amount)
+└── ReadFromMergeTree (shop.orders)
+      Parts: 3 | Granules: 33
+      Prewhere filter: city = 'Pune'
+```
+
+Read a plan **from the bottom up**: read first, then group.
+
+### 🔴 Optimizations to know
+
+| Optimization | What it does |
+|---|---|
+| Partition pruning | Skips whole partitions |
+| Primary key pruning | Skips granules |
+| `PREWHERE` | Reads filter columns first, other columns only for matching data |
+| Projections, materialized views | Use pre-computed data |
+
+```sql
+EXPLAIN ESTIMATE SELECT sum(amount) FROM shop.orders WHERE city='Pune';
+```
+
+| parts | rows | marks |
+|---|---|---|
+| 3 | 270336 | 33 |
+
+Only about 270 thousand of 1 million rows need reading.
+
+---
+
+## 6. Vectorized Query Execution
+
+### 🟢 The idea
+
+Washing plates **one at a time** is slow. Washing a **stack** is fast.
+
+```text
+ Row by row : [r1] → work,  [r2] → work,  [r3] → work ...
+ Vectorized : [thousands of values of one column] → work once
+```
+
+### 🔴 Why it helps
+
+- Fewer function calls per value.
+- The CPU cache is used well, because one column sits together in memory.
+- **SIMD** instructions process several values in one CPU instruction.
+
+The usual block size is set by `max_block_size` (65409 rows by default on our test server).
+
+```sql
+SELECT name, value FROM system.settings WHERE name IN ('max_block_size', 'max_threads');
+```
+
+---
+
+## 7. Columnar Storage Architecture
+
+### 🟢 The idea
+
+Each column is stored in its own files.
+
+```text
+ part folder  202610_1_1_0/
+ ├── amount.bin        compressed values
+ ├── amount.cmrk2      marks: where each granule starts
+ ├── order_time.bin
+ ├── order_time.cmrk2
+ ├── ...
+ ├── primary.cidx      primary index
+ ├── columns.txt       column names and types
+ ├── count.txt         number of rows
+ └── checksums.txt     integrity check
+```
+
+This is a **Wide** part. Exact file names vary with version, types and settings.
+
+### 🟡 Find the folder
+
+```sql
+SELECT name, path FROM system.parts
+WHERE database='shop' AND table='orders' AND active;
+```
+
+### 🔴 Wide and Compact
+
+| Part type | Layout | Used for |
+|---|---|---|
+| Wide | A file per column | Large parts |
+| Compact | All columns in one data file | Small parts (by default under 10 MiB) |
+
+> ⚠️ Never edit or delete files inside the data folder by hand. Use SQL.
+
+---
+
+## 8. Data Parts and Partitions
+
+### 🟢 The idea
+
+A **part** is a sorted bundle of rows, created by an insert or a merge. A **partition** is a group of parts, such as one month.
+
+```text
+ table shop.orders
+ ├── partition 202610 → part 202610_1_1_0
+ ├── partition 202611 → part 202611_2_2_0
+ └── partition 202612 → part 202612_3_3_0
+```
+
+### 🟡 Look at the parts
+
+```sql
+SELECT partition, name, part_type, rows, marks, level,
+       formatReadableSize(bytes_on_disk) AS size
+FROM system.parts
+WHERE database='shop' AND table='orders' AND active
+ORDER BY name;
+```
+
+| partition | name | part_type | rows | marks | level | size |
+|---|---|---|---|---|---|---|
+| 202610 | 202610_1_1_0 | Wide | 382629 | 48 | 0 | 2.96 MiB |
+| 202611 | 202611_2_2_0 | Wide | 370286 | 47 | 0 | 2.86 MiB |
+| 202612 | 202612_3_3_0 | Wide | 247085 | 32 | 0 | 1.91 MiB |
+
+### 🟡 Read a part name
+
+```text
+   202610 _ 1 _ 1 _ 0
+     │      │   │   └─ level: how many rounds of merging
+     │      │   └───── last block number
+     │      └───────── first block number
+     └──────────────── partition
+```
+
+A fifth number, such as `_4`, shows the part was changed by a mutation.
+
+### 🔴 Partition management
+
+```sql
+ALTER TABLE shop.orders DETACH PARTITION 202610;
+ALTER TABLE shop.orders ATTACH PARTITION 202610;
+-- DROP PARTITION removes a month permanently and quickly
+```
+
+After a detach and attach, the part gets a new block number (for example `202610_4_4_0`), so later output will show different part names from the samples.
+
+> ⚠️ Partition for **data management**, not for speed. Monthly is common. Partitioning by user or order ID creates far too many parts.
+
+---
+
+## 9. MergeTree Architecture
+
+### 🟢 The idea
+
+**Write fast, tidy up later.**
+
+```text
+ INSERT ─▶ part A ┐
+ INSERT ─▶ part B ├── background merge ──▶ part ABC (sorted)
+ INSERT ─▶ part C ┘
+```
+
+### 🟡 The key clauses
+
+| Clause | Decides |
+|---|---|
+| `ORDER BY` | Sort order inside each part |
+| `PRIMARY KEY` | What is indexed; a prefix of `ORDER BY` (same, if omitted) |
+| `PARTITION BY` | Grouping of parts |
+| `TTL` | When data expires or moves |
+
+### 🔴 The family
+
+| Engine | What merges do |
+|---|---|
+| `MergeTree` | Keep all rows |
+| `ReplacingMergeTree` | Keep one row per sort key |
+| `SummingMergeTree` | Add up numbers |
+| `AggregatingMergeTree` | Combine aggregate states |
+| `CollapsingMergeTree` | Cancel paired rows |
+| `Replicated...` | The same, with replicas |
+
+---
+
+## 10. Primary Index Architecture
+
+### 🟢 The idea
+
+The primary index is like the **guide words at the top of dictionary pages**. It tells you which page to open, not where every word is.
+
+### 🟡 See the real index
+
+```sql
+SELECT part_name, mark_number, rows_in_granule, city, order_time
+FROM mergeTreeIndex('shop', 'orders')
+ORDER BY part_name, mark_number
+LIMIT 4;
+```
+
+| part_name | mark_number | rows_in_granule | city | order_time |
+|---|---|---|---|---|
+| 202610_1_1_0 | 0 | 8192 | Chennai | 2026-10-01 00:00:00 |
+| 202610_1_1_0 | 1 | 8192 | Chennai | 2026-10-03 15:42:56 |
+| 202610_1_1_0 | 2 | 8192 | Chennai | 2026-10-06 07:25:52 |
+| 202610_1_1_0 | 3 | 8192 | Chennai | 2026-10-08 23:08:48 |
+
+Each entry is the key of the **first row** of a granule.
+
+### 🔴 Choosing the key
+
+1. Put columns you filter on most.
+2. Usually put lower-cardinality columns (few distinct values) first.
+3. Keep it short.
+
+The primary key does **not** enforce uniqueness. Changing the sort order later usually means creating a new table.
+
+---
+
+## 11. Sparse Indexing
+
+### 🟢 The idea
+
+A normal (dense) index notes every row. A **sparse** index notes one row in every 8192, so it is tiny and stays in memory.
+
+```text
+ 1,000,000 rows ÷ 8192 ≈ 123 entries instead of 1,000,000
+```
+
+### 🟡 Good filter and poor filter
+
+```sql
+EXPLAIN indexes = 1
+SELECT sum(amount) FROM shop.orders
+WHERE city='Pune' AND order_time < '2026-11-01';
+```
+
+```text
+Min-Max       Parts: 1/3    Granules: 47/122
+Partition     Parts: 1/1    Granules: 47/47
+PrimaryKey    Parts: 1/1    Granules: 13/47
+```
+
+```sql
+EXPLAIN indexes = 1
+SELECT sum(amount) FROM shop.orders WHERE sweet='Laddu';
+```
+
+```text
+PrimaryKey    Condition: true    Granules: 122/122
+```
+
+`city` is in the sort key, so most data is skipped. `sweet` is not, so everything is read.
+
+### 🔴 Data skipping indexes
+
+For other columns, a **skipping index** can help when values are clustered together.
+
+```sql
+ALTER TABLE shop.orders ADD INDEX idx_sweet sweet TYPE set(10) GRANULARITY 4;
+ALTER TABLE shop.orders MATERIALIZE INDEX idx_sweet;
+```
+
+In our data every block contains all three sweets, so this index **cannot skip anything**. Always check with `EXPLAIN indexes = 1`.
+
+---
+
+## 12. Granules and Marks
+
+### 🟢 The idea
+
+- **Granule:** the smallest group of rows ClickHouse reads (8192 by default).
+- **Mark:** a bookmark saying where that granule begins in each column file.
+
+```text
+ primary index      marks                     amount.bin
+ key of granule 0 → (block offset, position) → [compressed block ......]
+ key of granule 1 → (block offset, position) → [..... compressed block ]
+```
+
+The test part has 382629 rows, so 47 granules. The `marks` column shows 48 because of a final closing mark.
+
+```sql
+SELECT name, value FROM system.merge_tree_settings
+WHERE name IN ('index_granularity', 'index_granularity_bytes');
+```
+
+| name | value |
+|---|---|
+| index_granularity | 8192 |
+| index_granularity_bytes | 10485760 |
+
+### 🔴 Adaptive granularity
+
+A granule also ends early if its data reaches about 10 MiB, so rows with large values give smaller granules.
+
+```text
+ Granule            = unit of reading and skipping
+ Compressed block   = unit of decompression
+ Block in memory    = unit of processing
+```
+
+---
+
+## 13. Compression Architecture
+
+### 🟢 The idea
+
+Compression works in two steps: a **codec** first makes the data more regular, then a **general compressor** (LZ4 or ZSTD) squeezes it.
+
+### 🟡 Real sizes of our table
+
+```sql
+SELECT column, type,
+       formatReadableSize(sum(column_data_uncompressed_bytes)) AS raw,
+       formatReadableSize(sum(column_data_compressed_bytes))   AS compressed,
+       round(sum(column_data_uncompressed_bytes) / sum(column_data_compressed_bytes), 1) AS ratio
+FROM system.parts_columns
+WHERE database='shop' AND table='orders' AND active
+GROUP BY column, type
+ORDER BY column;
+```
+
+| column | raw | compressed | ratio |
+|---|---|---|---|
+| amount | 7.63 MiB | 38.08 KiB | 205.2 |
+| city | 978.65 KiB | 4.96 KiB | 197.3 |
+| order_id | 7.63 MiB | 3.82 MiB | 2 |
+| order_time | 3.81 MiB | 3.83 MiB | 1 |
+| qty | 1.91 MiB | 9.07 KiB | 215.3 |
+| sweet | 978.61 KiB | 5.18 KiB | 188.8 |
+
+This test data is very repetitive, so real ratios are usually lower. Note `order_time`: ever-changing numbers barely compress with the default.
+
+### 🟡 Codecs fix that
+
+```sql
+CREATE TABLE shop.codec_demo
+(
+    plain UInt64,
+    delta UInt64   CODEC(Delta, ZSTD),
+    dd    DateTime CODEC(DoubleDelta, LZ4)
+)
+ENGINE = MergeTree ORDER BY tuple();
+
+INSERT INTO shop.codec_demo
+SELECT number, number, toDateTime('2026-01-01') + number FROM numbers(1000000);
+
+SELECT name, compression_codec,
+       formatReadableSize(data_uncompressed_bytes) AS raw,
+       formatReadableSize(data_compressed_bytes)   AS compressed
+FROM system.columns
+WHERE database='shop' AND table='codec_demo';
+```
+
+| name | codec | raw | compressed |
+|---|---|---|---|
+| plain | default | 7.63 MiB | 3.82 MiB |
+| delta | Delta, ZSTD | 7.63 MiB | 378.42 KiB |
+| dd | DoubleDelta, LZ4 | 3.81 MiB | 4.72 KiB |
+
+### 🔴 Which codec?
+
+| Data | Try |
+|---|---|
+| Steadily increasing times | `DoubleDelta` |
+| Increasing counters | `Delta` + `ZSTD` |
+| Slowly changing decimals (sensors) | `Gorilla` |
+| Repeated text | `LowCardinality` type |
+| Cold data | Higher `ZSTD` level |
+
+---
+
+## 14. Background Merge Processes
+
+### 🟢 The idea
+
+Merging is like combining many small sorted piles of bills into one sorted pile. It happens **in the background**.
+
+### 🟡 Watch a merge
+
+```sql
+CREATE TABLE shop.m (id UInt32, v String) ENGINE = MergeTree ORDER BY id;
+INSERT INTO shop.m VALUES (1,'a');
+INSERT INTO shop.m VALUES (2,'b');
+INSERT INTO shop.m VALUES (3,'c');
+
+SELECT name, rows, level FROM system.parts
+WHERE database='shop' AND table='m' AND active ORDER BY name;
+```
+
+Before merging: `all_1_1_0`, `all_2_2_0`, `all_3_3_0`.
+
+```sql
+OPTIMIZE TABLE shop.m FINAL;
+
+SELECT name, rows, level FROM system.parts
+WHERE database='shop' AND table='m' AND active ORDER BY name;
+```
+
+After merging: one part, `all_1_3_1`, with 3 rows. (The background may merge small parts before you look.)
+
+### 🔴 What to monitor
+
+```sql
+SELECT table, elapsed, progress, num_parts, result_part_name FROM system.merges;
+```
+
+| Setting | Default on test server | Meaning |
+|---|---|---|
+| `parts_to_delay_insert` | 1000 | Inserts into a partition slow down |
+| `parts_to_throw_insert` | 3000 | Inserts fail: "Too many parts" |
+
+Fix "Too many parts" by sending **bigger, fewer inserts**. Asynchronous inserts help, and `async_insert` was on by default on our 26.8 server.
+
+> ⚠️ Do not schedule `OPTIMIZE ... FINAL` on big tables. It rewrites a lot of data.
+
+---
+
+## 15. Mutation Architecture
+
+### 🟢 The idea
+
+Parts are **never edited in place**. A change writes a **new version** of the part, like reprinting a page to correct one word.
+
+### 🟡 Three ways to change data
+
+| Method | How it works | Use for |
+|---|---|---|
+| `ALTER TABLE ... UPDATE / DELETE` (mutation) | Rewrites affected data in the background | Rare bulk fixes |
+| `DELETE FROM` (lightweight delete) | Marks rows as deleted; removed later by merges | Occasional deletes |
+| `UPDATE` (lightweight update) | Writes small **patch parts** | Small, frequent corrections |
+
+```sql
+ALTER TABLE shop.m UPDATE v='z' WHERE id=2 SETTINGS mutations_sync=1;
+
+SELECT mutation_id, command, is_done, parts_to_do
+FROM system.mutations WHERE database='shop';
+```
+
+The part became `all_1_3_1_4`.
+
+```sql
+DELETE FROM shop.m WHERE id=1;
+SELECT * FROM shop.m ORDER BY id;
+```
+
+| id | v |
+|---|---|
+| 2 | z |
+| 3 | c |
+
+A lightweight update needs two table settings:
+
+```sql
+CREATE TABLE shop.u (id UInt32, v String)
+ENGINE = MergeTree ORDER BY id
+SETTINGS enable_block_number_column = 1, enable_block_offset_column = 1;
+
+INSERT INTO shop.u VALUES (1,'old');
+UPDATE shop.u SET v = 'new' WHERE id = 1;
+SELECT * FROM shop.u;
+```
+
+### 🔴 Mutation safety
+
+- Mutations are asynchronous and cannot be rolled back.
+- A stuck one can be stopped: `KILL MUTATION WHERE mutation_id = '...'`. Already changed parts stay changed.
+- Sort key columns cannot be updated.
+- Check `system.mutations` for `latest_fail_reason`.
+
+---
+
+## 16. Memory Management
+
+### 🟢 The idea
+
+Memory is the **work table**. Grouping, sorting and joining need space on it.
+
+```text
+ Server limit
+  ├── caches (marks, uncompressed blocks)
+  ├── primary indexes
+  ├── merges and mutations
+  └── queries  ← each can have its own limit
+```
+
+### 🟡 Watch memory
+
+```sql
+SELECT metric, value FROM system.metrics WHERE metric = 'MemoryTracking';
+
+SELECT query_duration_ms, read_rows,
+       formatReadableSize(memory_usage) AS mem, substring(query, 1, 60) AS q
+FROM system.query_log
+WHERE type='QueryFinish' AND query_kind='Select' AND has(databases, 'shop')
+ORDER BY event_time DESC
+LIMIT 5;
+```
+
+The query log is written every few seconds. Run `SYSTEM FLUSH LOGS;` to see new entries at once.
+
+### 🔴 Limits and spilling to disk
+
+| Setting | Purpose |
+|---|---|
+| `max_memory_usage` | Limit for one query (0 = none) |
+| `max_server_memory_usage_to_ram_ratio` | Limit for the whole server |
+| `max_bytes_before_external_group_by` | Spill large `GROUP BY` to disk after this size |
+| `max_bytes_ratio_before_external_group_by` | Spill based on a share of memory (0.5 on test server) |
+| `max_bytes_before_external_sort` | Same idea for `ORDER BY` |
+
+```sql
+SELECT city, sweet, sum(amount)
+FROM shop.orders
+GROUP BY city, sweet
+SETTINGS max_memory_usage = 1000000000;
+```
+
+On "Memory limit exceeded": select fewer columns, filter earlier, check join order, then consider spilling or a higher limit.
+
+---
+
+## 17. Query Execution Pipeline
+
+### 🟢 The idea
+
+A pipeline is an **assembly line**. Several lines run side by side.
+
+```text
+ thread 1: read → filter → partial group ┐
+ thread 2: read → filter → partial group ├──▶ merge groups → result
+ thread 3: read → filter → partial group │
+ thread 4: read → filter → partial group ┘
+```
+
+### 🟡 See the pipeline
+
+```sql
+EXPLAIN PIPELINE
+SELECT city, sum(amount) FROM shop.orders GROUP BY city
+SETTINGS max_threads = 4;
+```
+
+Sample output:
+
+```text
+(Expression)
+ExpressionTransform × 4
+  (Aggregating)
+  Resize 4 → 4
+    AggregatingTransform × 4
+      (Expression)
+      ExpressionTransform × 4
+        (ReadFromMergeTree)
+        MergeTreeSelect(pool: ReadPool, algorithm: Thread) × 4
+```
+
+`× 4` means four parallel copies. Read from the bottom up.
+
+### 🔴 Expert note
+
+More threads means faster single queries but more memory and CPU use. With many users, limit `max_threads` in a profile.
+
+---
+
+## 18. System Databases and System Tables
+
+### 🟢 The idea
+
+ClickHouse describes itself in tables. You query its health with normal SQL.
+
+| Database | Holds |
+|---|---|
+| `default` | Your tables, unless you choose another |
+| `system` | Server information and logs |
+| `information_schema` / `INFORMATION_SCHEMA` | Standard SQL views of metadata |
+
+```sql
+SHOW DATABASES;
+SHOW TABLES FROM system LIKE '%log%';
+```
+
+### 🟡 The DBA's favourite system tables
+
+| Table | Answers |
+|---|---|
+| `system.processes` | What is running now? |
+| `system.query_log` | What ran, how long, how much memory? |
+| `system.parts` | How many parts, how big? |
+| `system.parts_columns` | Which column is large? |
+| `system.merges` | What is merging? |
+| `system.mutations` | Which changes are pending? |
+| `system.part_log` | History of parts |
+| `system.metrics` | Current values |
+| `system.events` | Counters since start |
+| `system.asynchronous_metrics` | Periodic server and OS values |
+| `system.errors` | Which errors happened? |
+| `system.settings` | Query settings |
+| `system.merge_tree_settings` | Table settings |
+| `system.disks` | Disk space |
+| `system.replicas` | Replication health |
+
+### 🟡 Story of a table's parts
+
+```sql
+SYSTEM FLUSH LOGS;
+
+SELECT event_type, part_name, rows, merged_from
+FROM system.part_log
+WHERE database='shop' AND table='m'
+ORDER BY event_time_microseconds;
+```
+
+### 🔴 Expert note
+
+Log tables such as `query_log` grow. Set a TTL or clean-up policy for them.
+
+---
+
+## Practice Lab
+
+1. Run the lab setup and list the parts.
+2. Compare `EXPLAIN indexes = 1` for filters on `city` and on `order_id`.
+3. Create the codec table and compare sizes.
+4. Make three small inserts and find the merge in `system.part_log`.
+5. Find the query that read the most rows.
+
+To clean up: `DROP DATABASE shop;`
+
+## Check Yourself
+
+| # | Question | Answer |
+|---|---|---|
+| 1 | What is a part? | A sorted bundle of rows on disk |
+| 2 | Default rows per granule? | 8192 |
+| 3 | Is the primary index dense or sparse? | Sparse |
+| 4 | What does a mark do? | Locates a granule in a column file |
+| 5 | Are parts edited in place? | No, new parts are written |
+| 6 | What causes "Too many parts"? | Parts created faster than they are merged |
+| 7 | Which command shows skipped granules? | `EXPLAIN indexes = 1` |
+
+## Official Links
+
+- Documentation: https://clickhouse.com/docs
+
+**Previous:** Module 03. **Next:** Module 05.

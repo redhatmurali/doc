@@ -5,7 +5,7 @@ import {themes as prismThemes} from 'prism-react-renderer';
 
 /** @type {import('@docusaurus/types').Config} */
 const config = {
-  title: 'Murali krishna K',
+  title: 'Murali Krishna',
   tagline: '',
   favicon: 'img/favicon.ico',
 
@@ -13,37 +13,30 @@ const config = {
     v4: true,
   },
 
-  // Mermaid diagrams
   markdown: {
     mermaid: true,
   },
 
-  // Website URL
   url: 'https://redhatmurali.github.io',
   baseUrl: '/doc/',
 
-  // GitHub Pages configuration
   organizationName: 'redhatmurali',
   projectName: 'doc',
   deploymentBranch: 'gh-pages',
 
   onBrokenLinks: 'throw',
 
-  // Internationalization
   i18n: {
     defaultLocale: 'en',
     locales: ['en'],
   },
 
-  // Docusaurus presets
   presets: [
     [
       'classic',
       {
         docs: {
           sidebarPath: './sidebars.js',
-          editUrl:
-            'https://github.com/facebook/docusaurus/tree/main/packages/create-docusaurus/templates/shared/',
         },
 
         blog: {
@@ -52,8 +45,6 @@ const config = {
             type: ['rss', 'atom'],
             xslt: true,
           },
-          editUrl:
-            'https://github.com/facebook/docusaurus/tree/main/packages/create-docusaurus/templates/shared/',
           onInlineTags: 'warn',
           onInlineAuthors: 'warn',
           onUntruncatedBlogPosts: 'warn',
@@ -66,7 +57,6 @@ const config = {
     ],
   ],
 
-  // Themes and plugins
   themes: [
     '@docusaurus/theme-mermaid',
     [
@@ -78,7 +68,6 @@ const config = {
     ],
   ],
 
-  // Theme Configuration
   themeConfig: {
     image: 'img/docusaurus-social-card.jpg',
 
@@ -88,10 +77,8 @@ const config = {
       respectPrefersColorScheme: false,
     },
 
-    // Navigation Bar
     navbar: {
       title: 'About Me',
-
       items: [
         {
           type: 'docSidebar',
@@ -104,16 +91,12 @@ const config = {
           label: 'Blog',
           position: 'left',
         },
-
-        // GitHub icon
         {
-          href: 'https://github.com/YOUR_USERNAME',
+          href: 'https://github.com/redhatmurali',
           position: 'right',
           className: 'header-github-link',
           'aria-label': 'GitHub',
         },
-
-        // YouTube icon
         {
           href: 'https://www.youtube.com/@ModernEngineeringHQ',
           position: 'right',
@@ -123,10 +106,8 @@ const config = {
       ],
     },
 
-    // Footer
     footer: {
       style: 'dark',
-
       links: [
         {
           title: 'Docs',
@@ -137,7 +118,6 @@ const config = {
             },
           ],
         },
-
         {
           title: 'Community',
           items: [
@@ -155,7 +135,6 @@ const config = {
             },
           ],
         },
-
         {
           title: 'More',
           items: [
@@ -165,7 +144,7 @@ const config = {
             },
             {
               label: 'GitHub',
-              href: 'https://github.com/YOUR_USERNAME',
+              href: 'https://github.com/redhatmurali',
             },
             {
               label: 'YouTube',
@@ -178,7 +157,6 @@ const config = {
       copyright: `Copyright © ${new Date().getFullYear()} Murali Krishna. Built with Docusaurus.`,
     },
 
-    // Code Highlighting
     prism: {
       theme: prismThemes.github,
       darkTheme: prismThemes.dracula,

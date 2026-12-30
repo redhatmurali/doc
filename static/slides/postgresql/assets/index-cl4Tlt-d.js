@@ -1,0 +1,1 @@
+import{t as e}from"./postgresql-Cp-em_y3.js";e();

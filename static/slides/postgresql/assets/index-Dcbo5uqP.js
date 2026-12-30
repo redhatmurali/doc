@@ -1,0 +1,1 @@
+import{t as e}from"./postgresql-C8bGcywk.js";e();
