@@ -1,0 +1,1 @@
+import{n}from"./rolldown-runtime-Dxh6kD9_.js";import{F as t,I as e,Y as r}from"./chunk-FWUIELN6-Dl07eowp.js";function i(){return(i=n((()=>{e(),r()})))()}i();export{t as createTreemapServices};

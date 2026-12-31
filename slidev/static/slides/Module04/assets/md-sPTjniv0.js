@@ -1,0 +1,11 @@
+import{n}from"./rolldown-runtime-Dxh6kD9_.js";import{J as c,L as e,_t as f,b,g,h,mt as s,t,w as l,y}from"./modules/vue-D_RmErAw.js";import{n as d,r,t as p}from"./slidev/context-DK0zcyBf.js";import{n as m,t as o}from"./slidev/default-QMI3odho.js";import{n as a,t as _}from"./slidev/CodeBlockWrapper-CCCqnJ-d.js";var v;function u(){return(u=n((()=>{a(),t(),m(),d(),v={__name:`postgresql-module-04-slides.md__slidev_44`,setup(n){let{$slidev:t,$nav:d,$clicksContext:m,$clicks:a,$page:v,$renderContext:u,$frontmatter:i}=r();return m.setup(),(n,t)=>{let d=_;return e(),g(o,f(l(s(p)(s(i),43))),{default:c(()=>[t[1]||=h(`h1`,null,`Page layout`,-1),b(d,{title:``,ranges:[]},{default:c(()=>[...t[0]||=[h(`pre`,{class:`shiki shiki-themes vitesse-dark vitesse-light slidev-code`,style:{"--shiki-dark":`#dbd7caee`,"--shiki-light":`#393a34`,"--shiki-dark-bg":`#121212`,"--shiki-light-bg":`#ffffff`}},[h(`code`,{class:`language-text`},[h(`span`,{class:`line`},[h(`span`,null,`+--------------------------------------+`)]),y(`
+`),h(`span`,{class:`line`},[h(`span`,null,`| Page header                          |`)]),y(`
+`),h(`span`,{class:`line`},[h(`span`,null,`+--------------------------------------+`)]),y(`
+`),h(`span`,{class:`line`},[h(`span`,null,`| Item identifiers (line pointers) ->  |`)]),y(`
+`),h(`span`,{class:`line`},[h(`span`,null,`+--------------------------------------+`)]),y(`
+`),h(`span`,{class:`line`},[h(`span`,null,`|             Free space               |`)]),y(`
+`),h(`span`,{class:`line`},[h(`span`,null,`+--------------------------------------+`)]),y(`
+`),h(`span`,{class:`line`},[h(`span`,null,`| <- Tuple data: C, B, A               |`)]),y(`
+`),h(`span`,{class:`line`},[h(`span`,null,`+--------------------------------------+`)]),y(`
+`),h(`span`,{class:`line`},[h(`span`,null,`| Special space (used by indexes)      |`)]),y(`
+`),h(`span`,{class:`line`},[h(`span`,null,`+--------------------------------------+`)])])],-1)]]),_:1}),t[2]||=h(`p`,null,[y(`Pages are usually `),h(`strong`,null,`8 KB`),y(`: check with `),h(`code`,null,`SHOW block_size;`)],-1)]),_:1},16)}}}})))()}function i(){return(i=n((()=>{u()})))()}i();export{v as default};

@@ -1,0 +1,1 @@
+import{n}from"./rolldown-runtime-Dxh6kD9_.js";import{Y as t,_ as e,v as r}from"./chunk-FWUIELN6-Dl07eowp.js";function i(){return(i=n((()=>{r(),t()})))()}i();export{e as createArchitectureServices};
