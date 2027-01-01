@@ -1,0 +1,761 @@
+---
+title: "Module 01: Distributed Systems and Event-Driven Architecture"
+course: "Kafka and Debezium Training"
+level: "Beginner to Expert"
+---
+
+# Module 01: Distributed Systems and Event-Driven Architecture
+
+This is the foundation for the whole course. Kafka and Debezium make sense only after you understand **why** systems are split apart and **how** they talk to each other.
+
+## How to use this guide
+
+| You are | Read this way |
+| --- | --- |
+| Teaching | Follow sections 1 to 12 in order, use the "Ask the class" prompts, then run the lab |
+| Learning | Read one section, then explain it aloud in your own words |
+| Revising | Jump to the cheat sheet (section 15) and the quiz (section 16) |
+
+Suggested class time: about 4 hours (3 hours theory, 1 hour lab and quiz).
+
+## Learning objectives
+
+After this module you can:
+
+1. Explain what a distributed system is and why it is hard to build.
+2. Compare synchronous and asynchronous communication.
+3. Tell apart a command, an event and a query.
+4. Describe queue and publish/subscribe messaging, and the event log.
+5. Explain delivery guarantees, ordering and idempotency.
+6. Explain CAP, consistency models and replication.
+7. Describe the dual-write problem and how CDC and the outbox pattern solve it.
+
+---
+
+## 1. Monolith to distributed system
+
+### Monolith
+
+One application, one deployment, usually one database.
+
+```text
++--------------------------------------+
+|            Shop Application          |
+|  Orders | Payment | Stock | Email    |
++------------------+-------------------+
+                   |
+             [ One Database ]
+```
+
+### Distributed system
+
+Several programs on several machines that cooperate over a network and appear to the user as one system.
+
+```text
+[Order Service] ---> [Payment Service] ---> [Stock Service]
+      |                     |                      |
+   [DB-1]                [DB-2]                 [DB-3]
+```
+
+| Point | Monolith | Distributed |
+| --- | --- | --- |
+| Deploy | All together | Each service alone |
+| Scale | Whole application | Only the busy part |
+| Failure | One bug can stop everything | Partial failure |
+| Data | Easy transactions | Hard to keep consistent |
+| Operations | Simple | Needs monitoring and automation |
+
+**Real-life example:** a small tea stall where one person takes the order, cooks and collects money is a monolith. A restaurant with a waiter, a cook and a cashier is a distributed system. It serves more people, but now the three must communicate correctly.
+
+> **Remember:** distribution is not free. Use it when you need scale, availability or team independence.
+
+---
+
+## 2. Why distributed systems are hard
+
+### Partial failure
+
+In one program, a function call either works or the program crashes. Over a network there is a third result: **you do not know**.
+
+```text
+Order Service ----- "charge Rs 500" -----> Payment Service
+Order Service <---------- (no reply) ----- ???
+```
+
+Possible reasons:
+
+- The request was lost.
+- Payment is still working, just slowly.
+- Payment charged the money, but the reply was lost.
+
+If you retry blindly in the third case, the customer pays twice.
+
+### The eight fallacies of distributed computing
+
+These are wrong assumptions that beginners make.
+
+| Fallacy | Reality |
+| --- | --- |
+| The network is reliable | Packets get lost and links break |
+| Latency is zero | Every call takes time |
+| Bandwidth is infinite | Large payloads choke the network |
+| The network is secure | Traffic must be protected |
+| Topology does not change | Servers come and go |
+| There is one administrator | Many teams own different parts |
+| Transport cost is zero | Moving data costs money and CPU |
+| The network is homogeneous | Different hardware, OS and protocols |
+
+### Clocks cannot be fully trusted
+
+Each server has its own clock. Two servers can differ by milliseconds or more, so "which happened first?" cannot always be answered by timestamps. Kafka orders records by their **position (offset)** inside a partition, not by timestamp.
+
+**Ask the class:** your UPI payment shows "pending". What are the three things that may have happened?
+
+---
+
+## 3. Scalability, availability and reliability
+
+| Term | Question it answers | Example |
+| --- | --- | --- |
+| Scalability | Can it handle more load? | 100 to 1,00,000 orders per minute |
+| Availability | Is it up when needed? | Shop opens even if one server dies |
+| Reliability | Does it behave correctly? | No lost or duplicate orders |
+| Durability | Is saved data kept safe? | Data survives a disk failure |
+| Latency | How long for one request? | 20 ms |
+| Throughput | How many per second? | 50,000 messages per second |
+
+### Vertical and horizontal scaling
+
+```text
+Vertical (scale up)          Horizontal (scale out)
+
+  [ Small server ]            [S1]  [S2]  [S3]  [S4]
+         |
+  [ Bigger server ]           add more machines
+```
+
+Vertical scaling has a hardware limit. Horizontal scaling needs the work and data to be split.
+
+### Availability numbers
+
+| Availability | Approximate downtime per year |
+| --- | --- |
+| 99% | 3.65 days |
+| 99.9% | 8.76 hours |
+| 99.99% | 52.6 minutes |
+| 99.999% | 5.26 minutes |
+
+---
+
+## 4. Replication and partitioning
+
+These two ideas appear again and again in Kafka.
+
+### Replication: copies for safety
+
+```text
+            writes
+              |
+          [ Leader ]
+           /      \
+   [ Follower ]  [ Follower ]
+```
+
+One copy (leader) accepts writes and followers copy it. If the leader dies, a follower takes over.
+
+- **Synchronous replication:** wait for copies before confirming. Safer, slower.
+- **Asynchronous replication:** confirm first, copy later. Faster, recent data can be lost.
+
+### Partitioning: splitting for scale
+
+```text
+All orders
+   |
+   +--> Partition 0 : customers A, D, G
+   +--> Partition 1 : customers B, E, H
+   +--> Partition 2 : customers C, F, I
+```
+
+A **key** (such as customer ID) decides the partition. A badly chosen key creates a **hot partition** that receives most of the traffic.
+
+> **One line:** replication = same data in many places. Partitioning = different data in different places.
+
+### Quorum and split brain
+
+If a network break divides a cluster, both sides may think they are in charge (**split brain**). Systems avoid this by requiring a **majority** vote.
+
+| Voting nodes | Majority | Failures tolerated |
+| --- | --- | --- |
+| 3 | 2 | 1 |
+| 5 | 3 | 2 |
+| 7 | 4 | 3 |
+
+Kafka's KRaft controllers use this majority idea (Module 05).
+
+---
+
+## 5. Consistency and the CAP theorem
+
+### Consistency models
+
+| Model | Meaning | Example |
+| --- | --- | --- |
+| Strong | Every read sees the latest write | Bank balance |
+| Eventual | Copies match after a short delay | Like count on a post |
+| Read-your-writes | You see your own changes at once | Profile update |
+
+### CAP theorem
+
+- **C**onsistency: every node shows the same latest data.
+- **A**vailability: every request to a working node gets a response.
+- **P**artition tolerance: the system continues when the network splits.
+
+Network partitions do happen, so the real choice **during a partition** is:
+
+- **CP:** refuse some requests to stay correct.
+- **AP:** keep answering, but some answers may be old.
+
+When the network is healthy, you still trade **latency against consistency**. This extension is called PACELC.
+
+> **Common mistake:** saying "pick any two of three" for all times. The C versus A choice applies when a partition occurs.
+
+---
+
+## 6. Communication styles
+
+### Synchronous (request and response)
+
+The caller waits.
+
+```text
+Order --> Payment --> Stock --> Email
+  ^                               |
+  +----------- waits -------------+
+```
+
+If Email is down, the order may fail. This is **tight coupling**.
+
+### Asynchronous (through a broker)
+
+The sender hands over a message and continues.
+
+```text
+                       +--> Payment
+Order --> [ Broker ] --+--> Stock
+                       +--> Email
+```
+
+| Point | Synchronous | Asynchronous |
+| --- | --- | --- |
+| Example | REST, gRPC | Kafka, RabbitMQ |
+| Caller waits | Yes | No |
+| If receiver is down | Call fails | Message waits |
+| Traffic spike | Overloads receiver | Broker absorbs it |
+| Debugging | Easier | Harder, needs tracing |
+| Best for | Need an answer now (login) | Work that can follow (email, analytics) |
+
+**Real-life example:** a phone call is synchronous. A WhatsApp message is asynchronous.
+
+---
+
+## 7. Command, event and query
+
+| Type | Meaning | Name style | Can it be rejected? |
+| --- | --- | --- | --- |
+| Command | Please do something | `CreateOrder` | Yes |
+| Event | Something already happened | `OrderCreated` | No, it is a fact |
+| Query | Tell me something | `GetOrderStatus` | Yes |
+
+### Anatomy of an event
+
+```json
+{
+  "eventId": "9f1c2a7e-5b7d-4c55-9a51-0c2f3f9d8a11",
+  "eventType": "OrderCreated",
+  "eventVersion": 1,
+  "occurredAt": "2027-01-02T10:15:30Z",
+  "source": "order-service",
+  "key": "customer-1001",
+  "data": {
+    "orderId": "ORD-5001",
+    "amount": 500,
+    "currency": "INR"
+  }
+}
+```
+
+| Field | Why it matters |
+| --- | --- |
+| `eventId` | Detect duplicates |
+| `eventType` | Know what happened |
+| `eventVersion` | Change the structure safely |
+| `occurredAt` | Business time |
+| `key` | Keep related events in order |
+
+### Two styles of event
+
+- **Notification event:** "Order 5001 changed." The receiver calls back for details.
+- **Event-carried state transfer:** the event carries the full data, so no call back is needed. Debezium change events work this way, with row data before and after the change.
+
+---
+
+## 8. Event-Driven Architecture (EDA)
+
+In EDA, services react to events instead of calling each other directly.
+
+```text
+ PRODUCERS              EVENT BROKER              CONSUMERS
+
+ Order Service  --->  +----------------+  --->  Payment Service
+ Web App        --->  |  Topic: orders |  --->  Stock Service
+ Database (CDC) --->  +----------------+  --->  Analytics
+```
+
+| Part | Role |
+| --- | --- |
+| Producer | Creates and sends events |
+| Broker | Receives, stores and serves events |
+| Topic | Named category of events |
+| Consumer | Reads and reacts |
+
+### Benefits
+
+- Loose coupling: add a new consumer without changing the producer.
+- Independent scaling and failure isolation.
+- Near real-time reaction.
+- History can be replayed (with a log-based broker).
+
+### Costs
+
+- Eventual consistency.
+- Duplicates and ordering must be handled.
+- Harder to trace one business flow.
+- Event structures need rules (schema management).
+
+### When not to use it
+
+A small application, a flow that needs an immediate answer, or a team that cannot yet monitor a broker.
+
+---
+
+## 9. Messaging models
+
+### Queue
+
+Each message is handled by **one** worker.
+
+```text
+            +--> Worker 1 gets msg A
+[ Queue ] --+--> Worker 2 gets msg B
+            +--> Worker 3 gets msg C
+```
+
+### Publish and subscribe
+
+Each message goes to **every** subscriber.
+
+```text
+            +--> Billing    gets msg A
+[ Topic ] --+--> Stock      gets msg A
+            +--> Analytics  gets msg A
+```
+
+### Log-based messaging (Kafka)
+
+Messages are appended to a log and kept for a set period. Reading does not delete them.
+
+```text
+offset:   0    1    2    3    4    5
+        [ e0 | e1 | e2 | e3 | e4 | e5 ]  <-- new events appended here
+                    ^              ^
+             Analytics group   Billing group
+             reads at 2        reads at 5
+```
+
+Kafka gives both behaviours: consumers in the **same group** share the work like a queue, and **different groups** each get everything like publish and subscribe.
+
+| Point | Traditional queue | Event log (Kafka) |
+| --- | --- | --- |
+| After reading | Usually removed | Kept until retention rules remove it |
+| Replay | Usually not possible | Possible |
+| Position tracked by | Broker, per message | Consumer group offset |
+| Ordering | Depends on setup | Within a partition |
+
+---
+
+## 10. Delivery guarantees, ordering and idempotency
+
+### Delivery semantics
+
+| Guarantee | Can lose? | Can duplicate? | How | Use for |
+| --- | --- | --- | --- | --- |
+| At most once | Yes | No | Save position, then process | Some metrics |
+| At least once | No | Yes | Process, then save position | Most systems |
+| Exactly once | No | No effect twice | Transactions or idempotent processing | Money, stock |
+
+> Kafka's exactly-once support covers reading from and writing to Kafka using transactions. If your consumer writes to an outside database or sends an email, you still need idempotency.
+
+### Idempotency
+
+An operation is **idempotent** if doing it twice gives the same result as doing it once.
+
+| Not idempotent | Idempotent |
+| --- | --- |
+| `balance = balance - 500` | `status = 'PAID'` |
+| Plain `INSERT` | `INSERT` that ignores an existing event ID |
+
+```sql
+CREATE TABLE processed_events (
+    event_id   uuid PRIMARY KEY,
+    handled_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Run in the same transaction as the business change.
+-- If no row is inserted, the event was already handled: skip it.
+INSERT INTO processed_events (event_id)
+VALUES ('9f1c2a7e-5b7d-4c55-9a51-0c2f3f9d8a11')
+ON CONFLICT (event_id) DO NOTHING;
+```
+
+### Ordering
+
+Global ordering across a large system is expensive. Kafka orders records **within one partition** only. Give related events the same key:
+
+```text
+key = ORD-5001 :  Created -> Paid -> Shipped   (same partition, in order)
+```
+
+Keep in mind that changing the number of partitions can change which partition a key goes to.
+
+### Retries, backpressure and dead letters
+
+| Term | Meaning |
+| --- | --- |
+| Retry with backoff | Try again, waiting longer each time |
+| Jitter | Random extra wait, so clients do not retry together |
+| Backpressure | A slow receiver controls how fast work arrives |
+| Consumer lag | How far the consumer is behind the newest event |
+| Dead letter queue | Separate place for messages that keep failing |
+
+---
+
+## 11. Common event-driven patterns
+
+### Event sourcing
+
+Store every change as an event. The current state is calculated from the history.
+
+```text
+AccountOpened(0) -> Deposited(1000) -> Withdrawn(300)  =>  balance 700
+```
+
+### CQRS
+
+Use one model for writes and another for reads.
+
+```text
+Commands --> [ Write DB ] --events--> [ Read model / search ] <-- Queries
+```
+
+### Saga
+
+A business transaction across services, done as small local transactions with **compensating actions** on failure.
+
+```text
+Create order -> Reserve stock -> Charge payment (FAILS)
+                Release stock <- Cancel order   (compensation)
+```
+
+| Saga style | How it works | Trade-off |
+| --- | --- | --- |
+| Choreography | Each service reacts to events | Simple start, flow is hard to see |
+| Orchestration | A coordinator tells each service what to do | Clear flow, one more component |
+
+---
+
+## 12. The dual-write problem (the bridge to Debezium)
+
+A service must **save to its database** and **publish an event**. These are two separate systems.
+
+```text
+1. Save order to database    OK
+2. Publish OrderCreated      CRASH
+
+Result: order exists, but no other service knows about it.
+```
+
+Reversing the order does not help: the event may be sent while the database save fails.
+
+### Solution 1: Change Data Capture (CDC)
+
+Write only to the database. A tool reads the database **transaction log** and publishes the changes.
+
+```text
+Application --> [ Database ] --> transaction log --> [ Debezium ] --> [ Kafka ] --> Consumers
+```
+
+| Database | Log Debezium reads from |
+| --- | --- |
+| PostgreSQL | Write-ahead log (WAL), through logical decoding |
+| MySQL / MariaDB | Binary log (binlog) |
+| SQL Server | CDC change tables, filled from the transaction log |
+
+### Solution 2: Transactional outbox
+
+Write the business row and the event row in **one** database transaction.
+
+```sql
+BEGIN;
+
+INSERT INTO orders (id, customer_id, amount)
+VALUES ('ORD-5001', 'customer-1001', 500);
+
+INSERT INTO outbox (id, aggregatetype, aggregateid, type, payload)
+VALUES (gen_random_uuid(), 'order', 'ORD-5001', 'OrderCreated',
+        '{"orderId":"ORD-5001","amount":500}');
+
+COMMIT;
+```
+
+Debezium reads the `outbox` table from the log and publishes the events. Both rows are saved, or neither is.
+
+> Delivery is still usually **at least once**, so consumers must be idempotent.
+
+---
+
+## 13. Case study: online pharmacy order
+
+```text
+Customer places order
+        |
+  [Order Service] -- one transaction --> orders + outbox
+        |
+   [Debezium] reads the log
+        |
+   [Kafka topic: order events]
+        +--> Inventory : reserve medicines
+        +--> Payment   : collect money
+        +--> Notify    : send SMS
+        +--> Warehouse : analytics
+```
+
+| Question | Answer |
+| --- | --- |
+| SMS service is down for 10 minutes? | Events wait in Kafka and are read later |
+| Payment receives the same event twice? | It checks the event ID and skips |
+| Events for one order must stay in order? | Use the order ID as the key |
+| A new fraud service is added? | Subscribe a new consumer group, no producer change |
+
+**Class discussion:** which step must be synchronous? For example, should the customer see "payment successful" before the payment really happens?
+
+---
+
+## 14. Lab: build a tiny event log in Python
+
+No Kafka needed. Save as `event_log.py` and run `python3 event_log.py`.
+
+```python
+log = []                                   # one append-only partition
+offsets = {"billing": 0, "analytics": 0}   # position of each consumer group
+
+
+def publish(event_id, event_type, amount):
+    log.append({"id": event_id, "type": event_type, "amount": amount})
+
+
+def consume(group, limit=10):
+    start = offsets[group]
+    batch = log[start:start + limit]
+    offsets[group] = start + len(batch)    # commit after reading
+    return batch
+
+
+seen = set()
+total = 0
+
+
+def bill(event):
+    global total
+    if event["id"] in seen:                # idempotency check
+        print("  duplicate skipped:", event["id"])
+        return
+    seen.add(event["id"])
+    total += event["amount"]
+
+
+publish("e1", "OrderCreated", 500)
+publish("e2", "OrderCreated", 300)
+publish("e1", "OrderCreated", 500)         # duplicate sent by a retry
+
+for event in consume("billing"):
+    bill(event)
+
+print("billing total:", total)
+print("analytics reads:", len(consume("analytics", limit=2)), "events")
+print("analytics lag:", len(log) - offsets["analytics"])
+
+offsets["billing"] = 0                     # replay from the start
+for event in consume("billing"):
+    bill(event)
+print("total after replay:", total)
+```
+
+Expected output:
+
+```text
+  duplicate skipped: e1
+billing total: 800
+analytics reads: 2 events
+analytics lag: 1
+  duplicate skipped: e1
+  duplicate skipped: e2
+  duplicate skipped: e1
+total after replay: 800
+```
+
+### Try it yourself
+
+1. Remove the idempotency check. What is the total now, and why?
+2. Add a third group called `notify`.
+3. Add three partitions and choose one using the order ID.
+4. Move the offset update to **after** processing and simulate a crash. Which delivery guarantee do you get?
+
+---
+
+## 15. Revision cheat sheet
+
+| Topic | Remember this |
+| --- | --- |
+| Distributed system | Many machines, one system, partial failure |
+| Scale up / out | Bigger machine / more machines |
+| Replication | Copies, for safety |
+| Partitioning | Splits, for scale |
+| Quorum | Majority decides |
+| CAP | During a partition: consistency or availability |
+| Sync / async | Wait / do not wait |
+| Command / event | Request / fact |
+| Queue | One worker per message |
+| Pub/sub | Every subscriber gets it |
+| Kafka log | Append, keep, replay |
+| At most once | May lose |
+| At least once | May duplicate |
+| Exactly once | Effect happens once, within stated limits |
+| Idempotent | Twice equals once |
+| Ordering in Kafka | Per partition |
+| Saga | Local transactions plus compensation |
+| Dual write | Database and broker can disagree |
+| Outbox + CDC | One transaction, then publish from the log |
+
+**Memory line:** *Split for scale, copy for safety, publish facts, expect duplicates.*
+
+---
+
+## 16. Quiz
+
+**Q1.** A request times out. What do you know about whether it was processed?
+
+<details>
+<summary>Answer</summary>
+
+Nothing for certain. It may have failed, still be running, or have succeeded with a lost reply.
+
+</details>
+
+**Q2.** Is `SendInvoice` a command or an event?
+
+<details>
+<summary>Answer</summary>
+
+A command. The matching event would be `InvoiceSent`.
+
+</details>
+
+**Q3.** Which guarantee results from processing first and saving the offset afterwards?
+
+<details>
+<summary>Answer</summary>
+
+At least once. A crash between the two steps causes the event to be processed again.
+
+</details>
+
+**Q4.** How many failures can a 5-node majority quorum tolerate?
+
+<details>
+<summary>Answer</summary>
+
+Two, because 3 nodes are needed for a majority.
+
+</details>
+
+**Q5.** Two events for the same order must be processed in order. What do you do in Kafka?
+
+<details>
+<summary>Answer</summary>
+
+Give them the same key, such as the order ID, so they go to the same partition.
+
+</details>
+
+**Q6.** Why is "save to database, then publish" unsafe?
+
+<details>
+<summary>Answer</summary>
+
+The application can crash between the two steps. Use an outbox table with CDC.
+
+</details>
+
+**Q7.** Does the outbox pattern remove the need for idempotent consumers?
+
+<details>
+<summary>Answer</summary>
+
+No. The same event can still be delivered more than once.
+
+</details>
+
+---
+
+## 17. Interview questions
+
+<details>
+<summary>What is the difference between a message queue and an event log?</summary>
+
+A queue usually removes a message once it is handled. A log keeps records under retention rules, and each consumer group tracks its own position, so replay is possible.
+
+</details>
+
+<details>
+<summary>What is eventual consistency? Give an example.</summary>
+
+Copies may differ for a short time but converge when updates stop. Example: a search page showing an old price for a few seconds.
+
+</details>
+
+<details>
+<summary>How do you handle a message that always fails?</summary>
+
+Retry a limited number of times with backoff, then move it to a dead letter queue, raise an alert, fix the cause and replay. Check whether skipping it would break ordering.
+
+</details>
+
+<details>
+<summary>Log-based CDC versus polling a table: which is better?</summary>
+
+Polling is simple but adds query load, can miss intermediate changes and does not easily see deletes. Log-based CDC captures inserts, updates and deletes in commit order with low delay, but needs log configuration and monitoring.
+
+</details>
+
+---
+
+## Teacher notes
+
+- Start with the UPI "pending" story. Everyone understands it, and it introduces partial failure.
+- Role-play: one student is Order, one is Payment, one is the broker holding paper slips. Make Payment "go down" and show that slips wait.
+- Common confusions: event versus command, replication versus partitioning, and "exactly once" meaning "delivered once".
+- Homework: draw an event-driven design for a food delivery app with at least five events and their keys.
+
+## What comes next
+
+**Module 02: Linux Environment for Kafka and Debezium.** You will prepare the server where the ideas above become real.

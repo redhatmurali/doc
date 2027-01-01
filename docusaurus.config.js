@@ -6,7 +6,7 @@ import {themes as prismThemes} from 'prism-react-renderer';
 /** @type {import('@docusaurus/types').Config} */
 const config = {
   title: 'Murali Krishna',
-  tagline: '',
+  tagline: 'Database Engineering | PostgreSQL | MySQL | SQL Server | Kafka & CDC',
   favicon: 'img/favicon.ico',
 
   future: {
@@ -84,7 +84,7 @@ const config = {
           type: 'docSidebar',
           sidebarId: 'databasesSidebar',
           position: 'left',
-          label: 'Databases',
+          label: 'Database Engineering',
         },
         {
           to: '/blog',
@@ -92,17 +92,19 @@ const config = {
           position: 'left',
         },
         {
-          href: 'https://github.com/redhatmurali',
-          position: 'right',
-          className: 'header-github-link',
-          'aria-label': 'GitHub',
-        },
-        {
-          href: 'https://www.youtube.com/@ModernEngineeringHQ',
-          position: 'right',
-          className: 'header-youtube-link',
-          'aria-label': 'YouTube',
-        },
+  href: 'https://github.com/redhatmurali',
+  label: 'GitHub',
+  position: 'right',
+  className: 'header-social-text',
+  'aria-label': 'GitHub',
+},
+{
+  href: 'https://www.youtube.com/@ModernEngineeringHQ',
+  label: 'YouTube',
+  position: 'right',
+  className: 'header-social-text',
+  'aria-label': 'YouTube',
+},
       ],
     },
 
@@ -110,11 +112,11 @@ const config = {
       style: 'dark',
       links: [
         {
-          title: 'Docs',
+          title: 'Documentation',
           items: [
             {
-              label: 'Databases',
-              to: '/docs/Databases/intro',
+              label: 'Database Engineering',
+              to: '/docs/Database Engineering/intro',
             },
           ],
         },

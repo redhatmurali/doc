@@ -7,63 +7,69 @@ export default function HomepageFeatures() {
       <div className="container">
 
         <div className={styles.experienceHeader}>
-          <h2>Professional Experience</h2>
+          <h2>Database Administration &amp; Engineering</h2>
 
           <p>
-            IT professional with 20+ years of experience across database
-            engineering, Linux system administration and DevOps.
-            Including 8 years specialising in database engineering,
-            with expertise in PostgreSQL, MySQL and ClickHouse.
-            Experienced in managing enterprise infrastructure,
-            optimising system performance and building reliable,
-            scalable technology environments.
+            20+ years of IT experience, including 8 years in database
+            administration and engineering, specialising in PostgreSQL,
+            MySQL and Microsoft SQL Server. Experienced in managing
+            production databases, optimising performance, implementing
+            high availability and delivering reliable backup, recovery
+            and disaster recovery solutions.
           </p>
         </div>
 
         <div className={styles.experienceGrid}>
 
+          {/* 01. PostgreSQL Engineering */}
           <div className={styles.experienceItem}>
-            <h3>Database Administration</h3>
+            <h3>PostgreSQL Engineering</h3>
             <ul>
-              <li>PostgreSQL database administration, development and architecture.</li>
-              <li>Advanced SQL, query optimisation and performance tuning.</li>
-              <li>MySQL and ClickHouse database administration.</li>
-              <li>Database replication, high availability and clustering.</li>
-              <li>Multi-tenant database architecture and API integration.</li>
-              <li>Database backup, recovery, migration and monitoring.</li>
+              <li>PostgreSQL architecture, installation, configuration and lifecycle management.</li>
+              <li>Advanced SQL, query execution plans, indexing and performance optimisation.</li>
+              <li>Streaming replication, logical replication and failover management.</li>
+              <li>High availability, cluster management and disaster recovery.</li>
+              <li>pgBackRest, WAL archiving, PITR and backup validation.</li>
+              <li>Database observability, capacity planning and production troubleshooting.</li>
             </ul>
           </div>
 
+          {/* 02. MySQL & SQL Server */}
           <div className={styles.experienceItem}>
-            <h3>Linux System Administration</h3>
+            <h3>MySQL, MariaDB &amp; SQL Server</h3>
             <ul>
-              <li>Linux server administration and enterprise infrastructure management.</li>
-              <li>Ubuntu, Debian, Red Hat and Linux server environments.</li>
-              <li>System performance tuning, troubleshooting and hardening.</li>
-              <li>Storage management, networking, DNS and server services.</li>
-              <li>High availability and infrastructure reliability.</li>
+              <li>MySQL and MariaDB administration and performance management.</li>
+              <li>Microsoft SQL Server administration and database operations.</li>
+              <li>Query optimisation, indexing and execution plan analysis.</li>
+              <li>Replication, high availability and database recovery.</li>
+              <li>MySQL binary logs, SQL Server transaction logs and backup strategies.</li>
+              <li>Database migration, maintenance and change data capture.</li>
             </ul>
           </div>
 
+          {/* 03. Kafka & CDC */}
           <div className={styles.experienceItem}>
-            <h3>DevOps &amp; Infrastructure Automation</h3>
+            <h3>Kafka &amp; Change Data Capture</h3>
             <ul>
-              <li>Infrastructure automation using Ansible and Terraform.</li>
-              <li>Containerisation and orchestration using Docker and Kubernetes.</li>
-              <li>CI/CD pipelines and deployment automation.</li>
-              <li>Infrastructure provisioning and configuration management.</li>
-              <li>Application deployment and production operations.</li>
+              <li>Apache Kafka architecture, brokers and distributed event streaming.</li>
+              <li>Kafka Connect, source and sink connectors.</li>
+              <li>Debezium-based Change Data Capture (CDC).</li>
+              <li>PostgreSQL logical decoding and MySQL binlog integration.</li>
+              <li>SQL Server CDC and transaction log concepts.</li>
+              <li>Real-time data pipelines and event-driven integration.</li>
             </ul>
           </div>
 
+          {/* 04. Cloud & Infrastructure */}
           <div className={styles.experienceItem}>
-            <h3>Monitoring, Security &amp; Reliability</h3>
+            <h3>Cloud &amp; Infrastructure</h3>
             <ul>
-              <li>Prometheus and Grafana monitoring platforms.</li>
-              <li>Database and infrastructure observability.</li>
-              <li>DNS infrastructure, DNSSEC, HAProxy and load balancing.</li>
-              <li>Network security, monitoring and threat detection.</li>
-              <li>Backup, disaster recovery and infrastructure reliability.</li>
+              <li>AWS and Microsoft Azure cloud infrastructure.</li>
+              <li>Red Hat Enterprise Linux, Ubuntu and Debian administration.</li>
+              <li>Database infrastructure deployment, automation and configuration management.</li>
+              <li>Ansible, Terraform and infrastructure provisioning.</li>
+              <li>Prometheus, Grafana and database performance monitoring.</li>
+              <li>Production infrastructure reliability, security and observability.</li>
             </ul>
           </div>
 

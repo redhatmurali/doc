@@ -1,0 +1,416 @@
+---
+title: "Module 10: Kafka Storage Architecture, Retention and Log Compaction"
+course: "Kafka and Debezium Training"
+level: "Beginner to Expert"
+---
+
+# Module 10: Kafka Storage Architecture, Retention and Log Compaction
+
+Kafka keeps data on disk. This module explains how it is laid out, when it is removed and how compaction keeps the latest value for every key. Debezium and Kafka Connect depend heavily on these rules.
+
+## How to use this guide
+
+| You are | Read this way |
+| --- | --- |
+| Teaching | Run the compaction lab live, students find it surprising |
+| Learning | Predict what survives before you check |
+| Revising | Jump to the cheat sheet (section 13) and the quiz (section 14) |
+
+Suggested class time: about 5 hours (2 hours theory, 3 hours lab).
+
+## Learning objectives
+
+After this module you can:
+
+1. Read a Kafka data directory.
+2. Explain segments, indexes and record batches.
+3. Configure time and size retention.
+4. Explain log compaction and tombstones.
+5. Plan disk capacity and respond to a filling disk.
+6. Describe tiered storage.
+
+---
+
+## 1. Storage hierarchy
+
+```text
+Broker
+ └── log.dirs  (/var/lib/kafka/data)
+      └── Partition folder  (orders-0)
+           └── Segment  (a group of files with the same base offset)
+                └── Record batch
+                     └── Record
+```
+
+## 2. Files in a partition folder
+
+| File | Contents |
+| --- | --- |
+| `.log` | Record batches |
+| `.index` | Offset to file position |
+| `.timeindex` | Timestamp to offset |
+| `.txnindex` | Aborted transaction information (only when needed) |
+| `.snapshot` | Producer state used for idempotence and transactions |
+| `leader-epoch-checkpoint` | Start offset of each leader epoch |
+| `partition.metadata` | Topic ID |
+| `.deleted` | Waiting to be removed |
+
+At the top of the data directory are `meta.properties` (cluster and node identity) and checkpoint files used during recovery.
+
+### Record batch
+
+| Field | Purpose |
+| --- | --- |
+| Base offset | First offset in the batch |
+| CRC | Detects corruption |
+| Attributes | Compression, transaction and control flags |
+| Producer ID, epoch, sequence | Idempotence |
+| Records | Keys, values, headers |
+
+### Reads and writes
+
+```text
+Write:  append to the end of the active segment (sequential)
+Read:   find segment by name -> look up index -> scan forward
+```
+
+Data is written to the page cache and flushed by Linux. Durability comes from replication.
+
+---
+
+## 3. Segments
+
+Only the **active** segment receives writes. It is closed (rolled) when any of these happens:
+
+| Trigger | Topic setting | Default |
+| --- | --- | --- |
+| Size reached | `segment.bytes` | 1 GB |
+| Age reached | `segment.ms` | 7 days |
+| Index full | `segment.index.bytes` | 10 MB |
+
+> The active segment is never removed by normal retention cleanup or compacted. This explains most "why is my old data still here?" questions.
+
+Very small segments create many files and extra work. Use them only in labs.
+
+---
+
+## 4. Delete retention
+
+`cleanup.policy=delete` is the default.
+
+| Setting | Meaning | Default |
+| --- | --- | --- |
+| `retention.ms` | Maximum age | 7 days |
+| `retention.bytes` | Maximum size per partition | Unlimited |
+| `file.delete.delay.ms` | Delay before files are removed | 1 minute |
+
+The broker checks periodically (`log.retention.check.interval.ms`, 5 minutes by default). Whichever limit is reached first applies.
+
+```text
+[segment 1: old] [segment 2: old] [segment 3: recent] [segment 4: active]
+      delete           delete            keep               keep
+```
+
+Age is judged by the **newest** record in a segment, so one recent timestamp keeps the whole segment. A producer that sends wrong future timestamps can delay deletion.
+
+### Change retention
+
+```bash
+export BS=kafka1:9092
+
+kafka-configs.sh --bootstrap-server $BS --alter \
+  --entity-type topics --entity-name sales.order.created \
+  --add-config retention.ms=259200000,retention.bytes=1073741824
+```
+
+> Lowering retention deletes data permanently. Check how far behind your consumers are first.
+
+---
+
+## 5. Log compaction
+
+Compaction keeps at least the **latest value for each key**.
+
+```text
+offset:  0     1     2     3     4     5
+         k1=A  k2=B  k1=C  k3=D  k2=E  k1=F
+
+after compaction:
+offset:  3     4     5
+         k3=D  k2=E  k1=F
+```
+
+- Offsets do **not** change, so gaps appear.
+- Order of the remaining records is preserved.
+- Records need a key.
+
+### Clean and dirty parts
+
+```text
+[ already compacted ] [ not yet compacted ] [ active segment ]
+        tail                  head
+```
+
+Background **log cleaner** threads build a map of the latest offset per key and rewrite older segments.
+
+| Setting | Meaning | Default |
+| --- | --- | --- |
+| `min.cleanable.dirty.ratio` | Share of uncompacted data before cleaning | 0.5 |
+| `min.compaction.lag.ms` | A record stays uncompacted at least this long | 0 |
+| `max.compaction.lag.ms` | Upper limit before a log becomes eligible | Very large |
+| `delete.retention.ms` | How long tombstones are kept | 24 hours |
+
+Compaction is **not immediate**. Duplicate keys can exist at any moment, so a consumer must treat a later record as the newer state.
+
+---
+
+## 6. Tombstones
+
+A record with a key and a `null` value.
+
+```text
+k2=E  ...  k2=null   ->  compaction removes k2=E  ->  later removes the marker
+```
+
+A new consumer that rebuilds state must read the topic within `delete.retention.ms`, otherwise it can miss a deletion.
+
+Debezium sends a delete event and, by default, follows it with a tombstone for the same key, so that compaction can remove the row's history.
+
+> The text `"null"` is not a tombstone. The value must be truly empty.
+
+---
+
+## 7. Compact and delete together
+
+```text
+cleanup.policy=compact,delete
+```
+
+Old keys are compacted **and** data older than retention is removed. Useful for state that expires, such as sessions.
+
+---
+
+## 8. Which policy?
+
+| Data | Policy | Why |
+| --- | --- | --- |
+| Order events | `delete` | History for a limited time |
+| Latest product price | `compact` | Current state |
+| Table mirror from CDC | `compact` | Rebuild the latest rows |
+| Audit trail | `delete`, long retention | Every change matters |
+| `__consumer_offsets` | `compact` | Latest offset per key |
+| Connect config, offsets, status | `compact` | Latest state |
+| Debezium schema history | `delete`, unlimited | Every entry is needed |
+
+---
+
+## 9. Compaction demo
+
+Lab settings only. They make segments roll and cleaning happen quickly.
+
+```bash
+kafka-topics.sh --bootstrap-server $BS --create --topic demo.compact \
+  --partitions 1 --replication-factor 3 \
+  --config cleanup.policy=compact \
+  --config segment.ms=10000 \
+  --config min.cleanable.dirty.ratio=0.01 \
+  --config max.compaction.lag.ms=10000
+
+printf 'k1:A\nk2:B\nk1:C\nk3:D\nk2:E\nk1:F\n' |
+  kafka-console-producer.sh --bootstrap-server $BS --topic demo.compact \
+    --reader-property parse.key=true --reader-property key.separator=:
+
+sleep 30
+
+# a new record rolls the old segment
+echo 'k4:G' | kafka-console-producer.sh --bootstrap-server $BS --topic demo.compact \
+  --reader-property parse.key=true --reader-property key.separator=:
+
+sleep 60
+
+kafka-console-consumer.sh --bootstrap-server $BS --topic demo.compact \
+  --from-beginning --timeout-ms 5000 \
+  --formatter-property print.key=true --formatter-property print.offset=true
+```
+
+You should see that older values of `k1` and `k2` are gone. Timing varies, so wait a little longer if they remain.
+
+---
+
+## 10. Tiered storage
+
+```text
+Local disk:    recent segments   (local.retention.ms)
+Remote store:  older segments    (retention.ms)
+```
+
+| Level | Setting |
+| --- | --- |
+| Broker | `remote.log.storage.system.enable=true` plus a storage manager plugin |
+| Topic | `remote.storage.enable=true` |
+| Topic | `local.retention.ms`, `local.retention.bytes` |
+
+- Kafka provides the interface. You need a plugin for your storage.
+- Not supported for compacted topics.
+- Reading old data is slower than reading local data.
+
+---
+
+## 11. Disk capacity
+
+```text
+raw = write rate per day x retention days x replication factor
+need = raw / 0.7
+```
+
+Example: 20 GB a day, 14 days, RF 3: 840 GB raw, about 1200 GB provisioned across the cluster.
+
+Add room for indexes, internal topics, compacted data, reassignment and growth. Check how data is spread: one busy partition can fill one disk.
+
+### Multiple disks
+
+`log.dirs` accepts several directories. Kafka places each partition in one of them, based on partition count rather than size, so disks can become uneven.
+
+### Measure
+
+```bash
+df -h /var/lib/kafka
+sudo du -sh /var/lib/kafka/data/* | sort -h | tail -n 10
+kafka-log-dirs.sh --bootstrap-server $BS --describe --topic-list sales.order.created
+```
+
+---
+
+## 12. Troubleshooting
+
+### Disk filling up
+
+```text
+1. Find the large topics
+2. Check their retention and cleanup policy
+3. Reduce retention only with the owner's approval
+4. Add disk or brokers, then reassign
+5. Find out why: traffic spike, missing limit, stuck compaction
+```
+
+| Symptom | Likely cause | Action |
+| --- | --- | --- |
+| Old data remains | Active segment, segment still holds new records | Check segment settings |
+| Compacted topic keeps growing | Many unique keys, or cleaner stopped | Check `log-cleaner.log` |
+| Broker takes long to start | Recovery after unclean stop | Wait, watch the log |
+| Corrupt record error | Disk or hardware fault | Check the disk, recover from replicas |
+| Log directory marked offline | I/O error | Replace the disk |
+| Deleted rows come back | Tombstone missed or not produced | Check retention and connector settings |
+
+> **Never** edit or delete segment, index or checkpoint files by hand.
+
+---
+
+## 13. Revision cheat sheet
+
+| Topic | Remember this |
+| --- | --- |
+| Segment name | Base offset |
+| Active segment | Not deleted, not compacted |
+| Delete | By time or size, whole segments |
+| Compact | Latest value per key |
+| Offsets after compaction | Unchanged, with gaps |
+| Tombstone | `null` value |
+| Tombstone life | `delete.retention.ms` |
+| `retention.bytes` | Per partition |
+| Tiered storage | Not for compacted topics |
+
+**Memory line:** *Delete forgets by age, compact forgets by key.*
+
+---
+
+## 14. Quiz
+
+**Q1.** Retention is 1 hour but data from 3 hours ago is still there. Give one reason.
+
+<details>
+<summary>Answer</summary>
+
+It is in the active segment, or in a segment that also holds newer records.
+
+</details>
+
+**Q2.** After compaction, do offsets get renumbered?
+
+<details>
+<summary>Answer</summary>
+
+No.
+
+</details>
+
+**Q3.** How do you delete a key from a compacted topic?
+
+<details>
+<summary>Answer</summary>
+
+Send a record with that key and a `null` value.
+
+</details>
+
+**Q4.** Can a consumer of a compacted topic see two records with one key?
+
+<details>
+<summary>Answer</summary>
+
+Yes. Compaction is not immediate and the active segment is not compacted.
+
+</details>
+
+**Q5.** 10 GB per day, 5 days, RF 3: how much disk with 30% headroom?
+
+<details>
+<summary>Answer</summary>
+
+150 GB raw, about 215 GB provisioned.
+
+</details>
+
+---
+
+## 15. Interview questions
+
+<details>
+<summary>How does Kafka find a record by timestamp?</summary>
+
+It picks the segment using timestamps, uses the time index to get an offset, then the offset index to get the file position.
+
+</details>
+
+<details>
+<summary>When is compaction a bad choice?</summary>
+
+When every change matters, such as audit or financial history, or when records have no meaningful key.
+
+</details>
+
+<details>
+<summary>A broker disk is 95% full. What do you do first?</summary>
+
+Identify what is using the space and why, then get approval to reduce retention or add capacity and move partitions. Do not remove files by hand.
+
+</details>
+
+---
+
+## Lab exercise
+
+1. List a partition folder and match each file to section 2.
+2. Create a topic with short retention and watch segments disappear.
+3. Run the compaction demo.
+4. Send a tombstone from Python with `value=None` and observe the result.
+5. Calculate the disk needed for your own example.
+
+## Teacher notes
+
+- Delete is like throwing away old newspapers. Compaction is like a contacts list that keeps only the latest number.
+- Ask students to predict the compaction output before running it.
+
+## What comes next
+
+**Module 11: Kafka Connect Architecture and Administration.** This is where Debezium begins to run.

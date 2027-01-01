@@ -1,0 +1,448 @@
+---
+title: "Module 09: Offsets, Delivery Semantics and Message Ordering"
+course: "Kafka and Debezium Training"
+level: "Beginner to Expert"
+---
+
+# Module 09: Offsets, Delivery Semantics and Message Ordering
+
+Three questions decide whether a data pipeline can be trusted: **Where am I? Can data be lost or repeated? Will it arrive in the right order?**
+
+## How to use this guide
+
+| You are | Read this way |
+| --- | --- |
+| Teaching | Draw a timeline and place the crash at different points |
+| Learning | Run the examples and stop them in the middle |
+| Revising | Jump to the cheat sheet (section 12) and the quiz (section 13) |
+
+Suggested class time: about 5 hours (2.5 hours theory, 2.5 hours lab).
+
+## Learning objectives
+
+After this module you can:
+
+1. Explain the different offsets in a partition and a group.
+2. Choose at most once, at least once or exactly once.
+3. Write idempotent processing.
+4. Use Kafka transactions to consume, transform and produce.
+5. Explain where ordering holds and where it breaks.
+6. Replay data safely.
+
+---
+
+## 1. Offsets
+
+An offset is the position of a record in one partition.
+
+```text
+ 0    1    2    3    4    5    6    7    8    9   (next = 10)
+[x]--[x]--[x]--[x]--[x]--[x]--[x]--[x]--[x]--[x]
+ ^              ^              ^              ^
+ |              |              |              |
+log start    committed      current        log end
+ offset       offset       position         offset
+```
+
+| Offset | Meaning |
+| --- | --- |
+| Log start offset | Oldest record still kept |
+| Committed offset | Where the group resumes after a restart |
+| Position | Next record this consumer will fetch |
+| High watermark | Consumers can read below this |
+| Log end offset | Next offset to be written |
+
+- Committing offset 3 means "0, 1 and 2 are done, continue at 3".
+- Offsets can have **gaps**, after compaction or because of transaction markers. Do not assume they are consecutive.
+- Commits are stored per group, topic and partition in `__consumer_offsets`.
+- Offsets of a group that stays empty expire (broker setting `offsets.retention.minutes`, 7 days by default).
+
+### Finding offsets
+
+```bash
+export BS=kafka1:9092
+
+kafka-get-offsets.sh --bootstrap-server $BS --topic sales.order.created --time -2   # earliest
+kafka-get-offsets.sh --bootstrap-server $BS --topic sales.order.created --time -1   # latest
+```
+
+---
+
+## 2. Delivery semantics
+
+```text
+At most once:    read -> commit  -> process    (crash after commit: lost)
+At least once:   read -> process -> commit     (crash before commit: repeated)
+Exactly once:    result and offset are saved together, or not at all
+```
+
+### Both sides matter
+
+| Producer setting | Consumer behaviour | Overall |
+| --- | --- | --- |
+| `acks=0` | any | Can lose |
+| `acks=all`, idempotence | commit before processing | Can lose |
+| `acks=all`, idempotence | commit after processing | At least once |
+| Transactions | offsets inside the transaction, `read_committed` | Exactly once within Kafka |
+
+> "Exactly once" does not mean a record is physically sent once. It means the **effect** happens once.
+
+---
+
+## 3. Why duplicates happen
+
+| Cause | Example |
+| --- | --- |
+| Producer retry without idempotence | Reply lost, record written twice |
+| Application resends after restart | Same order published again |
+| Consumer crashes before commit | Batch read again |
+| Rebalance before commit | New owner reprocesses |
+| Offset reset or replay | Deliberate re-reading |
+| Source connector restart | Debezium repeats changes after the last saved position |
+
+Design every consumer to expect them.
+
+---
+
+## 4. Idempotent processing
+
+### Technique 1: unique event ID
+
+Record the ID in the same database transaction as the change.
+
+### Technique 2: upsert by key
+
+Writing "order ORD-1 is PAID" twice gives the same result.
+
+### Technique 3: version check
+
+Apply a change only if it is newer than what you have.
+
+### Runnable example
+
+Save as `idempotent.py`. It uses only the Python standard library.
+
+```python
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE processed (event_id TEXT PRIMARY KEY)")
+db.execute("CREATE TABLE stock (item TEXT PRIMARY KEY, qty INTEGER)")
+db.execute("INSERT INTO stock VALUES ('medicine-A', 100)")
+
+
+def apply(event_id, item, sold):
+    with db:  # one transaction
+        cur = db.execute("INSERT OR IGNORE INTO processed VALUES (?)", (event_id,))
+        if cur.rowcount == 0:
+            print("duplicate skipped:", event_id)
+            return
+        db.execute("UPDATE stock SET qty = qty - ? WHERE item = ?", (sold, item))
+
+
+for event in [("e1", 5), ("e2", 3), ("e1", 5)]:
+    apply(event[0], "medicine-A", event[1])
+
+print("stock:", db.execute("SELECT qty FROM stock").fetchone()[0])
+```
+
+Output:
+
+```text
+duplicate skipped: e1
+stock: 92
+```
+
+### Keeping offsets in your own database
+
+Save the result **and** the offset in one database transaction. On partition assignment, read the stored offset and `seek` to it. Then the database, not Kafka, decides where to resume.
+
+---
+
+## 5. Exactly once inside Kafka
+
+Use it for: read from a topic, transform, write to a topic.
+
+```text
+begin transaction
+    write output records
+    add consumed offsets
+commit transaction      (all visible together, or none)
+```
+
+Save as `eos.py`:
+
+```python
+from confluent_kafka import Consumer, Producer
+
+BS = "kafka1:9092"
+
+consumer = Consumer({
+    "bootstrap.servers": BS,
+    "group.id": "order-enricher",
+    "enable.auto.commit": False,
+    "isolation.level": "read_committed",
+    "auto.offset.reset": "earliest",
+})
+producer = Producer({"bootstrap.servers": BS, "transactional.id": "order-enricher-1"})
+
+producer.init_transactions()
+consumer.subscribe(["sales.order.created"])
+
+idle = 0
+try:
+    while idle < 10:
+        msg = consumer.poll(1.0)
+        if msg is None:
+            idle += 1
+            continue
+        if msg.error():
+            raise RuntimeError(msg.error())
+        idle = 0
+        producer.begin_transaction()
+        try:
+            producer.produce("sales.order.enriched", key=msg.key(),
+                             value=msg.value().upper())
+            producer.send_offsets_to_transaction(
+                consumer.position(consumer.assignment()),
+                consumer.consumer_group_metadata(),
+            )
+            producer.commit_transaction()
+        except Exception:
+            producer.abort_transaction()
+            raise      # restart the process, it resumes from the last commit
+finally:
+    consumer.close()
+```
+
+For clarity it uses one transaction per record. Real applications group many records per transaction.
+
+### Limits
+
+- It covers Kafka topics and offsets, **not** your database, email or payment gateway.
+- Downstream consumers must use `read_committed`.
+- Kafka Streams offers this through `processing.guarantee=exactly_once_v2`.
+- An open transaction holds back `read_committed` consumers until it commits, aborts or times out.
+
+---
+
+## 6. Ordering
+
+### The rule
+
+Kafka keeps the order of records **within one partition**. There is no order across partitions.
+
+```text
+Partition 0:  A1  A2  A3        A is always in order
+Partition 1:  B1  B2            B is always in order
+A2 versus B1: no promise
+```
+
+### Need order for an entity?
+
+Use the entity ID as the key.
+
+### Need order for everything?
+
+Use one partition. This limits throughput to one consumer. Ask whether the business really needs it.
+
+### Where order can break
+
+| Where | Problem | Protection |
+| --- | --- | --- |
+| Producer retries | A later batch lands first | Idempotence on |
+| Several producers for one key | No single source of order | One writer per entity, or versions |
+| Adding partitions | Key moves to a new partition | Plan partition count |
+| Parallel threads in a consumer | Later record finishes first | One worker per key |
+| Retry topic | Failed record processed after newer ones | Hold that key, or use versions |
+| Repartitioning to another topic | Order mixes between sources | Keep the same key |
+| Replay | Old values written again | Version check |
+
+### Version check
+
+```sql
+UPDATE orders
+SET status = 'PAID', version = 7
+WHERE order_id = 'ORD-1'
+  AND version < 7;
+```
+
+If a newer version is already stored, no row changes.
+
+Timestamps are a weak substitute, because machine clocks differ.
+
+---
+
+## 7. Parallel processing and commits
+
+```text
+Offsets handed to workers:  10   11   12   13
+Finished:                   yes  no   yes  yes
+Safe commit:                11   (only 10 is complete without a gap)
+```
+
+Committing 14 here would lose record 11 if the program crashed. Commit only up to the first unfinished record.
+
+To keep per-key order, send all records with the same key to the same worker.
+
+---
+
+## 8. Rebalance and offsets
+
+Before a partition is taken away, finish or stop its work and commit. In the revoke callback, commit what is **complete**, not what is merely fetched.
+
+---
+
+## 9. Replay
+
+```text
+Stop group -> preview reset -> reset -> start -> watch lag
+```
+
+```bash
+kafka-consumer-groups.sh --bootstrap-server $BS --group billing \
+  --topic sales.order.created --reset-offsets \
+  --to-datetime 2027-01-01T00:00:00.000 --dry-run
+```
+
+Checklist before replay:
+
+- [ ] Data is still within retention
+- [ ] Processing is idempotent
+- [ ] Emails, SMS and payments are disabled or protected
+- [ ] Downstream teams are informed
+
+---
+
+## 10. What this means for Debezium
+
+- Debezium records its position in the database log, and Kafka Connect stores it as a **source offset**. This is different from a consumer offset.
+- After a failure it may send some changes again, so plan for at least once.
+- Change events for one row share the primary key, so they stay in order in one partition.
+- Order across tables or rows is not guaranteed across partitions.
+- Details are in Modules 16, 20 and 25.
+
+---
+
+## 11. Troubleshooting
+
+| Symptom | Likely cause | Action |
+| --- | --- | --- |
+| Duplicates after every deployment | Commit not done at shutdown | Close cleanly |
+| Missing records | Commit before processing | Commit after |
+| Old status overwrites new | Out-of-order or replay | Key and version check |
+| `read_committed` consumer stalls | Long open transaction | Check the producer |
+| Lag of 1 that never clears | Possible with transaction markers | Verify the consumer position |
+| Group restarts from the beginning | Offsets expired or new group ID | Check retention and configuration |
+| Offset out of range | Records deleted before they were read | Increase retention, fix lag |
+
+---
+
+## 12. Revision cheat sheet
+
+| Topic | Remember this |
+| --- | --- |
+| Committed offset | Next record to read |
+| At most once | Commit first |
+| At least once | Process first |
+| Exactly once | Transaction, within Kafka |
+| Outside systems | Idempotency |
+| Ordering | Per partition |
+| Same entity | Same key |
+| Parallel work | Commit up to the first gap |
+| Replay | Dry run, idempotent |
+
+**Memory line:** *Process then commit, expect repeats, key for order.*
+
+---
+
+## 13. Quiz
+
+**Q1.** The committed offset is 25. Which record is read next?
+
+<details>
+<summary>Answer</summary>
+
+Offset 25, or the next existing offset after it.
+
+</details>
+
+**Q2.** Offsets 5, 6 and 8 are complete, 7 is not. What do you commit?
+
+<details>
+<summary>Answer</summary>
+
+7
+
+</details>
+
+**Q3.** Does a Kafka transaction stop a payment gateway from charging twice?
+
+<details>
+<summary>Answer</summary>
+
+No. Use an idempotency key with the gateway.
+
+</details>
+
+**Q4.** How do you guarantee that all events of one customer stay in order?
+
+<details>
+<summary>Answer</summary>
+
+Use the customer ID as the key, keep idempotence on, do not change the partition count, and process one key in sequence.
+
+</details>
+
+**Q5.** Which semantics do you get if you commit before processing?
+
+<details>
+<summary>Answer</summary>
+
+At most once.
+
+</details>
+
+---
+
+## 14. Interview questions
+
+<details>
+<summary>Explain exactly once in Kafka and its limits.</summary>
+
+Idempotent producers plus transactions that include consumer offsets, read with `read_committed`. It applies to Kafka-to-Kafka processing. External effects need idempotency.
+
+</details>
+
+<details>
+<summary>How would you design an exactly-once effect into a database?</summary>
+
+Write the change and the event ID, or the offset, in one database transaction, and skip what is already applied.
+
+</details>
+
+<details>
+<summary>Why can increasing partitions break ordering?</summary>
+
+The same key can map to another partition, so new records may be processed before older ones still waiting in the old partition.
+
+</details>
+
+---
+
+## Lab exercise
+
+1. Run `idempotent.py`, remove the duplicate check and compare the result.
+2. Create `sales.order.enriched` and run `eos.py`.
+3. Read the output with `--isolation-level read_committed`.
+4. Kill a consumer before it commits and count the repeated records.
+5. Add partitions to a test topic and see where one key goes before and after.
+
+## Teacher notes
+
+- A bank passbook explains it well: the last printed line is the committed offset.
+- Have students act out "commit first" and "process first" with paper slips and a sudden fire alarm.
+
+## What comes next
+
+**Module 10: Kafka Storage, Retention and Log Compaction.**

@@ -1,0 +1,505 @@
+---
+title: "Module 05: Brokers, Clusters and KRaft Controller Management"
+course: "Kafka and Debezium Training"
+level: "Beginner to Expert"
+---
+
+# Module 05: Brokers, Clusters and KRaft Controller Management
+
+Module 04 explained how a cluster works. This module is about **operating** it: checking health, restarting safely, adding and removing nodes, moving partitions, managing controllers and upgrading.
+
+## How to use this guide
+
+| You are | Read this way |
+| --- | --- |
+| Teaching | Run each procedure as a drill, with students calling out the checks |
+| Learning | Do the health check before and after every change |
+| Revising | Jump to the cheat sheet (section 12) and the quiz (section 13) |
+
+Suggested class time: about 6 hours (2 hours theory, 4 hours lab).
+
+## Learning objectives
+
+After this module you can:
+
+1. Check the health of brokers and the controller quorum.
+2. Restart a cluster without interrupting clients.
+3. Add a broker and move partitions onto it.
+4. Decommission a broker safely.
+5. Add, remove and replace a KRaft controller.
+6. Balance leaders and use rack awareness.
+7. Plan a rolling upgrade.
+
+---
+
+## 1. Brokers and controllers
+
+| Point | Broker | Controller |
+| --- | --- | --- |
+| Stores | Topic data | Cluster metadata |
+| Serves | Producers and consumers | Brokers and admin requests |
+| Typical count | As many as load needs | 3 or 5 |
+| Scale when | Throughput or storage grows | Rarely |
+| Setting | `process.roles=broker` | `process.roles=controller` |
+
+### Controller majority
+
+| Controllers | Majority | Failures tolerated |
+| --- | --- | --- |
+| 1 | 1 | 0 |
+| 3 | 2 | 1 |
+| 5 | 3 | 2 |
+
+### Lab used in this module
+
+The three combined nodes `kafka1` to `kafka3` from Module 03, plus a new broker-only node `kafka4`.
+
+Admin commands below assume:
+
+```bash
+export BS=kafka1:9092
+```
+
+---
+
+## 2. Health check
+
+Run this **before and after** every change.
+
+```bash
+# Cluster ID
+kafka-cluster.sh cluster-id --bootstrap-server $BS
+
+# Brokers that answer
+kafka-broker-api-versions.sh --bootstrap-server $BS | grep 'id:'
+
+# Controller quorum
+kafka-metadata-quorum.sh --bootstrap-server $BS describe --status
+kafka-metadata-quorum.sh --bootstrap-server $BS describe --replication
+
+# Partition health
+kafka-topics.sh --bootstrap-server $BS --describe --under-replicated-partitions
+kafka-topics.sh --bootstrap-server $BS --describe --under-min-isr-partitions
+kafka-topics.sh --bootstrap-server $BS --describe --unavailable-partitions
+```
+
+A healthy cluster shows **no output** for the last three commands.
+
+| Check | Bad sign | Meaning |
+| --- | --- | --- |
+| Under-replicated | Any row | A replica is behind or down |
+| Under min ISR | Any row | `acks=all` writes are failing |
+| Unavailable | Any row | No leader, reads and writes stop |
+| Quorum follower lag | Keeps growing | A controller or broker is not catching up |
+
+---
+
+## 3. Safe restart
+
+### Controlled shutdown
+
+When you stop a broker normally, it hands leadership to other replicas first. This works only if other replicas exist. It is enabled by default (`controlled.shutdown.enable=true`).
+
+```bash
+sudo systemctl stop kafka      # good
+# kill -9 is not a normal stop
+```
+
+### Rolling restart
+
+```text
+For each node, one at a time:
+   1. Health check is clean
+   2. Restart the node
+   3. Wait until under-replicated partitions are gone
+   4. Go to the next node
+```
+
+Restart the **active controller last**. `describe --status` shows it as `LeaderId`.
+
+---
+
+## 4. Add a broker
+
+```text
+Before:  B1  B2  B3            After adding:  B1  B2  B3  B4 (empty)
+                               After reassignment: data spread over all four
+```
+
+### Prepare kafka4
+
+Follow Module 02 and Module 03 sections 2 and 3. Add `kafka4` to name resolution on every node and open the firewall.
+
+`/etc/kafka/server.properties` on `kafka4`:
+
+```text
+process.roles=broker
+node.id=4
+controller.quorum.bootstrap.servers=kafka1:9093,kafka2:9093,kafka3:9093
+
+listeners=PLAINTEXT://:9092
+advertised.listeners=PLAINTEXT://kafka4:9092
+controller.listener.names=CONTROLLER
+inter.broker.listener.name=PLAINTEXT
+listener.security.protocol.map=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+
+log.dirs=/var/lib/kafka/data
+default.replication.factor=3
+min.insync.replicas=2
+auto.create.topics.enable=false
+```
+
+### Format and start
+
+Use the **existing** cluster ID. Do not generate a new one.
+
+```bash
+CLUSTER_ID=paste-the-existing-cluster-id
+
+sudo -u kafka env LOG_DIR=/var/log/kafka /opt/kafka/bin/kafka-storage.sh format \
+  --cluster-id "$CLUSTER_ID" \
+  --config /etc/kafka/server.properties \
+  --no-initial-controllers
+
+sudo systemctl enable --now kafka
+```
+
+> A new broker receives **no existing partitions** automatically. You must move them.
+
+---
+
+## 5. Move partitions
+
+### Step 1: list the topics to move
+
+```bash
+cat > topics.json <<'JSON'
+{"version": 1, "topics": [{"topic": "orders"}]}
+JSON
+```
+
+### Step 2: generate a plan
+
+```bash
+kafka-reassign-partitions.sh --bootstrap-server $BS \
+  --topics-to-move-json-file topics.json \
+  --broker-list "1,2,3,4" --generate
+```
+
+The output has two JSON blocks:
+
+- **Current** assignment: save it as `rollback.json`.
+- **Proposed** assignment: save it as `plan.json`.
+
+### Step 3: execute with a throttle
+
+```bash
+kafka-reassign-partitions.sh --bootstrap-server $BS \
+  --reassignment-json-file plan.json \
+  --throttle 20000000 --execute
+```
+
+The throttle is in bytes per second. It protects client traffic. If it is lower than the incoming write rate, the move may never finish.
+
+### Step 4: verify
+
+```bash
+kafka-reassign-partitions.sh --bootstrap-server $BS \
+  --reassignment-json-file plan.json --verify
+```
+
+> Always run `--verify` until it reports completion. It also **removes the throttle**. A forgotten throttle slows normal replication.
+
+### Change the replication factor
+
+The same tool does it. List the wanted replicas in the JSON:
+
+```text
+{"version":1,"partitions":[
+  {"topic":"orders","partition":0,"replicas":[1,2,3]}
+]}
+```
+
+---
+
+## 6. Decommission a broker
+
+Goal: remove `kafka4` without losing data.
+
+```text
+Cordon --> Move replicas away --> Stop --> Unregister
+```
+
+### 1. Cordon
+
+Cordoning stops **new** partitions from being placed on the broker. It keeps serving what it has.
+
+```bash
+kafka-configs.sh --bootstrap-server $BS --alter \
+  --entity-type brokers --entity-name 4 \
+  --add-config 'cordoned.log.dirs=*'
+```
+
+### 2. Move every replica
+
+List **all** topics that have replicas on broker 4, including internal ones:
+
+```bash
+kafka-topics.sh --bootstrap-server $BS --describe | grep -E 'Replicas: ([0-9]+,)*4(,|[[:space:]]|$)'
+```
+
+Put those topics in `topics.json`, generate a plan with `--broker-list "1,2,3"`, then execute and verify as in section 5.
+
+### 3. Stop and unregister
+
+Run the `grep` again. It should show nothing.
+
+```bash
+# on kafka4
+sudo systemctl disable --now kafka
+
+# from an admin machine
+kafka-cluster.sh unregister --bootstrap-server $BS --id 4
+```
+
+> Do not reuse the old data on another node. A replacement starts with a freshly formatted directory.
+
+---
+
+## 7. Balance leaders
+
+Each partition lists a **preferred leader**: the first replica. After restarts, leadership can be uneven.
+
+Kafka rebalances automatically by default (`auto.leader.rebalance.enable=true`). To do it now:
+
+```bash
+kafka-leader-election.sh --bootstrap-server $BS \
+  --election-type preferred --all-topic-partitions
+```
+
+Balanced leaders do not always mean balanced load. Busy topics and large partitions matter too. Tools such as Cruise Control can automate balancing.
+
+---
+
+## 8. Rack awareness
+
+```text
+broker.rack=rack-a     (kafka1)
+broker.rack=rack-b     (kafka2)
+broker.rack=rack-c     (kafka3)
+```
+
+Add the setting to each broker and restart one at a time. Kafka then spreads replicas of **new** partitions across racks or availability zones. Existing partitions need reassignment.
+
+---
+
+## 9. Manage KRaft controllers
+
+These procedures need a **dynamic** quorum, which you get when a new cluster is formatted as in Module 03.
+
+```bash
+kafka-features.sh --bootstrap-controller kafka1:9093 describe
+```
+
+`kraft.version` must be 1 or higher.
+
+### Add a controller
+
+1. Configure the new node with the `controller` role.
+2. Format it with the existing cluster ID and `--no-initial-controllers`.
+3. Start it. Watch it catch up with `describe --replication`. It appears as an observer.
+4. On the new node, add it:
+
+```bash
+sudo -u kafka env LOG_DIR=/var/log/kafka /opt/kafka/bin/kafka-metadata-quorum.sh \
+  --command-config /etc/kafka/server.properties \
+  --bootstrap-server kafka1:9092 add-controller
+```
+
+The configuration file must be the **new node's** file, so the tool knows which controller to add.
+
+### Remove a controller
+
+Remove it from the quorum **before** you shut it down.
+
+```bash
+# Find the node ID and directory ID
+kafka-metadata-quorum.sh --bootstrap-server $BS describe --replication
+
+kafka-metadata-quorum.sh --bootstrap-server $BS remove-controller \
+  --controller-id 3 --controller-directory-id PASTE_DIRECTORY_ID
+```
+
+### Replace a controller with a dead disk
+
+Example: `kafka3` lost its data disk.
+
+```text
+1. Check that kafka1 and kafka2 are healthy (majority present)
+2. Remove controller 3 using its OLD directory ID
+3. Replace and mount the disk, fix ownership
+4. Format kafka3 with the existing cluster ID and --no-initial-controllers
+5. Start kafka3 and wait until it catches up
+6. Run add-controller on kafka3
+7. Wait until no partitions are under-replicated
+```
+
+> Change **one controller at a time**. Losing the majority stops all metadata changes.
+
+---
+
+## 10. Rolling upgrade
+
+Read the official upgrade notes for your exact versions first.
+
+```text
+1. Back up configuration, and test the upgrade in a non-production cluster
+2. Health check is clean
+3. One node at a time:
+      stop, install new binaries, start, wait for full replication
+4. Verify applications for a suitable period
+5. Finalise the new feature level
+```
+
+```bash
+# After all nodes run the new binaries and you are satisfied
+kafka-features.sh --bootstrap-server $BS upgrade --release-version 4.4
+
+kafka-features.sh --bootstrap-server $BS describe
+```
+
+Finalising can limit or prevent a downgrade, so it is a separate, deliberate step. Upgrade controllers before brokers when they are on separate nodes.
+
+Keep the old program directory until the upgrade is proven. Configuration in `/etc/kafka` and data in `/var/lib/kafka` stay where they are.
+
+---
+
+## 11. Troubleshooting
+
+| Symptom | Likely cause | Action |
+| --- | --- | --- |
+| New broker does not appear | Wrong cluster ID, names or port 9093 | Check its log and `meta.properties` |
+| New broker stays empty | No reassignment done | Section 5 |
+| Reassignment never finishes | Throttle too low, broker down | Raise the throttle, check health |
+| Replication slow after a move | Throttle left in place | Run `--verify` |
+| `add-controller` fails | Wrong config file, or node not caught up | Check `describe --replication` |
+| Topic creation fails on replication factor | Too few eligible brokers | Check for stopped or cordoned brokers |
+| Duplicate broker ID error | Two nodes share `node.id` | Give each node a unique ID |
+| No controller leader | Majority lost | Restore the controllers, do not reformat |
+
+---
+
+## 12. Revision cheat sheet
+
+| Task | Tool |
+| --- | --- |
+| Cluster ID, unregister | `kafka-cluster.sh` |
+| Live brokers | `kafka-broker-api-versions.sh` |
+| Quorum, add or remove controller | `kafka-metadata-quorum.sh` |
+| Move replicas | `kafka-reassign-partitions.sh` |
+| Leader balance | `kafka-leader-election.sh` |
+| Cordon, dynamic settings | `kafka-configs.sh` |
+| Feature levels | `kafka-features.sh` |
+
+| Procedure | Order |
+| --- | --- |
+| Add broker | Format, start, reassign, verify |
+| Remove broker | Cordon, reassign, stop, unregister |
+| Replace controller | Remove, format, start, add |
+| Upgrade | Rolling binaries, verify, finalise |
+
+**Memory line:** *Check, change one node, wait, check again.*
+
+---
+
+## 13. Quiz
+
+**Q1.** You add a fourth broker. Does existing data move to it?
+
+<details>
+<summary>Answer</summary>
+
+No. You must reassign partitions.
+
+</details>
+
+**Q2.** Why run `--verify` after a reassignment?
+
+<details>
+<summary>Answer</summary>
+
+To confirm completion and remove the replication throttle.
+
+</details>
+
+**Q3.** In a 3-controller quorum, two controllers are down. What still works?
+
+<details>
+<summary>Answer</summary>
+
+Metadata changes do not work: no topic creation and no new leader elections. Some existing traffic may continue for a while, but do not rely on it.
+
+</details>
+
+**Q4.** What does cordoning do?
+
+<details>
+<summary>Answer</summary>
+
+It blocks new partition placement. Existing replicas remain until you move them.
+
+</details>
+
+**Q5.** Which cluster ID do you use when formatting a new node?
+
+<details>
+<summary>Answer</summary>
+
+The ID of the existing cluster.
+
+</details>
+
+---
+
+## 14. Interview questions
+
+<details>
+<summary>How do you restart a cluster with no downtime?</summary>
+
+One node at a time, with controlled shutdown, replication factor above `min.insync.replicas`, and a health check between nodes.
+
+</details>
+
+<details>
+<summary>What is the difference between leader election and reassignment?</summary>
+
+Election changes which existing replica leads. Reassignment changes which brokers hold replicas, and copies data.
+
+</details>
+
+<details>
+<summary>A broker's disk is full. What do you do?</summary>
+
+Find the large topics, reduce retention where the business allows, add storage or brokers and reassign. Never delete segment files by hand.
+
+</details>
+
+---
+
+## Lab exercise
+
+1. Record a clean health check.
+2. Start a producer, then do a rolling restart. Watch for errors.
+3. Add `kafka4` and reassign `orders` with a throttle.
+4. Cordon and decommission `kafka4`.
+5. On a lab snapshot, delete the `kafka3` data and replace the controller.
+
+## Teacher notes
+
+- Make students write the rollback step before they run any change.
+- A good drill: one student runs commands, another reads the checklist aloud.
+- Take VM snapshots before step 5 of the lab.
+
+## What comes next
+
+**Module 06: Topics, Partitions and Replication.** You will design topics: how many partitions, which settings and what trade-offs.

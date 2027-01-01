@@ -14,7 +14,7 @@ function HomepageHeader() {
           <div className={styles.profileImage}>
             <img
               src={useBaseUrl('/img/murali-profile.jpg')}
-              alt="Murali Krishna K"
+              alt="Murali Krishna K - Senior Database Administrator"
             />
           </div>
 
@@ -22,22 +22,26 @@ function HomepageHeader() {
             <h1>Murali Krishna K</h1>
 
             <h2>
-              Database Administrator (DBA) | PostgreSQL | MySQL | ClickHouse
+              Senior Database Administrator (DBA) |
+              PostgreSQL | MySQL | SQL Server
             </h2>
 
             <p>
-              Database Administrator (DBA) with 8 years of database
-              administration experience and 20+ years of overall IT experience.
-              Specialising in PostgreSQL, MySQL and ClickHouse, with expertise
-              in database architecture, performance tuning, replication,
-              high availability, backup and recovery.
+              Senior Database Administrator and Database Engineer
+              specialising in PostgreSQL, MySQL and Microsoft SQL Server,
+              with expertise in enterprise database architecture,
+              production operations, performance optimisation,
+              high availability, replication, backup, disaster recovery
+              and database reliability.
             </p>
 
             <p>
-              Additional experience in Linux system administration,
-              DevOps, infrastructure automation, monitoring and
-              enterprise technology operations.
+              Experienced in Apache Kafka, Debezium CDC, AWS,
+              Microsoft Azure, Linux infrastructure and database
+              observability, supporting reliable, secure and scalable
+              enterprise database environments.
             </p>
+
           </div>
 
         </div>
@@ -49,8 +53,8 @@ function HomepageHeader() {
 export default function Home() {
   return (
     <Layout
-      title="Home"
-      description="Murali Krishna K - Database Engineer specialising in PostgreSQL, MySQL and ClickHouse, with 20+ years of IT experience."
+      title="Senior Database Administrator (DBA)"
+      description="Murali Krishna K - Senior Database Administrator and Database Engineer specialising in PostgreSQL, MySQL, MariaDB and Microsoft SQL Server, with expertise in performance engineering, high availability, replication, backup, disaster recovery, Kafka, Debezium CDC and cloud infrastructure. 20+ years of IT experience."
     >
       <HomepageHeader />
 

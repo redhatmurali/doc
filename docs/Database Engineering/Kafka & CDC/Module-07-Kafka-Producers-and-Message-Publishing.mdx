@@ -1,0 +1,447 @@
+---
+title: "Module 07: Kafka Producers and Message Publishing"
+course: "Kafka and Debezium Training"
+level: "Beginner to Expert"
+---
+
+# Module 07: Kafka Producers and Message Publishing
+
+A producer is any application that writes records to Kafka. Debezium is one too, through Kafka Connect. How you configure the producer decides whether data is safe, fast, ordered or lost.
+
+## How to use this guide
+
+| You are | Read this way |
+| --- | --- |
+| Teaching | Show the send flow first, then change one setting at a time |
+| Learning | Run the Python examples and stop a broker while they run |
+| Revising | Jump to the cheat sheet (section 13) and the quiz (section 14) |
+
+Suggested class time: about 5 hours (2 hours theory, 3 hours lab).
+
+## Learning objectives
+
+After this module you can:
+
+1. Explain what happens between `send` and the acknowledgement.
+2. Write a producer that handles success and failure.
+3. Configure durability, ordering and retries.
+4. Tune batching and compression.
+5. Use keys, headers and partitioning correctly.
+6. Use idempotence and transactions.
+
+---
+
+## 1. The send flow
+
+```text
+Application
+   | send(record)
+   v
+Serializer  -->  Partitioner  -->  Buffer (one batch per partition)
+                                          |
+                                          v
+                                   Sender thread
+                                          |
+                                          v
+                              Leader broker --> followers
+                                          |
+                              acknowledgement or error
+                                          |
+                                          v
+                                   Your callback
+```
+
+> `send` is **asynchronous**. Returning from `send` does not mean Kafka has the record.
+
+---
+
+## 2. Console producer
+
+```bash
+export BS=kafka1:9092
+
+kafka-console-producer.sh --bootstrap-server $BS --topic sales.order.created \
+  --reader-property parse.key=true \
+  --reader-property key.separator=: \
+  --command-property acks=all \
+  --command-property compression.type=lz4
+```
+
+Create the topic first (Module 06).
+
+---
+
+## 3. Python producer
+
+```bash
+python3 -m venv venv && . venv/bin/activate
+pip install confluent-kafka
+```
+
+Save as `producer.py`:
+
+```python
+import json
+from confluent_kafka import Producer
+
+producer = Producer({
+    "bootstrap.servers": "kafka1:9092",
+    "acks": "all",
+    "enable.idempotence": True,
+    "compression.type": "lz4",
+    "linger.ms": 20,
+    "partitioner": "murmur2_random",   # same key placement as the Java client
+})
+
+errors = []
+
+
+def on_delivery(err, msg):
+    if err is not None:
+        errors.append(err)
+        print("FAILED:", err)
+    else:
+        print(f"OK key={msg.key().decode()} partition={msg.partition()} offset={msg.offset()}")
+
+
+for number in range(1, 6):
+    order = {"orderId": f"ORD-{number}", "amount": 100 * number}
+    producer.produce(
+        "sales.order.created",
+        key=order["orderId"],
+        value=json.dumps(order),
+        headers=[("source", b"training")],
+        on_delivery=on_delivery,
+    )
+    producer.poll(0)          # lets callbacks run
+
+remaining = producer.flush(30)
+print("not delivered:", remaining, "failed:", len(errors))
+```
+
+| Line | Why |
+| --- | --- |
+| `on_delivery` | The only way to know the result |
+| `poll(0)` | Runs waiting callbacks |
+| `flush` | Waits for queued records before the program exits |
+
+> This client is based on librdkafka. Several of its defaults differ from the Java client, including the partitioner and idempotence, so set them explicitly.
+
+---
+
+## 4. Java producer
+
+Needs the `org.apache.kafka:kafka-clients` library.
+
+```java
+import java.util.Properties;
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.serialization.StringSerializer;
+
+public class OrderProducer {
+    public static void main(String[] args) {
+        Properties props = new Properties();
+        props.put("bootstrap.servers", "kafka1:9092");
+        props.put("key.serializer", StringSerializer.class.getName());
+        props.put("value.serializer", StringSerializer.class.getName());
+        props.put("acks", "all");
+        props.put("enable.idempotence", "true");
+        props.put("compression.type", "lz4");
+
+        try (KafkaProducer<String, String> producer = new KafkaProducer<>(props)) {
+            ProducerRecord<String, String> record = new ProducerRecord<>(
+                "sales.order.created", "ORD-1", "{\"amount\":100}");
+
+            producer.send(record, (meta, error) -> {
+                if (error != null) {
+                    System.err.println("Failed: " + error.getMessage());
+                } else {
+                    System.out.println(meta.partition() + " @ " + meta.offset());
+                }
+            });
+        }
+    }
+}
+```
+
+Closing the producer sends what is still buffered.
+
+### Three ways to send
+
+| Style | How | Trade-off |
+| --- | --- | --- |
+| Fire and forget | `send`, ignore the result | Fast, losses go unnoticed |
+| Synchronous | `send(...).get()` | Simple, slow |
+| Asynchronous with callback | `send(record, callback)` | Recommended |
+
+---
+
+## 5. Keys, partitions and headers
+
+- Same key, same partition (while the partition count and partitioner stay the same).
+- Without a key, records are spread in batches.
+- Headers carry metadata such as trace ID or event type, without changing the value.
+
+---
+
+## 6. Durability and ordering
+
+Java client defaults:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `acks` | `all` | Wait for in-sync replicas |
+| `enable.idempotence` | `true` | Retries do not create duplicates |
+| `retries` | Very large | Bounded in practice by the delivery timeout |
+| `max.in.flight.requests.per.connection` | 5 | Unacknowledged requests per broker |
+| `delivery.timeout.ms` | 120000 | Total time allowed for a record |
+| `request.timeout.ms` | 30000 | Time allowed for one request |
+
+With idempotence on, order is preserved with up to 5 requests in flight.
+
+Also set `min.insync.replicas=2` on the topic. `acks=all` alone is not enough.
+
+### Errors
+
+| Type | Examples | What to do |
+| --- | --- | --- |
+| Retriable | Leader changing, not enough replicas, network timeout | The client retries |
+| Not retriable | Record too large, not authorised, serialization error | Fix the cause, log or store the record |
+
+After `delivery.timeout.ms` the callback receives an error. Your application must decide what happens then.
+
+---
+
+## 7. Batching and compression
+
+| Setting | Java default | Effect |
+| --- | --- | --- |
+| `batch.size` | 16384 bytes | Maximum batch size per partition |
+| `linger.ms` | 5 | Time to wait for more records |
+| `compression.type` | `none` | Smaller network and disk use |
+| `buffer.memory` | 32 MB | Total memory for waiting records |
+| `max.block.ms` | 60000 | How long `send` may block when the buffer is full |
+
+| Goal | Direction |
+| --- | --- |
+| Low latency | Small `linger.ms` |
+| High throughput | Larger `batch.size` and `linger.ms`, with compression |
+
+| Codec | Character |
+| --- | --- |
+| `lz4`, `snappy` | Fast, moderate compression |
+| `zstd` | Good compression at reasonable cost |
+| `gzip` | Strong compression, more CPU |
+
+Test with your own data. Compressed or encrypted data does not shrink much.
+
+---
+
+## 8. Backpressure
+
+If the broker is slower than the application, the buffer fills.
+
+- Java: `send` blocks up to `max.block.ms`, then fails.
+- Python: `produce` raises `BufferError` when its queue is full.
+
+```python
+def send_with_backpressure(producer, topic, **kwargs):
+    while True:
+        try:
+            producer.produce(topic, **kwargs)
+            return
+        except BufferError:
+            producer.poll(0.5)      # wait for deliveries to free space
+```
+
+In a real service, limit how long you wait.
+
+---
+
+## 9. Idempotence and transactions
+
+| Feature | Protects against | Does not protect against |
+| --- | --- | --- |
+| Idempotence | Duplicates from producer retries | Your code sending twice, restarts |
+| Transactions | Partial writes across partitions and topics | External databases and emails |
+
+```python
+from confluent_kafka import Producer
+
+producer = Producer({
+    "bootstrap.servers": "kafka1:9092",
+    "transactional.id": "order-service-1",
+})
+
+producer.init_transactions()
+producer.begin_transaction()
+try:
+    producer.produce("sales.order.created", key="ORD-9", value="created")
+    producer.produce("audit.user.actions", key="user-1", value="placed ORD-9")
+    producer.commit_transaction()
+    print("committed")
+except Exception:
+    producer.abort_transaction()
+    raise
+```
+
+- `transactional.id` must be stable for one producer instance and different between instances.
+- Consumers need `isolation.level=read_committed` to hide aborted records. The Java consumer default is `read_uncommitted`.
+- A production program also checks whether an error requires abort or a restart.
+
+---
+
+## 10. Publishing safely from a service
+
+Saving to a database and producing to Kafka are two separate writes (Module 01). For business events that must not be lost, write to an **outbox** table and let Debezium publish them (Module 21).
+
+### Good habits
+
+- Create **one producer per application** and reuse it.
+- Always handle the delivery result.
+- Flush or close on shutdown.
+- Put an event ID in every message.
+- Agree on a schema (Module 20).
+- Never log passwords or personal data from payloads.
+
+---
+
+## 11. Monitoring
+
+| Metric | Watch for |
+| --- | --- |
+| `record-send-rate` | Throughput |
+| `record-error-rate` | Any sustained errors |
+| `record-retry-rate` | Broker or network trouble |
+| `request-latency-avg` | Slow brokers |
+| `batch-size-avg` | Whether batching works |
+| `compression-rate-avg` | Compressed size as a share of original |
+| `buffer-available-bytes` | Near zero means backpressure |
+
+Java exposes these through JMX. Module 24 covers monitoring.
+
+---
+
+## 12. Troubleshooting
+
+| Symptom | Likely cause | Action |
+| --- | --- | --- |
+| Program exits, messages missing | No flush or close | Add it |
+| Timeout while sending | Wrong advertised listener or firewall | Module 03 section 8 |
+| `NotEnoughReplicas` | ISR below minimum | Restore brokers |
+| `RecordTooLarge` | Size limit | Reduce size or raise limits consistently |
+| Same key in different partitions | Different partitioners or changed partition count | Align settings |
+| Producer fenced | Another instance uses the same `transactional.id` | Give each instance its own |
+| Low throughput | Synchronous sends, tiny batches | Use callbacks, tune batching |
+
+---
+
+## 13. Revision cheat sheet
+
+| Topic | Remember this |
+| --- | --- |
+| `send` | Asynchronous |
+| Result | Check the callback |
+| Safe | `acks=all`, idempotence, min ISR 2 |
+| Order | Same key, same partition |
+| Throughput | Batch, linger, compress |
+| Shutdown | Flush or close |
+| Transactions | `transactional.id`, `read_committed` |
+| Dual write | Outbox and CDC |
+
+**Memory line:** *Send, check the answer, retry safely, flush before you leave.*
+
+---
+
+## 14. Quiz
+
+**Q1.** `send` returned without an error. Is the record stored?
+
+<details>
+<summary>Answer</summary>
+
+Not necessarily. Wait for the callback or the result.
+
+</details>
+
+**Q2.** What does `linger.ms=20` do?
+
+<details>
+<summary>Answer</summary>
+
+The producer may wait up to 20 ms to fill a batch.
+
+</details>
+
+**Q3.** Does idempotence stop duplicates when your application restarts and resends?
+
+<details>
+<summary>Answer</summary>
+
+No. Use business IDs and idempotent consumers.
+
+</details>
+
+**Q4.** Which consumer setting hides aborted transactional records?
+
+<details>
+<summary>Answer</summary>
+
+`isolation.level=read_committed`
+
+</details>
+
+**Q5.** A Python and a Java producer write the same key to different partitions. Why?
+
+<details>
+<summary>Answer</summary>
+
+Their default partitioners use different hashes. Set `partitioner` to `murmur2_random` in the Python client.
+
+</details>
+
+---
+
+## 15. Interview questions
+
+<details>
+<summary>How do you configure a producer so that data is not lost?</summary>
+
+`acks=all`, idempotence, topic replication factor 3 with min ISR 2, handle delivery errors, and flush on shutdown.
+
+</details>
+
+<details>
+<summary>How can retries break ordering?</summary>
+
+Without idempotence and with several requests in flight, an earlier batch can fail and be written after a later one.
+
+</details>
+
+<details>
+<summary>Throughput is low. What do you try?</summary>
+
+Measure first. Then send asynchronously, raise `linger.ms` and `batch.size`, enable compression, and check partition count and broker health.
+
+</details>
+
+---
+
+## Lab exercise
+
+1. Run `producer.py` and note the partition of each key.
+2. Read the records with the console consumer.
+3. Stop one broker while sending many records. Check for failures.
+4. Stop two brokers. Observe the error and how long it takes.
+5. Compare throughput with `linger.ms` 0 and 50, and with and without `lz4`, using `kafka-producer-perf-test.sh`.
+6. Abort a transaction and read it with both isolation levels.
+
+## Teacher notes
+
+- Courier comparison: `send` is handing over the parcel, the acknowledgement is the delivery receipt.
+- Let students remove `flush` and discover the missing messages themselves.
+
+## What comes next
+
+**Module 08: Kafka Consumers and Consumer Groups.** You will read the data you just published.

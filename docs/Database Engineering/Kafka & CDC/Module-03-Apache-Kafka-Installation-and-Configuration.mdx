@@ -1,0 +1,576 @@
+---
+title: "Module 03: Apache Kafka Installation and Configuration"
+course: "Kafka and Debezium Training"
+level: "Beginner to Expert"
+---
+
+# Module 03: Apache Kafka Installation and Configuration
+
+You prepared the server in Module 02. Now you install Kafka, configure it in **KRaft mode** (no ZooKeeper), send your first message, and then grow to a three-node cluster.
+
+## How to use this guide
+
+| You are | Read this way |
+| --- | --- |
+| Teaching | Demonstrate sections 2 to 7 live, then let students repeat them |
+| Learning | Run each step and check the result before going on |
+| Revising | Jump to the cheat sheet (section 13) and the quiz (section 14) |
+
+Suggested class time: about 5 hours (1.5 hours theory, 3.5 hours lab).
+
+## Learning objectives
+
+After this module you can:
+
+1. Explain the broker and controller roles.
+2. Download, verify and install Kafka.
+3. Write a working `server.properties`.
+4. Format storage and run Kafka under systemd.
+5. Create a topic, produce and consume messages.
+6. Configure listeners correctly.
+7. Build a three-node cluster and test a node failure.
+
+---
+
+## 1. Concepts before installing
+
+| Term | Meaning |
+| --- | --- |
+| Broker | Stores messages and serves clients |
+| Controller | Manages cluster metadata, such as topics and partition leaders |
+| KRaft | Kafka's own consensus system for that metadata |
+| Cluster ID | One identifier shared by every node of a cluster |
+| Node ID | A unique number for each node |
+| Format | Prepares the data directory before the first start |
+
+### Two ways to assign roles
+
+```text
+Combined (lab)                 Separate (production)
+
+[broker + controller]          [controller] [controller] [controller]
+                               [broker] [broker] [broker] ...
+```
+
+| `process.roles` | Use |
+| --- | --- |
+| `broker,controller` | Learning and development |
+| `controller` | Dedicated controller |
+| `broker` | Dedicated broker |
+
+This module uses **combined** mode to keep the lab small. It is not recommended for critical production clusters.
+
+---
+
+## 2. Download and verify
+
+Prerequisites from Module 02: Java 21, the `kafka` user, the directories and the kernel settings.
+
+```bash
+VER=4.4.0
+FILE=kafka_2.13-${VER}.tgz
+
+cd /tmp
+wget "https://archive.apache.org/dist/kafka/${VER}/${FILE}"
+wget "https://archive.apache.org/dist/kafka/${VER}/${FILE}.sha512"
+
+cat "${FILE}.sha512"
+sha512sum "${FILE}"
+```
+
+The two checksums must match. The published file may use capital letters and spaces, so compare the characters, not the layout.
+
+In the name `kafka_2.13-4.4.0`, **2.13** is the Scala version and **4.4.0** is the Kafka version.
+
+## 3. Install
+
+```bash
+sudo tar -xzf "/tmp/${FILE}" -C /opt/kafka --strip-components=1
+sudo chown -R kafka:kafka /opt/kafka
+ls /opt/kafka
+```
+
+| Folder | Contents |
+| --- | --- |
+| `bin/` | Command line tools |
+| `config/` | Sample configuration |
+| `libs/` | Java libraries |
+
+Add the tools to your path:
+
+```bash
+sudo tee /etc/profile.d/kafka.sh >/dev/null <<'CONF'
+export PATH="$PATH:/opt/kafka/bin"
+export LOG_DIR="/tmp/kafka-cli-logs-$USER"
+CONF
+source /etc/profile.d/kafka.sh
+
+kafka-topics.sh --version
+```
+
+`LOG_DIR` here is only for the command line tools you run as yourself. The service has its own value in its unit file.
+
+---
+
+## 4. Configure a single node
+
+### Check name resolution first
+
+```bash
+getent hosts kafka1
+```
+
+It should show the server's network address, for example `192.168.56.11`. Ubuntu often adds a `127.0.1.1 kafka1` line to `/etc/hosts`. Remove that line and keep the real address, or other machines and nodes will have trouble.
+
+### Write the configuration
+
+```bash
+sudo tee /etc/kafka/server.properties >/dev/null <<'CONF'
+# --- Identity ---
+process.roles=broker,controller
+node.id=1
+controller.quorum.bootstrap.servers=kafka1:9093
+
+# --- Listeners ---
+listeners=PLAINTEXT://:9092,CONTROLLER://:9093
+advertised.listeners=PLAINTEXT://kafka1:9092,CONTROLLER://kafka1:9093
+controller.listener.names=CONTROLLER
+inter.broker.listener.name=PLAINTEXT
+listener.security.protocol.map=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+
+# --- Storage ---
+log.dirs=/var/lib/kafka/data
+
+# --- Topic defaults ---
+num.partitions=3
+default.replication.factor=1
+min.insync.replicas=1
+auto.create.topics.enable=false
+
+# --- Internal topics (one node only) ---
+offsets.topic.replication.factor=1
+transaction.state.log.replication.factor=1
+transaction.state.log.min.isr=1
+share.coordinator.state.topic.replication.factor=1
+share.coordinator.state.topic.min.isr=1
+
+# --- Retention ---
+log.retention.hours=168
+log.segment.bytes=1073741824
+CONF
+
+sudo chown root:kafka /etc/kafka/server.properties
+sudo chmod 640 /etc/kafka/server.properties
+```
+
+> `PLAINTEXT` has no encryption and no login. Use it only in a protected lab. Security is Module 23.
+
+### What each setting means
+
+| Setting | Meaning |
+| --- | --- |
+| `node.id` | Unique number of this node |
+| `controller.quorum.bootstrap.servers` | Where to find the controllers |
+| `listeners` | Where Kafka **listens** |
+| `advertised.listeners` | The address Kafka **tells clients** to use |
+| `log.dirs` | Where message data is stored |
+| `num.partitions` | Default partitions for a new topic |
+| `default.replication.factor` | Default number of copies |
+| `min.insync.replicas` | Copies that must be in sync for `acks=all` writes |
+| `auto.create.topics.enable` | Create topics automatically on first use |
+| `log.retention.hours` | How long data is kept (168 hours = 7 days) |
+| `log.segment.bytes` | Size at which a new segment file starts |
+
+Automatic topic creation is off so that typing mistakes do not create topics. For Debezium you will plan topic creation in the Connect modules.
+
+---
+
+## 5. Format the storage
+
+Formatting is done **once**, before the first start.
+
+```bash
+CLUSTER_ID=$(sudo -u kafka env LOG_DIR=/var/log/kafka /opt/kafka/bin/kafka-storage.sh random-uuid)
+echo "$CLUSTER_ID"
+
+sudo -u kafka env LOG_DIR=/var/log/kafka /opt/kafka/bin/kafka-storage.sh format \
+  --standalone \
+  --cluster-id "$CLUSTER_ID" \
+  --config /etc/kafka/server.properties
+
+sudo cat /var/lib/kafka/data/meta.properties
+```
+
+`--standalone` makes this node the only voter in a new controller quorum.
+
+> Always run the format command as the `kafka` user. If you run it as root, the service cannot write the files.
+
+## 6. Start the service
+
+Create the unit file from Module 02, section 10, if you have not done it yet. Then:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now kafka
+systemctl status kafka --no-pager
+journalctl -u kafka -n 50 --no-pager
+```
+
+Look for a line saying the Kafka server has **started**. Then check the ports:
+
+```bash
+sudo ss -ltnp | grep -E '9092|9093'
+```
+
+---
+
+## 7. First messages
+
+### Create and inspect a topic
+
+```bash
+kafka-topics.sh --bootstrap-server kafka1:9092 \
+  --create --topic orders --partitions 3 --replication-factor 1
+
+kafka-topics.sh --bootstrap-server kafka1:9092 --list
+kafka-topics.sh --bootstrap-server kafka1:9092 --describe --topic orders
+```
+
+### Produce with a key
+
+```bash
+kafka-console-producer.sh --bootstrap-server kafka1:9092 --topic orders \
+  --reader-property parse.key=true \
+  --reader-property key.separator=:
+```
+
+Type these lines, then press Ctrl+D:
+
+```text
+ORD-1:created
+ORD-2:created
+ORD-1:paid
+```
+
+### Consume
+
+```bash
+kafka-console-consumer.sh --bootstrap-server kafka1:9092 --topic orders \
+  --group billing --from-beginning \
+  --formatter-property print.key=true \
+  --formatter-property print.partition=true \
+  --formatter-property print.offset=true
+```
+
+Notice that both `ORD-1` messages are in the **same partition**, in order. Press Ctrl+C to stop.
+
+> Older tutorials use `--property`. In current releases it is deprecated in favour of `--reader-property` (producer) and `--formatter-property` (consumer).
+
+### Check the consumer group
+
+```bash
+kafka-consumer-groups.sh --bootstrap-server kafka1:9092 --describe --group billing
+```
+
+| Column | Meaning |
+| --- | --- |
+| CURRENT-OFFSET | Next position the group will read |
+| LOG-END-OFFSET | Next position that will be written |
+| LAG | Messages not yet processed |
+
+---
+
+## 8. Listeners made simple
+
+Think of a shop: `listeners` is the door you open, and `advertised.listeners` is the address printed on your visiting card.
+
+```text
+1. Client connects to kafka1:9092 (bootstrap)
+2. Broker replies: "talk to me at <advertised address>"
+3. Client connects to that advertised address
+```
+
+If step 2 returns a name the client cannot resolve, the first connection works and everything after it fails.
+
+### Internal and external clients
+
+```text
+listeners=INTERNAL://:9092,EXTERNAL://:9094,CONTROLLER://:9093
+advertised.listeners=INTERNAL://kafka1:9092,EXTERNAL://public.example.com:9094,CONTROLLER://kafka1:9093
+listener.security.protocol.map=INTERNAL:PLAINTEXT,EXTERNAL:SASL_SSL,CONTROLLER:PLAINTEXT
+inter.broker.listener.name=INTERNAL
+```
+
+This is a pattern only. `SASL_SSL` also needs certificate and login settings, covered in Module 23.
+
+---
+
+## 9. Three-node cluster
+
+```text
+        +-----------+      +-----------+      +-----------+
+        |  kafka1   |<---->|  kafka2   |<---->|  kafka3   |
+        | node.id=1 |      | node.id=2 |      | node.id=3 |
+        +-----------+      +-----------+      +-----------+
+              Each node: broker + controller
+```
+
+Prepare `kafka2` and `kafka3` with Module 02 and sections 2 and 3 above.
+
+### Configuration changes
+
+On **all three** nodes:
+
+```text
+controller.quorum.bootstrap.servers=kafka1:9093,kafka2:9093,kafka3:9093
+
+default.replication.factor=3
+min.insync.replicas=2
+offsets.topic.replication.factor=3
+transaction.state.log.replication.factor=3
+transaction.state.log.min.isr=2
+share.coordinator.state.topic.replication.factor=3
+share.coordinator.state.topic.min.isr=2
+```
+
+Different on **each** node:
+
+| Node | `node.id` | `advertised.listeners` host |
+| --- | --- | --- |
+| kafka1 | 1 | kafka1 |
+| kafka2 | 2 | kafka2 |
+| kafka3 | 3 | kafka3 |
+
+### Format all three
+
+Your single node is already formatted as a one-voter cluster. For this lab, start again.
+
+> **Warning:** the next command deletes all Kafka data. Use it only on a lab server.
+
+```bash
+sudo systemctl stop kafka
+sudo find /var/lib/kafka/data -mindepth 1 -delete
+```
+
+Generate the IDs **once**, on `kafka1`:
+
+```bash
+for name in CLUSTER_ID DIR1 DIR2 DIR3; do
+  echo "$name=$(sudo -u kafka env LOG_DIR=/var/log/kafka /opt/kafka/bin/kafka-storage.sh random-uuid)"
+done
+```
+
+Copy those four lines and paste them into the terminal of **each** node. Then run the same command on each node:
+
+```bash
+sudo -u kafka env LOG_DIR=/var/log/kafka /opt/kafka/bin/kafka-storage.sh format \
+  --cluster-id "$CLUSTER_ID" \
+  --initial-controllers "1@kafka1:9093:${DIR1},2@kafka2:9093:${DIR2},3@kafka3:9093:${DIR3}" \
+  --config /etc/kafka/server.properties
+```
+
+Open ports 9092 and 9093 between the nodes, then start all three:
+
+```bash
+sudo systemctl start kafka
+```
+
+### Verify
+
+```bash
+kafka-metadata-quorum.sh --bootstrap-server kafka1:9092 describe --status
+```
+
+You should see one leader and three voters.
+
+```bash
+kafka-topics.sh --bootstrap-server kafka1:9092 \
+  --create --topic orders --partitions 3 --replication-factor 3
+kafka-topics.sh --bootstrap-server kafka1:9092 --describe --topic orders
+```
+
+### Failure test
+
+1. Stop Kafka on `kafka3`.
+2. Describe the topic again. Node 3 leaves the **ISR** (in-sync replicas) and other nodes lead its partitions.
+3. Produce and consume. It still works.
+4. Start `kafka3` and watch it return to the ISR.
+
+| Nodes down (replication 3, `min.insync.replicas=2`) | `acks=all` writes |
+| --- | --- |
+| 0 | Work |
+| 1 | Work |
+| 2 | Fail. The controller quorum also loses its majority |
+
+---
+
+## 10. Changing configuration
+
+| Kind | How |
+| --- | --- |
+| Static (file) | Edit `server.properties`, restart one node at a time |
+| Dynamic broker setting | `kafka-configs.sh`, no restart |
+| Topic setting | `kafka-configs.sh`, overrides the broker default |
+
+```bash
+# Keep the orders topic for 3 days
+kafka-configs.sh --bootstrap-server kafka1:9092 --alter \
+  --entity-type topics --entity-name orders \
+  --add-config retention.ms=259200000
+
+kafka-configs.sh --bootstrap-server kafka1:9092 --describe \
+  --entity-type topics --entity-name orders
+```
+
+In a rolling restart, wait until no partitions are under-replicated before moving to the next node:
+
+```bash
+kafka-topics.sh --bootstrap-server kafka1:9092 --describe --under-replicated-partitions
+```
+
+### JVM heap
+
+Set it in the unit file with `KAFKA_HEAP_OPTS`, then run `daemon-reload` and restart.
+
+---
+
+## 11. Production checklist
+
+- [ ] Separate controller and broker nodes, with 3 or 5 controllers
+- [ ] Data on dedicated disks, not in `/tmp`
+- [ ] Replication factor 3 and `min.insync.replicas=2`
+- [ ] Producers use `acks=all`
+- [ ] Automatic topic creation disabled or controlled
+- [ ] TLS, authentication and access rules enabled
+- [ ] Monitoring and disk alerts in place
+- [ ] Configuration kept in version control
+
+---
+
+## 12. Troubleshooting
+
+| Symptom or message | Likely cause | Action |
+| --- | --- | --- |
+| Log says the directory is not formatted | Format step skipped | Run section 5 |
+| Cluster ID does not match | Data formatted for another cluster | Check `meta.properties` before changing anything |
+| `Permission denied` in data folder | Formatted as root | Fix ownership to `kafka:kafka` |
+| `Address already in use` | Second process or old broker | `sudo ss -ltnp` |
+| Client times out after connecting | Wrong `advertised.listeners` | Resolve the advertised name from the client |
+| Replication factor larger than available brokers | Too few live brokers | Start brokers or lower the factor |
+| No leader in the controller quorum | Majority of controllers unreachable | Check names, port 9093, firewall |
+| Service exits at once | Config error or wrong Java | `journalctl -u kafka -n 100` |
+
+Do not delete the data directory to "fix" a production problem.
+
+---
+
+## 13. Revision cheat sheet
+
+| Task | Command or setting |
+| --- | --- |
+| Cluster ID | `kafka-storage.sh random-uuid` |
+| First single node | `format --standalone` |
+| First multi-controller cluster | `format --initial-controllers` |
+| Start and stop | `systemctl start kafka`, `systemctl stop kafka` |
+| Topics | `kafka-topics.sh` |
+| Produce / consume | `kafka-console-producer.sh`, `kafka-console-consumer.sh` |
+| Lag | `kafka-consumer-groups.sh --describe` |
+| Quorum | `kafka-metadata-quorum.sh describe --status` |
+| Settings | `kafka-configs.sh` |
+| Listen / advertise | `listeners`, `advertised.listeners` |
+
+**Memory line:** *Download, verify, configure, format once, start, test.*
+
+---
+
+## 14. Quiz
+
+**Q1.** What must be the same on all nodes, and what must be different?
+
+<details>
+<summary>Answer</summary>
+
+Same: cluster ID. Different: node ID, and each node's advertised address.
+
+</details>
+
+**Q2.** A client connects, then times out while producing. What do you check first?
+
+<details>
+<summary>Answer</summary>
+
+`advertised.listeners`, and whether the client can resolve and reach that address.
+
+</details>
+
+**Q3.** Replication factor 3, `min.insync.replicas=2`, `acks=all`. One broker fails. Can you still write?
+
+<details>
+<summary>Answer</summary>
+
+Yes, as long as two replicas of the partition remain in sync.
+
+</details>
+
+**Q4.** Is ZooKeeper needed for Kafka 4.4?
+
+<details>
+<summary>Answer</summary>
+
+No. Kafka 4.x uses KRaft only.
+
+</details>
+
+**Q5.** When do you run `kafka-storage.sh format`?
+
+<details>
+<summary>Answer</summary>
+
+Once for a new node, before its first start. It is not part of a normal restart.
+
+</details>
+
+---
+
+## 15. Interview questions
+
+<details>
+<summary>Why are three or five controllers used, not two or four?</summary>
+
+The quorum needs a majority. Two tolerate no failure, and four tolerate only one, the same as three.
+
+</details>
+
+<details>
+<summary>What is the difference between `listeners` and `advertised.listeners`?</summary>
+
+The first is where the broker binds. The second is the address it gives to clients and other brokers.
+
+</details>
+
+<details>
+<summary>How do you apply a static setting without downtime?</summary>
+
+Rolling restart: one node at a time, waiting for replicas to be back in sync. Topics need replication for this to work.
+
+</details>
+
+---
+
+## Lab exercise
+
+1. Install a single node and create the `orders` topic.
+2. Send ten messages with three different keys and note their partitions.
+3. Start two consumers in the same group and observe how partitions are shared.
+4. Set a wrong advertised name, see the error, and fix it.
+5. Build the three-node cluster and run the failure test.
+
+## Teacher notes
+
+- Draw the listener diagram before anyone edits a file. It prevents most lab problems.
+- Ask students to predict the result of the failure test before running it.
+- Take VM snapshots after section 6 so that mistakes are easy to undo.
+
+## What comes next
+
+**Module 04: Kafka Architecture and Internal Components.** You will look inside the cluster you just built.

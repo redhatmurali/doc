@@ -1,0 +1,553 @@
+---
+title: "Module 04: Kafka Architecture and Internal Components"
+course: "Kafka and Debezium Training"
+level: "Beginner to Expert"
+---
+
+# Module 04: Kafka Architecture and Internal Components
+
+In Module 03 you built a cluster. Now you look inside it: where data lives, how a write travels, how copies stay safe and who makes decisions.
+
+## How to use this guide
+
+| You are | Read this way |
+| --- | --- |
+| Teaching | Draw each diagram on the board, then prove it on the cluster |
+| Learning | Predict what a command will show before you run it |
+| Revising | Jump to the cheat sheet (section 14) and the quiz (section 15) |
+
+Suggested class time: about 5 hours (3 hours theory, 2 hours lab).
+
+## Learning objectives
+
+After this module you can:
+
+1. Name the parts of a Kafka cluster and what each does.
+2. Explain topics, partitions, offsets and segment files.
+3. Trace a produce request and a fetch request.
+4. Explain leaders, followers, ISR, ELR and the high watermark.
+5. Describe the KRaft controller and the metadata log.
+6. Explain the group coordinator and the transaction coordinator.
+7. Inspect log files and cluster metadata.
+
+---
+
+## 1. The big picture
+
+```text
+                  +--------------------------------+
+                  |   KRaft controller quorum      |
+                  |   (1 active, others standby)   |
+                  +---------------+----------------+
+                                  | metadata
+          +-----------------------+-----------------------+
+          v                       v                       v
+     +----------+            +----------+            +----------+
+     | Broker 1 |<---------->| Broker 2 |<---------->| Broker 3 |
+     +----------+ replication+----------+            +----------+
+          ^                                               |
+          | produce                                 fetch |
+     [ Producers ]                                  [ Consumers ]
+```
+
+| Component | Job |
+| --- | --- |
+| Producer | Writes records |
+| Broker | Stores records and serves clients |
+| Consumer | Reads records |
+| Controller | Manages metadata and elects leaders |
+| Kafka Connect | Moves data in and out (Module 11) |
+| Kafka Streams | Library for processing streams |
+
+---
+
+## 2. The record
+
+A record (message) is the smallest unit of data.
+
+| Part | Use |
+| --- | --- |
+| Key | Chooses the partition and groups related records |
+| Value | The data |
+| Headers | Extra information, such as a trace ID |
+| Timestamp | Create time or log append time |
+| Offset | Position in the partition, given by the broker |
+
+Kafka treats key and value as **bytes**. Producers serialize and consumers deserialize.
+
+Records travel and are stored in **batches**. Compression is applied to a whole batch, which is why batching improves speed and size.
+
+---
+
+## 3. Topics and partitions
+
+A **topic** is a named stream. It is split into **partitions**. Each partition is an append-only log.
+
+```text
+Topic: orders
+
+Partition 0:  [0][1][2][3][4]        --> append
+Partition 1:  [0][1][2]              --> append
+Partition 2:  [0][1][2][3][4][5]     --> append
+```
+
+- An offset is unique **only inside its partition**.
+- Order is guaranteed **only inside a partition**.
+- Existing records are never edited.
+
+### How a producer picks a partition
+
+| Case | Behaviour |
+| --- | --- |
+| Partition given | That partition is used |
+| Key given | A hash of the key, modulo the partition count (Java client default) |
+| No key | The producer fills a batch for one partition, then moves on |
+
+> Other client libraries may use a different hash. Check this if different languages write the same keys to one topic.
+
+> Adding partitions changes the key-to-partition mapping for new records. Old records do not move. Plan partition counts early.
+
+---
+
+## 4. Storage inside a broker
+
+Each partition replica is a folder.
+
+```text
+/var/lib/kafka/data/orders-0/
+    00000000000000000000.log          records
+    00000000000000000000.index        offset  -> position in file
+    00000000000000000000.timeindex    time    -> offset
+    00000000000000500000.log          next segment
+    00000000000000500000.index
+    00000000000000500000.timeindex
+    leader-epoch-checkpoint
+    partition.metadata
+```
+
+### Segments
+
+A partition log is cut into **segments**. The file name is the first offset in that segment. Only the newest one, the **active segment**, receives writes.
+
+A new segment starts when the current one reaches a size (`segment.bytes`) or age (`segment.ms`).
+
+### How Kafka finds offset 500,120
+
+```text
+1. Pick the segment whose name is the largest value <= 500120
+2. Look in its .index for the nearest earlier entry
+3. Read forward in the .log until offset 500120
+```
+
+The index is **sparse**: it does not list every record, so it stays small.
+
+### Cleanup
+
+| Policy | Behaviour |
+| --- | --- |
+| `delete` | Remove old segments by time or size |
+| `compact` | Keep at least the latest value for each key |
+
+Deletion works on whole segments, so data can live a little longer than the retention time. Compaction is covered in Module 10, and matters a lot for Debezium.
+
+### Why Kafka is fast
+
+| Technique | Benefit |
+| --- | --- |
+| Sequential writes | Disks are much faster this way than with random writes |
+| Page cache | Recent data is served from memory |
+| Zero copy | Data goes from file to network without passing through the application (not with TLS in the usual setup) |
+| Batching and compression | Fewer, smaller requests |
+| Partitioning | Work runs in parallel |
+
+Kafka normally does not force every write to disk. It relies on **replication** for durability.
+
+---
+
+## 5. Inside a broker: the request path
+
+```text
+Client
+  |
+  v
+[ Acceptor ] --> [ Network threads ] --> [ Request queue ] --> [ I/O threads ]
+                        ^                                           |
+                        |                                           v
+                 [ Response queue ] <------------------------ log / page cache
+```
+
+| Part | Setting | Default |
+| --- | --- | --- |
+| Network threads | `num.network.threads` | 3 |
+| I/O threads | `num.io.threads` | 8 |
+
+A request that cannot finish yet waits in a holding area called **purgatory**. Examples: a produce request with `acks=all` waiting for followers, or a fetch waiting for enough data.
+
+---
+
+## 6. Replication
+
+Each partition has one **leader** and zero or more **followers**.
+
+```text
+Partition orders-0, replication factor 3
+
+   Broker 1 (LEADER)   [0][1][2][3][4][5][6]
+   Broker 2 (follower) [0][1][2][3][4][5]
+   Broker 3 (follower) [0][1][2][3][4]
+                                       ^
+                              high watermark
+```
+
+Producers write to the leader. Followers **pull** data from the leader. Consumers read from the leader by default, and can be set up to read from a nearby follower.
+
+| Term | Meaning |
+| --- | --- |
+| Replica | One copy of a partition |
+| LEO (log end offset) | Next offset to be written on a replica |
+| ISR | Replicas that are caught up with the leader |
+| High watermark | Boundary of committed data |
+| Leader epoch | Number that increases with each new leader |
+
+### ISR
+
+A follower that does not keep up for longer than `replica.lag.time.max.ms` (default 30 seconds) is removed from the ISR. It rejoins when it catches up.
+
+### High watermark
+
+Consumers can read only records **below** the high watermark. In the diagram, the ISR has copied offsets 0 to 4, so records 5 and 6 are not yet visible.
+
+When the ISR is smaller than `min.insync.replicas` and ELR is enabled, the high watermark **does not advance**.
+
+### Producer acknowledgements
+
+| `acks` | Leader replies when | Risk |
+| --- | --- | --- |
+| `0` | No reply wanted | Loss without knowing |
+| `1` | Leader has written | Loss if the leader fails before followers copy |
+| `all` | All in-sync replicas have the record | Safest |
+
+`acks=all` needs `min.insync.replicas=2` or more to be meaningful.
+
+---
+
+## 7. Leader election and failure
+
+```text
+Broker 1 (leader of orders-0) stops
+        |
+Controller notices missed heartbeats
+        |
+Controller chooses a new leader
+        |
+Metadata updated, brokers and clients learn the new leader
+        |
+Producers and consumers continue
+```
+
+### Eligible Leader Replicas (ELR)
+
+Sometimes a replica has left the ISR but is still known to hold all committed data. The controller records it in the **ELR** list and can safely choose it as leader. ELR is enabled by default on new clusters from Kafka 4.1.
+
+### Unclean leader election
+
+| `unclean.leader.election.enable` | Effect when no safe replica is available |
+| --- | --- |
+| `false` (default) | Partition stays offline, no data loss from election |
+| `true` | A lagging replica can lead, data can be lost |
+
+### Leader epoch
+
+After a failover, an old leader may return with records the new leader never had. The leader epoch tells it where to **truncate** so that the copies match again.
+
+### Partition placement
+
+Leaders are spread across brokers to share the load. With `broker.rack` set, replicas are also spread across racks or zones.
+
+---
+
+## 8. The KRaft controller
+
+The controllers keep all cluster metadata in a special internal log, `__cluster_metadata`.
+
+```text
+Active controller --writes--> __cluster_metadata
+                                   |
+             +---------------------+---------------------+
+             v                     v                     v
+     Standby controllers       Broker 1              Broker 2 ...
+```
+
+| Stored metadata | Examples |
+| --- | --- |
+| Topics and partitions | Names, IDs, replica lists |
+| Leadership | Leader, ISR, ELR |
+| Brokers | Registrations and state |
+| Configuration | Dynamic settings |
+| Security | Access rules |
+
+- The active controller is elected by majority vote (Raft).
+- Brokers read the log and keep an up-to-date copy in memory.
+- Snapshots keep the log from growing without limit.
+- A standby controller already has the metadata, so failover is quick.
+
+Older Kafka versions stored metadata in ZooKeeper. Kafka 4.x does not use it.
+
+---
+
+## 9. Coordinators
+
+A coordinator is a role that a broker takes for some groups or transactions.
+
+### Group coordinator
+
+Manages consumer group membership and committed offsets. Offsets are stored in the compacted topic `__consumer_offsets` (50 partitions by default).
+
+```text
+group.id "billing" --hash--> one partition of __consumer_offsets
+                                     |
+                       its leader broker = coordinator for "billing"
+```
+
+### Rebalancing
+
+When consumers join or leave, partitions are reassigned.
+
+| Protocol | How it works |
+| --- | --- |
+| `classic` | Members coordinate through join and sync steps, one consumer computes the assignment |
+| `consumer` | Newer protocol, the broker computes assignments and changes are incremental |
+
+A consumer selects the protocol with `group.protocol`.
+
+### Share groups
+
+Newer Kafka releases also offer **share groups**, where several consumers can take records from the same partition and acknowledge them individually, similar to a work queue. Consumer groups remain the usual choice when order matters.
+
+### Transaction coordinator
+
+Manages producer transactions and records their state in `__transaction_state`. It writes **commit** or **abort** markers into the partitions. Consumers using `isolation.level=read_committed` see only committed transactional data.
+
+---
+
+## 10. Idempotent producer
+
+A retry could write a record twice. With idempotence, each producer gets an ID and numbers its batches.
+
+```text
+Producer id 7, sequence 0  -> stored
+Producer id 7, sequence 1  -> stored, reply lost
+Producer id 7, sequence 1  -> retry: recognised as duplicate, not stored again
+```
+
+It is on by default in current Java producers. It protects against producer retries, not against an application that sends the same business event twice.
+
+---
+
+## 11. Tiered storage
+
+```text
+Recent segments  --> broker local disk   (fast)
+Older segments   --> remote object storage (cheaper)
+```
+
+Tiered storage lets you keep long history without very large broker disks. It needs a storage plugin and extra configuration, and it does not apply to compacted topics.
+
+---
+
+## 12. The journey of one record
+
+```text
+1. Producer serializes key and value
+2. Partitioner chooses orders-1
+3. Record waits in a batch, which may be compressed
+4. Batch is sent to the leader of orders-1
+5. Leader appends it to the active segment
+6. Followers fetch and append it
+7. High watermark advances
+8. Leader replies to the producer (acks=all)
+9. Consumer fetches it and processes it
+10. Consumer commits the next offset
+```
+
+**Class activity:** for each step, ask "what happens if it crashes here?"
+
+---
+
+## 13. Look inside your cluster
+
+Use the three-node cluster from Module 03.
+
+### Topic layout
+
+```bash
+kafka-topics.sh --bootstrap-server kafka1:9092 --describe --topic orders
+```
+
+| Field | Meaning |
+| --- | --- |
+| Leader | Node ID serving the partition |
+| Replicas | Nodes that hold a copy |
+| Isr | Copies in sync |
+| Elr | Eligible leader replicas, normally empty |
+
+### Read a log segment
+
+```bash
+sudo ls -lh /var/lib/kafka/data/orders-0/
+
+sudo -u kafka env LOG_DIR=/var/log/kafka /opt/kafka/bin/kafka-dump-log.sh \
+  --files /var/lib/kafka/data/orders-0/00000000000000000000.log \
+  --print-data-log
+```
+
+If the folder is empty of records, try `orders-1` or `orders-2`. Reading is safe. Never edit these files.
+
+### Quorum and replication
+
+```bash
+kafka-metadata-quorum.sh --bootstrap-server kafka1:9092 describe --status
+kafka-metadata-quorum.sh --bootstrap-server kafka1:9092 describe --replication
+kafka-topics.sh --bootstrap-server kafka1:9092 --describe --under-replicated-partitions
+```
+
+### Internal topics
+
+```bash
+kafka-topics.sh --bootstrap-server kafka1:9092 --list
+kafka-topics.sh --bootstrap-server kafka1:9092 --describe --topic __consumer_offsets
+```
+
+Internal topics appear only after they are first needed.
+
+---
+
+## 14. Revision cheat sheet
+
+| Topic | Remember this |
+| --- | --- |
+| Topic / partition | Named stream / ordered log |
+| Offset | Position within one partition |
+| Segment | One file piece of a partition |
+| Leader / follower | Serves writes / copies |
+| ISR | Caught-up replicas |
+| ELR | Out of ISR but safe to lead |
+| High watermark | Consumers read below it |
+| Controller | Owns metadata, elects leaders |
+| `__cluster_metadata` | Metadata log |
+| `__consumer_offsets` | Committed offsets |
+| `__transaction_state` | Transaction state |
+| Idempotence | No duplicates from retries |
+| Speed | Sequential, cache, zero copy, batch |
+
+**Memory line:** *Producers append to leaders, followers copy, the controller decides, consumers track offsets.*
+
+---
+
+## 15. Quiz
+
+**Q1.** Is offset 10 in partition 0 newer than offset 5 in partition 1?
+
+<details>
+<summary>Answer</summary>
+
+Unknown. Offsets in different partitions cannot be compared.
+
+</details>
+
+**Q2.** The leader has a record that followers in the ISR have not copied. Can a consumer read it?
+
+<details>
+<summary>Answer</summary>
+
+No. It is not below the high watermark.
+
+</details>
+
+**Q3.** What does the file name `00000000000000500000.log` tell you?
+
+<details>
+<summary>Answer</summary>
+
+The segment starts at offset 500000.
+
+</details>
+
+**Q4.** Which component elects partition leaders?
+
+<details>
+<summary>Answer</summary>
+
+The active KRaft controller.
+
+</details>
+
+**Q5.** Where are consumer group offsets stored?
+
+<details>
+<summary>Answer</summary>
+
+In the internal topic `__consumer_offsets`.
+
+</details>
+
+**Q6.** A topic has 3 partitions and a group has 5 consumers. What happens?
+
+<details>
+<summary>Answer</summary>
+
+Three consumers get one partition each and two stay idle.
+
+</details>
+
+---
+
+## 16. Interview questions
+
+<details>
+<summary>Why is Kafka fast although it writes to disk?</summary>
+
+It appends sequentially, uses the page cache, batches and compresses records, can use zero copy and spreads load over partitions.
+
+</details>
+
+<details>
+<summary>Difference between LEO and high watermark?</summary>
+
+LEO is the next write position of one replica. The high watermark is the committed boundary that consumers can read up to.
+
+</details>
+
+<details>
+<summary>What happens when the active controller fails?</summary>
+
+The remaining controllers elect a new one by majority. It already holds the metadata log. Existing leaders keep serving, but changes such as new elections wait for the new controller.
+
+</details>
+
+<details>
+<summary>How can data be lost even with replication factor 3?</summary>
+
+For example with `acks=1`, with `min.insync.replicas=1`, or with unclean leader election enabled.
+
+</details>
+
+---
+
+## Lab exercise
+
+1. Create `lab4` with 3 partitions, replication factor 3 and `segment.bytes=1048576`.
+2. Send a few thousand records: `seq 1 200000 | kafka-console-producer.sh --bootstrap-server kafka1:9092 --topic lab4`
+3. List the partition folder and count the segments.
+4. Dump one segment and find the base offset of a batch.
+5. Stop the broker that leads partition 0. Compare `Leader`, `Isr` and `Elr` before and after.
+6. Restart it and watch it rejoin.
+
+## Teacher notes
+
+- A library makes a good comparison: topic is a subject, partition is a shelf, segment is a book, offset is a page number, and the controller is the head librarian.
+- Students often mix up the Kafka controller with the group coordinator. Draw them separately.
+
+## What comes next
+
+**Module 05: Brokers, Clusters and KRaft Management.** You will operate the cluster: add nodes, move partitions and manage the quorum.

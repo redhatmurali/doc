@@ -1,0 +1,496 @@
+---
+title: "Module 08: Kafka Consumers and Consumer Group Management"
+course: "Kafka and Debezium Training"
+level: "Beginner to Expert"
+---
+
+# Module 08: Kafka Consumers and Consumer Group Management
+
+Producers put data in. Consumers take it out and do the real work: update stock, send messages, load a warehouse. Most production problems, such as lag, duplicates and endless rebalances, appear here.
+
+## How to use this guide
+
+| You are | Read this way |
+| --- | --- |
+| Teaching | Start two consumers in front of the class and let them watch partitions move |
+| Learning | Run the Python consumer, then stop and restart it |
+| Revising | Jump to the cheat sheet (section 13) and the quiz (section 14) |
+
+Suggested class time: about 5 hours (2 hours theory, 3 hours lab).
+
+## Learning objectives
+
+After this module you can:
+
+1. Explain the poll loop and consumer groups.
+2. Write a consumer that commits offsets safely and shuts down cleanly.
+3. Explain rebalancing and reduce its disruption.
+4. Tune fetching and processing.
+5. Handle bad messages.
+6. Inspect groups, read lag and reset offsets.
+
+---
+
+## 1. Consumers pull data
+
+```text
+loop:
+   poll     -> fetch records from the broker
+   process  -> your business logic
+   commit   -> save how far you got
+```
+
+Kafka does not push records. A slow consumer simply reads more slowly, and the difference is called **lag**. Reading does not delete records.
+
+---
+
+## 2. Consumer groups
+
+Consumers with the same `group.id` share the partitions of the subscribed topics.
+
+```text
+Topic with 4 partitions
+
+Group "billing"                    Group "analytics"
+  consumer A: P0, P1                 consumer X: P0, P1, P2, P3
+  consumer B: P2, P3
+```
+
+| Rule | Result |
+| --- | --- |
+| One partition goes to one consumer in a group | Order is kept per partition |
+| More consumers than partitions | The extra ones are idle |
+| Different groups | Each receives all records |
+| A consumer leaves or joins | Partitions are reassigned |
+
+---
+
+## 3. Console consumer
+
+```bash
+export BS=kafka1:9092
+
+kafka-console-consumer.sh --bootstrap-server $BS \
+  --topic sales.order.created --group billing --from-beginning \
+  --formatter-property print.key=true \
+  --formatter-property print.partition=true \
+  --formatter-property print.offset=true
+```
+
+> `--from-beginning` applies only when the group has **no committed offset**.
+
+---
+
+## 4. Python consumer
+
+Install `confluent-kafka` as in Module 07. Save as `consumer.py`:
+
+```python
+import json
+import signal
+from confluent_kafka import Consumer, Producer
+
+TOPIC = "sales.order.created"
+running = True
+
+
+def stop(signum, frame):
+    global running
+    running = False
+
+
+signal.signal(signal.SIGINT, stop)
+signal.signal(signal.SIGTERM, stop)
+
+consumer = Consumer({
+    "bootstrap.servers": "kafka1:9092",
+    "group.id": "billing",
+    "enable.auto.commit": False,
+    "auto.offset.reset": "earliest",
+})
+dead_letters = Producer({"bootstrap.servers": "kafka1:9092", "acks": "all"})
+
+
+def handle(order):
+    print("billing", order["orderId"], order["amount"])
+
+
+def send_to_dlq(msg, reason):
+    result = []
+    dead_letters.produce(
+        TOPIC + ".dlq",
+        key=msg.key(),
+        value=msg.value(),
+        headers=[("error", reason.encode())],
+        on_delivery=lambda err, m: result.append(err),
+    )
+    dead_letters.flush(30)
+    if result != [None]:
+        raise RuntimeError("could not write to the dead letter topic")
+
+
+consumer.subscribe(
+    [TOPIC],
+    on_assign=lambda c, parts: print("assigned:", [p.partition for p in parts]),
+    on_revoke=lambda c, parts: print("revoked:", [p.partition for p in parts]),
+)
+
+try:
+    while running:
+        msg = consumer.poll(1.0)
+        if msg is None:
+            continue
+        if msg.error():
+            print("consumer error:", msg.error())
+            continue
+        try:
+            handle(json.loads(msg.value()))
+        except (ValueError, KeyError, TypeError) as exc:
+            send_to_dlq(msg, str(exc))
+        consumer.commit(message=msg, asynchronous=False)
+finally:
+    consumer.close()
+    print("closed")
+```
+
+| Part | Why |
+| --- | --- |
+| `enable.auto.commit` false | Commit only after the work is done |
+| Commit after `handle` | A crash repeats the record instead of losing it |
+| Dead letter topic | One bad record does not block the partition |
+| `close` | Leaves the group promptly |
+
+Create the `.dlq` topic first. Committing every record is clear but slow. Production code usually commits per batch.
+
+Only **bad data** errors go to the dead letter topic here. A temporary failure, such as a database that is down, stops the program so the record is read again after restart.
+
+---
+
+## 5. Java consumer
+
+```java
+import java.time.Duration;
+import java.util.List;
+import java.util.Properties;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.ConsumerRecords;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.common.errors.WakeupException;
+import org.apache.kafka.common.serialization.StringDeserializer;
+
+public class BillingConsumer {
+    public static void main(String[] args) {
+        Properties props = new Properties();
+        props.put("bootstrap.servers", "kafka1:9092");
+        props.put("group.id", "billing");
+        props.put("enable.auto.commit", "false");
+        props.put("auto.offset.reset", "earliest");
+        props.put("key.deserializer", StringDeserializer.class.getName());
+        props.put("value.deserializer", StringDeserializer.class.getName());
+
+        KafkaConsumer<String, String> consumer = new KafkaConsumer<>(props);
+        Thread main = Thread.currentThread();
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            consumer.wakeup();
+            try { main.join(); } catch (InterruptedException ignored) { }
+        }));
+
+        try {
+            consumer.subscribe(List.of("sales.order.created"));
+            while (true) {
+                ConsumerRecords<String, String> records = consumer.poll(Duration.ofSeconds(1));
+                for (ConsumerRecord<String, String> r : records) {
+                    System.out.println(r.key() + " " + r.value());
+                }
+                consumer.commitSync();
+            }
+        } catch (WakeupException expected) {
+            // normal shutdown
+        } finally {
+            consumer.close();
+        }
+    }
+}
+```
+
+A Java consumer object is **not thread safe**. Use one consumer per thread. `wakeup` is the exception that may be called from another thread.
+
+---
+
+## 6. Committing offsets
+
+The committed offset is the **next** record to read.
+
+| Method | Behaviour | Risk |
+| --- | --- | --- |
+| Auto commit | Periodic, during polling | Can commit before work that you hand to another thread has finished |
+| `commitSync` | Waits and retries | Slower |
+| `commitAsync` | Does not wait | A failed commit is not retried |
+
+A common pattern is async commits during the loop and a synchronous commit at shutdown.
+
+| `auto.offset.reset` | Used when there is no valid committed offset |
+| --- | --- |
+| `earliest` | Start from the oldest record kept |
+| `latest` (default) | Start with new records only |
+| `none` | Raise an error |
+
+Delivery semantics are covered fully in Module 09.
+
+---
+
+## 7. Rebalancing
+
+```text
+Consumer joins, leaves or fails, or partitions are added
+        |
+Group coordinator starts a rebalance
+        |
+Partitions are revoked and assigned
+```
+
+### Two protocols
+
+| Setting `group.protocol` | Behaviour |
+| --- | --- |
+| `classic` | Clients compute the assignment. With eager strategies all members pause |
+| `consumer` | The broker computes it, changes are incremental |
+
+With `classic`, `CooperativeStickyAssignor` moves only the partitions that need to move. With `consumer`, client settings such as `partition.assignment.strategy`, `session.timeout.ms` and `heartbeat.interval.ms` are not used; these are controlled on the broker side. Check the default for your client version.
+
+### Liveness settings
+
+| Setting | Java default | Meaning |
+| --- | --- | --- |
+| `session.timeout.ms` | 45000 | No heartbeat for this long removes the member |
+| `heartbeat.interval.ms` | 3000 | How often heartbeats are sent |
+| `max.poll.interval.ms` | 300000 | Longest allowed gap between polls |
+| `max.poll.records` | 500 | Records returned per poll |
+
+The most common problem: processing a batch takes longer than `max.poll.interval.ms`, the member is removed, the records are delivered again and the cycle repeats.
+
+Fixes: lower `max.poll.records`, make processing faster, or raise the interval.
+
+### Static membership
+
+Give each instance a stable `group.instance.id`. A quick restart within the session timeout then avoids moving partitions.
+
+---
+
+## 8. Performance tuning
+
+| Setting | Effect |
+| --- | --- |
+| `fetch.min.bytes` | Wait for more data, fewer requests |
+| `fetch.max.wait.ms` | Longest wait for that data |
+| `max.partition.fetch.bytes` | Data per partition |
+| `max.poll.records` | Batch size for your code |
+
+### If the consumer is too slow
+
+1. Make processing faster, for example with batch database writes.
+2. Add consumers, up to the number of partitions.
+3. Add partitions (mind key ordering, Module 06).
+4. Process in parallel inside a consumer, with careful offset tracking.
+
+---
+
+## 9. Bad messages and retries
+
+| Approach | Good for | Caution |
+| --- | --- | --- |
+| Retry in place with backoff | Short outages | Blocks the partition, watch the poll interval |
+| Pause and resume the partition | Longer waits while still polling | More code |
+| Retry topic | Delayed retries | Breaks ordering |
+| Dead letter topic | Permanently bad records | Must be monitored and replayed |
+
+A dead letter topic that nobody reads is only a slower way to lose data.
+
+---
+
+## 10. Share groups
+
+Newer releases offer share groups, where several consumers take records from the same partition and acknowledge each one, like a work queue. Use them when each record is an independent task. Use consumer groups when order matters.
+
+---
+
+## 11. Managing groups
+
+```bash
+kafka-consumer-groups.sh --bootstrap-server $BS --list
+
+kafka-consumer-groups.sh --bootstrap-server $BS --describe --group billing
+kafka-consumer-groups.sh --bootstrap-server $BS --describe --group billing --members --verbose
+kafka-consumer-groups.sh --bootstrap-server $BS --describe --group billing --state
+```
+
+| State | Meaning |
+| --- | --- |
+| Stable | Working normally |
+| Empty | No members, offsets may exist |
+| Rebalancing states | Assignment is changing |
+| Dead | Group removed |
+
+### Lag
+
+```text
+lag = log end offset - committed offset
+```
+
+Steady small lag is normal. **Growing** lag means consumption is slower than production.
+
+### Reset offsets
+
+Stop all consumers in the group first. Always preview.
+
+```bash
+# Preview
+kafka-consumer-groups.sh --bootstrap-server $BS --group billing \
+  --topic sales.order.created --reset-offsets --to-earliest --dry-run
+
+# Apply
+kafka-consumer-groups.sh --bootstrap-server $BS --group billing \
+  --topic sales.order.created --reset-offsets --to-earliest --execute
+```
+
+| Option | Moves to |
+| --- | --- |
+| `--to-earliest` / `--to-latest` | Start or end |
+| `--to-offset 100` | A given offset |
+| `--shift-by -10` | Ten records back |
+| `--to-datetime 2027-01-01T00:00:00.000` | First record at or after that time |
+
+> Going back repeats work: payments, emails. Going forward skips records. Check with the application owner.
+
+### Delete an unused group
+
+```bash
+kafka-consumer-groups.sh --bootstrap-server $BS --delete --group old-group
+```
+
+---
+
+## 12. Troubleshooting
+
+| Symptom | Likely cause | Action |
+| --- | --- | --- |
+| Receives nothing | Offset already at end, or no assigned partition | Describe the group |
+| Idle consumer | More consumers than partitions | Expected |
+| Repeated rebalances | Slow processing, unstable instances | Section 7 |
+| Duplicates after restart | Crash before commit | Make processing idempotent |
+| Records skipped | Committed before processing | Commit after |
+| Lag on one partition | Hot key or stuck record | Check key spread and logs |
+| Offset reset refused | Group still active | Stop the consumers |
+
+---
+
+## 13. Revision cheat sheet
+
+| Topic | Remember this |
+| --- | --- |
+| Model | Pull, process, commit |
+| Group | Shares partitions |
+| Parallelism limit | Number of partitions |
+| Committed offset | Next record to read |
+| Safe order | Process, then commit |
+| Poll gap | `max.poll.interval.ms` |
+| Stable restarts | `group.instance.id` |
+| Bad record | Dead letter topic |
+| Lag | End minus committed |
+| Reset | Stop, dry run, execute |
+
+**Memory line:** *Poll often, commit after the work, watch the lag.*
+
+---
+
+## 14. Quiz
+
+**Q1.** A topic has 6 partitions and the group has 2 consumers. How are they shared?
+
+<details>
+<summary>Answer</summary>
+
+Three partitions each, with the usual assignment strategies.
+
+</details>
+
+**Q2.** You commit, then process, and the program crashes. What happens?
+
+<details>
+<summary>Answer</summary>
+
+The record is skipped. This is at-most-once behaviour.
+
+</details>
+
+**Q3.** Processing one batch takes 10 minutes with default settings. What happens?
+
+<details>
+<summary>Answer</summary>
+
+The poll interval of 5 minutes is exceeded, the consumer leaves the group and the records are delivered again.
+
+</details>
+
+**Q4.** Committed offset is 80 and log end offset is 100. What is the lag?
+
+<details>
+<summary>Answer</summary>
+
+20
+
+</details>
+
+**Q5.** Why does offset reset fail while consumers are running?
+
+<details>
+<summary>Answer</summary>
+
+The tool changes offsets only for an inactive group, so that running members do not overwrite them.
+
+</details>
+
+---
+
+## 15. Interview questions
+
+<details>
+<summary>How do you find and fix consumer lag?</summary>
+
+Describe the group, see whether lag is on all or a few partitions, check processing time, errors and rebalances, then speed up processing or add consumers and partitions.
+
+</details>
+
+<details>
+<summary>What is the difference between session timeout and max poll interval?</summary>
+
+The session timeout detects a dead process through heartbeats. The poll interval detects a process that is alive but not making progress.
+
+</details>
+
+<details>
+<summary>How do you replay data for one application only?</summary>
+
+Stop it and reset the offsets of its group, or start it with a new group ID. Other groups are not affected. Data must still be within retention.
+
+</details>
+
+---
+
+## Lab exercise
+
+1. Create `sales.order.created.dlq`.
+2. Run two copies of `consumer.py` and watch the assignments.
+3. Stop one and watch the partitions move.
+4. Send a message that is not JSON and find it in the dead letter topic.
+5. Produce while consumers are stopped, then read the lag.
+6. Reset the group to the earliest offset with a dry run first.
+
+## Teacher notes
+
+- A class comparison: partitions are answer sheet bundles, consumers are examiners, the committed offset is a bookmark.
+- Ask students to move the commit before `handle` and predict the effect of a crash.
+
+## What comes next
+
+**Module 09: Offsets, Delivery Semantics and Message Ordering.**

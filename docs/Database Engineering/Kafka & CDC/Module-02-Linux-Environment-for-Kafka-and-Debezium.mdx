@@ -1,0 +1,599 @@
+---
+title: "Module 02: Linux Environment for Apache Kafka and Debezium"
+course: "Kafka and Debezium Training"
+level: "Beginner to Expert"
+---
+
+# Module 02: Linux Environment for Apache Kafka and Debezium
+
+Kafka is only as healthy as the Linux server under it. In this module you prepare that server. Kafka itself is installed in Module 03.
+
+## How to use this guide
+
+| You are | Read this way |
+| --- | --- |
+| Teaching | Demonstrate each command on a lab VM, then let students repeat it |
+| Learning | Type every command yourself and read the output |
+| Revising | Jump to the cheat sheet (section 13) and the quiz (section 14) |
+
+Suggested class time: about 4 hours (2 hours theory, 2 hours lab).
+
+## Learning objectives
+
+After this module you can:
+
+1. Choose suitable hardware and an operating system.
+2. Install and verify Java.
+3. Create a dedicated user and a clean directory layout.
+4. Prepare disks and tune kernel and resource limits.
+5. Set up hostnames, ports, firewall and time sync.
+6. Manage services with systemd and read logs.
+7. Find common server problems with standard Linux tools.
+
+## Version baseline (checked January 2027)
+
+| Component | Version used in this course |
+| --- | --- |
+| Operating system | Ubuntu Server 24.04 LTS |
+| Apache Kafka | 4.4.0 |
+| Debezium | 3.8.0.Final |
+| Java | OpenJDK 21 (connectors need 17 or later) |
+
+Kafka 4.x runs **without ZooKeeper**. It uses KRaft. Check the project download pages before a production install, because newer patch releases appear often.
+
+---
+
+## 1. How Kafka uses Linux
+
+```text
+ Producers                                   Consumers
+     |                                           ^
+     v                                           |
++------------------------------------------------------+
+|  Kafka broker (a Java process)                       |
+|      JVM heap: objects, metadata                     |
++------------------------------------------------------+
+|  Linux page cache: recent data kept in free RAM      |
++------------------------------------------------------+
+|  File system  -->  Disk (log segment files)          |
++------------------------------------------------------+
+```
+
+| Resource | Why Kafka cares |
+| --- | --- |
+| Disk | Every message is written to files |
+| RAM | Free memory acts as a read and write cache |
+| Network | All data and replication travels over it |
+| CPU | Compression, TLS and request handling |
+| File handles | Many segment files and connections |
+
+> **Key idea:** do not give all the RAM to Java. Kafka is fast because Linux **page cache** uses the free memory.
+
+---
+
+## 2. Sizing the server
+
+These are starting points for training and small setups, not fixed rules. Real sizing is covered in Module 26.
+
+| Environment | CPU | RAM | Disk | Nodes |
+| --- | --- | --- | --- | --- |
+| Lab / classroom | 2 to 4 cores | 8 GB | 50 GB SSD | 1 |
+| Small production | 8 cores | 32 GB | 500 GB+ SSD | 3 |
+| Larger production | 16+ cores | 64 GB+ | Several disks | 3 or more |
+
+### Disk estimate
+
+```text
+disk needed = daily data x retention days x replication factor / 0.7
+```
+
+Dividing by 0.7 keeps about 30% free space.
+
+Example: 50 GB per day, 7 days, replication factor 3:
+
+```text
+50 x 7 x 3 = 1050 GB,  1050 / 0.7 = 1500 GB in total across the cluster
+```
+
+### Lab options
+
+| Option | Notes |
+| --- | --- |
+| Virtual machine (VirtualBox, VMware, Hyper-V) | Closest to a real server |
+| Cloud VM | Easy to share with a class, costs money |
+| WSL 2 on Windows | Good for learning, not for production |
+
+---
+
+## 3. Essential Linux commands
+
+| Task | Command |
+| --- | --- |
+| OS version | `cat /etc/os-release` |
+| Kernel | `uname -r` |
+| CPU count | `nproc` |
+| Memory | `free -h` |
+| Disk space | `df -h` |
+| Folder size | `du -sh /var/lib/kafka` |
+| Block devices | `lsblk -f` |
+| Processes | `ps aux` and `top` |
+| Listening ports | `ss -ltnp` |
+| Follow a file | `tail -f server.log` |
+| Search in files | `grep -i error server.log` |
+| Test a port | `nc -zv kafka1 9092` |
+| Call a REST API | `curl -s http://localhost:8083/` |
+| Format JSON | `jq .` |
+
+Install the tools used in this course:
+
+```bash
+sudo apt update
+sudo apt install -y curl wget tar jq netcat-openbsd net-tools \
+  sysstat htop iotop chrony xfsprogs
+```
+
+---
+
+## 4. Install Java
+
+Kafka and Debezium are Java programs.
+
+```bash
+sudo apt install -y openjdk-21-jdk-headless
+java -version
+readlink -f "$(which java)"
+```
+
+Set `JAVA_HOME` for all users:
+
+```bash
+echo 'export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64' | sudo tee /etc/profile.d/java.sh
+source /etc/profile.d/java.sh
+echo "$JAVA_HOME"
+```
+
+On ARM servers the folder ends in `arm64` instead of `amd64`.
+
+| Term | Meaning |
+| --- | --- |
+| JVM | Runs Java programs |
+| JDK | JVM plus development and diagnostic tools |
+| Heap | Memory managed by the JVM |
+| GC | Garbage collection, which frees unused objects |
+
+---
+
+## 5. Users and directory layout
+
+Never run Kafka as `root`.
+
+```bash
+sudo useradd --system --home-dir /opt/kafka --shell /usr/sbin/nologin kafka
+
+sudo mkdir -p /opt/kafka /etc/kafka /var/lib/kafka/data \
+              /var/log/kafka /opt/connect/plugins
+
+sudo chown -R kafka:kafka /opt/kafka /var/lib/kafka /var/log/kafka /opt/connect
+sudo chown -R root:kafka /etc/kafka
+sudo chmod 750 /etc/kafka /var/lib/kafka
+```
+
+| Path | Holds |
+| --- | --- |
+| `/opt/kafka` | Kafka programs |
+| `/etc/kafka` | Configuration |
+| `/var/lib/kafka/data` | Message data |
+| `/var/log/kafka` | Application logs |
+| `/opt/connect/plugins` | Debezium connector plugins |
+
+> **Do not use `/tmp` for data.** Some sample configurations point there, and the system may delete it.
+
+> **Two kinds of "log":** the **Kafka log** is your message data. **Application logs** are text messages about what the program is doing.
+
+### Permissions in short
+
+```text
+ rwx r-x ---     owner: read, write, execute
+  7   5   0      group: read, execute
+                 others: nothing
+```
+
+---
+
+## 6. Disks and file systems
+
+- Use a **separate disk** for Kafka data.
+- **XFS** is the usual choice. **ext4** also works.
+- Mount with `noatime` to avoid extra writes.
+- Avoid network file systems such as NFS for broker data.
+
+> **Warning:** `mkfs` erases the disk. Confirm the device name with `lsblk -f` first. The name `/dev/sdb` below is only an example.
+
+```bash
+lsblk -f
+sudo mkfs.xfs /dev/sdb
+sudo blkid /dev/sdb
+```
+
+Add a line to `/etc/fstab` with the UUID that `blkid` printed:
+
+```text
+UUID=your-uuid-here  /var/lib/kafka  xfs  defaults,noatime  0  2
+```
+
+```bash
+sudo mount -a
+findmnt /var/lib/kafka
+sudo mkdir -p /var/lib/kafka/data
+sudo chown -R kafka:kafka /var/lib/kafka
+```
+
+Run the ownership commands again after mounting, because the new disk starts empty and owned by root.
+
+---
+
+## 7. Kernel and resource tuning
+
+### Kernel settings
+
+```bash
+sudo tee /etc/sysctl.d/99-kafka.conf >/dev/null <<'CONF'
+vm.swappiness = 1
+vm.max_map_count = 262144
+vm.dirty_background_ratio = 5
+vm.dirty_ratio = 60
+net.core.somaxconn = 4096
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+CONF
+
+sudo sysctl --system
+sysctl vm.swappiness vm.max_map_count
+```
+
+| Setting | Why |
+| --- | --- |
+| `vm.swappiness` | Avoid swapping, which causes long pauses |
+| `vm.max_map_count` | Index files are memory mapped |
+| `vm.dirty_*` | Controls when cached writes are flushed |
+| `net.core.somaxconn` | Longer queue for new connections |
+| `net.core.*mem_max` | Allows larger network buffers |
+
+Treat these as starting values. Measure before and after changing them.
+
+### Open file limit
+
+Each partition uses several files, and each connection uses one handle. The default of 1024 is too low.
+
+```bash
+ulimit -n
+```
+
+For a service started by **systemd**, set the limit in the unit file with `LimitNOFILE`. Settings in `/etc/security/limits.conf` apply to login sessions, not to systemd services.
+
+---
+
+## 8. Network, hostnames and firewall
+
+### Names
+
+Every node must resolve every other node by name. Use DNS, or `/etc/hosts` in a lab:
+
+```text
+192.168.56.11  kafka1
+192.168.56.12  kafka2
+192.168.56.13  kafka3
+```
+
+```bash
+sudo hostnamectl set-hostname kafka1
+getent hosts kafka2
+```
+
+> Clients connect to the address the broker **advertises**. A wrong name there is the most common "I can connect but cannot send" problem. You configure it in Module 03.
+
+### Ports
+
+| Port | Used by | Open to |
+| --- | --- | --- |
+| 9092 | Kafka clients and brokers | Applications and brokers |
+| 9093 | KRaft controller | Cluster nodes only |
+| 8083 | Kafka Connect REST API | Administrators only |
+| 5432 | PostgreSQL | Debezium host |
+| 3306 | MySQL and MariaDB | Debezium host |
+| 1433 | SQL Server | Debezium host |
+
+These are common defaults and can be changed.
+
+### Firewall
+
+> Allow SSH **before** enabling the firewall, or you may lock yourself out.
+
+```bash
+sudo ufw allow OpenSSH
+sudo ufw allow from 192.168.56.0/24 to any port 9092 proto tcp
+sudo ufw allow from 192.168.56.0/24 to any port 9093 proto tcp
+sudo ufw allow from 192.168.56.10 to any port 8083 proto tcp
+sudo ufw enable
+sudo ufw status numbered
+```
+
+The Connect REST API has no authentication by default. Never expose it to the internet.
+
+---
+
+## 9. Time synchronisation
+
+Wrong clocks confuse logs, record timestamps, retention and certificates.
+
+```bash
+sudo systemctl enable --now chrony
+chronyc tracking
+timedatectl
+```
+
+Use the same time zone on all servers. UTC is the usual choice.
+
+---
+
+## 10. systemd services
+
+systemd starts Kafka at boot and restarts it after a crash.
+
+Example unit file, `/etc/systemd/system/kafka.service`. You will **start it in Module 03**, after Kafka is installed and configured.
+
+```ini
+[Unit]
+Description=Apache Kafka broker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kafka
+Group=kafka
+Environment=JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
+Environment=LOG_DIR=/var/log/kafka
+Environment="KAFKA_HEAP_OPTS=-Xms1g -Xmx1g"
+ExecStart=/opt/kafka/bin/kafka-server-start.sh /etc/kafka/server.properties
+Restart=on-failure
+RestartSec=10
+LimitNOFILE=100000
+TimeoutStopSec=180
+SuccessExitStatus=143
+
+[Install]
+WantedBy=multi-user.target
+```
+
+| Command | Purpose |
+| --- | --- |
+| `sudo systemctl daemon-reload` | Read changed unit files |
+| `sudo systemctl enable --now kafka` | Start now and at boot |
+| `systemctl status kafka` | Current state |
+| `sudo systemctl restart kafka` | Restart |
+| `journalctl -u kafka -f` | Follow the service log |
+| `journalctl -u kafka --since "10 min ago"` | Recent messages |
+
+**Heap advice:** 1 GB is fine for a lab. Production brokers often use around 6 GB and leave the rest to page cache. Measure your own workload.
+
+---
+
+## 11. Preparing for Debezium
+
+Debezium connectors run inside **Kafka Connect**. Each connector is a folder of JAR files in the plugin directory.
+
+```text
+/opt/connect/plugins/
+   +-- debezium-connector-postgres/
+   +-- debezium-connector-mysql/
+   +-- debezium-connector-sqlserver/
+```
+
+Download the PostgreSQL connector (installation and use come in later modules):
+
+```bash
+VER=3.8.0.Final
+cd /tmp
+wget "https://repo1.maven.org/maven2/io/debezium/debezium-connector-postgres/${VER}/debezium-connector-postgres-${VER}-plugin.tar.gz"
+sudo tar -xzf "debezium-connector-postgres-${VER}-plugin.tar.gz" -C /opt/connect/plugins
+sudo chown -R kafka:kafka /opt/connect
+```
+
+Later, the Connect worker setting `plugin.path=/opt/connect/plugins` points to this folder.
+
+Checklist for the database side:
+
+- The Debezium host can reach the database port.
+- A dedicated database user exists for CDC (Modules 17 to 19).
+- Transaction logging is configured for CDC.
+
+---
+
+## 12. Troubleshooting
+
+### Method
+
+```text
+Is the service running?  -->  Read the log  -->  Is the port listening?
+        -->  Can the client reach it?  -->  Check disk, memory, time
+```
+
+| Symptom | Check | Likely cause |
+| --- | --- | --- |
+| Service will not start | `journalctl -u kafka -n 100` | Bad path, permission or config |
+| `Permission denied` | `ls -ld` on the folder | Wrong owner |
+| `Address already in use` | `ss -ltnp` | Another process holds the port |
+| `Too many open files` | Process limits | Low `LimitNOFILE` |
+| `No space left on device` | `df -h` and `df -i` | Disk or inodes full |
+| Process suddenly killed | `journalctl -k` | Out of memory killer |
+| Cannot connect | `nc -zv host port` | Firewall or wrong name |
+| Slow disk | `iostat -xz 1` | Disk saturated |
+
+Check the limit of a running process:
+
+```bash
+PID=$(pgrep -u kafka java | head -n 1)
+grep "open files" "/proc/$PID/limits"
+```
+
+> **Never delete files inside the Kafka data directory by hand** to free space. Change retention settings or add disk.
+
+### Readiness check script
+
+Save as `check-env.sh` and run `bash check-env.sh`. It only reads information and changes nothing.
+
+```bash
+#!/usr/bin/env bash
+# Kafka server readiness check (read only)
+
+pass() { echo "PASS  $1"; }
+warn() { echo "WARN  $1"; }
+
+if command -v java >/dev/null 2>&1; then
+  major=$(java -version 2>&1 | awk -F'"' '/version/ {split($2, v, "."); print v[1]; exit}')
+  if [ "${major:-0}" -ge 17 ]; then pass "Java $major"; else warn "Java 17 or later needed"; fi
+else
+  warn "Java not installed"
+fi
+
+if id kafka >/dev/null 2>&1; then pass "user kafka exists"; else warn "user kafka missing"; fi
+
+for dir in /opt/kafka /etc/kafka /var/lib/kafka /var/log/kafka /opt/connect/plugins; do
+  if [ -d "$dir" ]; then pass "directory $dir"; else warn "directory $dir missing"; fi
+done
+
+swap=$(cat /proc/sys/vm/swappiness 2>/dev/null)
+if [ "${swap:-100}" -le 1 ]; then pass "swappiness $swap"; else warn "swappiness is $swap"; fi
+
+maps=$(cat /proc/sys/vm/max_map_count 2>/dev/null)
+if [ "${maps:-0}" -ge 262144 ]; then pass "max_map_count $maps"; else warn "max_map_count is $maps"; fi
+
+echo "INFO  CPUs: $(nproc)"
+echo "INFO  Memory: $(awk '/MemTotal/ {printf "%.1f GB", $2/1048576}' /proc/meminfo)"
+```
+
+---
+
+## 13. Revision cheat sheet
+
+| Topic | Remember this |
+| --- | --- |
+| OS | Linux, 64-bit, kept patched |
+| Java | 17 or later, course uses 21 |
+| User | Dedicated `kafka`, never root |
+| Data path | Not `/tmp`, separate disk |
+| File system | XFS, `noatime` |
+| Memory | Small heap, large page cache |
+| Swap | `vm.swappiness = 1` |
+| File handles | `LimitNOFILE` in systemd |
+| Ports | 9092 client, 9093 controller, 8083 Connect |
+| Time | chrony on every node |
+| Logs | `journalctl -u kafka` |
+| Plugins | `/opt/connect/plugins` |
+
+**Memory line:** *Own user, own disk, free memory, open files, correct names, correct time.*
+
+---
+
+## 14. Quiz
+
+**Q1.** Why should you not give most of the RAM to the Kafka heap?
+
+<details>
+<summary>Answer</summary>
+
+Kafka relies on the Linux page cache for fast reads and writes. A very large heap also lengthens garbage collection work.
+
+</details>
+
+**Q2.** You raised the limit in `limits.conf`, but the Kafka service still shows 1024. Why?
+
+<details>
+<summary>Answer</summary>
+
+systemd services do not use that file. Set `LimitNOFILE` in the unit file, reload systemd and restart the service.
+
+</details>
+
+**Q3.** Why is `/tmp` a bad data directory?
+
+<details>
+<summary>Answer</summary>
+
+The system may clean it, so data can be lost.
+
+</details>
+
+**Q4.** How much total disk is needed for 20 GB per day, 5 days, replication 3, with 30% headroom?
+
+<details>
+<summary>Answer</summary>
+
+20 x 5 x 3 = 300 GB, and 300 / 0.7 is about 429 GB.
+
+</details>
+
+**Q5.** Which port must not be reachable by ordinary applications or the internet?
+
+<details>
+<summary>Answer</summary>
+
+Both 9093 (controller) and 8083 (Connect REST API).
+
+</details>
+
+**Q6.** Which command shows what is listening on port 9092?
+
+<details>
+<summary>Answer</summary>
+
+`sudo ss -ltnp | grep 9092`
+
+</details>
+
+---
+
+## 15. Interview questions
+
+<details>
+<summary>What is the page cache and why does it matter to Kafka?</summary>
+
+It is free memory that Linux uses to hold file data. Consumers reading recent messages are often served from it without touching the disk.
+
+</details>
+
+<details>
+<summary>What happens when a broker server swaps?</summary>
+
+Requests stall. The broker can respond too slowly, fall behind on replication or be treated as failed.
+
+</details>
+
+<details>
+<summary>How do you investigate a broker that stops unexpectedly?</summary>
+
+Check the service status and application log, then the kernel log for an out of memory kill, then disk space, inodes and recent configuration changes.
+
+</details>
+
+---
+
+## Lab exercise
+
+1. Build an Ubuntu 24.04 VM and set its hostname to `kafka1`.
+2. Install Java 21 and the tools.
+3. Create the user and directories.
+4. Apply the kernel settings.
+5. Run `check-env.sh` and fix every `WARN`.
+6. Write down your CPU, RAM and disk, then estimate how many days of data at 5 GB per day you can keep.
+
+## Teacher notes
+
+- Use a kitchen comparison: disk is the store room, page cache is the counter, heap is the cook's hands.
+- Break something on purpose: change the owner of the data folder, or occupy port 9092 with `nc -l 9092`, and let students diagnose it.
+- Take a VM snapshot before the disk formatting step.
+
+## What comes next
+
+**Module 03: Apache Kafka Installation and Configuration.** You will download Kafka, configure KRaft and start your first broker with the service file from this module.
