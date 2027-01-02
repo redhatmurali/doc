@@ -92,7 +92,7 @@ const config = {
           position: 'left',
         },
         {
-  href: 'https://github.com/redhatmurali',
+  href: 'https://github.com/muralipgsql',
   label: 'GitHub',
   position: 'right',
   className: 'header-social-text',

@@ -1,4 +1,3 @@
-
 import useBaseUrl from '@docusaurus/useBaseUrl';
 import Layout from '@theme/Layout';
 import HomepageFeatures from '@site/src/components/HomepageFeatures';
@@ -6,6 +5,8 @@ import SocialFooter from '@site/src/components/SocialFooter';
 import styles from './index.module.css';
 
 function HomepageHeader() {
+  const profileImage = useBaseUrl('/img/murali-profile.jpg');
+
   return (
     <header className={styles.profileHero}>
       <div className="container">
@@ -13,12 +14,17 @@ function HomepageHeader() {
 
           <div className={styles.profileImage}>
             <img
-              src={useBaseUrl('/img/murali-profile.jpg')}
+              src={profileImage}
               alt="Murali Krishna K - Senior Database Administrator"
             />
           </div>
 
           <div className={styles.profileContent}>
+
+            <div className={styles.profileIntro}>
+              HELLO, I'M
+            </div>
+
             <h1>Murali Krishna K</h1>
 
             <h2>
@@ -27,13 +33,7 @@ function HomepageHeader() {
             </h2>
 
             <p>
-              Senior Database Administrator and Database Engineer
-              specialising in PostgreSQL, MySQL and Microsoft SQL Server,
-              with expertise in enterprise database architecture,
-              production operations, performance optimisation,
-              high availability, replication, backup, disaster recovery
-              and database reliability.
-            </p>
+Specialising in PostgreSQL, MySQL and Microsoft SQL Server, with expertise in enterprise database architecture, production operations, performance optimisation, high availability, replication, backup and disaster recovery.            </p>
 
             <p>
               Experienced in Apache Kafka, Debezium CDC, AWS,
